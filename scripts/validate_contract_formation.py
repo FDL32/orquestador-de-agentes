@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,6 +38,8 @@ class VError:
 @dataclass
 class VResult:
     errors: list[VError] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
+    inherited_counts: list[int] = field(default_factory=list)
 
     def add(self, f: str, fld: str, r: str) -> None:
         self.errors.append(VError(file=f, field_=fld, reason=r))
@@ -331,6 +336,112 @@ def _missing_terminal_fields(block: str) -> list[str]:
     return missing
 
 
+def _block_status(block: str) -> str | None:
+    """Before: recibe un bloque de contrato. During: lee su campo status. After: devuelve el estado normalizado o None."""
+    match = re.search(r"\*\*status:?\*\*:?\s*([A-Za-z_-]+)", block, re.IGNORECASE)
+    return match.group(1).strip("*,'\"").lower() if match else None
+
+
+def _ticket_blocks(content: str) -> list[tuple[str, str]]:
+    """Before: recibe el texto de contratos. During: separa y reconoce encabezados. After: devuelve ids y bloques en orden."""
+    blocks = re.split(r"\n(?=##\s+(?:<?[A-Z]))", content)
+    found: list[tuple[str, str]] = []
+    for block in blocks:
+        # La clase incluye MINUSCULAS a proposito (F-3, 2026-08-05): la convencion
+        # de ids de este repo lleva sufijo en minuscula (`WOT-2026-047w`,
+        # `CTL-2026-013a`). Con `[A-Z0-9_\-]+\b` el `\b` retrocedia hasta el ultimo
+        # guion y el id se reportaba MUTILADO (`CTL-2026-`), asi que N tickets de
+        # la misma familia colapsaban en la MISMA etiqueta de error y el reporte
+        # no permitia saber cual fallaba. Medido en el destino: 17/17 errores sin
+        # identificar su ticket.
+        # El ID se captura como TOKEN COMPLETO (hasta espacio o fin de linea), no
+        # cortando en el primer `\b` (F-3, 2026-08-05 + bucle L800 nonce 8662423b).
+        #
+        # Dos defectos que esta forma cierra, ambos MEDIDOS:
+        #  1. MUTILACION. `[A-Z0-9_\-]+\b` excluia minusculas, y la convencion de
+        #     ids de este repo lleva sufijo en minuscula (`WOT-2026-047w`). El `\b`
+        #     retrocedia hasta el ultimo guion -> el error decia `WOT-2026-` pelado
+        #     y N tickets hermanos colapsaban en la MISMA etiqueta (17/17 errores
+        #     sin identificar su ticket, reportado desde el destino).
+        #  2. PROSA DE UNA PALABRA EN MAYUSCULAS. `## TODO`, `## API`, `## JSON`
+        #     matcheaban como si fueran tickets -- defecto PREEXISTENTE, no
+        #     introducido aqui: el regex viejo tambien los aceptaba. Se exige ahora
+        #     al menos un DIGITO en el id, que es lo que distingue un identificador
+        #     (`CTL-2026-013a`, `T-HEALTH-001`) de una palabra (`TODO`).
+        #
+        # El placeholder `<NOMBRE>` conserva su rama propia: no lleva digito.
+        match = re.match(
+            r"##\s+(<[A-Z][A-Za-z0-9_\-]*>|[A-Z][A-Za-z0-9_\-]*[0-9][A-Za-z0-9_\-]*)(?=\s|$)",
+            block.strip(),
+        )
+        if match:
+            found.append((match.group(1), block))
+    return found
+
+
+def _inheritance_path(fp: str) -> Path:
+    """Before: recibe un fichero de contratos. During: cambia su ultima extension. After: devuelve la ruta de herencia."""
+    return Path(fp).with_suffix(".heredados.json")
+
+
+def _block_digest(block: str) -> str:
+    """Before: recibe un bloque de contrato. During: normaliza y recorta solo su cola. After: devuelve SHA-256 hexadecimal."""
+    normalized = block.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in normalized.split("\n")]
+    while lines and (
+        lines[-1] == "" or lines[-1] == "---" or lines[-1].startswith("# ")
+    ):
+        lines.pop()
+    payload = "\n".join(lines).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _parse_inheritance(data: object) -> Counter[tuple[str, str]] | str:
+    """Before: recibe JSON decodificado. During: valida esquema y entradas. After: devuelve Counter o causa."""
+    if not isinstance(data, dict) or set(data) != {"version", "heredados"}:
+        return "el objeto debe tener exactamente las claves version y heredados"
+    if isinstance(data["version"], bool) or not isinstance(data["version"], int):
+        return "version debe ser un entero no booleano"
+    if data["version"] != 1:
+        return "version debe valer 1"
+    entries = data["heredados"]
+    if not isinstance(entries, list):
+        return "heredados debe ser una lista"
+    result: Counter[tuple[str, str]] = Counter()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"id", "sha256"}:
+            return "cada entrada debe tener exactamente id y sha256"
+        ticket_id = entry["id"]
+        digest = entry["sha256"]
+        if not isinstance(ticket_id, str) or not ticket_id:
+            return "id debe ser texto no vacio"
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            return "sha256 debe ser hexadecimal minusculo de 64 caracteres"
+        result[(ticket_id, digest)] += 1
+    return result
+
+
+def _load_inheritance(fp: str) -> Counter[tuple[str, str]] | None | str:
+    """Before: recibe el fichero de contratos. During: lee y valida su lista JSON. After: devuelve Counter, None o la causa."""
+    path = _inheritance_path(fp)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except (OSError, RecursionError) as exc:
+        return f"no se pudo leer la lista: {exc}"
+    try:
+        return _parse_inheritance(json.loads(raw.decode("utf-8")))
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
+        return f"JSON de herencia invalido: {exc}"
+
+
 def _plan_link_ids(block: str) -> list[str]:
     """Before: recibe un bloque. During: extrae ids iniciales de Plan-Link. After: devuelve ids en mayúsculas."""
     ids: list[str] = []
@@ -385,10 +496,11 @@ def _chk_ticket(  # noqa: C901
     fp: str,
     res: VResult,
     plan_ids: set[str] | None = None,
+    heredados: Counter[tuple[str, str]] | None = None,
 ) -> None:
+    """Before: recibe contrato, contexto de validacion y herencias. During: valida estado, traza y campos. After: registra errores o avisos."""
     bl = block.lower()
-    sm = re.search(r"\*\*status:?\*\*:?\s*([A-Za-z_-]+)", block, re.IGNORECASE)
-    st = sm.group(1).strip("*,'\"").lower() if sm else None
+    st = _block_status(block)
 
     # Un contrato TERMINAL conserva la traza de cierre y exige los diez campos
     # restantes, presentes o declarados como N/A con motivo.
@@ -400,8 +512,18 @@ def _chk_ticket(  # noqa: C901
                 f"Ticket terminal {tid} ('{st}') sin traza de cierre "
                 "(se exige `closed:` o `Evidence:`)",
             )
-        for fld in _missing_terminal_fields(block):
-            res.add(fp, fld, f"Campo obligatorio ausente en ticket {tid}")
+        missing = _missing_terminal_fields(block)
+        if missing:
+            key = (tid, _block_digest(block))
+            if heredados is not None and heredados[key] > 0:
+                heredados[key] -= 1
+                res.inherited_counts.append(len(missing))
+                res.notices.append(
+                    f"AVISO | file={fp} | ticket={tid} | heredado: {', '.join(missing)}"
+                )
+            else:
+                for fld in missing:
+                    res.add(fp, fld, f"Campo obligatorio ausente en ticket {tid}")
         return
 
     if st is None:
@@ -446,43 +568,99 @@ def validate_ticket_contracts(
     fp: str, res: VResult, plan_ids: set[str] | None = None
 ) -> None:
     content = Path(fp).read_text(encoding="utf-8")
-    blocks = re.split(r"\n(?=##\s+(?:<?[A-Z]))", content)
-    found = False
-    for block in blocks:
-        # La clase incluye MINUSCULAS a proposito (F-3, 2026-08-05): la convencion
-        # de ids de este repo lleva sufijo en minuscula (`WOT-2026-047w`,
-        # `CTL-2026-013a`). Con `[A-Z0-9_\-]+\b` el `\b` retrocedia hasta el ultimo
-        # guion y el id se reportaba MUTILADO (`CTL-2026-`), asi que N tickets de
-        # la misma familia colapsaban en la MISMA etiqueta de error y el reporte
-        # no permitia saber cual fallaba. Medido en el destino: 17/17 errores sin
-        # identificar su ticket.
-        # El ID se captura como TOKEN COMPLETO (hasta espacio o fin de linea), no
-        # cortando en el primer `\b` (F-3, 2026-08-05 + bucle L800 nonce 8662423b).
-        #
-        # Dos defectos que esta forma cierra, ambos MEDIDOS:
-        #  1. MUTILACION. `[A-Z0-9_\-]+\b` excluia minusculas, y la convencion de
-        #     ids de este repo lleva sufijo en minuscula (`WOT-2026-047w`). El `\b`
-        #     retrocedia hasta el ultimo guion -> el error decia `WOT-2026-` pelado
-        #     y N tickets hermanos colapsaban en la MISMA etiqueta (17/17 errores
-        #     sin identificar su ticket, reportado desde el destino).
-        #  2. PROSA DE UNA PALABRA EN MAYUSCULAS. `## TODO`, `## API`, `## JSON`
-        #     matcheaban como si fueran tickets -- defecto PREEXISTENTE, no
-        #     introducido aqui: el regex viejo tambien los aceptaba. Se exige ahora
-        #     al menos un DIGITO en el id, que es lo que distingue un identificador
-        #     (`CTL-2026-013a`, `T-HEALTH-001`) de una palabra (`TODO`).
-        #
-        # El placeholder `<NOMBRE>` conserva su rama propia: no lleva digito.
-        m = re.match(
-            r"##\s+(<[A-Z][A-Za-z0-9_\-]*>|[A-Z][A-Za-z0-9_\-]*[0-9][A-Za-z0-9_\-]*)(?=\s|$)",
-            block.strip(),
+    blocks = _ticket_blocks(content)
+    found = bool(blocks)
+    inheritance = _load_inheritance(fp)
+    inheritance_broken = isinstance(inheritance, str)
+    if inheritance_broken:
+        res.add(
+            fp,
+            "heredados",
+            f"Lista rota {_inheritance_path(fp)}: {inheritance}; no se hereda nada",
         )
-        if m:
-            found = True
-            _chk_ticket(block, m.group(1), fp, res, plan_ids)
+        inheritance = None
+    inherited_count_start = len(res.inherited_counts)
+    for tid, block in blocks:
+        _chk_ticket(block, tid, fp, res, plan_ids, inheritance)
+    inherited_counts = res.inherited_counts[inherited_count_start:]
+    if inheritance is not None and inherited_counts:
+        res.notices.append(
+            f"AVISO | file={fp} | heredados: {sum(inherited_counts)} campo(s) en "
+            f"{len(inherited_counts)} contrato(s)"
+        )
+    if (
+        inheritance is None
+        and not inheritance_broken
+        and any(
+            _block_status(block) in STATUS_TERMINAL and _missing_terminal_fields(block)
+            for _, block in blocks
+        )
+    ):
+        res.notices.append(
+            "AYUDA: "
+            f"{fp} no tiene lista de herencia; solo vale para contratos cerrados "
+            "antes de actualizar el motor, la coordinadora la crea una vez y un "
+            "contrato nuevo se completa, no se hereda; orden: "
+            f"python scripts/validate_contract_formation.py --heredar-terminales {fp}"
+        )
     if not found:
         res.add(
             fp, "ticket_contract", "No se encontraron bloques de ticket (## TICKET_ID)"
         )
+
+
+def _inherit_failure(fp: str, reason: str) -> int:
+    """Before: recibe fichero y causa de fallo. During: formatea el error. After: imprime una linea y devuelve uno."""
+    print(f"ERROR | file={fp} | field=heredar-terminales | reason={reason}")
+    return 1
+
+
+def _inherit_terminals(fp: str) -> int:
+    """Before: recibe un fichero de contratos sin lista. During: crea su lista de forma exclusiva. After: informa entradas o un error."""
+    path = Path(fp)
+    try:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return _inherit_failure(fp, "archivo no encontrado")
+    except (OSError, UnicodeDecodeError, RecursionError) as exc:
+        return _inherit_failure(fp, f"no se pudo leer: {exc}")
+
+    blocks = _ticket_blocks(content)
+    if not blocks:
+        return _inherit_failure(fp, "no se encontraron bloques de contrato")
+
+    entries: list[dict[str, str]] = []
+    details: list[tuple[str, list[str]]] = []
+    for tid, block in blocks:
+        if _block_status(block) not in STATUS_TERMINAL:
+            continue
+        missing = _missing_terminal_fields(block)
+        if missing:
+            entries.append({"id": tid, "sha256": _block_digest(block)})
+            details.append((tid, missing))
+
+    inheritance_path = _inheritance_path(fp)
+    payload = (
+        json.dumps({"version": 1, "heredados": entries}, indent=2) + "\n"
+    ).encode("utf-8")
+    try:
+        with inheritance_path.open("xb") as stream:
+            stream.write(payload)
+    except FileExistsError:
+        return _inherit_failure(
+            fp, f"ya existe {inheritance_path}; no se amplia ni se modifica"
+        )
+    except OSError as exc:
+        return _inherit_failure(fp, f"no se pudo crear {inheritance_path}: {exc}")
+
+    for tid, fields in details:
+        print(f"HEREDADO | ticket={tid} | campos={', '.join(fields)}")
+    field_count = sum(len(fields) for _, fields in details)
+    print(
+        f"OK: {len(details)} contrato(s), {field_count} campo(s) heredado(s) en "
+        f"{inheritance_path}"
+    )
+    return 0
 
 
 CHARTER_SECTIONS = [
@@ -785,8 +963,32 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--plan", metavar="FILE")
     p.add_argument("--tickets", metavar="FILE")
     p.add_argument("--gap", metavar="FILE")
+    p.add_argument(
+        "--heredar-terminales",
+        metavar="FILE",
+        action="append",
+        help="crear de forma exclusiva la lista de contratos terminales heredados",
+    )
     args = p.parse_args(argv)
     res = VResult()
+    if args.heredar_terminales is not None:
+        if len(args.heredar_terminales) != 1:
+            return _inherit_failure(
+                args.heredar_terminales[0],
+                "--heredar-terminales no puede repetirse",
+            )
+        if (
+            args.files
+            or args.charter is not None
+            or args.plan is not None
+            or args.tickets is not None
+            or args.gap is not None
+        ):
+            return _inherit_failure(
+                args.heredar_terminales[0],
+                "--heredar-terminales debe usarse sola",
+            )
+        return _inherit_terminals(args.heredar_terminales[0])
     typed = _resolve_typed(args)
     if not typed:
         p.print_help()
@@ -794,10 +996,14 @@ def main(argv: list[str] | None = None) -> int:
     _validate_all(typed, res)
     if res.ok:
         print(f"OK: {len(typed)} file(s) validated, 0 errors.")
+        for notice in res.notices:
+            print(notice)
         return 0
     print(f"ERRORS: {len(res.errors)} error(s) found.\n")
     for e in res.errors:
         print(e.render())
+    for notice in res.notices:
+        print(notice)
     return 1
 
 

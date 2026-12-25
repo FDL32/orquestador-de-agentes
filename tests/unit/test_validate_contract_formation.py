@@ -8,6 +8,8 @@ During: Runs each validation function against known-good and known-bad fixtures.
 After: Reports pass/fail per test case.
 """
 
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -1533,3 +1535,549 @@ class TestTerminalFieldsAndPlanLink081b:
         assert rc == 0
         assert "ERRORS:" not in output
         assert self._fields(tickets) == []
+
+
+TERMINAL_FIELDS_081F = [field for field in TICKET_REQUIRED if field != "status"]
+
+
+class TestInheritedTerminals081f:
+    """Cover inheritance lists for terminal contract formation."""
+
+    def _terminal(
+        self,
+        ticket_id: str = "T-081F-001",
+        *,
+        include_title: bool = True,
+        status: str = "completed",
+        trace: bool = True,
+        complete: bool = False,
+        prose: str = "texto base",
+    ) -> str:
+        lines: list[str] = []
+        if include_title:
+            lines.extend(["# Ticket Contracts", ""])
+        lines.extend([f"## {ticket_id}", "", f"- **status:** {status}"])
+        if trace:
+            lines.append("- closed: 2026-01-01")
+        lines.append(prose)
+        if complete:
+            lines.extend(
+                f"- **{field}:** N/A (motivo)" for field in TERMINAL_FIELDS_081F
+            )
+        return "\n".join(lines) + "\n"
+
+    def _write(
+        self, tmp_path: Path, content: str, name: str = "ticket_contracts.md"
+    ) -> Path:
+        path = tmp_path / name
+        path.write_bytes(content.encode("utf-8"))
+        return path
+
+    def _list(self, tickets: Path) -> Path:
+        return tickets.with_suffix(".heredados.json")
+
+    def _output_parts(
+        self, output: str
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        lines = output.splitlines()
+        errors = [line for line in lines if line.startswith("ERROR ")]
+        contracts = [line for line in lines if "| ticket=" in line]
+        totals = [line for line in lines if "| heredados: " in line]
+        helps = [line for line in lines if line.startswith("AYUDA:")]
+        return errors, contracts, totals, helps
+
+    def _inherit(self, tickets: Path, capsys) -> tuple[int, str]:
+        rc = main(["--heredar-terminales", str(tickets)])
+        return rc, capsys.readouterr().out
+
+    def _validate(self, tickets: Path, capsys) -> tuple[int, str]:
+        rc = main(["--tickets", str(tickets)])
+        return rc, capsys.readouterr().out
+
+    def test_081f_without_list_reports_ten_errors(self, tmp_path: Path, capsys) -> None:
+        """Report all ten missing fields when no inheritance list exists."""
+        tickets = self._write(tmp_path, self._terminal())
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert sum(line.startswith("ERROR ") for line in output.splitlines()) == 10
+        assert sum(line.startswith("AVISO") for line in output.splitlines()) == 0
+        assert all(field in output for field in TERMINAL_FIELDS_081F)
+
+    def test_081f_create_list_has_expected_digest_and_only_incomplete_terminal(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Create one entry for the incomplete terminal, not for complete or live tickets."""
+        literal = (
+            "## T-081F-001\n\n- **status:** completed\n- closed: 2026-01-01\ntexto base"
+        )
+        incomplete = literal + "\n"
+        content = (
+            incomplete
+            + self._terminal("T-081F-002", include_title=False, complete=True)
+            + self._terminal("T-081F-003", include_title=False, status="review")
+        )
+        tickets = self._write(tmp_path, content)
+        rc, output = self._inherit(tickets, capsys)
+        expected = {
+            "version": 1,
+            "heredados": [
+                {
+                    "id": "T-081F-001",
+                    "sha256": hashlib.sha256(literal.encode("utf-8")).hexdigest(),
+                }
+            ],
+        }
+        assert rc == 0
+        assert json.loads(self._list(tickets).read_text(encoding="utf-8")) == expected
+        assert "T-081F-001" in output
+        assert all(field in output for field in TERMINAL_FIELDS_081F)
+        assert "1 contrato(s), 10 campo(s) heredado(s)" in output
+        assert "T-081F-002" not in output and "T-081F-003" not in output
+
+    def test_081f_list_inherits_rewritten_incomplete_terminal(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Consume the matching list entry and report one exact notice."""
+        incomplete = self._terminal("T-081F-001", include_title=False)
+        content = (
+            incomplete
+            + self._terminal("T-081F-002", include_title=False, complete=True)
+            + self._terminal("T-081F-003", include_title=False, status="review")
+        )
+        tickets = self._write(tmp_path, content)
+        self._inherit(tickets, capsys)
+        tickets.write_bytes(incomplete.encode("utf-8"))
+        rc, output = self._validate(tickets, capsys)
+        notice = (
+            f"AVISO | file={tickets} | ticket=T-081F-001 | heredado: "
+            f"{', '.join(TERMINAL_FIELDS_081F)}"
+        )
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 0
+        assert "OK:" in output
+        assert errors == []
+        assert contracts == [notice]
+        assert totals == [
+            f"AVISO | file={tickets} | heredados: 10 campo(s) en 1 contrato(s)"
+        ]
+        assert output.splitlines()[-1] == totals[0]
+        assert helps == []
+
+    def test_081f_new_incomplete_terminal_is_not_inherited(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Reject a new terminal while the historical one remains inherited."""
+        old = self._terminal("T-081F-001")
+        tickets = self._write(tmp_path, old)
+        self._inherit(tickets, capsys)
+        tickets.write_bytes(
+            (old + self._terminal("T-081F-004", include_title=False)).encode("utf-8")
+        )
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 1
+        assert len(errors) == 10
+        assert all("T-081F-004" in line for line in errors)
+        assert all("T-081F-001" not in line for line in errors)
+        assert len(contracts) == 1
+        assert len(totals) == 1
+        assert helps == []
+
+    @pytest.mark.parametrize(
+        "edit",
+        [
+            lambda value: value.replace("texto base", "texto cambiado"),
+            lambda value: value.replace(
+                "- closed: 2026-01-01", "# Nota\n- closed: 2026-01-01"
+            ),
+            lambda value: value + "---\ntexto detras\n",
+        ],
+        ids=["word", "middle-heading", "tail-text"],
+    )
+    def test_081f_edited_listed_block_breaks_digest(
+        self, tmp_path: Path, capsys, edit
+    ) -> None:
+        """Reject a listed block after a substantive or in-block edit."""
+        tickets = self._write(tmp_path, self._terminal())
+        self._inherit(tickets, capsys)
+        tickets.write_bytes(edit(self._terminal()).encode("utf-8"))
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert sum(line.startswith("ERROR ") for line in output.splitlines()) == 10
+        assert sum(line.startswith("AVISO") for line in output.splitlines()) == 0
+
+    def test_081f_live_empty_list_does_not_inherit_after_closure(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """An empty list made for a live ticket never exempts its later closure."""
+        tickets = self._write(tmp_path, self._terminal(status="review"))
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert len(self._output_parts(output)[0]) == 10
+        rc, _ = self._inherit(tickets, capsys)
+        assert rc == 0
+        assert (
+            json.loads(self._list(tickets).read_text(encoding="utf-8"))["heredados"]
+            == []
+        )
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert len(self._output_parts(output)[0]) == 10
+        tickets.write_bytes(self._terminal().encode("utf-8"))
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert len(errors) == 10
+        assert contracts == []
+        assert totals == []
+        assert helps == []
+
+    def test_081f_inherited_missing_closure_trace_remains_error(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Inherit fields but keep closure_trace mandatory."""
+        tickets = self._write(tmp_path, self._terminal(trace=False))
+        self._inherit(tickets, capsys)
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 1
+        assert len(errors) == 1
+        assert "field=closure_trace" in output
+        assert len(contracts) == 1
+        assert len(totals) == 1
+        assert helps == []
+        assert all(field in output for field in TERMINAL_FIELDS_081F)
+
+    @pytest.mark.parametrize("broken", [False, True], ids=["healthy", "broken"])
+    def test_081f_second_creation_is_exclusive_for_healthy_or_broken_list(
+        self, tmp_path: Path, capsys, broken: bool
+    ) -> None:
+        """Never extend an existing list, whether valid or malformed."""
+        tickets = self._write(tmp_path, self._terminal())
+        self._inherit(tickets, capsys)
+        inheritance = self._list(tickets)
+        before = inheritance.read_bytes()
+        tickets.write_bytes(
+            (
+                self._terminal() + self._terminal("T-081F-005", include_title=False)
+            ).encode("utf-8")
+        )
+        if broken:
+            inheritance.write_bytes(b"{")
+            before = b"{"
+        rc, output = self._inherit(tickets, capsys)
+        assert rc != 0
+        assert inheritance.read_bytes() == before
+        assert "ya existe" in output
+
+    def test_081f_empty_list_blocks_help_and_second_creation(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """An existing empty list suppresses help and remains exclusive."""
+        tickets = self._write(tmp_path, self._terminal(status="review"))
+        self._inherit(tickets, capsys)
+        assert (
+            json.loads(self._list(tickets).read_text(encoding="utf-8"))["heredados"]
+            == []
+        )
+        before = self._list(tickets).read_bytes()
+        tickets.write_bytes(self._terminal().encode("utf-8"))
+        rc, _ = self._inherit(tickets, capsys)
+        assert rc != 0
+        assert self._list(tickets).read_bytes() == before
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert sum(line.startswith("ERROR ") for line in output.splitlines()) == 10
+        assert sum(line.startswith("AYUDA:") for line in output.splitlines()) == 0
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda data: b"\xff",
+            lambda data: b"{",
+            lambda data: {**data, "version": 2},
+            lambda data: {**data, "version": True},
+            lambda data: {
+                key: value for key, value in data.items() if key != "version"
+            },
+            lambda data: [],
+            lambda data: {**data, "heredados": {}},
+            lambda data: {**data, "extra": 1},
+            lambda data: {
+                **data,
+                "heredados": data["heredados"] + [{"id": "T-X", "sha256": "0" * 63}],
+            },
+            lambda data: {
+                **data,
+                "heredados": data["heredados"] + [{"id": "T-X", "sha256": "z" * 64}],
+            },
+            lambda data: {
+                **data,
+                "heredados": data["heredados"]
+                + [{"id": "T-X", "sha256": "0" * 64 + "\n"}],
+            },
+        ],
+        ids=[
+            "utf8",
+            "cut",
+            "version-2",
+            "version-bool",
+            "version-missing",
+            "root-list",
+            "entries-object",
+            "extra-key",
+            "short-hex",
+            "non-hex",
+            "newline-hex",
+        ],
+    )
+    def test_081f_malformed_inheritance_list_is_single_list_error(
+        self, tmp_path: Path, capsys, mutate
+    ) -> None:
+        """Reject every malformed list without emitting contract notices or help."""
+        tickets = self._write(tmp_path, self._terminal())
+        self._inherit(tickets, capsys)
+        inheritance = self._list(tickets)
+        data = json.loads(inheritance.read_text(encoding="utf-8"))
+        changed = mutate(data)
+        inheritance.write_bytes(
+            changed
+            if isinstance(changed, bytes)
+            else json.dumps(changed).encode("utf-8")
+        )
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 1
+        assert len(errors) == 11
+        json_errors = [line for line in errors if str(inheritance) in line]
+        assert len(json_errors) == 1
+        assert f"| file={tickets} |" in json_errors[0]
+        assert contracts == []
+        assert totals == []
+        assert helps == []
+        tickets.write_bytes(self._terminal(complete=True).encode("utf-8"))
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert sum(line.startswith("ERROR ") for line in output.splitlines()) == 1
+
+    def test_081f_creation_and_validation_normalize_crlf_and_trailing_spaces(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Treat CRLF and trailing spaces as equivalent digest representations."""
+        content = self._terminal()
+        tickets = self._write(tmp_path, content)
+        self._inherit(tickets, capsys)
+        tickets.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
+        rc, _ = self._validate(tickets, capsys)
+        assert rc == 0
+        spaced = "\n".join(f"{line}   " for line in content.split("\n"))
+        tickets.write_bytes(spaced.encode("utf-8"))
+        rc, _ = self._validate(tickets, capsys)
+        assert rc == 0
+
+    def test_081f_tail_separator_and_heading_do_not_change_digest(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Ignore only terminal separator, blank, and heading lines at block tail."""
+        old = self._terminal()
+        tickets = self._write(tmp_path, old)
+        self._inherit(tickets, capsys)
+        new = self._terminal("T-081F-006", include_title=False, complete=True)
+        tickets.write_bytes((old + "---\n\n# Otra seccion\n" + new).encode("utf-8"))
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 0
+        assert errors == []
+        assert len(contracts) == 1
+        assert len(totals) == 1
+        assert helps == []
+
+    def test_081f_duplicate_id_listed_before_unlisted_variant(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Consume only the matching duplicate and report the changed duplicate's nine fields."""
+        old = self._terminal()
+        tickets = self._write(tmp_path, old)
+        self._inherit(tickets, capsys)
+        changed = self._terminal(prose="texto diferente")
+        changed = changed.replace(
+            "- closed: 2026-01-01\n",
+            "- closed: 2026-01-01\n- **Objective-Link:** foo\n",
+        )
+        tickets.write_bytes(
+            (changed + self._terminal(include_title=False)).encode("utf-8")
+        )
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 1
+        assert len(errors) == 9
+        assert all("Objective-Link" not in line for line in errors)
+        assert len(contracts) == 1
+        assert all(field in contracts[0] for field in TERMINAL_FIELDS_081F)
+        assert len(totals) == 1
+        assert helps == []
+
+    def test_081f_duplicate_literal_after_list_is_one_inherited_one_new(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """A copied block after list creation gets one notice and ten errors."""
+        old = self._terminal(include_title=False)
+        tickets = self._write(tmp_path, old)
+        self._inherit(tickets, capsys)
+        tickets.write_bytes((old + old).encode("utf-8"))
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 1
+        assert len(errors) == 10
+        assert len(contracts) == 1
+        assert len(totals) == 1
+        assert helps == []
+
+    def test_081f_duplicate_literals_present_at_creation_both_inherit(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Create two counter entries for two identical blocks and consume both."""
+        old = self._terminal(include_title=False)
+        tickets = self._write(tmp_path, old + old)
+        rc, _ = self._inherit(tickets, capsys)
+        assert rc == 0
+        data = json.loads(self._list(tickets).read_text(encoding="utf-8"))
+        assert len(data["heredados"]) == 2
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 0
+        assert errors == []
+        assert len(contracts) == 2
+        assert len(totals) == 1
+        assert helps == []
+
+    def test_081f_help_is_once_without_list_and_absent_with_list_or_live_only(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Emit one help line per file only for terminal debt without a list."""
+        tickets = self._write(
+            tmp_path,
+            self._terminal("T-081F-001")
+            + self._terminal("T-081F-002", include_title=False),
+        )
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert sum(line.startswith("AYUDA:") for line in output.splitlines()) == 1
+        assert "--heredar-terminales" in output and str(tickets) in output
+        self._inherit(tickets, capsys)
+        rc, output = self._validate(tickets, capsys)
+        assert sum(line.startswith("AYUDA:") for line in output.splitlines()) == 0
+        live = self._write(tmp_path, self._terminal(status="review"), "live.md")
+        rc, output = self._validate(live, capsys)
+        assert rc == 1
+        assert sum(line.startswith("AYUDA:") for line in output.splitlines()) == 0
+
+    def test_081f_same_list_does_not_apply_to_different_file(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Scope inheritance to the exact source filename."""
+        source = self._write(tmp_path, self._terminal())
+        self._inherit(source, capsys)
+        other = self._write(tmp_path, self._terminal(), "other.md")
+        rc, output = self._validate(other, capsys)
+        assert rc == 1
+        assert sum(line.startswith("ERROR ") for line in output.splitlines()) == 10
+        assert sum(line.startswith("AVISO") for line in output.splitlines()) == 0
+
+    def test_081f_status_on_the_next_line_is_read_as_before(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Read a terminal status value placed on the following line."""
+        block = (
+            "## T-081F-NEXT\n\n"
+            "- **status:**\n"
+            "completed\n"
+            "- closed: 2026-01-01\n"
+            "texto base\n"
+        )
+        tickets = self._write(tmp_path, block)
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 1
+        assert len(self._output_parts(output)[0]) == 10
+        rc, output = self._inherit(tickets, capsys)
+        assert rc == 0
+        assert (
+            len(
+                json.loads(self._list(tickets).read_text(encoding="utf-8"))["heredados"]
+            )
+            == 1
+        )
+        rc, output = self._validate(tickets, capsys)
+        assert rc == 0
+        assert len(self._output_parts(output)[1]) == 1
+
+    def test_081f_complete_block_does_not_spend_its_entry(
+        self, tmp_path: Path, capsys
+    ) -> None:
+        """Do not consume or report an inheritance entry for a complete terminal."""
+        block = self._terminal("T-081F-COMPLETE", include_title=False, complete=True)
+        tickets = self._write(tmp_path, block)
+        inheritance = self._list(tickets)
+        inheritance.write_bytes(
+            json.dumps(
+                {
+                    "version": 1,
+                    "heredados": [
+                        {
+                            "id": "T-081F-COMPLETE",
+                            "sha256": _validator._block_digest(block),
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        rc, output = self._validate(tickets, capsys)
+        errors, contracts, totals, helps = self._output_parts(output)
+        assert rc == 0
+        assert errors == []
+        assert contracts == []
+        assert totals == []
+        assert helps == []
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            lambda tickets: ["--heredar-terminales", str(tickets), "--tickets", "otro"],
+            lambda tickets: ["--heredar-terminales", str(tickets), "--tickets", ""],
+            lambda tickets: ["--heredar-terminales", str(tickets), "--plan", "otro"],
+            lambda tickets: ["--heredar-terminales", str(tickets), str(tickets)],
+            lambda tickets: [
+                "--heredar-terminales",
+                str(tickets),
+                "--heredar-terminales",
+                str(tickets),
+            ],
+        ],
+        ids=["typed", "empty-typed", "plan", "positional", "repeated"],
+    )
+    def test_081f_inherit_command_must_be_solo(
+        self, tmp_path: Path, capsys, argv
+    ) -> None:
+        """Reject positional, typed, empty typed, and repeated command combinations."""
+        tickets = self._write(tmp_path, self._terminal())
+        rc = main(argv(tickets))
+        capsys.readouterr()
+        assert rc != 0
+        assert list(tmp_path.glob("*.heredados.json")) == []
+
+    @pytest.mark.parametrize(
+        "kind", ["missing", "empty", "utf8"], ids=["missing", "empty", "utf8"]
+    )
+    def test_081f_inherit_command_requires_readable_contract_material(
+        self, tmp_path: Path, capsys, kind: str
+    ) -> None:
+        """Reject absent, blockless, and non-UTF-8 source material without writing JSON."""
+        tickets = tmp_path / f"{kind}.md"
+        if kind == "empty":
+            tickets.write_bytes(b"sin bloques")
+        elif kind == "utf8":
+            tickets.write_bytes(b"\xff")
+        rc = main(["--heredar-terminales", str(tickets)])
+        capsys.readouterr()
+        assert rc != 0
+        assert list(tmp_path.glob("*.heredados.json")) == []

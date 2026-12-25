@@ -241,3 +241,33 @@ def test_missing_cf_triple_does_not_block(tmp_path: Path, monkeypatch) -> None:
     result = run_contract_formation_check(tmp_path)
     assert result.passed is True
     assert "skipped" in result.output.lower()
+
+
+def test_081f_workspace_check_honours_the_inherited_list(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Treat a listed historical terminal as non-blocking workspace debt."""
+    from scripts.validate_contract_formation import main
+
+    motor = tmp_path / "motor"
+    motor.mkdir()
+    ws = tmp_path / "destino"
+    ws.mkdir()
+    monkeypatch.setattr(pc, "_MOTOR_ROOT", motor)
+    tickets = _write_ws_tickets(
+        ws,
+        "# Ticket Contracts\n\n"
+        "## T-081F-WS\n\n"
+        "- **status:** completed\n"
+        "- closed: 2026-01-01\n"
+        "texto base\n",
+    )
+
+    result = run_workspace_contract_formation_check(ws)
+    assert result.passed is False
+    assert result.is_blocking is False
+    assert "10 CF structure" in result.output
+
+    assert main(["--heredar-terminales", str(tickets)]) == 0
+    result = run_workspace_contract_formation_check(ws)
+    assert result.passed is True
