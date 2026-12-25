@@ -1066,7 +1066,7 @@ def _session_for_alta(args, data):  # noqa: C901
     Before: ``args`` contiene los seis campos obligatorios y ``data`` es valido.
     During: rechaza code/threadId y claims activos duplicados, conserva opcionales
         explicitamente dados y aplica el recibo detectivo de quota_gate; IM y TR
-        bloquean rc no cero sin waiver.
+        bloquean rc 4, 5 y 9 sin waiver; rc 3 se admite.
     After: retorna el diccionario listo para anadir o lanza rc 2/4. Dry-run y
         apply comparten esta validacion; el campo es opcional para otros roles.
     """
@@ -1159,7 +1159,7 @@ def _session_for_alta(args, data):  # noqa: C901
             receipt["waiver"] = quota_gate_waiver
         item["quota_gate_receipt"] = receipt
         if (
-            quota_gate_rc != 0
+            quota_gate_rc not in (0, 3)
             and args.role in ("implantacion", "triaje")
             and quota_gate_waiver is None
         ):
@@ -1952,7 +1952,10 @@ def _handle_alta(args):
     """Valida o aplica una alta.
 
     Before: argparse ha validado los argumentos obligatorios.
-    During: genera el plan sin escribir o ejecuta la mutacion bajo lock.
+    During: genera el plan sin escribir o ejecuta la mutacion bajo lock. En
+        implantacion y triaje con quota-gate-rc 3, con renuncia o sin ella,
+        escribe UNA linea de AVISO en stderr por invocacion, en simulacion y
+        con --apply; stdout no cambia.
     After: imprime el dict de alta o retorna rc 0; los errores usan el contrato.
         ``cadena_consulta``, ``protocolo`` y ``autoridad`` son top-level del
         registry y no se crean por sesion desde alta; asiento y reconcile los
@@ -1966,6 +1969,15 @@ def _handle_alta(args):
         getattr(args, "agents_json", None),
         output=lambda message: print(message, file=sys.stderr),
     )
+    if getattr(args, "quota_gate_rc", None) == 3 and args.role in (
+        "implantacion",
+        "triaje",
+    ):
+        print(
+            "registry_ops: AVISO quota-gate-rc=3: cuota al 90 % o mas; "
+            "el alta sigue sin renuncia obligatoria",
+            file=sys.stderr,
+        )
     if not args.apply:
         print(json.dumps(item, ensure_ascii=False, indent=2))
         return RC_OK

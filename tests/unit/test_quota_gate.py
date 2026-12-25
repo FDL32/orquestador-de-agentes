@@ -1044,6 +1044,181 @@ def test_registry_parser_apply_receipt(tmp_path, capsys):
     assert stored["quota_gate_receipt"] == {"rc": 5}
 
 
+def _handle_alta_args(tmp_path, *, rc, role, waiver, apply):
+    """Build temporary paths and arguments for direct alta handler tests.
+
+    Before: ``tmp_path`` is an isolated test directory and the alta scenario is
+        identified by its quota rc, role, waiver, and apply mode.
+    During: create only the toy registry and active roster needed by the
+        production handler, leaving the ledger absent until apply mutates it.
+    After: return parser-shaped arguments and the temporary registry and ledger
+        paths for assertions.
+    """
+    code = "IM-1" if role == "implantacion" else "TR-1"
+    args = _alta_args(rc, role=role, code=code)
+    if role == "triaje":
+        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    registry.write_text(json.dumps({"sessions": []}), encoding="utf-8")
+    roster.write_text(
+        json.dumps({"active_roles": {"orquestador": {"estado": "ACTIVO"}}}),
+        encoding="utf-8",
+    )
+    args.registry = str(registry)
+    args.ledger = str(ledger)
+    args.roster = str(roster)
+    args.by = "test"
+    args.reason = "quota gate"
+    args.apply = apply
+    args.quota_gate_waiver = waiver
+    return args, registry, ledger
+
+
+@pytest.mark.parametrize("role", ("implantacion", "triaje"))
+def test_163h_rc3_without_waiver_is_accepted(role) -> None:
+    """Accept rc 3 without a waiver for IM and TR.
+
+    Before: an IM or TR alta carries quota-gate rc 3 and no waiver.
+    During: build the session through the production validation helper.
+    After: the accepted receipt contains exactly rc 3.
+    """
+    args = _alta_args(3, role=role, code="IM-1" if role == "implantacion" else "TR-1")
+    if role == "triaje":
+        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
+    session = registry_ops._session_for_alta(args, {"sessions": []})
+    assert session["quota_gate_receipt"] == {"rc": 3}
+
+
+@pytest.mark.parametrize("role", ("implantacion", "triaje"))
+@pytest.mark.parametrize("apply", (False, True))
+@pytest.mark.parametrize("waiver", (None, "manual"))
+def test_163h_rc3_warns_once_on_stderr(
+    tmp_path, capsys, monkeypatch, role, apply, waiver
+) -> None:
+    """Warn once for rc 3 in simulation and apply modes.
+
+    Before: a toy IM or TR registry receives rc 3 with either waiver state.
+    During: invoke the production alta handler while isolating the state DB.
+    After: rc 0, one AVISO line, unchanged stdout contract, and the expected
+        receipt persistence are observed.
+    """
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "no_existe.sqlite"))
+    args, registry, _ledger = _handle_alta_args(
+        tmp_path, rc=3, role=role, waiver=waiver, apply=apply
+    )
+    before = registry.read_bytes()
+    assert registry_ops._handle_alta(args) == 0
+    captured = capsys.readouterr()
+    warning_lines = [
+        line for line in captured.err.splitlines() if "quota-gate-rc=3" in line
+    ]
+    assert len(warning_lines) == 1
+    assert warning_lines[0].startswith("registry_ops: AVISO")
+    assert "quota-gate-rc" not in captured.out
+    expected = {"rc": 3}
+    if waiver is not None:
+        expected["waiver"] = waiver
+    if apply:
+        assert captured.out == ""
+        stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+        assert stored["quota_gate_receipt"] == expected
+    else:
+        assert json.loads(captured.out)["quota_gate_receipt"] == expected
+        assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("rc", (4, 5, 9))
+@pytest.mark.parametrize("role", ("implantacion", "triaje"))
+@pytest.mark.parametrize("apply", (False, True))
+def test_163h_other_rcs_without_waiver_still_reject(
+    tmp_path, capsys, monkeypatch, rc, role, apply
+) -> None:
+    """Keep rc 4, 5, and 9 rejection behavior without a waiver.
+
+    Before: a toy IM or TR registry receives a nonzero blocking rc without a
+        quota waiver.
+    During: invoke the production alta handler in both modes.
+    After: rc 2 is raised and no registry, ledger, or rc 3 warning is written.
+    """
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "no_existe.sqlite"))
+    args, registry, ledger = _handle_alta_args(
+        tmp_path, rc=rc, role=role, waiver=None, apply=apply
+    )
+    before = registry.read_bytes()
+    with pytest.raises(registry_ops.RegistryError) as error:
+        registry_ops._handle_alta(args)
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+    assert not any("quota-gate-rc=3" in line for line in captured.err.splitlines())
+
+
+@pytest.mark.parametrize("role", ("implantacion", "triaje"))
+def test_163h_rc3_waiver_is_recorded(role) -> None:
+    """Preserve a supplied rc 3 waiver in the receipt.
+
+    Before: an IM or TR alta carries rc 3 and the manual waiver.
+    During: validate the session through the production helper.
+    After: both receipt fields remain recorded.
+    """
+    args = _alta_args(3, role=role, code="IM-1" if role == "implantacion" else "TR-1")
+    if role == "triaje":
+        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
+    args.quota_gate_waiver = "manual"
+    session = registry_ops._session_for_alta(args, {"sessions": []})
+    assert session["quota_gate_receipt"] == {"rc": 3, "waiver": "manual"}
+
+
+@pytest.mark.parametrize("role", ("implantacion", "triaje"))
+@pytest.mark.parametrize("waiver", ("", "   "))
+def test_163h_rc3_empty_waiver_still_rejects(role, waiver) -> None:
+    """Reject empty rc 3 waivers before quota exemption is considered.
+
+    Before: an IM or TR alta carries rc 3 and an empty waiver string.
+    During: validate the session through the production helper.
+    After: the existing invalid-argument error remains rc 2.
+    """
+    args = _alta_args(3, role=role, code="IM-1" if role == "implantacion" else "TR-1")
+    if role == "triaje":
+        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
+    args.quota_gate_waiver = waiver
+    with pytest.raises(registry_ops.RegistryError) as error:
+        registry_ops._session_for_alta(args, {"sessions": []})
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("role", "rc"),
+    (
+        ("implantacion", 0),
+        ("implantacion", None),
+        ("triaje", 0),
+        ("triaje", None),
+        ("orquestadora", 3),
+    ),
+)
+@pytest.mark.parametrize("apply", (False, True))
+def test_163h_no_quota_warning_elsewhere(
+    tmp_path, capsys, monkeypatch, role, rc, apply
+) -> None:
+    """Avoid the rc 3 warning outside the IM/TR rc 3 case.
+
+    Before: an alta uses rc 0, no rc, or coordinator role with rc 3.
+    During: invoke the production handler against isolated toy state.
+    After: the alta succeeds without any quota warning line.
+    """
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "no_existe.sqlite"))
+    args, _registry, _ledger = _handle_alta_args(
+        tmp_path, rc=rc, role=role, waiver=None, apply=apply
+    )
+    assert registry_ops._handle_alta(args) == 0
+    captured = capsys.readouterr()
+    assert not any("quota-gate-rc" in line for line in captured.err.splitlines())
+
+
 @pytest.mark.skipif(
     sys.platform != "win32", reason="quota_tick monitor path is Windows PowerShell"
 )
