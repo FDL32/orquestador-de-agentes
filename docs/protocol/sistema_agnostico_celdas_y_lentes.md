@@ -176,6 +176,12 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
   `40fd6774-5549-43d8-ac8c-f888f40be2ba`: madre Codex e hijo DeepSeek) es historica. IM: dirige y revisa Claude y
   escribe Codex. P34 mantiene dos lentes separadas de los puestos de la celda. La lente de la familia qwen es SIEMPRE
   qwen4-35b-a3b: qwen3.6 queda fuera de las listas de lentes (orden del usuario 2026-12-07, hilo de CO-283).
+- `9844dd09-9962-43c5-a1b0-df18a1386471` (2026-12-25): todos los puestos del panel van a esfuerzo MEDIO; el nivel no
+  cambia. Claude, Codex y Gemini se lanzan a medium, y MiMo, gemma4, deepseek y glm de NaN con `variant` medium. No se
+  puede bajar donde el proveedor no ofrece medio (medido en T3 el 2026-12-25): qwen4 (BA273) y MiMo gratuito (BA264)
+  no tienen opcion; deepseek gratuito (BA261) y glm de opencode-go (BA06) solo low, high y max. Mistral (BA150 y
+  BA151) va por su API, sin opcion en T3. El refugio Claude (BA269, Sonnet 5) sigue declarado en alto porque la celda
+  legacy `celdas.im` exige ese valor: si se usa, se lanza a medium a mano.
 
 ### 8.1 Composicion de las celdas TR e IM
 

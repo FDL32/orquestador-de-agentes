@@ -1169,7 +1169,7 @@
         "generation": 1,
         "variant": "luna",
         "nivel": "alto",
-        "esfuerzo": "alto",
+        "esfuerzo": "medio",
         "acceso": "cuenta_propia",
         "presupuesto": "suscripcion_codex",
         "limite": null,
@@ -1236,7 +1236,7 @@
         "tier": "full",
         "generation": 1,
         "nivel": "base",
-        "esfuerzo": "maximo",
+        "esfuerzo": "medio",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
@@ -2310,7 +2310,7 @@
         "tier": "flash",
         "generation": 1,
         "nivel": "medio",
-        "esfuerzo": "maximo",
+        "esfuerzo": "medio",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
@@ -2354,7 +2354,7 @@
         "tier": "full",
         "generation": 1,
         "nivel": "base",
-        "esfuerzo": "maximo",
+        "esfuerzo": "medio",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
@@ -2541,7 +2541,7 @@
         "tier": "flash",
         "generation": 1,
         "nivel": "medio",
-        "esfuerzo": "alto",
+        "esfuerzo": "medio",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
@@ -2563,7 +2563,7 @@
         "tier": "full",
         "generation": 1,
         "nivel": "premium",
-        "esfuerzo": "alto",
+        "esfuerzo": "medio",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
@@ -2633,7 +2633,7 @@
         "tier": "full",
         "generation": 1,
         "nivel": "alto",
-        "esfuerzo": "alto",
+        "esfuerzo": "medio",
         "acceso": "externo_pago",
         "presupuesto": "externo_pago",
         "limite": null,
@@ -3545,7 +3545,7 @@
           "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
@@ -3600,7 +3600,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
@@ -3651,7 +3651,7 @@
           "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
@@ -3664,7 +3664,7 @@
           "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "5268a7c9-44fe-4c77-919e-0704d62c44fa"
@@ -3676,7 +3676,7 @@
           "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
@@ -3727,7 +3727,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "registro_backend_key": "BA281",
           "orden": {
@@ -3740,7 +3740,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
@@ -3753,7 +3753,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "1b7742a0-79c9-488f-aa4d-001e0e246501"
@@ -3765,7 +3765,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "1b7742a0-79c9-488f-aa4d-001e0e246501"
@@ -3777,7 +3777,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander"
         },
         {
@@ -3786,7 +3786,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
@@ -3871,7 +3871,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
@@ -3883,7 +3883,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
@@ -3926,7 +3926,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "registro_backend_key": "BA281",
           "orden": {
@@ -3939,7 +3939,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
@@ -3952,7 +3952,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "1b7742a0-79c9-488f-aa4d-001e0e246501"
@@ -3964,7 +3964,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "1b7742a0-79c9-488f-aa4d-001e0e246501"
@@ -3976,7 +3976,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
@@ -4000,7 +4000,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
@@ -4030,7 +4030,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "registro_backend_key": "BA281",
           "orden": {
@@ -4043,7 +4043,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
@@ -4056,7 +4056,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "1b7742a0-79c9-488f-aa4d-001e0e246501"
@@ -4068,7 +4068,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-6",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "1b7742a0-79c9-488f-aa4d-001e0e246501"
@@ -4080,7 +4080,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
@@ -4104,7 +4104,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
@@ -4355,7 +4355,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
@@ -4367,7 +4367,7 @@
           "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
             "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
@@ -4467,7 +4467,7 @@
           "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-fable-5-2",
-          "effort": "max",
+          "effort": "medium",
           "cuenta": "brabander",
           "registro_backend_key": "BA282",
           "orden": {
