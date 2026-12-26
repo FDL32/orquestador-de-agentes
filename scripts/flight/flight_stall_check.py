@@ -280,6 +280,7 @@ OWNED_PREFIXES = (
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
 
 _CA = None
+_ASIENTO = None
 CFG = None
 DETECTOR_NAMES = (
     "quota",
@@ -423,6 +424,41 @@ def _load_cell_checker():
         spec.loader.exec_module(module)
         _CELL_CHECKER = module
     return _CELL_CHECKER
+
+
+def _load_asiento():
+    """Carga ``asiento_sesiones.py`` de forma perezosa y cacheada.
+
+    Before: el modulo hermano puede no estar presente en copias aisladas del detector.
+    During: importa por ruta sin depender del directorio actual.
+    After: devuelve el modulo cargado o propaga el fallo de carga.
+    """
+    global _ASIENTO
+    if _ASIENTO is None:
+        path = Path(__file__).resolve().with_name("asiento_sesiones.py")
+        spec = importlib.util.spec_from_file_location("asiento_sesiones", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"no se pudo cargar {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _ASIENTO = module
+    return _ASIENTO
+
+
+def _sesion_viva(thread_id):
+    """Consulta si un hilo tiene trabajo vivo medible.
+
+    Before: ``CFG`` contiene el almacen del tick.
+    During: delega en ``asiento_sesiones`` salvo en modos ciegos.
+    After: devuelve false ante cualquier fallo, conservando el contrato del detector.
+    """
+    if getattr(CFG, "sin_asiento", False):
+        return False
+    try:
+        return _load_asiento().esta_viva(CFG.store, thread_id)
+    except Exception:
+        return False
 
 
 def _load_json_dict(path):
@@ -5511,6 +5547,13 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
     connection = None
     try:
         connection, _, settled = checker._store_lookup(CFG.store)
+        settled_threads = set()
+        for row in connection.execute(
+            "SELECT thread_id FROM orchestration_v2_projection_threads "
+            "WHERE deleted_at IS NOT NULL"
+        ):
+            if isinstance(row[0], str):
+                settled_threads.add(row[0])
         rows = connection.execute(
             "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads "
             "WHERE deleted_at IS NULL"
@@ -5544,9 +5587,16 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
                 raise checker.MeasurementError("payload IM/TR ilegible") from exc
             if not isinstance(payload, dict):
                 raise checker.MeasurementError("payload IM/TR no es objeto")
-            thread_state[thread_id] = latest_runs.get(thread_id, (None, ""))[
-                1
-            ] == "completed" and not settled(thread_id)
+            completed = latest_runs.get(thread_id, (None, ""))[1] == "completed"
+            try:
+                is_settled = settled(thread_id)
+            except checker.MeasurementError:
+                if completed:
+                    raise
+                is_settled = False
+            if is_settled:
+                settled_threads.add(thread_id)
+            thread_state[thread_id] = completed and not is_settled
     except (checker.MeasurementError, sqlite3.Error, OSError, TypeError, ValueError):
         return blind("store no medido")
     finally:
@@ -5625,8 +5675,9 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             and started_at >= FRONTERA_RECIBO_IM_TR
             and ticket is not None
             and ticket in integrated
+            and thread_id not in settled_threads
         )
-        run_trigger = thread_state.get(thread_id, False)
+        run_trigger = thread_state.get(thread_id, False) and not _sesion_viva(thread_id)
         if receipt_trigger or run_trigger:
             unsettled.append(
                 {
@@ -5740,6 +5791,23 @@ def check_im_tr_parado(out, st):  # noqa: C901
     ):
         return blind("registry no medido")
 
+    settled_threads = set()
+    settlement_connection = None
+    try:
+        checker = _load_cell_checker()
+        settlement_connection, _, settled = checker._store_lookup(CFG.store)
+        for _code, thread_id in active:
+            try:
+                if settled(thread_id):
+                    settled_threads.add(thread_id)
+            except checker.MeasurementError:  # noqa: PERF203
+                continue
+    except Exception:
+        settled_threads = set()
+    finally:
+        if settlement_connection is not None:
+            settlement_connection.close()
+
     connection = None
     try:
         connection = sqlite3.connect(f"file:{CFG.store}?mode=ro", uri=True, timeout=5.0)
@@ -5838,6 +5906,10 @@ def check_im_tr_parado(out, st):  # noqa: C901
     found = []
     now = time.time()
     for code, thread_id in active:
+        if thread_id in settled_threads:
+            st[f"im_tr_parado_ticks_{thread_id}"] = 0
+            st.pop(f"im_tr_parado_last_ts_{thread_id}", None)
+            continue
         run_status = latest.get(thread_id, (None, ""))[1]
         child_in_flight = any(
             latest.get(child, (None, child_statuses.get(child, "")))[1]
@@ -6779,7 +6851,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     During: con ``--heartbeat-check`` retorna antes de cargar ``_state`` o ejecutar
         ``_detect``; esa rama lee ``ts_latido`` (o el ``ts`` de transicion), avisa y
         solo escribe ``ts_tarea`` fuera de ``--dry-run``.
-    After: rc 0/1/2; ``--heartbeat-check`` no escribe ``ts_latido``; en la rama
+    After: rc 0/1/2/3; ``--heartbeat-check`` no escribe ``ts_latido``; en la rama
         normal, ``--dry-run`` no escribe estado, ``ts_latido`` se escribe en cada
         ejecucion no-dry, tambien con ``--baseline``, y el tick real anota el disco.
     """
@@ -6795,6 +6867,12 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         print(f"STALL_CHECK_BROKEN: ops-dir: {str(exc)[:160]}")
         return 2
     CFG, causes, fatal = _resolve_paths(a, ops)
+    CFG.sin_asiento = bool(
+        a.dry_run
+        or a.baseline
+        or a.heartbeat_check
+        or getattr(a, "vigilance_check", False)
+    )
     if getattr(a, "vigilance_check", False):
         try:
             return _vigilance_run(a, ca, ops, causes, fatal)
@@ -6852,6 +6930,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     rc = max(rc, canal_rc, decisiones_rc, parada_rc, poller_rc)
     if out.get("huerfano_ciego"):
         rc = 2
+    asiento_rc = _asiento_tick()
     if not a.dry_run and not a.baseline and not broke:
         _reconcile(ca, out, found, a)
     if not a.dry_run:
@@ -6869,7 +6948,75 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
             "STALL_CHECK_BROKEN: un detector fallo (ver detector-roto); el resto de la comprobacion es parcial"
         )
         rc = 2
+    if asiento_rc == 2:
+        rc = 2
+    elif asiento_rc == 3 and rc != 2:
+        rc = 3
     return rc
+
+
+def _asiento_tick():  # noqa: C901
+    """Ejecuta el tick de sesiones despues de los avisos.
+
+    Before: ``CFG`` ya fue resuelto y el tick normal termino de notificar.
+    During: mide sesiones, imprime pasos operativos y nunca entra en alertas.
+    After: devuelve 0, 3 por pendiente/ceguera o 2 por fallo de integracion.
+    """
+    if getattr(CFG, "sin_asiento", False):
+        return 0
+    if (
+        CFG.store is None
+        or CFG.registry is None
+        or not CFG.store.is_file()
+        or not CFG.registry.is_file()
+    ):
+        return 0
+    try:
+        asiento = _load_asiento()
+        results, module_rc = asiento.revisa(
+            CFG.registry.parent,
+            CFG.store,
+            CFG.motor,
+            _im_tr_receipt_roots(),
+            ahora=time.time(),
+        )
+        visibles = [result for result in results if result.estado != "VIVA"]
+        for result in visibles:
+            print(asiento.linea(result))
+        if module_rc != 0 and visibles:
+            roots = []
+            for root in _im_tr_receipt_roots():
+                if root.exists() and root not in roots:
+                    roots.append(root)
+            motor = str(CFG.motor) if CFG.motor is not None else "<motor>"
+            result = visibles[0]
+            common = [
+                sys.executable,
+                str(Path(asiento.__file__).resolve()),
+                "--flight-dir",
+                str(CFG.registry.parent),
+                "--store",
+                str(CFG.store),
+                "--motor-root",
+                motor,
+            ]
+            for root in roots:
+                common.extend(("--receipts-dir", str(root)))
+
+            def order(flag):
+                """Construye una orden de comprobacion para el codigo visible."""
+                command = [*common, flag, result.codigo]
+                return " ".join(f'"{part}"' for part in command)
+
+            if any("guardar copia" in item.motivo for item in visibles):
+                print(f"ASIENTO 1/3 {order('--custodia')}")
+            print(f"ASIENTO 1/3 {order('--code')}; rc 0 = se puede")
+            print("ASIENTO 2/3 asentar ese hilo en T3 (t3_thread_organize)")
+            print("ASIENTO 3/3 repetir el tick hasta que no salga rc 3")
+        return 0 if module_rc == 0 else 3
+    except Exception as exc:
+        print(f"STALL_CHECK_BROKEN: asiento_sesiones: {type(exc).__name__}")
+        return 2
 
 
 def run_p8_gaps(a):
@@ -6905,7 +7052,7 @@ def main(argv=None):
 
     Before: argumentos de linea de comandos (o ``argv``).
     During: ``--self-check`` comprueba los ficheros; si no, corre un tick.
-    After: rc 0/1/2; una excepcion no prevista sale como rc 2 con ``STALL_CHECK_BROKEN``.
+    After: rc 0/1/2/3; una excepcion no prevista sale como rc 2 con ``STALL_CHECK_BROKEN``.
     """
     ap = argparse.ArgumentParser(
         description="Detectores de parada de vuelo (solo lectura) con aviso de escritorio"

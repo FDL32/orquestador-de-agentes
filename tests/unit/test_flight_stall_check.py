@@ -193,7 +193,7 @@ class Box:
         connection.execute(
             "CREATE TABLE orchestration_v2_projection_threads ("
             "thread_id TEXT, project_id TEXT, title TEXT, runtime_mode TEXT, "
-            "created_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
+            "created_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
         )
         connection.execute(
             "CREATE TABLE orchestration_v2_projection_runs ("
@@ -4147,18 +4147,19 @@ def _orphan_store(box, rows, pending=False):
     connection.execute(
         "CREATE TABLE orchestration_v2_projection_threads ("
         "thread_id TEXT, project_id TEXT, title TEXT, runtime_mode TEXT, "
-        "created_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
+        "created_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
     )
     _create_runtime_requests_table(connection)
     for row in rows:
         connection.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row["thread_id"],
                 row.get("project_id", "p"),
                 row.get("title", "ignored"),
                 row.get("runtime_mode", "auto"),
                 row.get("created_at"),
+                None,
                 row.get("deleted_at"),
                 row.get("payload_json"),
                 row.get("provider_instance_id"),
@@ -5536,7 +5537,7 @@ def _co_store(box, rows, runs=()):
     connection.execute(
         "CREATE TABLE orchestration_v2_projection_threads ("
         "thread_id TEXT, project_id TEXT, title TEXT, runtime_mode TEXT, "
-        "created_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
+        "created_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
     )
     connection.execute(
         "CREATE TABLE orchestration_v2_projection_runs ("
@@ -5545,13 +5546,14 @@ def _co_store(box, rows, runs=()):
     _create_runtime_requests_table(connection)
     for row in rows:
         connection.execute(
-            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 row["thread_id"],
                 row.get("project_id", "p"),
                 row["title"],
                 row.get("runtime_mode", "auto"),
                 row["created_at"],
+                None,
                 row.get("deleted_at"),
                 row["payload_json"],
                 row.get("provider_instance_id"),
@@ -6589,7 +6591,16 @@ def test_nan_m09_tokens_reasoning_facturado_como_salida(box, monkeypatch, tmp_pa
     assert '"ritmo_observado_24h": 550.0' in result.out
 
 
-def _im_tr_store(box, rows, runs=(), archived_at_map=None):
+def _im_tr_store(
+    box,
+    rows,
+    runs=(),
+    archived_at_map=None,
+    *,
+    provider_rows=None,
+    subagents=(),
+    scheduled_tasks=(),
+):
     """Before: ``rows`` y ``runs`` describen sesiones IM/TR sintéticas.
     During: crea el esquema mínimo de proyección y fija ``T3_STATE_DB``.
     After: devuelve el store SQLite que leerá ``im-sin-asentar``.
@@ -6609,8 +6620,15 @@ def _im_tr_store(box, rows, runs=(), archived_at_map=None):
     )
     connection.execute(
         "CREATE TABLE orchestration_v2_projection_runs ("
-        "thread_id TEXT, status TEXT, ordinal INTEGER)"
+        "thread_id TEXT, status TEXT, ordinal INTEGER, completed_at TEXT)"
     )
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT)"
+    )
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, origin TEXT, status TEXT, completion_delivery_state TEXT)"
+    )
+    connection.execute("CREATE TABLE scheduled_tasks (thread_id TEXT, enabled INTEGER)")
     _create_runtime_requests_table(connection)
     archived_at_map = archived_at_map or {}
     for row in rows:
@@ -6635,10 +6653,32 @@ def _im_tr_store(box, rows, runs=(), archived_at_map=None):
                 row.get("provider_instance_id"),
             ),
         )
-    for thread_id, status, ordinal in runs:
+    for run in runs:
+        if len(run) == 3:
+            thread_id, status, ordinal = run
+            completed_at = None
+        else:
+            thread_id, status, ordinal, completed_at = run
         connection.execute(
-            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)",
-            (thread_id, status, ordinal),
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)",
+            (thread_id, status, ordinal, completed_at),
+        )
+    provider_rows = provider_rows or {}
+    for row in rows:
+        payload = provider_rows.get(row["thread_id"], {"pendingBackgroundTasks": []})
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)",
+            (row["thread_id"], json.dumps(payload)),
+        )
+    for row in subagents:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?)",
+            tuple(row),
+        )
+    for row in scheduled_tasks:
+        connection.execute(
+            "INSERT INTO scheduled_tasks VALUES (?, ?)",
+            tuple(row),
         )
     connection.commit()
     connection.close()
@@ -10936,7 +10976,7 @@ def test_wot146n_c1_b1_real_tick_usa_claves_emitidas(box, monkeypatch):
     first = box.tick()
     box.clock.now += 60
     second = box.tick()
-    assert first.rc == 1 and second.rc == 1
+    assert first.rc == 3 and second.rc == 3
     assert "URGENTE hueco-puestos-tr" in second.out
     assert seen[-1]["presentation"] == "integridad"
 
@@ -13352,3 +13392,375 @@ def test_161p_box_no_usa_la_variable_del_registro(tmp_path, monkeypatch) -> None
 
     assert not external.exists()
     assert _disk_path_161p(box).exists()
+
+
+def _599a_tf_session(
+    box,
+    code="IM-599-1",
+    thread="thread-599",
+    payload=None,
+    runs=None,
+    status="ACTIVA",
+    commit=True,
+    fila=True,
+    subagents=(),
+    provider_rows=None,
+    ticket="WOT-2026-599a",
+):
+    """Crea un worktree externo y las filas TF del ticket."""
+    tree = box.root / "sesiones" / thread
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(box.wt),
+            "worktree",
+            "add",
+            "-b",
+            f"branch-{thread}",
+            str(tree),
+            "HEAD",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    body = {
+        "settled": False,
+        "worktreePath": str(tree),
+        "lineage": {"parentThreadId": None},
+        "createdBy": "user",
+    }
+    if payload:
+        body.update(payload)
+    if commit:
+        (tree / "n.txt").write_text("n\n", encoding="utf-8")
+        _git(tree, "add", "n.txt")
+        _git(tree, "commit", "-q", "-m", "n")
+    row = _im_tr_row(thread, title=code, payload=body)
+    completed = dt.datetime.fromtimestamp(
+        box.clock.now - 20 * 60, tz=dt.timezone.utc
+    ).isoformat()
+    run_rows = runs if runs is not None else [(thread, "completed", 1, completed)]
+    _im_tr_store(
+        box,
+        [row],
+        run_rows,
+        provider_rows=provider_rows,
+        subagents=subagents,
+    )
+    _im_tr_registry(
+        box,
+        [_im_tr_session(code, thread, ticket=ticket, status=status)] if fila else [],
+    )
+    _im_tr_cfg(box)
+    return tree
+
+
+def test_599a_a06_im_asentable(box):
+    """Una IM asentable fuerza rc 3 y conserva el aviso."""
+    _599a_tf_session(box)
+    result = box.tick()
+    lines = [
+        line
+        for line in result.out.splitlines()
+        if line.startswith(("ASENTAR", "ESPERA", "NO_MEDIDO", "VIVA", "ASIENTO"))
+    ]
+    assert result.rc == 3
+    assert result.keys == ["im-sin-asentar-IM-599-1"]
+    assert any(line.startswith("ASENTAR IM-599-1 ") for line in lines)
+    assert len([line for line in lines if line.startswith("ASIENTO")]) == 3
+    assert any(
+        '"--code" "IM-599-1"' in line for line in lines if line.startswith("ASIENTO")
+    )
+    assert all(
+        "ASIENTO" not in message and "ASENTAR " not in message
+        for _key, message in box.sent
+    )
+
+
+def test_599a_a06_vp_sin_aviso(box):
+    """Un VP asentable no crea aviso de IM."""
+    _599a_tf_session(box, code="VP-7", thread="vp-7", commit=False, fila=False)
+    result = box.tick()
+    lines = [
+        line
+        for line in result.out.splitlines()
+        if line.startswith(("ASENTAR", "ESPERA", "NO_MEDIDO", "VIVA", "ASIENTO"))
+    ]
+    assert result.rc == 3
+    assert result.keys == []
+    assert any(line.startswith("ASENTAR VP-7 ") for line in lines)
+
+
+def test_599a_a06_sin_medir(box):
+    """Un arbol ausente se imprime como NO_MEDIDO."""
+    _599a_tf_session(box, payload={"worktreePath": None})
+    result = box.tick()
+    assert result.rc == 3
+    assert any(
+        line.startswith("NO_MEDIDO IM-599-1 ") for line in result.out.splitlines()
+    )
+
+
+def test_599a_a06_asentada(box):
+    """Una sesion asentada no produce salida."""
+    _599a_tf_session(
+        box, payload={"settledAt": "2026-12-01T00:00:00Z"}, status="TERMINADA"
+    )
+    result = box.tick()
+    assert result.rc == 0
+    assert result.keys == []
+    assert not any(
+        line.startswith(("ASENTAR", "ESPERA", "NO_MEDIDO", "VIVA", "ASIENTO"))
+        for line in result.out.splitlines()
+    )
+
+
+def test_599a_a06_con_hijo_vivo(box):
+    """Un hijo app-owned vivo impide el asiento."""
+    _599a_tf_session(box, subagents=[("thread-599", "h", "app_owned", "running", None)])
+    result = box.tick()
+    assert result.rc == 0
+    assert result.keys == []
+    assert not any(
+        line.startswith(("ASENTAR", "ESPERA", "NO_MEDIDO", "VIVA", "ASIENTO"))
+        for line in result.out.splitlines()
+    )
+
+
+def test_599a_a06_guardar_copia(box):
+    """Una IM sucia de mas de treinta minutos pide custodia."""
+    tree = _599a_tf_session(
+        box,
+        commit=False,
+        runs=[
+            (
+                "thread-599",
+                "completed",
+                1,
+                dt.datetime.fromtimestamp(
+                    box.clock.now - 31 * 60, tz=dt.timezone.utc
+                ).isoformat(),
+            )
+        ],
+    )
+    (tree / "dirty.txt").write_text("dirty", encoding="utf-8")
+    result = box.tick()
+    lines = [
+        line
+        for line in result.out.splitlines()
+        if line.startswith(("ASENTAR", "ESPERA", "NO_MEDIDO", "VIVA", "ASIENTO"))
+    ]
+    assert result.rc == 3
+    assert len([line for line in lines if line.startswith("ASIENTO")]) == 4
+    assert any(
+        '"--code" "IM-599-1"' in line for line in lines if line.startswith("ASIENTO")
+    )
+    assert any("--custodia" in line for line in lines if line.startswith("ASIENTO"))
+    assert any(
+        '"--custodia" "IM-599-1"' in line
+        for line in lines
+        if line.startswith("ASIENTO")
+    )
+
+
+def test_599a_a06_copia_no_es_la_primera(box, monkeypatch, capsys):
+    """La custodia sale si cualquier resultado visible pide copia."""
+    r1 = types.SimpleNamespace(
+        estado="ASENTAR", codigo="IM-599-1", motivo="commit propio"
+    )
+    r2 = types.SimpleNamespace(
+        estado="ESPERA", codigo="IM-599-2", motivo="guardar copia"
+    )
+    asiento = types.SimpleNamespace(
+        __file__=str(box.root / "asiento_sesiones.py"),
+        linea=str,
+        revisa=lambda *args, **kwargs: ([r1, r2], 1),
+    )
+    _im_tr_cfg(box)
+    monkeypatch.setattr(box.m, "_load_asiento", lambda: asiento)
+    assert box.m._asiento_tick() == 3
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("ASIENTO")
+    ]
+    assert len(lines) == 4
+    assert any('"--custodia" "IM-599-1"' in line for line in lines)
+
+
+@pytest.mark.parametrize("case", ["aviso", "detector", "modulo"])
+def test_599a_a07_rc2_manda(case, box, monkeypatch):
+    """Un rc 2 domina al rc 3 del asiento."""
+    _599a_tf_session(box)
+    if case == "aviso":
+        box.notify_rc = 2
+    elif case == "detector":
+        monkeypatch.setattr(
+            box.m, "check_disk", lambda *_args: (_ for _ in ()).throw(RuntimeError("x"))
+        )
+    else:
+        monkeypatch.setattr(
+            box.m, "_load_asiento", lambda: (_ for _ in ()).throw(RuntimeError("x"))
+        )
+    result = box.tick()
+    assert result.rc == 2
+    if case != "modulo":
+        assert any(
+            line.startswith("ASENTAR IM-599-1 ") for line in result.out.splitlines()
+        )
+    else:
+        assert "STALL_CHECK_BROKEN: asiento_sesiones: RuntimeError" in result.out
+        assert "ts_latido" in box.stall_state()
+
+
+@pytest.mark.parametrize(
+    "mode", ["dry-run", "baseline", "heartbeat-check", "vigilance-check"]
+)
+def test_599a_a07_otros_modos_no_cargan(mode, box, monkeypatch):
+    """Los modos alternativos no cargan asiento."""
+    _599a_tf_session(box)
+    called = 0
+    real = box.m._load_asiento
+
+    def counted(*args, **kwargs):
+        nonlocal called
+        called += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(box.m, "_load_asiento", counted)
+    result = box.tick("--" + mode)
+    assert called == 0
+    assert not any(
+        line.startswith(("ASENTAR", "ESPERA", "NO_MEDIDO", "VIVA", "ASIENTO"))
+        for line in result.out.splitlines()
+    )
+    assert result.rc == (2 if mode in {"heartbeat-check", "vigilance-check"} else 1)
+
+
+@pytest.mark.parametrize("case", ["almacen", "registro"])
+def test_599a_a07_sin_almacen_o_registro(case, box, monkeypatch):
+    """Sin almacen o registro el tick no carga asiento."""
+    called = 0
+    real = box.m._load_asiento
+
+    def counted(*args, **kwargs):
+        nonlocal called
+        called += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(box.m, "_load_asiento", counted)
+    if case == "almacen":
+        monkeypatch.setenv("T3_STATE_DB", str(box.root / "no.sqlite"))
+    else:
+        (box.flight / "session_registry.json").unlink()
+    result = box.tick()
+    assert called == 0
+    assert not any(
+        line.startswith(("ASENTAR", "ESPERA", "NO_MEDIDO", "VIVA", "ASIENTO"))
+        for line in result.out.splitlines()
+    )
+    assert result.rc != 3
+
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [("sin-asentar", ["im-sin-asentar-IM-599-1"]), ("asentado", []), ("borrado", [])],
+)
+def test_599a_a08_recibo(case, expected, box):
+    """El recibo no acusa hilos asentados, pero si los pendientes."""
+    payload = {"settledAt": "2026-12-01T00:00:00Z"} if case == "asentado" else {}
+    _599a_tf_session(
+        box,
+        payload=payload,
+        ticket="WOT-2026-901z",
+        runs=[("thread-599", "running", 1)],
+    )
+    if case == "borrado":
+        connection = sqlite3.connect(box.m.CFG.store)
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET deleted_at = 'yes'"
+        )
+        connection.commit()
+        connection.close()
+    receipt_dir = _im_tr_receipts(box, ["WOT-2026-901z"])
+    box.m.CFG, _causes, _fatal = box.m._resolve_paths(
+        types.SimpleNamespace(
+            flight_dir=str(box.flight), motor_wt=str(box.wt), quota_file=None
+        ),
+        box.ops,
+    )
+    out = {}
+    found = box.m.check_im_sin_asentar(out, {})
+    assert [item[0] for item in found] == expected
+    if case == "sin-asentar":
+        (receipt_dir / "WOT-2026-901z.json").unlink()
+        assert box.m.check_im_sin_asentar({}, {}) == []
+
+
+@pytest.mark.parametrize("case", ["sin-asentar", "asentado"])
+def test_599a_a08_parado(case, box):
+    """El detector parado no cuenta ticks de hilos asentados."""
+    payload = {"settledAt": "2026-12-01T00:00:00Z"} if case == "asentado" else {}
+    _599a_tf_session(box, payload=payload)
+    st = {}
+    first = box.m.check_im_tr_parado({}, st)
+    assert first == []
+    box.clock.now += 61
+    second = box.m.check_im_tr_parado({}, st)
+    expected = ["im-tr-parado-IM-599-1"] if case == "sin-asentar" else []
+    assert [item[0] for item in second] == expected
+    if case == "asentado":
+        assert st["im_tr_parado_ticks_thread-599"] == 0
+
+
+@pytest.mark.parametrize("status", ["ACTIVA", "ASENTADA"])
+def test_599a_a08_asentado_no_dispara_run(status, box):
+    """Una sesion asentada no dispara run ni reapertura."""
+    _599a_tf_session(
+        box,
+        payload={"settledAt": "2026-12-01T00:00:00Z"},
+        status=status,
+        runs=[("thread-599", "completed", 1, "2026-12-25T00:00:00+00:00")],
+    )
+    out = {}
+    assert box.m.check_im_sin_asentar(out, {}) == []
+    if status == "ASENTADA":
+        assert out["im_sin_asentar_reabiertas"] == []
+
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("hijo-vivo", []),
+        ("hijo-acabado", ["im-sin-asentar-IM-599-1"]),
+        ("tarea", []),
+        ("sin-medir", ["im-sin-asentar-IM-599-1"]),
+    ],
+)
+def test_599a_a09_espera(case, expected, box):
+    """La espera por hijo o tarea silencia el detector."""
+    if case == "hijo-vivo":
+        _599a_tf_session(
+            box, subagents=[("thread-599", "h", "app_owned", "running", None)]
+        )
+    elif case == "hijo-acabado":
+        _599a_tf_session(
+            box, subagents=[("thread-599", "h", "app_owned", "completed", "delivered")]
+        )
+    elif case == "tarea":
+        _599a_tf_session(
+            box,
+            provider_rows={
+                "thread-599": {"pendingBackgroundTasks": [{"command": "x"}]}
+            },
+        )
+    else:
+        _599a_tf_session(box)
+        connection = sqlite3.connect(box.m.CFG.store)
+        connection.execute("DROP TABLE orchestration_v2_projection_provider_threads")
+        connection.commit()
+        connection.close()
+    found = box.m.check_im_sin_asentar({}, {})
+    assert [item[0] for item in found] == expected

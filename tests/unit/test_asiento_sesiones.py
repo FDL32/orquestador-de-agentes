@@ -1,0 +1,932 @@
+"""Pruebas reales del asiento de sesiones, sin dobles del almacen ni de git."""
+
+import importlib.util
+import json
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+
+AHORA = 1_800_000_000.0
+
+
+def _load():
+    """Carga el modulo bajo prueba por ruta productiva."""
+    path = Path(__file__).parents[2] / "scripts" / "flight" / "asiento_sesiones.py"
+    spec = importlib.util.spec_from_file_location("asiento_sesiones_test", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _git(path, *args):
+    """Ejecuta git en un fixture temporal."""
+    return subprocess.run(
+        ["git", "-C", str(path), *args], check=True, capture_output=True, text=True
+    )
+
+
+class Mundo:
+    """Arnes completo de SQLite, registro y worktrees git."""
+
+    def __init__(self, tmp_path):
+        self.module = _load()
+        self.root = tmp_path
+        self.motor = tmp_path / "motor"
+        self.flight = tmp_path / "vuelo"
+        self.receipts = tmp_path / "recibos"
+        self.sessions = tmp_path / "sesiones"
+        self.db = tmp_path / "state.sqlite"
+        self._session_number = 0
+        for path in (self.motor, self.flight, self.receipts, self.sessions):
+            path.mkdir()
+        _git(self.motor, "init", "-q")
+        for key, value in (
+            ("user.name", "Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+        ):
+            _git(self.motor, "config", key, value)
+        (self.motor / "base.txt").write_text("base\n", encoding="utf-8")
+        _git(self.motor, "add", ".")
+        _git(self.motor, "commit", "-m", "base", "-q")
+        self.connection = sqlite3.connect(self.db)
+        self.connection.execute(
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
+        )
+        self.connection.execute(
+            "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, ordinal INTEGER, completed_at TEXT)"
+        )
+        self.connection.execute(
+            "CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT)"
+        )
+        self.connection.execute(
+            "CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, origin TEXT, status TEXT, completion_delivery_state TEXT)"
+        )
+        self.connection.execute(
+            "CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, resolved_at TEXT)"
+        )
+        self.connection.execute(
+            "CREATE TABLE scheduled_tasks (thread_id TEXT, enabled INTEGER)"
+        )
+        self.registry = {"sessions": []}
+        (self.flight / "session_registry.json").write_text(
+            json.dumps(self.registry), encoding="utf-8"
+        )
+
+    def cerrar(self):
+        """Cierra la conexion SQLite del arnes."""
+        self.connection.close()
+
+    def git_motor(self, *args):
+        """Ejecuta git contra el motor del arnes."""
+        return _git(self.motor, *args)
+
+    def commit(self, arbol, nombre, texto):
+        """Crea un fichero y devuelve el SHA de su commit."""
+        arbol = Path(arbol)
+        (arbol / nombre).write_text(texto, encoding="utf-8")
+        _git(arbol, "add", nombre)
+        _git(arbol, "commit", "-m", nombre, "-q")
+        return _git(arbol, "rev-parse", "HEAD").stdout.strip()
+
+    def sql(self, sentence, args=()):
+        """Ejecuta SQL del fixture y confirma la transaccion."""
+        result = self.connection.execute(sentence, args)
+        self.connection.commit()
+        return result
+
+    def sesion(
+        self,
+        codigo="IM-599-1",
+        minutos=20,
+        commit=True,
+        status_fila="ACTIVA",
+        ticket="WOT-2026-599a",
+        role="implantacion",
+        titulo=None,
+        fila=True,
+        payload_extra=None,
+    ):
+        """Crea una sesion con worktree real, filas T3 y registro opcional."""
+        self._session_number += 1
+        index = self._session_number
+        thread = f"thread-{index}"
+        tree = self.sessions / f"tree-{index}"
+        _git(self.motor, "worktree", "add", "-b", f"branch-{index}", str(tree), "HEAD")
+        if commit:
+            (tree / "change.txt").write_text("change\n", encoding="utf-8")
+            _git(tree, "add", ".")
+            _git(tree, "commit", "-m", "change", "-q")
+        completed = (
+            datetime.fromtimestamp(AHORA - minutos * 60, timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        payload = {
+            "worktreePath": str(tree),
+            "lineage": {"parentThreadId": None},
+            "settled": False,
+        }
+        if payload_extra:
+            payload.update(payload_extra)
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?, NULL)",
+            (thread, titulo or codigo, json.dumps(payload)),
+        )
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'completed', 1, ?)",
+            (thread, completed),
+        )
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)",
+            (thread, json.dumps({"pendingBackgroundTasks": []})),
+        )
+        if fila:
+            self.registry["sessions"].append(
+                {
+                    "code": codigo,
+                    "role": role,
+                    "status": status_fila,
+                    "threadId": thread,
+                    "ticket": ticket,
+                }
+            )
+        (self.flight / "session_registry.json").write_text(
+            json.dumps(self.registry), encoding="utf-8"
+        )
+        return thread, tree
+
+    def revisa(self, **kwargs):
+        """Ejecuta revisa con los recursos del mundo."""
+        values = {
+            "flight_dir": self.flight,
+            "store": self.db,
+            "motor_root": self.motor,
+            "receipts_dirs": [self.receipts],
+            "ahora": AHORA,
+        }
+        values.update(kwargs)
+        return self.module.revisa(**values)
+
+    def cli(self, *args):
+        """Ejecuta el CLI con el reloj fijo del contrato."""
+        original = self.module.time.time
+        self.module.time.time = lambda: AHORA
+        try:
+            return self.module.main(
+                [
+                    "--flight-dir",
+                    str(self.flight),
+                    "--motor-root",
+                    str(self.motor),
+                    "--store",
+                    str(self.db),
+                    "--receipts-dir",
+                    str(self.receipts),
+                    *args,
+                ]
+            )
+        finally:
+            self.module.time.time = original
+
+    def una(self, **kwargs):
+        """Exige exactamente una linea clasificada."""
+        rows, rc = self.revisa(**kwargs)
+        assert len(rows) == 1
+        return rows[0], rc
+
+
+@pytest.fixture
+def mundo(tmp_path):
+    """Entrega un mundo y cierra su conexion al terminar la prueba."""
+    value = Mundo(tmp_path)
+    try:
+        yield value
+    finally:
+        value.cerrar()
+
+
+def test_599a_a00_sana(mundo, tmp_path):
+    """La sana queda ASENTAR y pendiente."""
+    mundo.sesion()
+    row, rc = mundo.una()
+    assert row.estado == "ASENTAR"
+    assert row.pendiente is True
+    assert rc == 1
+    assert mundo.cli("--code", "IM-599-1") == 0
+
+
+@pytest.mark.parametrize(
+    "second",
+    [False, True],
+    ids=["segunda-vacia-primera-tarea", "primera-vacia-segunda-tarea"],
+)
+def test_599a_a01_provider_rows(second, mundo, tmp_path, capsys):
+    """Cualquier fila provider con tarea da VIVA."""
+    thread, _tree = mundo.sesion()
+    if second:
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)",
+            (thread, json.dumps({"pendingBackgroundTasks": [{"command": "hidden"}]})),
+        )
+    else:
+        mundo.sql(
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json = ? WHERE thread_id = ?",
+            (json.dumps({"pendingBackgroundTasks": [{"command": "hidden"}]}), thread),
+        )
+    row, rc = mundo.una()
+    assert row.estado == "VIVA"
+    assert rc == 0
+    assert mundo.cli("--code", "IM-599-1") == 1
+    assert "hidden" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "running-posterior",
+        "queued-posterior",
+        "running-anterior",
+        "child-running",
+        "child-run-running",
+        "delivery-pending",
+        "delivery-claimed",
+        "request-open",
+        "scheduled-on",
+        "provider-ilegible-y-tarea",
+        "child-done",
+        "provider-native",
+        "request-done",
+        "scheduled-off",
+        "scheduled-table-missing",
+    ],
+    ids=lambda value: value,
+)
+def test_599a_a02_signals_and_controls(case, mundo, tmp_path):
+    """Las nueve senales y cuatro controles tienen estados exactos."""
+    thread, _tree = mundo.sesion()
+    if case in {"running-posterior", "queued-posterior", "running-anterior"}:
+        ordinal = 2 if case != "running-anterior" else 0
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)",
+            (
+                thread,
+                "running" if case != "queued-posterior" else "queued",
+                ordinal,
+                None,
+            ),
+        )
+    elif case in {
+        "child-running",
+        "child-run-running",
+        "delivery-pending",
+        "delivery-claimed",
+        "child-done",
+        "provider-native",
+    }:
+        origin = "provider_native" if case == "provider-native" else "app_owned"
+        status = "running" if case == "child-running" else "completed"
+        delivery = (
+            "pending"
+            if case == "delivery-pending"
+            else "claimed"
+            if case == "delivery-claimed"
+            else "delivered"
+        )
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?, 'child', ?, ?, ?)",
+            (thread, origin, status, delivery),
+        )
+        if case in {"child-run-running", "child-done"}:
+            mundo.sql(
+                "INSERT INTO orchestration_v2_projection_runs VALUES ('child', ?, 2, NULL)",
+                ("running" if case == "child-run-running" else "completed",),
+            )
+    elif case == "request-open":
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, NULL)",
+            (thread,),
+        )
+    elif case == "request-done":
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'done')",
+            (thread,),
+        )
+    elif case in {"scheduled-on", "scheduled-off"}:
+        mundo.sql(
+            "INSERT INTO scheduled_tasks VALUES (?, ?)",
+            (thread, 1 if case == "scheduled-on" else 0),
+        )
+    elif case == "scheduled-table-missing":
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'running', 2, NULL)",
+            (thread,),
+        )
+        mundo.sql("DROP TABLE scheduled_tasks")
+    elif case == "provider-ilegible-y-tarea":
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)",
+            (thread, "{"),
+        )
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?)",
+            (thread, json.dumps({"pendingBackgroundTasks": [{"command": "x"}]})),
+        )
+    expected = (
+        "VIVA"
+        if case
+        in {
+            "running-posterior",
+            "queued-posterior",
+            "running-anterior",
+            "child-running",
+            "child-run-running",
+            "delivery-pending",
+            "delivery-claimed",
+            "request-open",
+            "scheduled-on",
+            "scheduled-table-missing",
+            "provider-ilegible-y-tarea",
+        }
+        else "ASENTAR"
+    )
+    row, rc = mundo.una()
+    assert row.estado == expected
+    assert rc == (0 if expected == "VIVA" else 1)
+    assert mundo.cli("--code", "IM-599-1") == (1 if expected == "VIVA" else 0)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "runs",
+        "provider",
+        "subagents",
+        "requests",
+        "scheduled",
+        "provider-no-thread",
+        "pending-key",
+        "pending-dict",
+        "pending-null",
+        "provider-json",
+        "provider-zero",
+        "delivery-unknown",
+        "completed-at",
+        "payload-worktree",
+        "missing-worktree",
+        "nested-repo",
+        "bad-head",
+        "active-missing",
+    ],
+    ids=lambda value: value,
+)
+def test_599a_a03_no_medido_cases(case, mundo, tmp_path):  # noqa: C901
+    """Cada ceguera da NO_MEDIDO y rc 2."""
+    thread, tree = mundo.sesion()
+    if case in {"runs", "provider", "subagents", "requests", "scheduled"}:
+        table = {
+            "runs": "orchestration_v2_projection_runs",
+            "provider": "orchestration_v2_projection_provider_threads",
+            "subagents": "orchestration_v2_projection_subagents",
+            "requests": "orchestration_v2_projection_runtime_requests",
+            "scheduled": "scheduled_tasks",
+        }[case]
+        mundo.sql(f"DROP TABLE {table}")
+    elif case == "provider-no-thread":
+        mundo.sql("DROP TABLE orchestration_v2_projection_provider_threads")
+        mundo.connection.execute(
+            "CREATE TABLE orchestration_v2_projection_provider_threads (payload_json TEXT)"
+        )
+        mundo.connection.commit()
+    elif case in {"pending-key", "pending-dict", "pending-null", "provider-json"}:
+        raw = (
+            "{"
+            if case == "provider-json"
+            else json.dumps(
+                {"pendingBackgroundTasks": {}}
+                if case == "pending-dict"
+                else {"pendingBackgroundTasks": None}
+                if case == "pending-null"
+                else {}
+            )
+        )
+        mundo.sql(
+            "UPDATE orchestration_v2_projection_provider_threads SET payload_json = ? WHERE thread_id = ?",
+            (raw, thread),
+        )
+    elif case == "provider-zero":
+        mundo.sql("DELETE FROM orchestration_v2_projection_provider_threads")
+    elif case == "delivery-unknown":
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?, 'child', 'app_owned', 'completed', 'delivering')",
+            (thread,),
+        )
+    elif case == "completed-at":
+        mundo.sql(
+            "UPDATE orchestration_v2_projection_runs SET completed_at = NULL WHERE thread_id = ?",
+            (thread,),
+        )
+    elif case == "payload-worktree":
+        mundo.sql(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = ?",
+            (json.dumps({"lineage": {}}), thread),
+        )
+    elif case == "missing-worktree":
+        mundo.sql(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = ?",
+            (
+                json.dumps({"worktreePath": str(tmp_path / "gone"), "lineage": {}}),
+                thread,
+            ),
+        )
+    elif case == "nested-repo":
+        nested = tree / "sub"
+        nested.mkdir()
+        mundo.sql(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = ?",
+            (json.dumps({"worktreePath": str(nested), "lineage": {}}), thread),
+        )
+    elif case == "bad-head":
+        gitdir = Path(_git(tree, "rev-parse", "--git-dir").stdout.strip())
+        (gitdir / "HEAD").write_text("ref: refs/heads/nada\n", encoding="utf-8")
+    elif case == "active-missing":
+        mundo.sql(
+            "DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+            (thread,),
+        )
+    row, rc = mundo.una()
+    assert row.estado == "NO_MEDIDO"
+    assert rc == 2
+    assert mundo.cli("--code", "IM-599-1") == 2
+
+
+def test_599a_a03_registry_and_store_global(mundo, tmp_path):
+    """Registro roto y almacen no SQLite son globales; registro vacio es silencio."""
+    mundo.sesion()
+    (mundo.flight / "session_registry.json").write_text("{", encoding="utf-8")
+    rows, rc = mundo.revisa()
+    assert rows[0].codigo == "REGISTRO"
+    assert rows[0].estado == "NO_MEDIDO"
+    assert rc == 2
+    (mundo.flight / "session_registry.json").write_text(
+        json.dumps({"sessions": []}), encoding="utf-8"
+    )
+    rows, rc = mundo.revisa()
+    assert rows == []
+    assert rc == 0
+    store = tmp_path / "not.sqlite"
+    store.write_bytes(b"no sqlite")
+    rows, rc = mundo.revisa(store=store)
+    assert len(rows) == 1
+    assert rows[0].codigo == "ALMACEN"
+    assert rows[0].estado == "NO_MEDIDO"
+    assert rc == 2
+    mundo.sql("DROP TABLE orchestration_v2_projection_runs")
+    mundo.sql("DROP TABLE orchestration_v2_projection_provider_threads")
+    mundo.sql("DROP TABLE orchestration_v2_projection_subagents")
+    mundo.sql("DROP TABLE orchestration_v2_projection_runtime_requests")
+    mundo.sql("DROP TABLE scheduled_tasks")
+    rows, rc = mundo.revisa()
+    assert rows == []
+    assert rc == 0
+
+
+def test_599a_a03_one_bad_one_sane(mundo, tmp_path):
+    """Una sesion ilegible no ciega a su hermana sana."""
+    mundo.sesion(codigo="IM-599-1")
+    mundo.sesion(codigo="IM-599-2", payload_extra={"worktreePath": None})
+    rows, rc = mundo.revisa()
+    assert [row.estado for row in rows] == ["ASENTAR", "NO_MEDIDO"]
+    assert rc == 2
+
+
+def test_599a_a03_interrupted_without_date_is_wait(mundo, tmp_path):
+    """Una ejecucion interrupted sin fecha sigue siendo ESPERA."""
+    thread, _tree = mundo.sesion()
+    mundo.sql(
+        "UPDATE orchestration_v2_projection_runs SET status = 'interrupted', completed_at = NULL WHERE thread_id = ?",
+        (thread,),
+    )
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert row.minutos is None
+    assert rc == 0
+
+
+@pytest.mark.parametrize(
+    "case, expected, rc",
+    [
+        ("commit", "ASENTAR", 1),
+        ("no-commit", "ESPERA", 0),
+        ("receipt", "ASENTAR", 1),
+        ("other-receipt", "ESPERA", 0),
+        ("detached", "ASENTAR", 1),
+        ("tr-listo", "ASENTAR", 1),
+        ("tr-no-listo", "ESPERA", 0),
+    ],
+    ids=lambda value: str(value),
+)
+def test_599a_a04_class_conditions(case, expected, rc, mundo, tmp_path):
+    """IM, TR y VP aplican su condicion exacta de integracion."""
+    code = (
+        "TR-897-1"
+        if case.startswith("tr-")
+        else "VP-7"
+        if case.startswith("vp-")
+        else "IM-599-1"
+    )
+    role = "triaje" if code.startswith("TR") else "implantacion"
+    commit = case not in {
+        "no-commit",
+        "receipt",
+        "other-receipt",
+        "tr-listo",
+        "tr-no-listo",
+    }
+    _thread, tree = mundo.sesion(codigo=code, role=role, titulo=code, commit=commit)
+    if case == "detached":
+        _git(tree, "checkout", "--detach", "HEAD")
+    if case == "receipt":
+        (mundo.receipts / "receipt.json").write_text(
+            json.dumps({"ticket": "WOT-2026-599a"}), encoding="utf-8"
+        )
+    if case == "other-receipt":
+        (mundo.receipts / "receipt.json").write_text(
+            json.dumps({"ticket": "WOT-2026-111a"}), encoding="utf-8"
+        )
+    if case == "tr-listo":
+        marker = mundo.flight / "diseno" / "tr897"
+        marker.mkdir(parents=True)
+        (marker / "LISTO_TR897.md").write_text("ok", encoding="utf-8")
+    row, got = mundo.una()
+    assert row.estado == expected
+    assert got == rc
+    reasons = {
+        "commit": "commit propio",
+        "no-commit": "sin commit propio",
+        "receipt": "recibo de integracion",
+        "other-receipt": "sin commit propio",
+        "detached": "commit propio",
+        "tr-listo": "LISTO",
+        "tr-no-listo": "sin LISTO",
+    }
+    assert reasons[case] in row.motivo
+
+
+@pytest.mark.parametrize(
+    "minutes, expected, rc",
+    [(9, "ESPERA", 0), (11, "ASENTAR", 1), (10, "ASENTAR", 1)],
+    ids=["9", "11", "600"],
+)
+def test_599a_a05_quiet_window(minutes, expected, rc, mundo, tmp_path):
+    """El plazo usa exactamente 600 segundos."""
+    mundo.sesion(minutos=minutes)
+    row, got = mundo.una()
+    assert row.estado == expected
+    assert got == rc
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["settled", "unsettled-later", "archived", "unknown", "vp-settled"],
+    ids=lambda value: value,
+)
+def test_599a_a08b_settlement(case, mundo, tmp_path):
+    """Asentadas y archivadas no aparecen y los codigos fallan cerrado."""
+    code = "VP-7" if case == "vp-settled" else "IM-599-1"
+    thread, _tree = mundo.sesion(
+        codigo=code,
+        titulo=code,
+        fila=case != "vp-settled",
+        payload_extra=(
+            {"settledAt": "2026-12-01T00:00:00Z"}
+            if case in {"settled", "vp-settled"}
+            else {
+                "settledAt": "2026-12-01T00:00:00Z",
+                "unsettledAt": "2026-12-02T00:00:00Z",
+            }
+            if case == "unsettled-later"
+            else None
+        ),
+    )
+    if case == "archived":
+        mundo.sql(
+            "UPDATE orchestration_v2_projection_threads SET archived_at = 'yes' WHERE thread_id = ?",
+            (thread,),
+        )
+    if case == "unknown":
+        assert mundo.cli("--code", "IM-999-1") == 2
+    else:
+        rows, rc = mundo.revisa()
+        expected_state = "ASENTAR" if case == "unsettled-later" else ""
+        assert (rows[0].estado if rows else "") == expected_state
+        assert rc == (1 if case == "unsettled-later" else 0)
+        assert mundo.cli("--code", code) == (0 if case == "unsettled-later" else 3)
+
+
+def test_599a_a10_copia_fiel(mundo, tmp_path):
+    """Custodia todos los cambios y conserva indice y estado."""
+    for name, text in (
+        ("borrar.txt", "borrar\n"),
+        ("viejo.txt", "viejo\n"),
+        (".gitignore", "*.ign\n"),
+    ):
+        (mundo.motor / name).write_text(text, encoding="utf-8")
+    mundo.git_motor("add", ".")
+    mundo.git_motor("commit", "-m", "base2", "-q")
+    _thread, tree = mundo.sesion(commit=False, minutos=2)
+    (tree / "base.txt").write_text("modificado\n", encoding="utf-8")
+    (tree / "carpeta nueva").mkdir()
+    (tree / "carpeta nueva" / "a\u00f1o.txt").write_text("nuevo\n", encoding="utf-8")
+    (tree / "borrar.txt").unlink()
+    (tree / "bin.dat").write_bytes(bytes(range(256)))
+    (tree / "viejo.txt").rename(tree / "nuevo.txt")
+    (tree / "x.ign").write_text("ignorado\n", encoding="utf-8")
+    index = _git(tree, "rev-parse", "--absolute-git-dir").stdout.strip()
+    index_path = Path(index) / "index"
+    before_index = index_path.read_bytes()
+    before_status = _git(tree, "status", "--porcelain").stdout
+    assert mundo.cli("--custodia", "IM-599-1") == 0
+    custody = mundo.flight / "diseno" / "custodia"
+    folders = list(custody.glob("IM-599-1_*"))
+    assert len(folders) == 1
+    assert len(list(custody.iterdir())) == 1
+    manifest = json.loads((folders[0] / "MANIFIESTO.json").read_text(encoding="utf-8"))
+    paths = {item["ruta"] for item in manifest["rutas"]}
+    assert paths == {
+        "base.txt",
+        "carpeta nueva/a\u00f1o.txt",
+        "borrar.txt",
+        "bin.dat",
+        "viejo.txt",
+        "nuevo.txt",
+    }
+    assert {item["ruta"] for item in manifest["rutas"] if item["borrado"]} == {
+        "borrar.txt",
+        "viejo.txt",
+    }
+    for item in manifest["rutas"]:
+        if not item["borrado"]:
+            copied = folders[0] / "arbol" / item["ruta"]
+            assert copied.read_bytes() == (tree / item["ruta"]).read_bytes()
+            assert mundo.module._sha256(copied) == item["sha256"]
+    assert {
+        path.relative_to(folders[0] / "arbol").as_posix()
+        for path in (folders[0] / "arbol").rglob("*")
+        if path.is_file()
+    } == {"base.txt", "carpeta nueva/a\u00f1o.txt", "bin.dat", "nuevo.txt"}
+    assert index_path.read_bytes() == before_index
+    assert _git(tree, "status", "--porcelain").stdout == before_status
+
+
+def test_599a_a10_relee_la_copia(mundo, tmp_path, monkeypatch):
+    """Una copia alterada durante la escritura se rechaza."""
+    _thread, tree = mundo.sesion(commit=False)
+    (tree / "new.txt").write_text("nuevo", encoding="utf-8")
+    real = mundo.module.shutil.copyfile
+
+    def corrupt(source, target, *args, **kwargs):
+        result = real(source, target, *args, **kwargs)
+        Path(target).write_bytes(Path(target).read_bytes() + b"x")
+        return result
+
+    monkeypatch.setattr(mundo.module.shutil, "copyfile", corrupt)
+    assert mundo.cli("--custodia", "IM-599-1") == 2
+    assert list((mundo.flight / "diseno" / "custodia").iterdir()) == []
+
+
+def test_599a_a10_arbol_cambia_durante_la_copia(mundo, tmp_path, monkeypatch):
+    """Un intruso nuevo durante la copia invalida el inventario."""
+    _thread, tree = mundo.sesion(commit=False)
+    (tree / "new.txt").write_text("nuevo", encoding="utf-8")
+    real = mundo.module.shutil.copyfile
+
+    def intruso(source, target, *args, **kwargs):
+        result = real(source, target, *args, **kwargs)
+        (tree / "intruso.txt").write_text("intruso", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(mundo.module.shutil, "copyfile", intruso)
+    assert mundo.cli("--custodia", "IM-599-1") == 2
+    assert list((mundo.flight / "diseno" / "custodia").iterdir()) == []
+
+
+@pytest.mark.parametrize("case", ["viva", "limpia", "sin-medir"])
+def test_599a_a10_se_niega(case, mundo, tmp_path):
+    """La custodia se niega ante viva, limpia o sin medicion."""
+    thread, tree = mundo.sesion(commit=False)
+    if case != "limpia":
+        (tree / "new.txt").write_text("nuevo", encoding="utf-8")
+    if case == "viva":
+        mundo.sql(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'running', 2, NULL)",
+            (thread,),
+        )
+    if case == "sin-medir":
+        mundo.sql("DROP TABLE scheduled_tasks")
+    assert mundo.cli("--custodia", "IM-599-1") == (1 if case != "sin-medir" else 2)
+    assert list((mundo.flight / "diseno" / "custodia").glob("IM-*_*")) == []
+
+
+def test_599a_a08b_vp_exact_code(mundo, tmp_path):
+    """El codigo VP exacto no confunde VP-7 con VP-70."""
+    mundo.sesion(
+        codigo="VP-7",
+        titulo="VP-7 a",
+        fila=False,
+        payload_extra={"settledAt": "2026-12-01T00:00:00Z"},
+    )
+    mundo.sesion(
+        codigo="VP-7",
+        titulo="VP-7 b",
+        fila=False,
+        payload_extra={"settledAt": "2026-12-01T00:00:00Z"},
+    )
+    mundo.sesion(codigo="VP-70", titulo="VP-70 c", fila=False)
+    assert mundo.cli("--code", "VP-7") == 3
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["content", "new", "deleted-copy", "byte", "new-commit"],
+    ids=lambda value: value,
+)
+def test_599a_a11_custody_expires(case, mundo, tmp_path):
+    """Cada cambio posterior invalida la custodia."""
+    _thread, tree = mundo.sesion()
+    (tree / "later.txt").write_text("later", encoding="utf-8")
+    assert mundo.cli("--custodia", "IM-599-1") == 0
+    row, rc = mundo.una()
+    assert row.estado == "ASENTAR"
+    assert "custodia vigente" in row.motivo
+    assert rc == 1
+    assert mundo.cli("--code", "IM-599-1") == 0
+    copies = list((mundo.flight / "diseno" / "custodia").glob("IM-599-1_*/arbol/*"))
+    assert len(copies) == 1
+    if case == "content":
+        (tree / "later.txt").write_text("bad", encoding="utf-8")
+    elif case == "new":
+        (tree / "otro.txt").write_text("otro", encoding="utf-8")
+    elif case == "deleted-copy":
+        copies[0].unlink()
+    elif case == "byte":
+        copies[0].write_bytes(copies[0].read_bytes() + b"x")
+    elif case == "new-commit":
+        _git(tree, "add", "later.txt")
+        _git(tree, "commit", "-m", "later", "-q")
+        (tree / "otro.txt").write_text("otro", encoding="utf-8")
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert "guardar copia" in row.motivo
+    assert rc == 0
+
+
+def test_599a_a11_vigente_and_viva(mundo, tmp_path):
+    """La custodia vigente asienta y una ejecucion nueva da VIVA."""
+    thread, tree = mundo.sesion()
+    (tree / "later.txt").write_text("later", encoding="utf-8")
+    assert mundo.cli("--custodia", "IM-599-1") == 0
+    row, rc = mundo.una()
+    assert row.estado == "ASENTAR"
+    assert rc == 1
+    mundo.sql(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'running', 2, NULL)",
+        (thread,),
+    )
+    row, rc = mundo.una()
+    assert row.estado == "VIVA"
+    assert rc == 0
+
+
+@pytest.mark.parametrize(
+    "codigo, puesto, minutos, filas, esperado",
+    [
+        ("TR-897-1", "supervisora", 15, 1, 1),
+        ("TR-897-1", "coordinadora", 15, 0, 0),
+        ("TR-897-1", "supervisora", 31, 1, 1),
+        ("TR-897-1", "coordinadora", 31, 1, 1),
+        ("IM-599-1", "coordinadora", 15, 1, 1),
+        ("IM-599-1", "supervisora", 15, 0, 0),
+        ("IM-599-1", "coordinadora", 31, 1, 1),
+        ("IM-599-1", "supervisora", 31, 1, 1),
+    ],
+    ids=lambda value: str(value),
+)
+def test_599a_a12_puestos(codigo, puesto, minutos, filas, esperado, mundo, tmp_path):
+    """Cada puesto ve su clase y lo viejo cruza ambos puestos."""
+    mundo.sesion(
+        codigo=codigo,
+        role="triaje" if codigo.startswith("TR") else "implantacion",
+        titulo=codigo,
+        minutos=minutos,
+    )
+    if codigo.startswith("TR"):
+        marker = mundo.flight / "diseno" / "tr897"
+        marker.mkdir(parents=True)
+        (marker / "LISTO_TR897.md").write_text("ok", encoding="utf-8")
+    rows, rc = mundo.revisa(puesto=puesto)
+    assert rc == esperado
+    assert len(rows) == filas
+    if codigo.startswith("TR") and puesto == "supervisora" and minutos == 15:
+        (mundo.flight / "diseno" / "tr897" / "LISTO_TR897.md").unlink()
+        rows, rc = mundo.revisa(puesto=puesto)
+        assert rows[0].motivo == "sin LISTO"
+        assert rc == 0
+
+
+def test_599a_a12_cli_puesto(mundo, tmp_path):
+    """El CLI aplica el puesto coordinadora al TR joven."""
+    mundo.sesion(codigo="TR-897-1", role="triaje", titulo="TR-897-1", minutos=15)
+    assert mundo.cli("--puesto", "coordinadora") == 0
+    marker = mundo.flight / "diseno" / "tr897"
+    marker.mkdir(parents=True)
+    (marker / "LISTO_TR897.md").write_text("ok", encoding="utf-8")
+    assert mundo.cli("--puesto", "coordinadora") == 0
+    assert mundo.cli("--puesto", "supervisora") == 1
+
+
+@pytest.mark.parametrize("minutes, expected", [(29, 0), (30, 1)], ids=["29", "30"])
+def test_599a_a12_dirty_threshold(minutes, expected, mundo, tmp_path):
+    """Los cambios sin commit cruzan el umbral en 30 minutos."""
+    _thread, tree = mundo.sesion(minutos=minutes)
+    (tree / "dirty.txt").write_text("dirty", encoding="utf-8")
+    rows, rc = mundo.revisa()
+    assert rows[0].estado == "ESPERA"
+    assert rc == expected
+
+
+def test_599a_a13b_invalid_actions(mundo, tmp_path):
+    """El parser rechaza code y custodia juntos."""
+    mundo.sesion()
+    with pytest.raises(SystemExit) as error:
+        mundo.cli("--code", "IM-599-1", "--custodia", "IM-599-1")
+    assert error.value.code == 2
+
+
+def test_599a_a04_im_por_cherry_pick(mundo, tmp_path):
+    """Un cherry-pick propio exige recibo de integracion."""
+    _thread, tree = mundo.sesion(commit=True)
+    sha = _git(tree, "rev-parse", "HEAD").stdout.strip()
+    mundo.commit(mundo.motor, "otro.txt", "otro")
+    _git(mundo.motor, "cherry-pick", sha)
+    cherry = _git(mundo.motor, "cherry", "HEAD", sha).stdout.splitlines()
+    assert len(cherry) == 1
+    assert cherry[0].startswith("-")
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert "sin commit propio" in row.motivo
+    assert rc == 0
+    (mundo.receipts / "receipt.json").write_text(
+        json.dumps({"ticket": "WOT-2026-599a"}), encoding="utf-8"
+    )
+    row, rc = mundo.una()
+    assert row.estado == "ASENTAR"
+    assert "recibo de integracion" in row.motivo
+    assert rc == 1
+
+
+@pytest.mark.parametrize("case", ["una-de-dos", "las-dos", "avance-rapido"])
+def test_599a_a04_vp(case, mundo, tmp_path):
+    """VP requiere todos sus commits integrados o una antepasada."""
+    _thread, tree = mundo.sesion(
+        codigo="VP-7", titulo="VP-7 algo", fila=False, commit=False
+    )
+    first = mundo.commit(tree, "uno.txt", "uno")
+    second = mundo.commit(tree, "dos.txt", "dos")
+    if case == "avance-rapido":
+        _git(mundo.motor, "merge", "--ff-only", "branch-1")
+        expected, reason = "ASENTAR", "antepasada del motor"
+    else:
+        mundo.commit(mundo.motor, "motor.txt", "motor")
+        _git(mundo.motor, "cherry-pick", first)
+        if case == "las-dos":
+            _git(mundo.motor, "cherry-pick", second)
+            expected, reason = "ASENTAR", "todo integrado"
+        else:
+            expected, reason = "ESPERA", "1 commits sin integrar"
+    row, rc = mundo.una()
+    assert row.codigo == "VP-7"
+    assert row.clase == "VP"
+    assert row.estado == expected
+    assert reason in row.motivo, row.motivo
+    assert rc == (1 if expected == "ASENTAR" else 0)
+
+
+def test_599a_a04_vp_con_padre_no_sale(mundo, tmp_path):
+    """Un VP con padre no entra en la lista operativa."""
+    mundo.sesion(
+        codigo="VP-8",
+        titulo="VP-8 lente",
+        fila=False,
+        payload_extra={"lineage": {"parentThreadId": "x"}},
+    )
+    rows, rc = mundo.revisa()
+    assert rows == []
+    assert rc == 0

@@ -373,8 +373,8 @@ m(
 m(
     "M16",
     "2A",
-    "        )\n        rc = 2\n    return rc",
-    "        )\n        rc = rc\n    return rc",
+    "        rc = 2\n    if asiento_rc == 2:",
+    "        rc = rc\n    if asiento_rc == 2:",
 )
 m(
     "M6",
@@ -832,13 +832,13 @@ m(
 m(
     "IM1",
     "2A",
-    "receipt_trigger = bool(\n            started_at is not None\n            and started_at >= FRONTERA_RECIBO_IM_TR\n            and ticket is not None\n            and ticket in integrated\n        )",
+    "receipt_trigger = bool(\n            started_at is not None\n            and started_at >= FRONTERA_RECIBO_IM_TR\n            and ticket is not None\n            and ticket in integrated\n            and thread_id not in settled_threads\n        )",
     "receipt_trigger = False",
 )
 m(
     "IM2",
     "2A",
-    "run_trigger = thread_state.get(thread_id, False)",
+    "run_trigger = thread_state.get(thread_id, False) and not _sesion_viva(thread_id)",
     "run_trigger = False",
 )
 m(
@@ -1227,7 +1227,7 @@ REANCHORED = {
     "Q25": "163a: codex no-probe shape changed",
     "A1b": "163a: quota account tuple normalization moved",
     "P4A": "227c 6fe1e860: DETECTOR_NAMES incluye busqueda-huerfana",
-    "IM1": "146f 7d94ae36: receipt_trigger lee started_at/frontera/ticket integrado",
+    "IM1": "WOT-2026-599a: receipt_trigger excluye hilos asentados",
 }
 
 if __name__ == "__main__":
