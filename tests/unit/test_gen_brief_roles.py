@@ -11,13 +11,18 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from scripts.flight import gen_brief_roles as gen
+from scripts.flight import gen_brief_roles as gen, rotate_coordinator_real as rot
+from scripts.flight.check_latido_alert_wiring import _parity_addendum_entry
 from scripts.flight.resolver_asignacion import (
     load_declaration,
     resolve,
@@ -26,9 +31,10 @@ from scripts.flight.resolver_asignacion import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TYPES = tuple(gen.TIPOS)
+TYPES = tuple(tipo for tipo in gen.TIPOS if tipo != "arranque")
 BRIEFS = ("brief-im", "brief-tr")
 ENCARGOS = ("encargo-builder", "encargo-revisor", "encargo-lentes")
+_ARR_PROGRAMAS = gen.PROGRAMAS["arranque"]
 EMPTY_OPTIONS = {
     "brief-im": (
         "ficha",
@@ -1357,3 +1363,967 @@ def test_m4_09_no_se_puede_repetir_fuentes(
     path.unlink()
     rc, stdout, _ = _run(["--comprobar", str(out)])
     assert rc == 2 and "DIFERENCIAS:" in stdout and source in stdout
+
+
+# WOT-2026-232u: CLI contract cases.
+
+
+def _arr_git(repo: Path, hooks: Path, *args: str) -> None:
+    """Run one fixture git command without inherited GIT_* variables."""
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    command = [
+        "git",
+        "-C",
+        str(repo),
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        f"core.hooksPath={hooks}",
+        *args,
+    ]
+    subprocess.run(command, env=env, check=True)
+
+
+def _arr_git_output(repo: Path, hooks: Path, *args: str) -> str:
+    """Run one isolated fixture git probe and return its trimmed output."""
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    command = [
+        "git",
+        "-C",
+        str(repo),
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        f"core.hooksPath={hooks}",
+        *args,
+    ]
+    return subprocess.run(
+        command, env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _arr_mundo(tmp_path: Path, monkeypatch) -> dict[str, Path]:
+    """Create an isolated git motor, flight, roster, registry and real sources."""
+    motor = tmp_path / "motor"
+    (motor / ".agent/rules/common").mkdir(parents=True)
+    (motor / "scripts/flight").mkdir(parents=True)
+    (motor / ".agent/rules/common/vuelo_pilares.md").write_bytes(
+        (ROOT / ".agent/rules/common/vuelo_pilares.md").read_bytes()
+    )
+    (motor / "scripts/flight/quota_tick.py").write_text("# quota\n", encoding="utf-8")
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    _arr_git(motor, hooks, "init", "-q")
+    _arr_git(motor, hooks, "checkout", "-q", "-b", "rama/prueba")
+    _arr_git(motor, hooks, "add", "-A")
+    _arr_git(motor, hooks, "commit", "-q", "-m", "fixture")
+    flight = tmp_path / "vuelo-x"
+    (flight / "diseno").mkdir(parents=True)
+    manifest = (
+        flight
+        / "diseno"
+        / f"MANIFIESTO_ARRANQUE_ROLES_{datetime.now(timezone.utc):%Y%m%d}.md"
+    )
+    manifest.write_text("# manifiesto\n", encoding="utf-8")
+    ops, codex = tmp_path / "ops", tmp_path / "codex home"
+    ops.mkdir()
+    codex.mkdir()
+    monitor, probe = tmp_path / "monitor.ps1", tmp_path / "probe.py"
+    monitor.write_text("monitor\n", encoding="utf-8")
+    probe.write_text("probe\n", encoding="utf-8")
+    source = tmp_path / "source"
+    source.mkdir()
+    program = source / "prog.py"
+    program.write_text("print('usage: prog.py --ok | --no')\n", encoding="utf-8")
+    template = tmp_path / "ARRANQUE_COPIA.md"
+    template.write_bytes(
+        (ROOT / "prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md").read_bytes()
+    )
+
+    def thread(number: int) -> str:
+        return "mcp:launch:" + hashlib.sha256(str(number).encode()).hexdigest()
+
+    def entry(number: int) -> dict[str, str]:
+        return {"session_code": f"CO-{number}", "threadId": thread(number)}
+
+    roster = {
+        "flight_id": flight.name,
+        "active_roles": {
+            "orquestador": {**entry(21), "predecessor_threadId": thread(20)},
+            "supervisor": entry(20),
+        },
+        "cadena_contexto": [entry(n) for n in (19, 18, 17)],
+    }
+    registry = {
+        "sessions": [
+            {"code": "IM-1", "status": "vieja"},
+            {"code": "CO-21", "threadId": thread(21), "status": "ACTIVA"},
+        ]
+    }
+    roster_path = flight / "flight_roster.json"
+    registry_path = flight / "session_registry.json"
+    roster_path.write_text(json.dumps(roster), encoding="utf-8")
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    monkeypatch.setattr(gen, "ROOT", source)
+    monkeypatch.setitem(gen.PROGRAMAS, "arranque", (("prog.py", None),))
+    return {
+        "motor": motor,
+        "flight": flight,
+        "roster": roster_path,
+        "registry": registry_path,
+        "pillars": motor / ".agent/rules/common/vuelo_pilares.md",
+        "template": template,
+        "program": program,
+        "manifest": manifest,
+        "ops": ops,
+        "monitor": monitor,
+        "probe": probe,
+        "codex": codex,
+        "out": tmp_path / "ARRANQUE.md",
+        "thread": thread,
+    }
+
+
+def _arr_args(files: dict[str, Path], **overrides: object) -> list[str]:
+    """Build the closed ARRANQUE command vector."""
+    values: dict[str, object] = {
+        "in-code": "CO-21",
+        "in-thread": files["thread"](21),
+        "motor-root": files["motor"],
+        "flight-dir": files["flight"],
+        "ops-dir": files["ops"],
+        "python": sys.executable,
+        "monitor": files["monitor"],
+        "probe": files["probe"],
+        "codex-home": files["codex"],
+        "plantilla": files["template"],
+    }
+    values.update(overrides)
+    result = ["--tipo", "arranque", "--out", str(files["out"])]
+    for name, value in values.items():
+        if value is not None:
+            result.extend(["--" + name, str(value)])
+    return result
+
+
+def _arr_genera(files: dict[str, Path], **overrides: object) -> tuple[int, str, str]:
+    """Run the generator entry point and capture its two output streams."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = gen._main(_arr_args(files, **overrides))
+    return rc, stdout.getvalue(), stderr.getvalue()
+
+
+def _arr_comprueba(files: dict[str, Path]) -> tuple[int, str, str]:
+    """Run the checker entry point with its dedicated closed CLI."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        rc = gen._main(["--comprobar", str(files["out"])])
+    return rc, stdout.getvalue(), stderr.getvalue()
+
+
+def _arr_body(files: dict[str, Path]) -> str:
+    """Return only the generated template body."""
+    return files["out"].read_text(encoding="utf-8").split("-->\n\n", 1)[1]
+
+
+def _arr_valor(files: dict[str, Path], hueco: str) -> str:
+    """Extract a marker value by the marker's template line."""
+    template_lines = (
+        files["template"].read_text(encoding="utf-8").replace("\r\n", "\n").splitlines()
+    )
+    marker = "{{" + hueco + "}}"
+    index = next(i for i, line in enumerate(template_lines) if marker in line)
+    rendered = _arr_body(files).splitlines()[index]
+    parts = re.split(r"(\{\{[A-Z][A-Z0-9_]*\}\})", template_lines[index])
+    pattern = "^"
+    for part in parts:
+        if part.startswith("{{"):
+            pattern += "(.+?)"
+        else:
+            pattern += re.escape(part)
+    match = re.fullmatch(pattern, rendered)
+    assert match
+    marker_index = [part for part in parts if part.startswith("{{")].index(marker) + 1
+    return match.group(marker_index).strip()
+
+
+def _arr_reject(
+    files: dict[str, Path],
+    cause: str | tuple[str, ...],
+    mutate,
+    positive_overrides: dict[str, object] | None = None,
+    **overrides: object,
+) -> None:
+    """Check the positive command, exact rejection and byte-preserving output."""
+    assert _arr_genera(files, **(positive_overrides or {}))[0] == 0
+    mutate()
+    files["out"].write_bytes(b"centinela")
+    rc, stdout, stderr = _arr_genera(files, **overrides)
+    assert rc == 2
+    output = stdout + stderr
+    for expected in (cause,) if isinstance(cause, str) else cause:
+        assert expected in output
+    assert files["out"].read_bytes() == b"centinela"
+
+
+def _arr_roster(files: dict[str, Path]) -> dict:
+    return json.loads(files["roster"].read_text(encoding="utf-8"))
+
+
+def _arr_write_roster(files: dict[str, Path], data: dict) -> None:
+    files["roster"].write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("kind", ("a", "b", "c"), ids=("a", "b", "c"))
+def test_u_03_arranque_marcadores(tmp_path: Path, monkeypatch, kind: str) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    original = files["template"].read_text(encoding="utf-8")
+
+    def mutate() -> None:
+        if kind == "a":
+            content = (
+                original.replace("<ROL>", "<ROL> <FANTASMA>", 1) + "\n{{FANTASMA}}\n"
+            )
+        elif kind == "b":
+            content = original + "\n{{FANTASMA}}\n"
+        else:
+            content = original.replace("<ROL>", "<ROL> <FANTASMA>", 1)
+        files["template"].write_text(content, encoding="utf-8")
+
+    _arr_reject(files, "FANTASMA", mutate)
+
+
+def test_u_01_arranque_paridad(tmp_path: Path, monkeypatch) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    monkeypatch.setattr(gen, "ROOT", ROOT)
+    monkeypatch.setitem(gen.PROGRAMAS, "arranque", _ARR_PROGRAMAS)
+    assert _arr_genera(files)[0] == 0
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "scripts/flight/check_latido_alert_wiring.py",
+            "--arranque-file",
+            str(files["out"]),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0
+
+
+def test_u_02_arranque_rotador(tmp_path: Path, monkeypatch) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    assert _arr_genera(files)[0] == 0
+    assert rot._causa_valores_arranque(files["out"], files["flight"]) == "ok"
+
+
+def test_u_04_arranque_cascada(tmp_path: Path, monkeypatch) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    data = _arr_roster(files)
+    data["cadena_contexto"] = [
+        {"session_code": f"CO-{n}", "threadId": files["thread"](n)}
+        for n in range(19, 10, -1)
+    ]
+    _arr_write_roster(files, data)
+    assert (
+        _arr_genera(files, **{"in-code": "CO-22", "in-thread": files["thread"](22)})[0]
+        == 0
+    )
+    assert _arr_valor(files, "CASCADA_CONTEXTO").rstrip(".").split(", ") == [
+        f"CO-{n} ({files['thread'](n)})" for n in range(20, 13, -1)
+    ]
+
+
+def _arr_clone(files: dict[str, Path], destination: Path) -> dict[str, Path]:
+    """Clone a flight so one test compares the two roster phases."""
+    shutil.copytree(files["flight"], destination)
+    cloned = dict(files)
+    cloned.update(
+        {
+            "flight": destination,
+            "roster": destination / "flight_roster.json",
+            "registry": destination / "session_registry.json",
+            "out": destination.parent / "after.md",
+        }
+    )
+    return cloned
+
+
+def test_u_05_arranque_relevo(tmp_path: Path, monkeypatch) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    before = dict(files)
+    assert (
+        _arr_genera(before, **{"in-code": "CO-22", "in-thread": files["thread"](22)})[0]
+        == 0
+    )
+    after = _arr_clone(files, tmp_path / "vuelo-after")
+    data = _arr_roster(after)
+    data["flight_id"] = after["flight"].name
+    data["active_roles"] = {
+        "orquestador": {
+            "session_code": "CO-22",
+            "threadId": files["thread"](22),
+            "predecessor_threadId": files["thread"](21),
+        },
+        "supervisor": {"session_code": "CO-21", "threadId": files["thread"](21)},
+    }
+    data["cadena_contexto"] = [
+        {"session_code": f"CO-{n}", "threadId": files["thread"](n)}
+        for n in (20, 19, 18, 17)
+    ]
+    _arr_write_roster(after, data)
+    assert (
+        _arr_genera(after, **{"in-code": "CO-22", "in-thread": files["thread"](22)})[0]
+        == 0
+    )
+    assert _arr_valor(before, "ID_SUPERVISORA") == _arr_valor(after, "ID_SUPERVISORA")
+    assert _arr_valor(before, "HILO_SUPERVISORA") == _arr_valor(
+        after, "HILO_SUPERVISORA"
+    )
+    assert _arr_valor(after, "ID_SUPERVISORA") == "CO-21"
+    assert _arr_valor(after, "HILO_SUPERVISORA") == files["thread"](21)
+    assert _arr_valor(before, "CASCADA_CONTEXTO") == _arr_valor(
+        after, "CASCADA_CONTEXTO"
+    )
+
+
+def test_u_06_arranque_cascada_corta(tmp_path: Path, monkeypatch) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    assert _arr_genera(files)[0] == 0
+    assert _arr_valor(files, "CASCADA_CONTEXTO").rstrip(".").split(", ") == [
+        f"CO-{n} ({files['thread'](n)})" for n in (19, 18, 17)
+    ]
+
+
+@pytest.mark.parametrize("kind", ("a", "b", "c", "d"), ids=("a", "b", "c", "d"))
+def test_u_07_arranque_predecesora(tmp_path: Path, monkeypatch, kind: str) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    overrides = (
+        {"in-code": "CO-22", "in-thread": files["thread"](22)}
+        if kind in ("b", "c", "d")
+        else {}
+    )
+    if kind == "d":
+        assert _arr_genera(files, **overrides)[0] == 0
+        assert files["out"].is_file()
+        return
+
+    def mutate() -> None:
+        data = _arr_roster(files)
+        data["active_roles"]["orquestador"]["predecessor_threadId"] = files["thread"](
+            19 if kind in ("a", "b") else 99
+        )
+        _arr_write_roster(files, data)
+
+    roster_path = str(files["roster"]).replace("\\", "/")
+    cause = (
+        (files["thread"](99), "CO-20", roster_path)
+        if kind == "c"
+        else ("predecessor_threadId", "CO-19", "CO-20", roster_path)
+    )
+    positive = (
+        {"in-code": "CO-21", "in-thread": files["thread"](21)}
+        if kind in ("a", "b")
+        else None
+    )
+    _arr_reject(files, cause, mutate, positive_overrides=positive, **overrides)
+
+
+@pytest.mark.parametrize("kind", ("a", "b", "c", "d"), ids=("a", "b", "c", "d"))
+def test_u_08_arranque_identidad(tmp_path: Path, monkeypatch, kind: str) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    if kind == "a":
+        overrides, cause = (
+            {"in-code": "CO-21", "in-thread": files["thread"](77)},
+            "roster",
+        )
+    elif kind == "b":
+        overrides, cause = (
+            {"in-code": "CO-77", "in-thread": files["thread"](21)},
+            "roster",
+        )
+    elif kind == "c":
+        overrides, cause = (
+            {"in-code": "CO-30", "in-thread": files["thread"](31)},
+            "registro",
+        )
+    else:
+        overrides, cause = (
+            {"in-code": "CO-78", "in-thread": files["thread"](30)},
+            "registro",
+        )
+
+    def mutate() -> None:
+        if kind in ("a", "b"):
+            return
+        files["registry"].write_text(
+            json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "code": "CO-30",
+                            "threadId": files["thread"](30),
+                            "status": "PENDIENTE (prueba)",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    positive = (
+        {"in-code": "CO-21", "in-thread": files["thread"](21)}
+        if kind in ("a", "b")
+        else None
+    )
+    _arr_reject(files, cause, mutate, positive_overrides=positive, **overrides)
+
+
+@pytest.mark.parametrize("kind", ("a", "b"), ids=("a", "b"))
+def test_u_09_arranque_relevada(tmp_path: Path, monkeypatch, kind: str) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    number = 20 if kind == "a" else 17
+    _arr_reject(
+        files,
+        "relevada",
+        lambda: None,
+        positive_overrides={"in-code": "CO-21", "in-thread": files["thread"](21)},
+        **{"in-code": f"CO-{number}", "in-thread": files["thread"](number)},
+    )
+
+
+@pytest.mark.parametrize("kind", ("a", "b"), ids=("a", "b"))
+def test_u_10_arranque_antes(tmp_path: Path, monkeypatch, kind: str) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    if kind == "a":
+        code, thread, expected_lines = "CO-22", files["thread"](22), 1
+    else:
+        code, thread, expected_lines = "CO-30", files["thread"](30), 0
+        files["registry"].write_text(
+            json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "code": "CO-30",
+                            "threadId": thread,
+                            "status": "PENDIENTE (prueba)",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+    rc, stdout, stderr = _arr_genera(files, **{"in-code": code, "in-thread": thread})
+    assert rc == 0 and stdout == "" and len(stderr.splitlines()) == expected_lines
+    assert _arr_valor(files, "ID_SUPERVISORA") == "CO-21"
+    assert _arr_valor(files, "HILO_SUPERVISORA") == files["thread"](21)
+
+
+def test_u_11_arranque_p21(tmp_path: Path, monkeypatch) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    source = files["pillars"].read_text(encoding="utf-8")
+    match = re.search(r"latido de la coordinadora cada ([1-9]\d*) minutos", source)
+    assert match
+    expected = int(match.group(1)) + 7
+    files["pillars"].write_text(
+        source.replace(
+            match.group(0), f"latido de la coordinadora cada {expected} minutos", 1
+        ),
+        encoding="utf-8",
+    )
+    assert _arr_genera(files)[0] == 0
+    assert _arr_valor(files, "CADENCIA_MIN") == str(expected)
+
+
+@pytest.mark.parametrize("kind", ("a", "b"), ids=("a", "b"))
+def test_u_12_arranque_p21(tmp_path: Path, monkeypatch, kind: str) -> None:
+    files = _arr_mundo(tmp_path, monkeypatch)
+    source = files["pillars"].read_text(encoding="utf-8")
+    if kind == "a":
+        mutated = source.replace(
+            "latido de la coordinadora cada ", "latido de la coordinadora nunca ", 1
+        )
+    else:
+        line = next(line for line in source.splitlines() if line.startswith("| P21 |"))
+        mutated = source + "\n" + line + "\n"
+
+    def mutate() -> None:
+        files["pillars"].write_text(mutated, encoding="utf-8")
+
+    _arr_reject(files, "P21", mutate)
+
+
+def _arr_command(files: dict[str, Path]) -> str:
+    """Compose the expected quota command independently from the generator."""
+    values = (
+        sys.executable,
+        files["motor"] / "scripts/flight/quota_tick.py",
+        "--flight-dir",
+        files["flight"],
+        "--monitor",
+        files["monitor"],
+        "--probe",
+        files["probe"],
+        "--codex-home",
+        files["codex"],
+    )
+    parts = []
+    for value in values:
+        text = str(value).replace("\\", "/")
+        parts.append(f'"{text}"' if " " in text else text)
+    return " ".join(parts)
+
+
+def _arr_header(files: dict[str, Path]) -> tuple[dict, list[str]]:
+    """Read the generated JSON header without using generator internals."""
+    lines = files["out"].read_text(encoding="utf-8").splitlines()
+    payload = (
+        lines[1]
+        .removeprefix("<!-- GENERADO por gen_brief_roles.py; Fuente: ")
+        .removesuffix(" -->")
+    )
+    return json.loads(payload), lines
+
+
+def _arr_set_header_entry(files: dict[str, Path], name: str, value: str) -> None:
+    """Rewrite one header input digest while preserving the generated body."""
+    data, lines = _arr_header(files)
+    data["entradas"][name]["sha12"] = value
+    lines[1] = (
+        "<!-- GENERADO por gen_brief_roles.py; Fuente: "
+        + json.dumps(data, ensure_ascii=True, sort_keys=True)
+        + " -->"
+    )
+    files["out"].write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
+
+
+def _arr_help(script: Path, subcommand: str | None) -> str:
+    """Capture a real program usage line independently from gen_brief_roles."""
+    command = [sys.executable, str(script)]
+    if subcommand:
+        command.append(subcommand)
+    command.append("--help")
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    usage = []
+    found = False
+    for line in (result.stdout + result.stderr).splitlines():
+        if line.startswith("usage:"):
+            found = True
+        if found:
+            if not line.strip():
+                break
+            usage.append(line.strip())
+    assert usage
+    return " ".join(" ".join(usage).split())
+
+
+def test_u_13_arranque_orden_cupo(tmp_path: Path, monkeypatch) -> None:
+    """The body contains exactly the independently composed quota command."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    assert _arr_genera(files)[0] == 0
+    assert _arr_valor(files, "COMANDO_CUPO_OPCIONAL") == _arr_command(files)
+
+
+def test_u_13b_arranque_orden_cupo_espacio(tmp_path: Path, monkeypatch) -> None:
+    """Only the monitor path gains quoting when it is the only spaced path."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    codex = tmp_path / "codex"
+    files["codex"].rename(codex)
+    files["codex"] = codex
+    monitor = tmp_path / "monitor con espacio.ps1"
+    files["monitor"].rename(monitor)
+    files["monitor"] = monitor
+    assert _arr_genera(files)[0] == 0
+    command = _arr_valor(files, "COMANDO_CUPO_OPCIONAL")
+    assert command == _arr_command(files)
+    assert command.count('"') == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "quota",
+        "monitor-missing",
+        "probe-missing",
+        "codex-missing",
+        "monitor-bad",
+        "probe-bad",
+        "codex-bad",
+    ),
+    ids=(
+        "quota",
+        "monitor-missing",
+        "probe-missing",
+        "codex-missing",
+        "monitor-bad",
+        "probe-bad",
+        "codex-bad",
+    ),
+)
+def test_u_14_arranque_orden_cupo_rechaza(
+    tmp_path: Path, monkeypatch, case: str
+) -> None:
+    """The quota command prerequisites fail closed and preserve the output."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    if case == "quota":
+        _arr_reject(
+            files,
+            "quota_tick.py",
+            lambda: files["motor"].joinpath("scripts/flight/quota_tick.py").unlink(),
+        )
+        return
+    option = "codex-home" if case.startswith("codex-") else case.split("-")[0]
+    if case.endswith("missing"):
+        _arr_reject(files, "--" + option, lambda: None, **{option: None})
+        return
+    _arr_reject(
+        files,
+        "--" + option,
+        lambda: None,
+        **{option: str(tmp_path / (option + "-ausente"))},
+    )
+
+
+def test_u_15_arranque_usa_git_del_motor(tmp_path: Path, monkeypatch) -> None:
+    """HEAD and branch come from motor-root despite cwd and GIT_DIR."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    other = tmp_path / "otro"
+    other.mkdir()
+    hooks = tmp_path / "other-hooks"
+    hooks.mkdir()
+    _arr_git(other, hooks, "init", "-q")
+    _arr_git(other, hooks, "checkout", "-q", "-b", "otra")
+    (other / "otro.txt").write_text("otro\n", encoding="utf-8")
+    _arr_git(other, hooks, "add", "-A")
+    _arr_git(other, hooks, "commit", "-q", "-m", "otro")
+    monkeypatch.chdir(other)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    assert _arr_genera(files)[0] == 0
+    head = _arr_git_output(files["motor"], tmp_path / "hooks", "rev-parse", "HEAD")[:12]
+    branch = _arr_git_output(
+        files["motor"], tmp_path / "hooks", "symbolic-ref", "--short", "HEAD"
+    )
+    assert _arr_valor(files, "HEAD_SHA") == head
+    assert _arr_valor(files, "RAMA_VUELO") == branch
+
+
+def test_u_16_arranque_head_suelto(tmp_path: Path, monkeypatch) -> None:
+    """A detached motor HEAD is rejected without writing the document."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    _arr_reject(
+        files,
+        "rama",
+        lambda: _arr_git(
+            files["motor"], tmp_path / "hooks", "checkout", "--detach", "HEAD"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "objetivo",
+    (None, "ninguno", "WOT-2026-001a,WOT-2026-002b", "frase libre"),
+    ids=("sin-opcion", "ninguno", "ids", "frase"),
+)
+def test_u_17_arranque_objetivo(
+    tmp_path: Path, monkeypatch, objetivo: str | None
+) -> None:
+    """Objectives accept only the closed data form."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    if objetivo == "frase libre":
+        _arr_reject(files, "--objetivo", lambda: None, objetivo=objetivo)
+        return
+    overrides = {} if objetivo is None else {"objetivo": objetivo}
+    assert _arr_genera(files, **overrides)[0] == 0
+    expected = "ninguno" if objetivo is None else objetivo
+    assert _arr_valor(files, "OBJETIVO_TEXTO") == expected
+
+
+@pytest.mark.parametrize(
+    "option, mode",
+    tuple(
+        (option, mode)
+        for option in ("motor-root", "flight-dir", "ops-dir", "python")
+        for mode in ("missing", "relative", "absent")
+    ),
+    ids=tuple(
+        f"{option}-{mode}"
+        for option in ("motor-root", "flight-dir", "ops-dir", "python")
+        for mode in ("missing", "relative", "absent")
+    ),
+)
+def test_u_18_arranque_rutas(
+    tmp_path: Path, monkeypatch, option: str, mode: str
+) -> None:
+    """Every route contract failure names its option and preserves output."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    if mode == "missing":
+        _arr_reject(files, "--" + option, lambda: None, **{option: None})
+    elif mode == "relative":
+        _arr_reject(files, "--" + option, lambda: None, **{option: "relativa"})
+    else:
+        _arr_reject(
+            files,
+            "--" + option,
+            lambda: None,
+            **{option: str(tmp_path / (option + "-ausente"))},
+        )
+
+
+@pytest.mark.parametrize(
+    "kind, cause",
+    (
+        ("nogit", "--motor-root"),
+        ("noroster", "roster"),
+        ("flightid", "flight_id"),
+        ("noin-code", "--in-code"),
+        ("noin-thread", "--in-thread"),
+        ("noregistry", "registro"),
+        ("badregistry", "registro"),
+        ("nosupervisor", "supervisor"),
+    ),
+    ids=(
+        "nogit",
+        "noroster",
+        "flightid",
+        "noin-code",
+        "noin-thread",
+        "noregistry",
+        "badregistry",
+        "nosupervisor",
+    ),
+)
+def test_u_18_arranque_estado(
+    tmp_path: Path, monkeypatch, kind: str, cause: str
+) -> None:
+    """Non-route flight state failures are rejected by their named source."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    overrides = {}
+    if kind == "nogit":
+        bad = tmp_path / "not-git"
+        bad.mkdir()
+        overrides["motor-root"] = bad
+    elif kind == "noin-code":
+        overrides["in-code"] = None
+    elif kind == "noin-thread":
+        overrides["in-thread"] = None
+
+    def mutate() -> None:
+        if kind == "noroster":
+            files["roster"].unlink()
+        elif kind == "flightid":
+            data = _arr_roster(files)
+            data["flight_id"] = "otro-vuelo"
+            _arr_write_roster(files, data)
+        elif kind == "noregistry":
+            files["registry"].unlink()
+        elif kind == "badregistry":
+            files["registry"].write_text("no json\n", encoding="utf-8")
+        elif kind == "nosupervisor":
+            data = _arr_roster(files)
+            data["active_roles"].pop("supervisor")
+            _arr_write_roster(files, data)
+
+    positive = {"in-code": "CO-21", "in-thread": files["thread"](21)}
+    _arr_reject(files, cause, mutate, positive_overrides=positive, **overrides)
+
+
+def test_u_19_arranque_addendum_real(tmp_path: Path, monkeypatch) -> None:
+    """The real program table materializes only valid four-field addendum rows."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    monkeypatch.setattr(gen, "ROOT", ROOT)
+    monkeypatch.setitem(gen.PROGRAMAS, "arranque", _ARR_PROGRAMAS)
+    assert _arr_genera(files)[0] == 0
+    lines = _arr_body(files).splitlines()
+    start = lines.index("- caducidad o ticket de promocion:")
+    entries = [line for line in lines[start + 1 :] if line.strip()]
+    assert len(entries) == len(_ARR_PROGRAMAS) + 1
+    manifest_date = re.search(r"(\d{8})", files["manifest"].name).group(1)
+    expected_date = datetime.strptime(manifest_date, "%Y%m%d").date().isoformat()
+    for index, line in enumerate(entries):
+        assert _parity_addendum_entry(line)
+        fields = [part.strip() for part in line.lstrip("- ").split("|")]
+        assert fields[2] == "fecha de alta: " + expected_date
+        assert (
+            fields[3]
+            == "caducidad o ticket de promocion: "
+            + (
+                datetime.strptime(manifest_date, "%Y%m%d").date() + timedelta(days=1)
+            ).isoformat()
+        )
+        if index:
+            script, subcommand = _ARR_PROGRAMAS[index - 1]
+            assert f" {script}:1 | " in line
+            usage = _arr_help(ROOT / script, subcommand)
+            assert f"fuente: {usage.replace('|', '/')} sha12 " in line
+        else:
+            assert "gen_brief_roles.py:1" in line
+            assert "--help" in line
+
+
+def test_u_20_arranque_comprobar_relee_documento(tmp_path: Path, monkeypatch) -> None:
+    """Checking remains valid after live roster, motor and manifest changes."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    assert _arr_genera(files)[0] == 0
+    data = _arr_roster(files)
+    data["active_roles"] = {
+        "orquestador": {
+            "session_code": "CO-22",
+            "threadId": files["thread"](22),
+            "predecessor_threadId": files["thread"](21),
+        },
+        "supervisor": {"session_code": "CO-21", "threadId": files["thread"](21)},
+    }
+    _arr_write_roster(files, data)
+    (files["motor"] / "nuevo.txt").write_text("nuevo\n", encoding="utf-8")
+    _arr_git(files["motor"], tmp_path / "hooks", "add", "-A")
+    _arr_git(files["motor"], tmp_path / "hooks", "commit", "-q", "-m", "nuevo")
+    renamed = files["manifest"].with_name("MANIFIESTO_ARRANQUE_ROLES_20260101.md")
+    files["manifest"].rename(renamed)
+    rc, stdout, stderr = _arr_comprueba(files)
+    assert rc == 0
+    assert stdout == "OK\n"
+    assert stderr == ""
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ("template", "p21", "usage", "digest"),
+    ids=("template", "p21", "usage", "digest"),
+)
+def test_u_21_arranque_comprobar_viejo(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Checking detects each declared source mutation with its block."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    assert _arr_genera(files)[0] == 0
+    rc, stdout, stderr = _arr_comprueba(files)
+    assert rc == 0
+    assert stdout == "OK\n"
+    assert stderr == ""
+    if kind == "template":
+        files["template"].write_text(
+            files["template"]
+            .read_text(encoding="utf-8")
+            .replace("0. Identidad", "0. Identidad cambiada", 1),
+            encoding="utf-8",
+        )
+        expected = "cabecera"
+    elif kind == "p21":
+        source = files["pillars"].read_text(encoding="utf-8")
+        line = next(line for line in source.splitlines() if line.startswith("| P21 |"))
+        new_line = re.sub(r"cada [1-9]\d* minutos", "cada 99 minutos", line)
+        files["pillars"].write_text(
+            source.replace(line, new_line, 1), encoding="utf-8", newline=""
+        )
+        _arr_set_header_entry(
+            files, "fila_p21", hashlib.sha256(new_line.encode()).hexdigest()[:12]
+        )
+        expected = "cabecera"
+    else:
+        files["program"].write_text(
+            files["program"]
+            .read_text(encoding="utf-8")
+            .replace("--no", "--changed" if kind == "usage" else "--no"),
+            encoding="utf-8",
+        )
+        if kind == "digest":
+            files["program"].write_text(
+                files["program"].read_text(encoding="utf-8") + "# changed\n",
+                encoding="utf-8",
+            )
+        expected = "## Addendum del vuelo"
+    rc, stdout, _ = _arr_comprueba(files)
+    assert rc == 1
+    assert expected in stdout
+
+
+def test_u_22_arranque_comprobar_otra_fila(tmp_path: Path, monkeypatch) -> None:
+    """Changing a non-declared pillars row does not stale the document."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    assert _arr_genera(files)[0] == 0
+    source = files["pillars"].read_text(encoding="utf-8")
+    lines = source.splitlines()
+    index = next(i for i, line in enumerate(lines) if line.startswith("| P43 |"))
+    lines[index] += " texto cambiado"
+    files["pillars"].write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
+    rc, stdout, _ = _arr_comprueba(files)
+    assert rc == 0
+    assert stdout == "OK\n"
+
+
+def test_u_23_arranque_comprobar_addendum_manual(tmp_path: Path, monkeypatch) -> None:
+    """A valid hand-added addendum entry still makes checking fail."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    assert _arr_genera(files)[0] == 0
+    rc, stdout, stderr = _arr_comprueba(files)
+    assert rc == 0
+    assert stdout == "OK\n"
+    assert stderr == ""
+    extra = "- fuente: manual.py:1 | dueno: prueba | fecha de alta: 2026-12-26 | caducidad o ticket de promocion: 2026-12-27"
+    files["out"].write_text(
+        files["out"].read_text(encoding="utf-8") + extra + "\n",
+        encoding="utf-8",
+        newline="",
+    )
+    assert _parity_addendum_entry(extra)
+    rc, stdout, _ = _arr_comprueba(files)
+    assert rc == 1
+    assert "## Addendum del vuelo" in stdout
+
+
+def test_u_24_arranque_registro_no_pendiente(tmp_path: Path, monkeypatch) -> None:
+    """A registry-only non-pending session is rejected with its status."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    thread = files["thread"](30)
+
+    def mutate() -> None:
+        files["registry"].write_text(
+            json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "code": "CO-30",
+                            "threadId": thread,
+                            "status": "ASENTADA (prueba)",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _arr_reject(
+        files,
+        "ASENTADA (prueba)",
+        mutate,
+        **{"in-code": "CO-30", "in-thread": thread},
+    )
+
+
+def test_u_plantilla_vacia_se_rechaza(tmp_path: Path, monkeypatch) -> None:
+    """An empty explicit template path is rejected."""
+    files = _arr_mundo(tmp_path, monkeypatch)
+    monkeypatch.setattr(gen, "ROOT", ROOT)
+    monkeypatch.setitem(gen.PROGRAMAS, "arranque", _ARR_PROGRAMAS)
+    _arr_reject(files, "--plantilla", lambda: None, plantilla="")

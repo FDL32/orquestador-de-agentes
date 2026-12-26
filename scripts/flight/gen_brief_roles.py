@@ -13,9 +13,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.flight.render_latido import (  # noqa: E402
+    _TEMPLATE_MARKER_HEADER,
     _failure,
     _read_template_source,
+    _resolve_handoff_dynamic_markers,
     _substitute_declared_markers,
     _template_roster_values,
     write_document,
@@ -36,7 +39,9 @@ from scripts.flight.resolver_asignacion import (  # noqa: E402
     resolve,
     resolve_panel_lentes_p34,
 )
+from scripts.flight.roster_role_key import resolve_orchestrator_role  # noqa: E402
 from scripts.flight.thread_id import THREAD_ID_PATTERN  # noqa: E402
+from scripts.prefix_resolver import _git_env_without_repo_identity  # noqa: E402
 
 
 class BriefError(ValueError):
@@ -52,6 +57,14 @@ BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 SESSION_RE = re.compile(r"[A-Za-z0-9._-]+")
 ABS_RE = re.compile(r"(?:[A-Za-z]:/|/)")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f{}<>`|]")
+ARRANQUE_MARKER_RE = re.compile(r"<([A-Z][A-Z0-9_]*)>")
+P21_RE = re.compile(r"latido de la coordinadora cada ([1-9]\d*) minutos")
+ARRANQUE_MANIFEST_RE = re.compile(r"MANIFIESTO_ARRANQUE_ROLES_(\d{8})\.md$")
+ARRANQUE_CASCADE_LIMIT = 7
+PROGRAM_NOTICE = (
+    "Si una opcion falla, la chuleta es vieja: pide `--help` y avisa a la coordinadora."
+)
+OBJETIVO_PATTERN = re.compile(rf"ninguno|{TICKET_RE.pattern}(?:,{TICKET_RE.pattern})*")
 
 
 def _entry(required: bool) -> dict[str, Any]:
@@ -119,6 +132,21 @@ for _name in ("builder", "revisor", "lentes"):
         }
     }
 TIPOS["encargo-builder"]["options"].pop("commit")
+TIPOS["arranque"] = {
+    "options": {
+        "in_code": _entry(True),
+        "in_thread": _entry(True),
+        "motor_root": _entry(True),
+        "flight_dir": _entry(True),
+        "ops_dir": _entry(True),
+        "python": _entry(True),
+        "monitor": _entry(True),
+        "probe": _entry(True),
+        "codex_home": _entry(True),
+        "objetivo": _entry(False),
+        "plantilla": _entry(False),
+    }
+}
 
 ENTRADAS = {
     "brief-im": ("ficha", "manifiesto", "plantilla", "asignaciones"),
@@ -126,6 +154,7 @@ ENTRADAS = {
     "encargo-builder": ("ficha", "manifiesto", "asignaciones"),
     "encargo-revisor": ("ficha", "manifiesto", "asignaciones"),
     "encargo-lentes": ("ficha", "manifiesto", "asignaciones"),
+    "arranque": ("plantilla", "fila_p21"),
 }
 
 _ROUTE_VALUE = re.compile(r"(?:[A-Za-z]:/|/)[^\x00-\x1f{}<>`|]*")
@@ -199,6 +228,35 @@ for _name in ("encargo-builder", "encargo-revisor", "encargo-lentes"):
     if _name != "encargo-builder":
         _schema["commit"] = ("nullable", SHA_RE, False)
     VALORES[_name] = _value_schema(**_schema)
+VALORES["arranque"] = _value_schema(
+    ID_COORDINADORA=("str", SESSION_RE, True),
+    HILO_COORDINADORA=("str", re.compile(THREAD_ID_PATTERN), True),
+    ID_SUPERVISORA=("str", SESSION_RE, True),
+    HILO_SUPERVISORA=("str", re.compile(THREAD_ID_PATTERN), True),
+    cascada=(
+        "list",
+        re.compile(rf"{SESSION_RE.pattern} \({THREAD_ID_PATTERN}\)"),
+        True,
+    ),
+    roster=("str", _ROSTER_VALUE, True),
+    motor_root=("str", _ROUTE_VALUE, True),
+    flight_dir=("str", _ROUTE_VALUE, True),
+    ops_dir=("str", _ROUTE_VALUE, True),
+    python=("str", _ROUTE_VALUE, True),
+    monitor=("str", _ROUTE_VALUE, True),
+    probe=("str", _ROUTE_VALUE, True),
+    codex_home=("str", _ROUTE_VALUE, True),
+    objetivo=("str", OBJETIVO_PATTERN, True),
+    HEAD_SHA=("str", HEX12_RE, True),
+    RAMA_VUELO=("str", BRANCH_RE, True),
+    CONSULT_MODE=("str", re.compile(r"off|observe|canary|block"), True),
+    MANIFEST_PATH=(
+        "str",
+        re.compile(r"(?:[A-Za-z]:/|/).*/MANIFIESTO_ARRANQUE_ROLES_\d{8}\.md"),
+        True,
+    ),
+    MANIFEST_SHA256=("str", re.compile(r"[0-9a-f]{64}"), True),
+)
 PROGRAMAS = {
     "brief-im": (
         ("scripts/ensemble_dispatch.py", "emit-nonce"),
@@ -213,6 +271,18 @@ PROGRAMAS = {
     "encargo-builder": (),
     "encargo-revisor": (),
     "encargo-lentes": (),
+    "arranque": (
+        ("scripts/flight/drenaje_saliente.py", None),
+        ("scripts/flight/registry_ops.py", "alta"),
+        ("scripts/flight/registry_ops.py", "asiento"),
+        ("scripts/flight/registry_ops.py", "traspaso"),
+        ("scripts/flight/integrate_ticket.py", None),
+        ("scripts/flight/rotate_coordinator_real.py", None),
+        ("scripts/flight/ctx_tick.py", None),
+        ("scripts/flight/render_latido.py", None),
+        ("scripts/flight/user_msgs.py", None),
+        ("scripts/flight/send_with_ledger.py", "record"),
+    ),
 }
 LECTURA_POR_RUTA = {
     "brief-im": {
@@ -459,17 +529,336 @@ def _programs(tipo: str) -> tuple[str, dict[str, dict[str, str]]]:
     lines = [
         "## PROGRAMAS",
         "",
-        "Si una opcion falla, la chuleta es vieja: pide `--help` y avisa a la coordinadora.",
+        PROGRAM_NOTICE,
         "",
     ]
     entries: dict[str, dict[str, str]] = {}
-    for script, subcommand in PROGRAMAS[tipo]:
-        usage, digest = _help((script, subcommand))
+    for script, subcommand, usage, digest in _program_details(tipo):
         key = f"programa:{script}" + (f" {subcommand}" if subcommand else "")
         entries[key] = {"ruta": script, "sha12": digest}
         label = f"{script} {subcommand}" if subcommand else script
         lines.append(f"- {label} sha12 {digest}: `{usage}`")
     return "\n".join(lines), entries
+
+
+def _program_details(tipo: str) -> list[tuple[str, str, str, str]]:
+    """Collect the live help, digest and labels for a program table.
+
+    Before: ``tipo`` names a declared program inventory.
+    During: invoke the existing help reader once per program and normalize its label.
+    After: return script, subcommand, usage and digest tuples in declaration order.
+    """
+    details = []
+    for script, subcommand in PROGRAMAS[tipo]:
+        usage, digest = _help((script, subcommand))
+        details.append((script, subcommand or "", usage, digest))
+    return details
+
+
+def _sha12_line(line: str) -> str:
+    """Hash one UTF-8 line without its line ending."""
+    return hashlib.sha256(line.encode("utf-8")).hexdigest()[:12]
+
+
+def _read_p21(path: Path) -> tuple[int, str]:
+    """Read the unique P21 row and return its cadence and exact text."""
+    lines = _read(path, "P21").splitlines()
+    matches = [line for line in lines if line.startswith("| P21 |")]
+    if len(matches) != 1:
+        raise BriefError([f"P21: se requiere exactamente una fila, hay {len(matches)}"])
+    phrase_matches = list(P21_RE.finditer(matches[0]))
+    if len(phrase_matches) != 1:
+        raise BriefError(
+            [
+                "P21: la frase latido de la coordinadora cada N minutos debe aparecer una vez"
+            ]
+        )
+    return int(phrase_matches[0].group(1)), matches[0]
+
+
+def _arranque_template(template: Path) -> tuple[str, list[str]]:
+    """Read ARRANQUE's angle-bracket declaration and preserve its source text."""
+    text = _read(template, "plantilla")
+    first = text.splitlines()[0] if text.splitlines() else ""
+    marker_match = _TEMPLATE_MARKER_HEADER.fullmatch(first)
+    if marker_match is None:
+        raise BriefError(["plantilla sin cabecera de marcadores declarados"])
+    declared = ARRANQUE_MARKER_RE.findall(marker_match.group(1))
+    if not declared:
+        raise BriefError(["plantilla sin marcadores declarados"])
+    return text.replace("\r\n", "\n").replace("\r", "\n"), declared
+
+
+def _registry_sessions(path: Path) -> list[dict[str, Any]]:
+    """Load and validate the session registry's list-shaped contract."""
+    try:
+        data = json.loads(_read(path, "registro"))
+    except json.JSONDecodeError as exc:
+        raise BriefError([f"registro ilegible: {exc}"]) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("sessions"), list):
+        raise BriefError(["registro invalido: sessions debe ser una lista"])
+    result = []
+    for index, item in enumerate(data["sessions"]):
+        if not isinstance(item, dict):
+            raise BriefError([f"registro invalido: sessions[{index}] no es un objeto"])
+        result.append(item)
+    return result
+
+
+def _arranque_identity(  # noqa: C901
+    data: dict[str, Any],
+    sessions: list[dict[str, Any]],
+    orchestrator_key: str,
+    code: str,
+    thread: str,
+) -> tuple[bool, list[str]]:
+    """Resolve identity state and detect collisions across roster and registry."""
+    active = data["active_roles"]
+    entries: list[tuple[str, dict[str, Any], str]] = []
+    for key in (orchestrator_key, "supervisor", "ancestro_directo"):
+        if key in active:
+            if not isinstance(active[key], dict):
+                raise BriefError([f"roster invalido: {key} no es un objeto"])
+            entries.append(("roster", active[key], key))
+    for index, item in enumerate(data["cadena_contexto"]):
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("session_code"), str)
+            or not isinstance(item.get("threadId"), str)
+        ):
+            raise BriefError(
+                [
+                    f"roster invalido: cadena_contexto[{index}] requiere session_code y threadId"
+                ]
+            )
+        entries.append(("roster", item, f"cadena_contexto[{index}]"))
+    entries.extend(("registro", item, "sessions") for item in sessions)
+    for source, item, location in entries:
+        item_code, item_thread = (
+            item.get("session_code", item.get("code")),
+            item.get("threadId"),
+        )
+        if source == "registro" and (
+            not isinstance(item_code, str) or not isinstance(item_thread, str)
+        ):
+            continue
+        if item_code == code and item_thread != thread:
+            raise BriefError(
+                [f"{source}: el codigo {code} tiene otro hilo en {location}"]
+            )
+        if item_thread == thread and item_code != code:
+            raise BriefError(
+                [f"{source}: el hilo {thread} tiene otro codigo en {location}"]
+            )
+    roster_match = next(
+        (
+            (item, key)
+            for source, item, key in entries
+            if source == "roster"
+            and item.get("session_code") == code
+            and item.get("threadId") == thread
+        ),
+        None,
+    )
+    if roster_match:
+        if roster_match[1] != orchestrator_key:
+            raise BriefError([f"roster: la sesion {code} ya fue relevada"])
+        return True, []
+    registry_match = next(
+        (
+            item
+            for source, item, _ in entries
+            if source == "registro"
+            and item.get("code") == code
+            and item.get("threadId") == thread
+        ),
+        None,
+    )
+    if registry_match:
+        status = registry_match.get("status")
+        if isinstance(status, str) and status.startswith("PENDIENTE"):
+            return False, []
+        raise BriefError([f"registro: status de {code}: {status}"])
+    return False, [f"par no consta en roster ni registro: {code} ({thread})"]
+
+
+def _arranque_predecessor(
+    roster_data: dict[str, Any],
+    roster_path: Path,
+    sessions: list[dict[str, Any]],
+    orchestrator_key: str,
+    orchestrator: dict[str, Any],
+    supervisor: dict[str, Any],
+) -> None:
+    """Require the orchestrator predecessor to be the supervisor in every phase."""
+    predecessor = orchestrator.get("predecessor_threadId")
+    predecessor_code = predecessor or "ausente"
+    all_entries = (
+        [
+            item
+            for item in roster_data["active_roles"].values()
+            if isinstance(item, dict)
+        ]
+        + [
+            item
+            for item in roster_data.get("cadena_contexto", [])
+            if isinstance(item, dict)
+        ]
+        + sessions
+    )
+    for item in all_entries:
+        if predecessor is not None and item.get("threadId") == predecessor:
+            predecessor_code = item.get("session_code", item.get("code", "ausente"))
+            break
+    if predecessor != supervisor.get("threadId"):
+        raise BriefError(
+            [
+                f"predecessor_threadId no casa: {predecessor_code} y {supervisor.get('session_code', 'ausente')} en {_slash(roster_path)}"
+            ]
+        )
+
+
+def _load_arranque_roster(  # noqa: C901
+    path: Path, flight: Path
+) -> tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]:
+    """Read and validate the ARRANQUE roster once.
+
+    Before: ``path`` points to the roster and ``flight`` is its owning directory.
+    During: validate the root, active roles, context entries and flight identity.
+    After: return the roster, the resolved orchestrator key, and both live roles.
+    """
+    try:
+        data = json.loads(_read(path, "roster"))
+    except json.JSONDecodeError as exc:
+        raise BriefError([f"roster ilegible: {exc}"]) from exc
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("active_roles"), dict)
+        or not isinstance(data.get("cadena_contexto"), list)
+    ):
+        raise BriefError(["roster invalido: raiz, active_roles o cadena_contexto"])
+    try:
+        orchestrator_key = resolve_orchestrator_role(data["active_roles"])
+    except (TypeError, ValueError) as exc:
+        raise BriefError([f"roster invalido: {exc}"]) from exc
+    if not orchestrator_key or not isinstance(
+        data["active_roles"].get("supervisor"), dict
+    ):
+        raise BriefError(["roster invalido: falta orquestador o supervisor"])
+    role_items = [
+        (
+            f"active_roles.{orchestrator_key}",
+            data["active_roles"].get(orchestrator_key),
+        ),
+        ("active_roles.supervisor", data["active_roles"].get("supervisor")),
+    ]
+    if "ancestro_directo" in data["active_roles"]:
+        role_items.append(
+            ("active_roles.ancestro_directo", data["active_roles"]["ancestro_directo"])
+        )
+    role_items.extend(
+        [
+            (f"cadena_contexto[{index}]", item)
+            for index, item in enumerate(data["cadena_contexto"])
+        ]
+    )
+    for location, item in role_items:
+        if not isinstance(item, dict):
+            raise BriefError([f"roster invalido: objeto ausente en {location}"])
+        for field in ("session_code", "threadId"):
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                raise BriefError(
+                    [f"roster invalido: {field} ausente o vacio en {location}"]
+                )
+    if data.get("flight_id") != flight.name:
+        raise BriefError([f"flight_id no coincide con {flight.name}"])
+    return (
+        data,
+        orchestrator_key,
+        data["active_roles"][orchestrator_key],
+        data["active_roles"]["supervisor"],
+    )
+
+
+def _quote_arranque(value: str) -> str:
+    """Quote an ARRANQUE command argument only when it contains spaces."""
+    return f'"{value}"' if " " in value else value
+
+
+def _compose_arranque(
+    rutas: dict[str, Path], valores: dict[str, Any], entries: dict[str, dict[str, str]]
+) -> tuple[str, list[str]]:
+    """Compose ARRANQUE from supplied values and reread-only sources."""
+    source, declared = _arranque_template(rutas["plantilla"])
+    marker_values = {
+        "ROL": "coordinadora",
+        "VUELO_ID": Path(valores["flight_dir"]).name,
+        "ID_SUPERVISORA": valores["ID_SUPERVISORA"],
+        "HILO_SUPERVISORA": valores["HILO_SUPERVISORA"],
+        "ID_COORDINADORA": valores["ID_COORDINADORA"],
+        "HILO_COORDINADORA": valores["HILO_COORDINADORA"],
+        "ID_PROPIO": valores["ID_COORDINADORA"],
+        "HILO_PROPIO": valores["HILO_COORDINADORA"],
+        "CASCADA_CONTEXTO": ", ".join(valores["cascada"]),
+        "MOTOR_ROOT": valores["motor_root"],
+        "FLIGHT_DIR": valores["flight_dir"],
+        "OPS_DIR": valores["ops_dir"],
+        "PYTHON": valores["python"],
+        "CADENCIA_MIN": str(_read_p21(rutas["fila_p21"])[0]),
+        "COMANDO_CUPO_OPCIONAL": " ".join(
+            _quote_arranque(value)
+            for value in (
+                valores["python"],
+                f"{valores['motor_root']}/scripts/flight/quota_tick.py",
+                "--flight-dir",
+                valores["flight_dir"],
+                "--monitor",
+                valores["monitor"],
+                "--probe",
+                valores["probe"],
+                "--codex-home",
+                valores["codex_home"],
+            )
+        ),
+        "HEAD_SHA": valores["HEAD_SHA"],
+        "RAMA_VUELO": valores["RAMA_VUELO"],
+        "OBJETIVO_TEXTO": valores["objetivo"],
+        "CONSULT_MODE": valores["CONSULT_MODE"],
+        "MANIFEST_PATH": valores["MANIFEST_PATH"],
+        "MANIFEST_SHA256": valores["MANIFEST_SHA256"],
+    }
+    used = set(re.findall(r"\{\{([A-Z][A-Z0-9_]*)\}\}", source))
+    missing_declared = sorted(name for name in declared if name not in marker_values)
+    if missing_declared:
+        raise BriefError([f"marcador sin valor: {missing_declared[0]}"])
+    undeclared = sorted(used - set(declared))
+    if undeclared:
+        raise BriefError([f"marcador no declarado: {undeclared[0]}"])
+    rendered, substitution_problems = _substitute_declared_markers(
+        source, declared, marker_values
+    )
+    if substitution_problems:
+        raise BriefError(substitution_problems)
+    details = _program_details("arranque")
+    date_match = ARRANQUE_MANIFEST_RE.search(valores["MANIFEST_PATH"])
+    if date_match is None:
+        raise BriefError(["MANIFEST_PATH: fecha invalida"])
+    try:
+        day = datetime.strptime(date_match.group(1), "%Y%m%d").date()
+    except ValueError as exc:
+        raise BriefError([f"MANIFEST_PATH: fecha invalida ({exc})"]) from exc
+    expiry = (day + timedelta(days=1)).isoformat()
+    addendum = [
+        f"- fuente: {PROGRAM_NOTICE} scripts/flight/gen_brief_roles.py:1 | dueno: gen_brief_roles.py | fecha de alta: {day.isoformat()} | caducidad o ticket de promocion: {expiry}"
+    ]
+    for script, subcommand, usage, digest in details:
+        label = f"{script} {subcommand}".strip()
+        addendum.append(
+            f"- fuente: {usage.replace('|', '/')} sha12 {digest} {script}:1 | dueno: gen_brief_roles.py | fecha de alta: {day.isoformat()} | caducidad o ticket de promocion: {expiry}"
+        )
+        entries[f"programa:{label}"] = {"ruta": script, "sha12": digest}
+    body = rendered.rstrip() + "\n\n" + "\n".join(addendum) + "\n"
+    return body, []
 
 
 def _dato_line(value: str) -> str:
@@ -495,8 +884,12 @@ def _title(text: str) -> str:
 def _input_entries(tipo: str, routes: dict[str, Path]) -> dict[str, dict[str, str]]:
     """Hash exactly the reread input routes required by one type."""
     names = ENTRADAS[tipo]
+    digesters = {"fila_p21": lambda path: _sha12_line(_read_p21(path)[1])}
     return {
-        name: {"ruta": _slash(path.resolve()), "sha12": _sha12(path)}
+        name: {
+            "ruta": _slash(path.resolve()),
+            "sha12": digesters[name](path) if name in digesters else _sha12(path),
+        }
         for name, path in routes.items()
         if name in names
     }
@@ -739,6 +1132,7 @@ TIPOS["brief-tr"]["compose"] = _compose_brief_tr
 TIPOS["encargo-builder"]["compose"] = _compose_builder
 TIPOS["encargo-revisor"]["compose"] = _compose_reviewer
 TIPOS["encargo-lentes"]["compose"] = _compose_lenses
+TIPOS["arranque"]["compose"] = _compose_arranque
 
 
 def render_document(
@@ -952,6 +1346,13 @@ def _parser() -> argparse.ArgumentParser:
         "celda",
         "arbol",
         "commit",
+        "in-code",
+        "in-thread",
+        "ops-dir",
+        "monitor",
+        "probe",
+        "codex-home",
+        "objetivo",
     )
     for name in names:
         parser.add_argument(
@@ -976,10 +1377,132 @@ def _coordinator(roster: Path) -> tuple[str, str]:
     return value["ID_COORDINADORA"], value["HILO_COORDINADORA"]
 
 
-def _prepare(  # noqa: C901
-    args: argparse.Namespace, tipo: str
+def _git_motor(motor: Path, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run one read-only git probe against the selected motor repository.
+
+    Before: ``motor`` identifies the repository and ``arguments`` is a git
+    inspection command.
+    During: execute git with inherited environment minus repository-substituting
+        variables, preserving Git's search limits.
+    After: return the completed process so callers can inspect its status.
+    """
+    git_executable = shutil.which("git")
+    if git_executable is None:
+        raise BriefError(["--motor-root: no se encontro git"])
+    try:
+        return subprocess.run(  # noqa: S603
+            [git_executable, "-C", str(motor), *arguments],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=_git_env_without_repo_identity(),
+            check=False,
+        )
+    except OSError as exc:
+        raise BriefError([f"--motor-root: no se pudo ejecutar git ({exc})"]) from exc
+
+
+def _prepare_arranque(
+    args: argparse.Namespace,
 ) -> tuple[dict[str, Path], dict[str, Any]]:
-    """Validate CLI options and build exact route and value dictionaries."""
+    """Validate ARRANQUE options and resolve its live flight inputs.
+
+    Before: ``args`` contains only the closed ARRANQUE CLI options.
+    During: validate paths, git, roster identity, P21 and dynamic manifest markers.
+    After: return portable routes and the exact scalar/list values for composition.
+    """
+    if SESSION_RE.fullmatch(args.in_code) is None:
+        raise BriefError(["--in-code tiene una forma invalida"])
+    if re.fullmatch(THREAD_ID_PATTERN, args.in_thread) is None:
+        raise BriefError(["--in-thread tiene una forma invalida"])
+    flight = _path(args.flight_dir, "flight-dir", directory=True)
+    motor = _path(args.motor_root, "motor-root", directory=True)
+    ops = _path(args.ops_dir, "ops-dir", directory=True)
+    python = _path(args.python, "python", file=True)
+    monitor = _path(args.monitor, "monitor", file=True)
+    probe = _path(args.probe, "probe", file=True)
+    codex = _path(args.codex_home, "codex-home", directory=True)
+    template = _path(
+        args.plantilla
+        if args.plantilla is not None
+        else str(ROOT / "prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md"),
+        "plantilla",
+        file=True,
+    )
+    roster = _path(str(flight / "flight_roster.json"), "roster", file=True)
+    registry = _path(str(flight / "session_registry.json"), "registro", file=True)
+    roster_data, orchestrator_key, orchestrator, roster_supervisor = (
+        _load_arranque_roster(roster, flight)
+    )
+    sessions = _registry_sessions(registry)
+    _arranque_predecessor(
+        roster_data,
+        roster,
+        sessions,
+        orchestrator_key,
+        orchestrator,
+        roster_supervisor,
+    )
+    is_after, warnings = _arranque_identity(
+        roster_data, sessions, orchestrator_key, args.in_code, args.in_thread
+    )
+    if is_after:
+        supervisor = roster_supervisor
+        cascade_items = roster_data["cadena_contexto"]
+    else:
+        supervisor = orchestrator
+        cascade_items = [
+            roster_data["active_roles"]["supervisor"],
+            *roster_data["cadena_contexto"],
+        ]
+    cascade = [
+        f"{item['session_code']} ({item['threadId']})"
+        for item in cascade_items[:ARRANQUE_CASCADE_LIMIT]
+    ]
+    if not cascade:
+        raise BriefError(["roster invalido: cascada vacia"])
+    head_result = _git_motor(motor, ["rev-parse", "HEAD"])
+    if head_result.returncode != 0:
+        raise BriefError([f"--motor-root no es un repositorio git: {motor}"])
+    branch_result = _git_motor(motor, ["symbolic-ref", "--short", "HEAD"])
+    if branch_result.returncode != 0:
+        raise BriefError(["rama: pon el arbol en su rama"])
+    pilar = motor / ".agent/rules/common/vuelo_pilares.md"
+    _read_p21(pilar)
+    quota = motor / "scripts/flight/quota_tick.py"
+    if not quota.is_file():
+        raise BriefError([f"quota_tick.py ausente: {quota}"])
+    objetivo = "ninguno" if args.objetivo is None else args.objetivo
+    dynamic, dynamic_errors = _resolve_handoff_dynamic_markers(flight, _slash(python))
+    if dynamic_errors:
+        raise BriefError(dynamic_errors)
+    values = {
+        "ID_COORDINADORA": args.in_code,
+        "HILO_COORDINADORA": args.in_thread,
+        "ID_SUPERVISORA": supervisor["session_code"],
+        "HILO_SUPERVISORA": supervisor["threadId"],
+        "cascada": cascade,
+        "roster": f"{_slash(roster)} {_sha12(roster)}",
+        "motor_root": _slash(motor),
+        "flight_dir": _slash(flight),
+        "ops_dir": _slash(ops),
+        "python": _slash(python),
+        "monitor": _slash(monitor),
+        "probe": _slash(probe),
+        "codex_home": _slash(codex),
+        "objetivo": objetivo,
+        "HEAD_SHA": head_result.stdout.strip()[:12],
+        "RAMA_VUELO": branch_result.stdout.strip(),
+        **dynamic,
+    }
+    _check_values("arranque", values)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    return {"plantilla": template, "fila_p21": pilar}, values
+
+
+def _validate_options(args: argparse.Namespace, tipo: str) -> None:
+    """Validate the closed option table once before type-specific preparation."""
     spec = TIPOS[tipo]["options"]
     problems = []
     for key, value in vars(args).items():
@@ -998,6 +1521,15 @@ def _prepare(  # noqa: C901
         problems.append("falta --commit")
     if problems:
         raise BriefError(problems)
+
+
+def _prepare(  # noqa: C901
+    args: argparse.Namespace, tipo: str
+) -> tuple[dict[str, Path], dict[str, Any]]:
+    """Validate CLI options and build exact route and value dictionaries."""
+    _validate_options(args, tipo)
+    if tipo == "arranque":
+        return _prepare_arranque(args)
     flight = _path(args.flight_dir, "flight-dir", directory=True)
     ficha = _path(args.ficha, "ficha", file=True)
     roster = _path(
