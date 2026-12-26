@@ -30,13 +30,22 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; herramienta de archivado 158c PENDIENTE, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
-    script_linea: "scripts/flight/render_latido.py:1689"
+    script_linea: "scripts/flight/render_latido.py:828"
     script_contiene: "args.out.write_text"
     dueno: "render_latido.py"
     clase: efimero
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "herramienta de archivado 158c PENDIENTE; sin rotacion propia hasta entonces, sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/flight/**/BRIEF_*|.agent/runtime/flight/**/ENCARGO_*"
+    script_linea: "scripts/flight/render_latido.py:828"
+    script_contiene: "args.out.write_text"
+    dueno: "gen_brief_roles.py"
+    clase: efimero
+    ticket_deuda:
+      ticket: "WOT-2026-158c"
+      criterio_salida: "archivado de la documentacion del vuelo, pendiente en 158c; sin rotacion propia hasta entonces"
 
   - ruta_o_patron: ".agent/runtime/sandboxes/**|.agent/runtime/mutation-clones/**"
     script_linea: "scripts/flight/start_ticket.py:74"

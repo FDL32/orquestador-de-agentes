@@ -111,6 +111,7 @@ TIPOS = {
             "ids_ocupados": _entry(True),
             "dato": _entry(True),
             "entrega": _entry(True),
+            "auditoria": _entry(False),
         }
     },
 }
@@ -213,6 +214,11 @@ VALORES = {
             "flight_dir": ("str", _ROUTE_VALUE, True),
             "motor_root": ("str", _ROUTE_VALUE, True),
             "fecha": ("str", _DATE_VALUE, True),
+            "auditoria": (
+                "optional",
+                re.compile(rf"ninguna|{_ROUTE_VALUE.pattern}"),
+                True,
+            ),
         }
     ),
 }
@@ -316,6 +322,39 @@ LECTURA_POR_RUTA = {
         },
     },
 }
+
+AUDITORIA_FUENTES = {
+    "proceso": {
+        "ruta": "prompts/repo_audit_multiagent.md",
+        "lectura": "entero",
+        "motivo": "Es el proceso que vas a seguir.",
+    },
+    "ensemble": {
+        "ruta": "prompts/ensemble_loop.md",
+        "lectura_36": "solo el apartado 3.6",
+        "lectura_5": "y el apartado 5",
+        "motivo": "Fijan el minimo de lentes y que se comprueba en cada ronda.",
+        "apartados": {
+            "auditoria_apartado_3_6": ("### 3.6 ", 3),
+            "auditoria_apartado_5": ("## 5. ", 2),
+        },
+    },
+    "p13": {
+        "ruta": ".agent/rules/common/vuelo_pilares.md",
+        "lectura": "solo la fila P13",
+        "motivo": "Es la regla de las retrospectivas.",
+    },
+    "anterior": {
+        "lectura": "sus recomendaciones, que buscas tu y no el generador; lo demas de la carpeta es CONSULTA",
+        "motivo": "Lo ya dicho no se presenta como nuevo.",
+    },
+}
+AUDITORIA_ENTRADAS = (
+    "auditoria_proceso",
+    "auditoria_apartado_3_6",
+    "auditoria_apartado_5",
+    "auditoria_p13",
+)
 
 
 def _today() -> str:
@@ -437,7 +476,14 @@ def _packages(text: str, tipo: str) -> list[str]:
 
 
 def _reading(
-    tipo: str, manifest: Path, text: str, ficha: Path, motor: Path, flight: Path
+    tipo: str,
+    manifest: Path,
+    text: str,
+    ficha: Path,
+    motor: Path,
+    flight: Path,
+    audit_entries: dict[str, dict[str, str]] | None = None,
+    audit_previous: str | None = None,
 ) -> tuple[str, list[str]]:
     """Compose the LECTURA section and collect unclassified-row warnings."""
     warnings: list[str] = []
@@ -465,6 +511,36 @@ def _reading(
         f"- `{_slash(ficha.resolve())}` sha12 {_sha12(ficha)}: fija el que.",
     ]
     lines.extend(f"- `{path}`: {reason}" for path, reason in mandatory)
+    if audit_entries is not None:
+        process = audit_entries["auditoria_proceso"]
+        process_config = AUDITORIA_FUENTES["proceso"]
+        lines.append(
+            f"- `{process['ruta']}` sha12 {process['sha12']}: {process_config['lectura']}. Motivo: {process_config['motivo']}"
+        )
+        section_36 = audit_entries["auditoria_apartado_3_6"]
+        section_5 = audit_entries["auditoria_apartado_5"]
+        ensemble_config = AUDITORIA_FUENTES["ensemble"]
+        lines.append(
+            f"- `{section_36['ruta']}`: {ensemble_config['lectura_36']} (sha12 {section_36['sha12']}) "
+            f"{ensemble_config['lectura_5']} (sha12 {section_5['sha12']}). Motivo: {ensemble_config['motivo']}"
+        )
+        p13 = audit_entries["auditoria_p13"]
+        p13_config = AUDITORIA_FUENTES["p13"]
+        lines.append(
+            f"- `{p13['ruta']}`: {p13_config['lectura']} (sha12 {p13['sha12']}). Motivo: {p13_config['motivo']}"
+        )
+        previous = audit_previous or "ninguna"
+        if previous == "ninguna":
+            lines.append(
+                "- Auditoria anterior: ninguna. La coordinadora declara que no hay auditoria anterior; "
+                "di en tu entrega con que busqueda lo has comprobado. Motivo: "
+                f"{AUDITORIA_FUENTES['anterior']['motivo']}"
+            )
+        else:
+            lines.append(
+                f"- `{previous}` (sin sha12: es una carpeta): {AUDITORIA_FUENTES['anterior']['lectura']}. "
+                f"Motivo: {AUDITORIA_FUENTES['anterior']['motivo']}"
+            )
     lines.extend(["", "CONSULTA:"])
     lines.extend(f"- `{path}`; cuando: {when}" for path, when in consultation)
     measure = (
@@ -477,6 +553,12 @@ def _reading(
         + measure
         + "; Riesgo: trabajar sin una clausula de esos documentos; cada uno se abre ENTERO antes de producir algo que se mida contra el."
     )
+    if audit_entries is not None:
+        lines[-1] += (
+            " En `prompts/ensemble_loop.md` solo se leen al empezar los apartados 3.6 y 5, "
+            "y en `.agent/rules/common/vuelo_pilares.md` solo la fila P13; el motivo, el riesgo "
+            "y la obligacion de abrirlos ENTEROS antes de producir algo que se mida contra ellos valen igual para estos dos."
+        )
     return "\n".join(lines), warnings
 
 
@@ -558,6 +640,90 @@ def _program_details(tipo: str) -> list[tuple[str, str, str, str]]:
 def _sha12_line(line: str) -> str:
     """Hash one UTF-8 line without its line ending."""
     return hashlib.sha256(line.encode("utf-8")).hexdigest()[:12]
+
+
+def _audit_lines(text: str) -> list[tuple[str, bool]]:
+    """Return all Markdown lines with their fence state.
+
+    Before: ``text`` is one audit source read as UTF-8.
+    During: toggle fence state once while retaining every source line.
+    After: return ``(line, inside_fence)`` pairs for structural matching and hashing.
+    """
+    lines: list[tuple[str, bool]] = []
+    fenced = False
+    for line in text.splitlines():
+        inside = fenced
+        lines.append((line, inside))
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+    return lines
+
+
+def _audit_section(
+    lines: list[tuple[str, bool]], title: str, stop_levels: int, source: Path
+) -> str:
+    """Extract one unique section while hashing its fenced lines too."""
+    starts = [
+        index
+        for index, (line, inside) in enumerate(lines)
+        if not inside and line.startswith(title)
+    ]
+    if len(starts) != 1:
+        raise BriefError([f"{_slash(source)}: titulo ausente o repetido: {title}"])
+    end = len(lines)
+    for index in range(starts[0] + 1, len(lines)):
+        line, inside = lines[index]
+        match = re.match(r"^(#+)\s", line)
+        if not inside and match and len(match.group(1)) <= stop_levels:
+            end = index
+            break
+    return "\n".join(line for line, _ in lines[starts[0] : end])
+
+
+def _audit_row(lines: list[tuple[str, bool]], prefix: str, source: Path) -> str:
+    """Extract one unique table row from unfenced Markdown lines."""
+    matches = [line for line, inside in lines if not inside and line.startswith(prefix)]
+    if len(matches) != 1:
+        raise BriefError([f"{_slash(source)}: fila ausente o repetida: {prefix}"])
+    return matches[0]
+
+
+def _audit_source_entries(motor: Path) -> dict[str, dict[str, str]]:
+    """Reread and hash the four configured audit sources.
+
+    Before: ``motor`` is the selected motor root.
+    During: read only the declared full file, section, row, and directory values.
+    After: return the four header entries in their stable order.
+    """
+    result: dict[str, dict[str, str]] = {}
+    process = motor / AUDITORIA_FUENTES["proceso"]["ruta"]
+    result["auditoria_proceso"] = {
+        "ruta": _slash(process.resolve()),
+        "sha12": _sha12(process),
+    }
+    ensemble = motor / AUDITORIA_FUENTES["ensemble"]["ruta"]
+    ensemble_text = _read(ensemble, "auditoria")
+    ensemble_lines = _audit_lines(ensemble_text)
+    apartados = AUDITORIA_FUENTES["ensemble"]["apartados"]
+    title_36, level_36 = apartados["auditoria_apartado_3_6"]
+    title_5, level_5 = apartados["auditoria_apartado_5"]
+    section_36 = _audit_section(ensemble_lines, title_36, level_36, ensemble)
+    section_5 = _audit_section(ensemble_lines, title_5, level_5, ensemble)
+    result["auditoria_apartado_3_6"] = {
+        "ruta": _slash(ensemble.resolve()),
+        "sha12": hashlib.sha256(section_36.encode("utf-8")).hexdigest()[:12],
+    }
+    result["auditoria_apartado_5"] = {
+        "ruta": _slash(ensemble.resolve()),
+        "sha12": hashlib.sha256(section_5.encode("utf-8")).hexdigest()[:12],
+    }
+    pillars = motor / AUDITORIA_FUENTES["p13"]["ruta"]
+    pillar_lines = _audit_lines(_read(pillars, "auditoria"))
+    result["auditoria_p13"] = {
+        "ruta": _slash(pillars.resolve()),
+        "sha12": _sha12_line(_audit_row(pillar_lines, "| P13 |", pillars)),
+    }
+    return result
 
 
 def _read_p21(path: Path) -> tuple[int, str]:
@@ -980,6 +1146,25 @@ def _compose_brief_im(
     return "\n\n".join(parts).rstrip() + "\n", warnings
 
 
+def _audit_block(entrega: str, codigo: str) -> str:
+    """Compose the restricted audit handoff block for a TR brief.
+
+    Before: ``entrega`` is an existing directory inside the flight and ``codigo``
+    is the TR code accepted by the CLI.
+    During: state the first action and the three exact template restrictions.
+    After: return one self-contained ``## AUDITORIA`` Markdown section.
+    """
+    return "\n".join(
+        [
+            "## AUDITORIA",
+            "",
+            "PRIMERA ACCION: leido este brief y antes de leer nada mas, crea un fichero en la ruta de entrega CON LA HERRAMIENTA DE ESCRITURA (no con una orden de consola). Si la rechaza: parar y mandar BLOQUEO a la coordinadora con el error literal.",
+            f"La ruta de entrega es `{_slash(entrega)}`. Solo para esa carpeta manda sobre: «Escribe SOLO bajo la ruta absoluta de tu worktree»; «UNICO sitio donde escribis» (`tests/sandbox/tr{codigo}/`, que queda para borradores); «D, V, M, backlog.md y memoria: SOLO LECTURA».",
+            "Fuera de esa carpeta el destino sigue siendo SOLO LECTURA.",
+        ]
+    )
+
+
 def _compose_brief_tr(
     rutas: dict[str, Path],
     valores: dict[str, Any],
@@ -1016,6 +1201,13 @@ def _compose_brief_tr(
     body, problems = _substitute_declared_markers(source, declared, marker_values)
     if problems:
         raise BriefError(problems)
+    audit_entries = (
+        _audit_source_entries(Path(valores["motor_root"]))
+        if "auditoria" in valores
+        else None
+    )
+    if audit_entries is not None:
+        entries.update(audit_entries)
     reading, warnings = _reading(
         "brief-tr",
         rutas["manifiesto"],
@@ -1023,17 +1215,23 @@ def _compose_brief_tr(
         rutas["ficha"],
         Path(valores["motor_root"]),
         Path(valores["flight_dir"]),
+        audit_entries,
+        valores.get("auditoria"),
     )
     program, program_entries = _programs("brief-tr")
     entries.update(program_entries)
     _manifest_block(manifest, "## Medicion por componente del arranque")
-    parts = [
-        reading,
-        body.rstrip(),
-        _manifest_block(
-            manifest, "## B. Comunes", "## Medicion por componente del arranque"
-        ),
-    ]
+    parts = [reading]
+    if audit_entries is not None:
+        parts.append(_audit_block(valores["entrega"], valores["codigo"]))
+    parts.extend(
+        [
+            body.rstrip(),
+            _manifest_block(
+                manifest, "## B. Comunes", "## Medicion por componente del arranque"
+            ),
+        ]
+    )
     if program:
         parts.append(program)
     return "\n\n".join(parts).rstrip() + "\n", warnings
@@ -1197,6 +1395,32 @@ def _changed_programs(
     )
 
 
+def _valid_value(
+    kind: str, value: object, pattern: re.Pattern[str], nonempty: bool
+) -> bool:
+    """Validate one typed header field.
+
+    Before: ``kind``, ``value``, ``pattern`` and ``nonempty`` come from the
+    selected value schema.
+    During: apply the list, nullable or scalar contract without type-specific
+    branching in the schema owner.
+    After: return whether the field is valid.
+    """
+    if kind == "list":
+        valid = isinstance(value, list) and (bool(value) or not nonempty)
+        return valid and all(
+            isinstance(item, str) and pattern.fullmatch(item) for item in value
+        )
+    if kind == "nullable":
+        return value is None or (
+            isinstance(value, str) and pattern.fullmatch(value) is not None
+        )
+    valid = (
+        isinstance(value, str) and bool(value) if nonempty else isinstance(value, str)
+    )
+    return valid and pattern.fullmatch(value) is not None
+
+
 def _check_values(tipo: str, values: object) -> None:
     """Validate exact header value keys, types and declared text forms.
 
@@ -1208,28 +1432,16 @@ def _check_values(tipo: str, values: object) -> None:
     schema = VALORES.get(tipo)
     if schema is None or not isinstance(values, dict):
         raise BriefError([f"valores invalidos en {tipo}"])
-    if set(values) != set(schema):
+    required_keys = {
+        key for key, (kind, _pattern, _nonempty) in schema.items() if kind != "optional"
+    }
+    if not required_keys.issubset(values) or set(values) - set(schema):
         raise BriefError([f"valores invalidos en {tipo}"])
     for key, (kind, pattern, nonempty) in schema.items():
+        if kind == "optional" and key not in values:
+            continue
         value = values[key]
-        if kind == "list":
-            valid = isinstance(value, list) and (bool(value) or not nonempty)
-            if valid:
-                valid = all(
-                    isinstance(item, str) and pattern.fullmatch(item) for item in value
-                )
-        elif kind == "nullable":
-            valid = value is None or (
-                isinstance(value, str) and pattern.fullmatch(value) is not None
-            )
-        else:
-            valid = (
-                isinstance(value, str) and bool(value)
-                if nonempty
-                else isinstance(value, str)
-            )
-            if valid:
-                valid = pattern.fullmatch(value) is not None
+        valid = _valid_value(kind, value, pattern, nonempty)
         if not valid:
             raise BriefError([f"--{key.replace('_', '-')} tiene una forma invalida"])
     if "commit" in values and values["commit"] is None and values["celda"] != "tr":
@@ -1261,6 +1473,8 @@ def _verify(document: Path) -> int:  # noqa: C901
         tipo, entries, values = data["tipo"], data["entradas"], data["valores"]
         _check_values(tipo, values)
         expected_names = set(ENTRADAS[tipo])
+        if tipo == "brief-tr" and "auditoria" in values:
+            expected_names.update(AUDITORIA_ENTRADAS)
         if any(not isinstance(key, str) for key in entries):
             raise BriefError(["entradas invalidas"])
         if (
@@ -1353,6 +1567,7 @@ def _parser() -> argparse.ArgumentParser:
         "probe",
         "codex-home",
         "objetivo",
+        "auditoria",
     )
     for name in names:
         parser.add_argument(
@@ -1523,6 +1738,31 @@ def _validate_options(args: argparse.Namespace, tipo: str) -> None:
         raise BriefError(problems)
 
 
+def _prepare_auditoria(args: argparse.Namespace, flight: Path) -> str | None:
+    """Validate the optional audit folder and its bounded delivery directory.
+
+    Before: ``args`` has been checked against the type option table and ``flight``
+    is an existing resolved flight directory.
+    During: accept the closed ``ninguna`` value or resolve an existing folder;
+    when enabled, require delivery to be a strict descendant of the flight.
+    After: return the normalized audit value or ``None`` when the option is absent.
+    """
+    if args.auditoria is None:
+        return None
+    if args.auditoria == "ninguna":
+        audit = "ninguna"
+    else:
+        audit = _slash(_path(args.auditoria, "auditoria", directory=True).resolve())
+    entrega = _path(args.entrega, "entrega", directory=True).resolve()
+    try:
+        relative = entrega.relative_to(flight.resolve())
+    except ValueError as exc:
+        raise BriefError(["--entrega tiene que estar dentro de --flight-dir"]) from exc
+    if not relative.parts:
+        raise BriefError(["--entrega no puede ser la propia carpeta del vuelo"])
+    return audit
+
+
 def _prepare(  # noqa: C901
     args: argparse.Namespace, tipo: str
 ) -> tuple[dict[str, Path], dict[str, Any]]:
@@ -1630,6 +1870,9 @@ def _prepare(  # noqa: C901
                 "fecha": _today(),
             }
         )
+        auditoria = _prepare_auditoria(args, flight.resolve())
+        if auditoria is not None:
+            values["auditoria"] = auditoria
     else:
         values.update(
             {

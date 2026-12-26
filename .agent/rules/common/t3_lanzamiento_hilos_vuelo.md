@@ -41,3 +41,23 @@ El asiento a `ASENTADA` exige `--lentes` con cada veredicto en forma canonica
     registry_ops.py asiento --code <CODE> --status ASENTADA --lentes '[{"lente": "<primera elegible>", "veredicto": "APPROVE", "fuente": "ruta/al/veredicto.md"}, {"lente": "<segunda elegible>", "veredicto": "APPROVE", "fuente": "ruta/al/veredicto2.md"}]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
 
 El detalle (formas invalidas, dos lentes distintas, fecha de corte) vive en los mensajes de rc 2 de `registry_ops.py`; esta regla no los redeclara.
+
+<!-- ACTIVIDAD: A-10 | brief IM desde el borrador de un TR | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+## Documentos de lanzamiento
+
+Estos documentos los escribe `scripts/flight/gen_brief_roles.py`, no una persona; sus opciones se consultan con `--help`.
+
+| tipo | para que sirve | quien lo recibe |
+|---|---|---|
+| `brief-im` | el IM implanta un ticket | IM |
+| `brief-tr` | el TR tria o audita y entrega ficha | TR |
+| `encargo-builder` | quien escribe hace el cambio de un IM o la ficha de un TR | Builder (IM) o escritor (TR) |
+| `encargo-revisor` | quien revisa mira la entrega de quien escribe | Revisor de la celda, IM o TR |
+| `encargo-lentes` | las lentes leen el commit o la ficha y dan veredicto | Lentes |
+| `arranque` | la coordinadora entrante toma el mando | Coordinadora |
+
+Antes de lanzar se pasa `--comprobar` sobre el documento (rc 0); el ARRANQUE lo valida ademas el rotador.
+
+Una auditoria es un brief de TR con `--auditoria`: se indica la carpeta de la auditoria anterior o la palabra `ninguna`; la ruta de entrega tiene que ser una carpeta que ya exista dentro del vuelo.
+
+El alta de un TR es la orden de «Alta y asiento de IM y TR» con `--role triaje` y `--celda-de tr`.

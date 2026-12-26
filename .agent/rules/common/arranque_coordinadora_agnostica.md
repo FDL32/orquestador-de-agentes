@@ -30,7 +30,6 @@ Tras tomar posesion (Fase B), definir la primera accion y activar el latido:
   gobierna). Casos:
   1. Si existe un predecesor valido (`diseno/LATIDO_CO-<n-1>_v*.md` del inmediato
      anterior en la cadena), es solo fuente de datos; el latido sale de la via 2.
-     La via `--predecessor` no se usa mientras dure este ajuste interino.
      Un predecesor se considera valido solo si pasa `scripts/flight/check_latido_alert_wiring.py
      --parity --latido-file coordinadora=<ruta>` contra
      `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`.
@@ -98,9 +97,8 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 <!-- ACTIVIDAD: A-05 | traspaso R6 | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
 <!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | PARCIAL | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-07 | settle P24 | PARCIAL | dueno=prompts/t3_role_session_relief.md:530 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-08 | lanzar un IM | PARCIAL | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-09 | lanzar un TR | PARCIAL | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-10 | brief IM desde el borrador de un TR | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
+<!-- ACTIVIDAD: A-08 | lanzar un IM | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=ninguna -->
+<!-- ACTIVIDAD: A-09 | lanzar un TR | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | PARCIAL | dueno=prompts/t3_role_session_relief.md:504 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-13 | alta de backlog con recibo | TIPIFICADA | dueno=prompts/backlog_admit.md:88 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-14 | archivar fila y enmendar ficha | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->

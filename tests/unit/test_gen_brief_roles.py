@@ -2327,3 +2327,617 @@ def test_u_plantilla_vacia_se_rechaza(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(gen, "ROOT", ROOT)
     monkeypatch.setitem(gen.PROGRAMAS, "arranque", _ARR_PROGRAMAS)
     _arr_reject(files, "--plantilla", lambda: None, plantilla="")
+
+
+def _aud_mundo(tmp_path: Path, monkeypatch) -> dict[str, Path]:
+    """Create the isolated audit world from real versioned source copies."""
+    args = _args(tmp_path, "brief-tr")
+    _program_patch(monkeypatch, tmp_path)
+    motor = tmp_path / "motor-auditoria"
+    for relative in (
+        "prompts/repo_audit_multiagent.md",
+        "prompts/ensemble_loop.md",
+        ".agent/rules/common/vuelo_pilares.md",
+    ):
+        target = motor / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / relative).read_bytes())
+    flight = tmp_path / "flight-auditoria"
+    flight.mkdir()
+    entrega = flight / "entrega"
+    entrega.mkdir()
+    previous = tmp_path / "auditoria-anterior"
+    previous.mkdir()
+    out = tmp_path / "BRIEF_TR_AUDITORIA.md"
+    values = {
+        "motor": motor,
+        "flight": flight,
+        "entrega": entrega,
+        "previous": previous,
+        "out": out,
+        "args": args,
+    }
+    return values
+
+
+def _aud_args(files: dict[str, Path], value: str | None = None) -> list[str]:
+    """Build a brief-TR command with an existing delivery directory."""
+    result = list(files["args"])
+    index = result.index("--motor-root") + 1
+    result[index] = str(files["motor"])
+    flight_index = result.index("--flight-dir") + 1
+    result[flight_index] = str(files["flight"])
+    entrega = result.index("--entrega") + 1
+    result[entrega] = str(files["entrega"])
+    result.extend(["--out", str(files["out"])])
+    if value is not None:
+        result.extend(["--auditoria", value])
+    return ["--tipo", "brief-tr", *result]
+
+
+def _aud_genera(
+    files: dict[str, Path], value: str | None = None
+) -> tuple[int, str, str]:
+    """Run one isolated audit generation and capture both streams."""
+    return _run(_aud_args(files, value))
+
+
+def _aud_block(text: str, title: str) -> str:
+    """Return one level-two document block independently of the generator."""
+    start = text.index(title)
+    end = text.find("\n## ", start + len(title))
+    return text[start:] if end < 0 else text[start:end]
+
+
+def _aud_rechaza(
+    files: dict[str, Path],
+    args_buenos: list[str],
+    args_malos: list[str],
+    causa: str,
+) -> None:
+    """Check positive generation, closed rejection, diagnostic and sentinel."""
+    rc, stdout, _ = _run(args_buenos)
+    assert rc == 0
+    assert stdout == ""
+    files["out"].write_bytes(b"sentinel")
+    rc, stdout, _ = _run(args_malos)
+    assert rc == 2
+    assert causa in stdout
+    assert files["out"].read_bytes() == b"sentinel"
+
+
+def _aud_with_motor(args: list[str], motor: Path) -> list[str]:
+    """Replace only the motor root in a command vector."""
+    result = list(args)
+    result[result.index("--motor-root") + 1] = str(motor)
+    return result
+
+
+def _aud_lectura(texto: str) -> tuple[list[str], list[str], str]:
+    """Return mandatory lines, consultation lines and declaration."""
+    block = _aud_block(texto, "## LECTURA")
+    end_candidates = [
+        index
+        for marker in ("\n## AUDITORIA", "<!-- Marcadores declarados:", "# BRIEF TR-")
+        for index in [block.find(marker)]
+        if index >= 0
+    ]
+    if end_candidates:
+        block = block[: min(end_candidates)]
+    mandatory, rest = block.split("CONSULTA:", 1)
+    consultation, declaration = rest.split("\nDECLARACION DE NO LECTURA:", 1)
+    return (
+        [line for line in mandatory.splitlines() if line.startswith("- ")],
+        [line for line in consultation.splitlines() if line.startswith("- ")],
+        "DECLARACION DE NO LECTURA:" + declaration,
+    )
+
+
+def _aud_auditoria(texto: str) -> str:
+    """Return the complete AUDITORIA section."""
+    return _aud_block(texto, "## AUDITORIA")
+
+
+def _aud_esperado(files: dict[str, Path]) -> dict[str, dict[str, str]]:
+    """Calculate the four audit entries independently with hashlib."""
+
+    def outside(text: str) -> list[tuple[str, bool]]:
+        result, fenced = [], False
+        for line in text.splitlines():
+            result.append((line, fenced))
+            if line.startswith(("```", "~~~")):
+                fenced = not fenced
+        return result
+
+    def section(lines: list[tuple[str, bool]], title: str, level: int) -> str:
+        starts = [
+            i
+            for i, (line, inside) in enumerate(lines)
+            if not inside and line.startswith(title)
+        ]
+        assert len(starts) == 1
+        end = len(lines)
+        for index in range(starts[0] + 1, len(lines)):
+            line, inside = lines[index]
+            match = re.match(r"^(#+)\s", line)
+            if not inside and match and len(match.group(1)) <= level:
+                end = index
+                break
+        return "\n".join(line for line, _ in lines[starts[0] : end])
+
+    process = files["motor"] / "prompts/repo_audit_multiagent.md"
+    ensemble = files["motor"] / "prompts/ensemble_loop.md"
+    pillars = files["motor"] / ".agent/rules/common/vuelo_pilares.md"
+    ensemble_lines = outside(ensemble.read_text(encoding="utf-8"))
+    pillar_lines = outside(pillars.read_text(encoding="utf-8"))
+    p13 = next(
+        line
+        for line, inside in pillar_lines
+        if not inside and line.startswith("| P13 |")
+    )
+    return {
+        "auditoria_proceso": {
+            "ruta": str(process.resolve()).replace("\\", "/"),
+            "sha12": hashlib.sha256(process.read_bytes()).hexdigest()[:12],
+        },
+        "auditoria_apartado_3_6": {
+            "ruta": str(ensemble.resolve()).replace("\\", "/"),
+            "sha12": hashlib.sha256(
+                section(ensemble_lines, "### 3.6 ", 3).encode("utf-8")
+            ).hexdigest()[:12],
+        },
+        "auditoria_apartado_5": {
+            "ruta": str(ensemble.resolve()).replace("\\", "/"),
+            "sha12": hashlib.sha256(
+                section(ensemble_lines, "## 5. ", 2).encode("utf-8")
+            ).hexdigest()[:12],
+        },
+        "auditoria_p13": {
+            "ruta": str(pillars.resolve()).replace("\\", "/"),
+            "sha12": hashlib.sha256(p13.encode("utf-8")).hexdigest()[:12],
+        },
+    }
+
+
+def _aud_header(files: dict[str, Path]) -> dict[str, object]:
+    """Read the generated JSON header without generator helpers."""
+    line = files["out"].read_text(encoding="utf-8").splitlines()[1]
+    return json.loads(line.split("Fuente: ", 1)[1][:-4])
+
+
+def test_t_01_tipos_tabla_real() -> None:
+    """The launch table has exactly the generator's accepted types."""
+    document = (ROOT / ".agent/rules/common/t3_lanzamiento_hilos_vuelo.md").read_text(
+        encoding="utf-8"
+    )
+    table = document.split("## Documentos de lanzamiento", 1)[1].split("\n## ", 1)[0]
+    found = re.findall(r"\| `([^`]+)` \|", table)
+    parser = gen._parser()
+    choices = next(
+        action.choices for action in parser._actions if action.dest == "tipo"
+    )
+    assert sorted(found) == sorted(choices)
+
+
+def test_t_09_auditoria_fuentes(tmp_path: Path, monkeypatch) -> None:
+    """Audit reading, motives, hashes and header entries are exact."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    assert _aud_genera(files, str(files["previous"]))[0] == 0
+    text = files["out"].read_text(encoding="utf-8")
+    mandatory, consultation, _ = _aud_lectura(text)
+    data = _aud_header(files)
+    expected = _aud_esperado(files)
+    bt = chr(96)
+    ficha = data["entradas"]["ficha"]
+    previous = str(files["previous"].resolve()).replace("\\", "/")
+    assert mandatory == [
+        "- Este brief.",
+        f"- {bt}{ficha['ruta']}{bt} sha12 {ficha['sha12']}: fija el que.",
+        f"- {bt}{expected['auditoria_proceso']['ruta']}{bt} sha12 {expected['auditoria_proceso']['sha12']}: entero. Motivo: Es el proceso que vas a seguir.",
+        f"- {bt}{expected['auditoria_apartado_3_6']['ruta']}{bt}: solo el apartado 3.6 (sha12 {expected['auditoria_apartado_3_6']['sha12']}) y el apartado 5 (sha12 {expected['auditoria_apartado_5']['sha12']}). Motivo: Fijan el minimo de lentes y que se comprueba en cada ronda.",
+        f"- {bt}{expected['auditoria_p13']['ruta']}{bt}: solo la fila P13 (sha12 {expected['auditoria_p13']['sha12']}). Motivo: Es la regla de las retrospectivas.",
+        f"- {bt}{previous}{bt} (sin sha12: es una carpeta): sus recomendaciones, que buscas tu y no el generador; lo demas de la carpeta es CONSULTA. Motivo: Lo ya dicho no se presenta como nuevo.",
+    ]
+    assert all(
+        entry["ruta"] not in "\n".join(consultation) for entry in expected.values()
+    )
+    assert {name: data["entradas"][name] for name in expected} == expected
+
+
+def test_t_10a_sin_opcion_no_cambia(tmp_path: Path, monkeypatch) -> None:
+    """A normal TR brief has no audit values or section."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    rc, stdout, _ = _aud_genera(files)
+    assert rc == 0
+    assert stdout == ""
+    text = files["out"].read_text(encoding="utf-8")
+    mandatory, _, declaration = _aud_lectura(text)
+    data = _aud_header(files)
+    bt = chr(96)
+    assert mandatory == [
+        "- Este brief.",
+        f"- {bt}{data['entradas']['ficha']['ruta']}{bt} sha12 {data['entradas']['ficha']['sha12']}: fija el que.",
+    ]
+    assert "## AUDITORIA" not in text
+    assert "ensemble_loop.md" not in declaration
+    assert "auditoria" not in data["valores"]
+    assert {name for name in data["entradas"] if not name.startswith("programa:")} == {
+        "ficha",
+        "manifiesto",
+        "plantilla",
+    }
+
+
+def test_t_10b_sin_fuentes_sin_opcion(tmp_path: Path, monkeypatch) -> None:
+    """A normal brief does not require any audit source to exist."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    for relative in (
+        "prompts/repo_audit_multiagent.md",
+        "prompts/ensemble_loop.md",
+        ".agent/rules/common/vuelo_pilares.md",
+    ):
+        (files["motor"] / relative).unlink()
+    assert _aud_genera(files)[0] == 0
+
+
+@pytest.mark.parametrize("value", ("no-existe", "fichero", "relativa", ""))
+def test_t_11_auditoria_rechaza(tmp_path: Path, monkeypatch, value: str) -> None:
+    """Invalid audit values fail closed and preserve the output."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    bad = files["previous"] / "fichero"
+    if value == "fichero":
+        bad.write_bytes(b"x")
+        value = str(bad)
+    elif value == "no-existe":
+        value = str(files["previous"] / "ausente")
+    _aud_rechaza(files, _aud_args(files), _aud_args(files, value), "--auditoria")
+
+
+def test_t_12_auditoria_ninguna(tmp_path: Path, monkeypatch) -> None:
+    """The closed no-previous value renders and verifies."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    rc, _, _ = _aud_genera(files, "ninguna")
+    assert rc == 0
+    mandatory, _, _ = _aud_lectura(files["out"].read_text(encoding="utf-8"))
+    assert len(mandatory) == 6
+    assert mandatory[5] == (
+        "- Auditoria anterior: ninguna. La coordinadora declara que no hay auditoria anterior; "
+        "di en tu entrega con que busqueda lo has comprobado. Motivo: Lo ya dicho no se presenta como nuevo."
+    )
+    assert _run(["--comprobar", str(files["out"])])[0] == 0
+
+
+def test_t_11_auditoria_sin_valor(tmp_path: Path, monkeypatch) -> None:
+    """Argparse rejects an audit option that ends the command."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    stderr = io.StringIO()
+    with redirect_stderr(stderr), pytest.raises(SystemExit) as exc_info:
+        gen._parser().parse_args([*_aud_args(files), "--auditoria"])
+    assert exc_info.value.code == 2
+    assert "--auditoria" in stderr.getvalue()
+
+
+@pytest.mark.parametrize("tipo", ("brief-im", *ENCARGOS, "arranque"))
+def test_t_13_otros_tipos_rechazan(tmp_path: Path, monkeypatch, tipo: str) -> None:
+    """Only brief-TR accepts the audit option."""
+    if tipo == "arranque":
+        files = _arr_mundo(tmp_path, monkeypatch)
+        good = _arr_args(files)
+        bad = [*good, "--auditoria", "ninguna"]
+    else:
+        _program_patch(monkeypatch, tmp_path)
+        output = tmp_path / "out.md"
+        good = [
+            "--tipo",
+            tipo,
+            "--out",
+            str(output),
+            *_args(tmp_path, tipo),
+        ]
+        bad = [*good, "--auditoria", "ninguna"]
+        files = {"out": output}
+    _aud_rechaza(files, good, bad, f"--auditoria no se usa en {tipo}")
+
+
+@pytest.mark.parametrize("target", ("3.6", "5", "P13"))
+def test_t_14_fuente_ausente_rechaza(tmp_path: Path, monkeypatch, target: str) -> None:
+    """Missing audit titles or rows fail during generation."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    source = files["motor"] / (
+        "prompts/ensemble_loop.md"
+        if target != "P13"
+        else ".agent/rules/common/vuelo_pilares.md"
+    )
+    pristine = tmp_path / "motor-pristine"
+    shutil.copytree(files["motor"], pristine)
+    text = source.read_text(encoding="utf-8")
+    needle = (
+        "### 3.6 " if target == "3.6" else ("## 5. " if target == "5" else "| P13 |")
+    )
+    source.write_text(
+        "\n".join(line for line in text.splitlines() if not line.startswith(needle))
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _aud_rechaza(
+        files,
+        _aud_with_motor(_aud_args(files, "ninguna"), pristine),
+        _aud_args(files, "ninguna"),
+        needle,
+    )
+
+
+@pytest.mark.parametrize("target", ("3.6", "5", "P13"))
+def test_t_14_fuente_repetida_rechaza(tmp_path: Path, monkeypatch, target: str) -> None:
+    """Repeated audit titles or rows fail closed."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    source = files["motor"] / (
+        "prompts/ensemble_loop.md"
+        if target != "P13"
+        else ".agent/rules/common/vuelo_pilares.md"
+    )
+    pristine = tmp_path / "motor-pristine"
+    shutil.copytree(files["motor"], pristine)
+    text = source.read_text(encoding="utf-8")
+    needle = (
+        "### 3.6 " if target == "3.6" else ("## 5. " if target == "5" else "| P13 |")
+    )
+    line = next(line for line in text.splitlines() if line.startswith(needle))
+    source.write_text(text + line + "\n", encoding="utf-8", newline="\n")
+    _aud_rechaza(
+        files,
+        _aud_with_motor(_aud_args(files, "ninguna"), pristine),
+        _aud_args(files, "ninguna"),
+        needle,
+    )
+
+
+def test_t_14_fuente_en_valla_no_cuenta(tmp_path: Path, monkeypatch) -> None:
+    """A matching title inside a code fence is ignored."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    assert _aud_genera(files, "ninguna")[0] == 0
+    before = _aud_header(files)["entradas"]["auditoria_apartado_3_6"]["sha12"]
+    source = files["motor"] / "prompts/ensemble_loop.md"
+    source.write_text(
+        source.read_text(encoding="utf-8") + "\n```\n### 3.6 falso\n```\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert _aud_genera(files, "ninguna")[0] == 0
+    after = _aud_header(files)["entradas"]["auditoria_apartado_3_6"]["sha12"]
+    assert after == before
+
+
+@pytest.mark.parametrize("bad", ("missing", "file", "sibling", "outside", "flight"))
+def test_t_15_entrega_rechaza(tmp_path: Path, monkeypatch, bad: str) -> None:
+    """Audit delivery must be an existing strict descendant of the flight."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    target = {
+        "missing": files["flight"] / "missing",
+        "file": files["flight"] / "file",
+        "sibling": files["flight"].with_name(files["flight"].name + "-otra"),
+        "outside": files["flight"] / "x" / ".." / ".." / "fuera",
+        "flight": files["flight"],
+    }[bad]
+    if bad == "file":
+        target.write_bytes(b"x")
+    elif bad == "sibling":
+        target.mkdir()
+    elif bad == "outside":
+        (files["flight"] / "x").mkdir()
+        (files["flight"].parent / "fuera").mkdir()
+    args = _aud_args(files, "ninguna")
+    args[args.index("--entrega") + 1] = str(target)
+    _aud_rechaza(files, _aud_args(files, "ninguna"), args, "--entrega")
+
+
+def test_t_15_entrega_valida(tmp_path: Path, monkeypatch) -> None:
+    """An existing delivery directory inside the flight is accepted."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    assert _aud_genera(files, "ninguna")[0] == 0
+
+
+@pytest.mark.parametrize("bad", ("missing", "file", "sibling", "outside", "flight"))
+def test_t_15_entrega_sin_opcion(tmp_path: Path, monkeypatch, bad: str) -> None:
+    """The five bad delivery paths remain ignored without the option."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    target = {
+        "missing": files["flight"] / "missing",
+        "file": files["flight"] / "file",
+        "sibling": files["flight"].with_name(files["flight"].name + "-otra"),
+        "outside": files["flight"] / "x" / ".." / ".." / "fuera",
+        "flight": files["flight"],
+    }[bad]
+    if bad == "file":
+        target.write_bytes(b"x")
+    elif bad == "sibling":
+        target.mkdir()
+    elif bad == "outside":
+        (files["flight"] / "x").mkdir()
+        (files["flight"].parent / "fuera").mkdir()
+    args = _aud_args(files)
+    args[args.index("--entrega") + 1] = str(target)
+    assert _run(args)[0] == 0
+
+
+@pytest.mark.parametrize("case", ("entry", "value", "object"))
+def test_t_17_cabecera_incompleta(tmp_path: Path, monkeypatch, case: str) -> None:
+    """Each single audit header omission fails closed."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    assert _aud_genera(files, "ninguna")[0] == 0
+    data = _aud_header(files)
+    if case == "entry":
+        data["entradas"].pop("auditoria_p13")
+    elif case == "value":
+        data["valores"].pop("auditoria")
+    else:
+        data["entradas"]["auditoria_p13"] = "texto"
+    lines = files["out"].read_text(encoding="utf-8").splitlines()
+    lines[1] = (
+        "<!-- GENERADO por gen_brief_roles.py; Fuente: "
+        + json.dumps(data, ensure_ascii=True, sort_keys=True)
+        + " -->"
+    )
+    files["out"].write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    assert _run(["--comprobar", str(files["out"])])[0] == 2
+
+
+def test_t_17_auditoria_anterior_borrada(tmp_path: Path, monkeypatch) -> None:
+    """Checking does not reread or require the prior audit directory."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    assert _aud_genera(files, str(files["previous"]))[0] == 0
+    files["previous"].rmdir()
+    assert _run(["--comprobar", str(files["out"])])[0] == 0
+
+
+def test_t_16_auditoria_antes_plantilla(tmp_path: Path, monkeypatch) -> None:
+    """The audit section precedes the substituted real template."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    assert _aud_genera(files, "ninguna")[0] == 0
+    text = files["out"].read_text(encoding="utf-8")
+    section = _aud_auditoria(text)
+    assert text.count("## AUDITORIA") == 1
+    assert text.index("## LECTURA") < text.index("## AUDITORIA")
+    assert text.index("## AUDITORIA") < text.index("# BRIEF TR-")
+    for clause in (
+        "PRIMERA ACCION",
+        "BLOQUEO",
+        "tests/sandbox/tr901-1/",
+        "Escribe SOLO bajo la ruta absoluta de tu worktree",
+        "UNICO sitio donde escribis",
+        "D, V, M, backlog.md y memoria: SOLO LECTURA",
+        str(files["entrega"]).replace("\\", "/"),
+        "Fuera de esa carpeta el destino sigue siendo SOLO LECTURA.",
+    ):
+        assert clause in section
+    template = (
+        ROOT / "prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    for clause in (
+        "Escribe SOLO bajo la ruta absoluta de tu worktree",
+        "UNICO sitio donde escribis",
+        "D, V, M, backlog.md y memoria: SOLO LECTURA",
+    ):
+        assert clause in template
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    (
+        ("p13", 1),
+        ("apartado_3_6", 1),
+        ("apartado_5", 1),
+        ("proceso", 1),
+        ("otro_pilar", 0),
+        ("otro_apartado", 0),
+        ("crlf", 0),
+    ),
+)
+def test_t_17_fuentes_independientes(  # noqa: C901
+    tmp_path: Path, monkeypatch, case: str, expected: int
+) -> None:
+    """Each of the seven source mutations has its exact checker rc."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    changed_path: Path | None = None
+    before: bytes | None = None
+    if case == "apartado_3_6":
+        changed_path = files["motor"] / "prompts/ensemble_loop.md"
+        before = changed_path.read_bytes()
+        lines = changed_path.read_text(encoding="utf-8").splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("### 3.6 "))
+        lines[index + 1 : index + 1] = ["```", "cuerpo_232t", "```"]
+        changed_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    elif case == "crlf":
+        for relative in (
+            "prompts/ensemble_loop.md",
+            ".agent/rules/common/vuelo_pilares.md",
+        ):
+            path = files["motor"] / relative
+            data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            path.write_bytes(data)
+    assert _aud_genera(files, "ninguna")[0] == 0
+    assert _run(["--comprobar", str(files["out"])])[0] == 0
+    if case == "p13":
+        path = files["motor"] / ".agent/rules/common/vuelo_pilares.md"
+        before = path.read_bytes()
+        changed_path = path
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("| P13 |", "| P13 | cambiado", 1),
+            encoding="utf-8",
+            newline="\n",
+        )
+    elif case == "apartado_3_6":
+        path = files["motor"] / "prompts/ensemble_loop.md"
+        changed_path = path
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                "cuerpo_232t", "cuerpo_232t cambiado", 1
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+    elif case == "apartado_5":
+        path = files["motor"] / "prompts/ensemble_loop.md"
+        before = path.read_bytes()
+        changed_path = path
+        lines = path.read_text(encoding="utf-8").splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("## 5. "))
+        lines[index + 1] += " cambiado"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    elif case == "proceso":
+        path = files["motor"] / "prompts/repo_audit_multiagent.md"
+        before = path.read_bytes()
+        changed_path = path
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\nretocado\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    elif case == "otro_pilar":
+        path = files["motor"] / ".agent/rules/common/vuelo_pilares.md"
+        before = path.read_bytes()
+        changed_path = path
+        lines = path.read_text(encoding="utf-8").splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("| P14 |"))
+        lines[index] += " cambiado"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    elif case == "otro_apartado":
+        path = files["motor"] / "prompts/ensemble_loop.md"
+        before = path.read_bytes()
+        changed_path = path
+        lines = path.read_text(encoding="utf-8").splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("## 6. "))
+        lines[index + 1] += " cambiado"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    else:
+        for relative in (
+            "prompts/ensemble_loop.md",
+            ".agent/rules/common/vuelo_pilares.md",
+        ):
+            path = files["motor"] / relative
+            before = path.read_bytes()
+            changed_path = path
+            data = before.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            path.write_bytes(data.replace(b"\n", b"\r\n"))
+    assert changed_path is not None
+    assert before != changed_path.read_bytes()
+    rc, stdout, _ = _run(["--comprobar", str(files["out"])])
+    assert rc == expected
+    if expected == 1:
+        assert "## LECTURA" in stdout
+
+
+def test_t_20_declaracion_no_lectura(tmp_path: Path, monkeypatch) -> None:
+    """Audit declaration is exactly the normal declaration plus its fixed sentence."""
+    files = _aud_mundo(tmp_path, monkeypatch)
+    assert _aud_genera(files, None)[0] == 0
+    normal = _aud_lectura(files["out"].read_text(encoding="utf-8"))[2]
+    assert _aud_genera(files, "ninguna")[0] == 0
+    audit = _aud_lectura(files["out"].read_text(encoding="utf-8"))[2]
+    added = (
+        " En `prompts/ensemble_loop.md` solo se leen al empezar los apartados 3.6 y 5, "
+        "y en `.agent/rules/common/vuelo_pilares.md` solo la fila P13; el motivo, el riesgo "
+        "y la obligacion de abrirlos ENTEROS antes de producir algo que se mida contra ellos valen igual para estos dos."
+    )
+    assert audit.rstrip("\n") == normal.rstrip("\n") + added
