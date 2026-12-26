@@ -15,6 +15,7 @@ import locale
 import math
 import os
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -13862,3 +13863,321 @@ def test_599a_a09_espera(case, expected, box):
         connection.close()
     found = box.m.check_im_sin_asentar({}, {})
     assert [item[0] for item in found] == expected
+
+
+def _599c_iso(box, segundos_atras):
+    """Construye un timestamp ISO relativo al reloj sintetico del vuelo.
+
+    Before: ``box.clock.now`` contiene el reloj inyectado del fixture.
+    During: resta los segundos solicitados y serializa en UTC con offset explicito.
+    After: devuelve un ISO estable para la prueba, sin depender de la fecha real.
+    """
+    return dt.datetime.fromtimestamp(
+        box.clock.now - segundos_atras, tz=dt.timezone.utc
+    ).isoformat()
+
+
+def _599c_pause(code, thread, tickets=None, *, desde, **extra):
+    """Crea una sesion PAUSADA con la marca temporal exigida por el caso.
+
+    Before: ``code`` y ``thread`` identifican una sesion sintetica.
+    During: anade la pausa normalizada y cualquier campo especifico del caso.
+    After: devuelve la fila de registro lista para persistirse en el fixture.
+    """
+    row = _im_tr_session(code, thread, status="PAUSADA", ticket=None)
+    row["pausa"] = {
+        "espera": "  espera\n algo  ",
+        "tickets": tickets or [],
+        "desde": desde,
+    }
+    row.update(extra)
+    return row
+
+
+def test_599c_c04_paused_rows_free_posts(box):
+    """Una IM PAUSADA no ocupa puesto.
+
+    Before: hay una IM ACTIVA y tres PAUSADA de la misma coordinadora.
+    During: mide los huecos de puesto contra el registro.
+    After: queda un hueco IM: solo cuenta la ACTIVA.
+    """
+    sessions = [
+        _im_tr_session("IM-ACTIVE", "active", started=_599c_iso(box, 60)),
+        _599c_pause("IM-P1", "p1", desde=_599c_iso(box, 60)),
+        _599c_pause("IM-P2", "p2", desde=_599c_iso(box, 60)),
+        _599c_pause("IM-P3", "p3", desde=_599c_iso(box, 60)),
+    ]
+    for session in sessions:
+        session["role"] = "implantacion"
+        session["reporta_a"] = "CO-100"
+    _im_tr_registry(box, sessions)
+    _im_tr_store(
+        box,
+        [_im_tr_row(s["threadId"]) for s in sessions],
+        [(s["threadId"], "completed", 1) for s in sessions],
+    )
+    _im_tr_cfg(box)
+    _co_roster(box, 1)
+    out = {}
+    box.m.check_hueco_puestos(out, {})
+    assert out["hueco_puestos"]["IM"] == 1, out
+
+
+@pytest.mark.parametrize(
+    "receipts",
+    [[], ["WOT-2026-777a", "WOT-2026-777b", "WOT-2026-777c"]],
+    ids=["none", "all-own-tickets"],
+)
+def test_599c_c06_paused_ticket_reminders(box, receipts):
+    """Keep three paused rows out of pending IM results with optional receipts.
+
+    Before: three paused IM rows have valid recent pause metadata and completed runs.
+    During: write either no receipt or each row's own expected ticket and run the detector.
+    After: all rows are only reported in im_sin_asentar_pausadas, never as pending IMs.
+    """
+    sessions = [
+        _599c_pause("IM-599-1", "thread-599-1", [], desde=_599c_iso(box, 60)),
+        _599c_pause("IM-599-2", "thread-599-2", [], desde=_599c_iso(box, 60)),
+        _599c_pause("IM-599-3", "thread-599-3", [], desde=_599c_iso(box, 60)),
+    ]
+    for index, row in enumerate(sessions, start=1):
+        row["threadId"] = f"thread-599-{index}"
+        row["ticket"] = f"WOT-2026-777{chr(96 + index)}"
+    _im_tr_registry(box, sessions)
+    _im_tr_store(
+        box,
+        [_im_tr_row(row["threadId"]) for row in sessions],
+        [(row["threadId"], "completed", 1) for row in sessions],
+    )
+    _im_tr_cfg(box)
+    _im_tr_receipts(box, receipts)
+    out = {}
+    found = box.m.check_im_sin_asentar(out, {})
+    assert found == []
+    assert out["im_sin_asentar"] == []
+    assert out["im_sin_asentar_pausadas"] == [
+        {"code": "IM-599-1", "threadId": "thread-599-1"},
+        {"code": "IM-599-2", "threadId": "thread-599-2"},
+        {"code": "IM-599-3", "threadId": "thread-599-3"},
+    ]
+
+
+def test_599c_c07a_one_integrated_ticket_is_not_enough(box):
+    """Use the real detector and emit no reminder when only one ticket is integrated.
+
+    Before: a paused IM waits for two tickets and has a timestamp from the box clock.
+    During: persist one receipt and call check_im_sin_asentar through its detector boundary.
+    After: the detector returns no findings and keeps the row only in the paused list.
+    """
+    since = dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc).isoformat()
+    session = _599c_pause(
+        "IM-599-1", "thread-599", ["WOT-2026-599a", "WOT-2026-226j"], desde=since
+    )
+    _im_tr_registry(box, [session])
+    _im_tr_store(box, [_im_tr_row("thread-599")], [("thread-599", "completed", 1)])
+    _im_tr_cfg(box)
+    _im_tr_receipts(box, ["WOT-2026-599a"])
+    out = {}
+    assert box.m.check_im_sin_asentar(out, {}) == []
+    assert out["im_sin_asentar_pausadas"][0]["code"] == "IM-599-1"
+
+
+def test_599c_c07b_all_integrated_tickets_emit_one_aviso(box):
+    """Emit one exact pause reminder after all expected tickets integrate.
+
+    Before: a paused IM waits for two tickets and has a valid recent timestamp.
+    During: persist both receipts and call check_im_sin_asentar.
+    After: exactly one AVISO has the required key, wait text, tickets, and P10 wording.
+    """
+    session = _599c_pause(
+        "IM-599-1",
+        "thread-599",
+        ["WOT-2026-599a", "WOT-2026-226j"],
+        desde=_599c_iso(box, 60),
+    )
+    _im_tr_registry(box, [session])
+    _im_tr_store(box, [_im_tr_row("thread-599")], [("thread-599", "completed", 1)])
+    _im_tr_cfg(box)
+    _im_tr_receipts(box, ["WOT-2026-599a", "WOT-2026-226j"])
+    found = box.m.check_im_sin_asentar({}, {})
+    assert len(found) == 1
+    assert found[0][0] == "im-sin-asentar-pausada-IM-599-1"
+    assert found[0][1] == "AVISO"
+    assert "espera algo" in found[0][2]
+    assert "WOT-2026-599a,WOT-2026-226j" in found[0][2]
+    assert "P10" in found[0][2]
+
+
+def test_599c_c07c_resume_order_is_executable(box):
+    """Execute the detector's generated resume command against the temporary flight.
+
+    Before: a paused implantacion row, active roster, and integrated receipt are present.
+    During: extract the command, replace only <tu codigo>, and run the exact argv.
+    After: rc 0 changes the row to ACTIVA and removes its pause payload.
+    """
+    session = _599c_pause(
+        "IM-599-1", "thread-599", ["WOT-2026-599a"], desde=_599c_iso(box, 60)
+    )
+    session["role"] = "implantacion"
+    _im_tr_registry(box, [session])
+    _im_tr_store(box, [_im_tr_row("thread-599")], [("thread-599", "completed", 1)])
+    _im_tr_cfg(box)
+    _im_tr_receipts(box, ["WOT-2026-599a"])
+    (box.flight / "flight_roster.json").write_text(
+        json.dumps({"active_roles": {"implantacion": {"estado": "ACTIVO"}}}),
+        encoding="utf-8",
+    )
+    out = {}
+    found = box.m.check_im_sin_asentar(out, {})
+    assert len(found) == 1
+    command = found[0][2].split("reanudala: ", 1)[1].split("; y despues", 1)[0]
+    argv = shlex.split(command.replace("<tu codigo>", "builder-599c"))
+    result = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert result.returncode == 0
+    row = json.loads((box.flight / "session_registry.json").read_text())["sessions"][0]
+    assert row["status"] == "ACTIVA"
+    assert "pausa" not in row
+
+
+def test_599c_c07d_no_ticket_no_reminder(box):
+    """No avisa una pausa sin tickets esperados aunque exista su recibo propio.
+
+    Before: la sesion PAUSADA tiene ticket propio y pausa reciente sin tickets.
+    During: deja el recibo del ticket en el almacen de integracion y mide.
+    After: la lista completa de hallazgos queda vacía.
+    """
+    session = _599c_pause(
+        "IM-599-1", "thread-599", [], desde=_599c_iso(box, 60), ticket="WOT-2026-777a"
+    )
+    _im_tr_registry(box, [session])
+    _im_tr_store(box, [_im_tr_row("thread-599")], [("thread-599", "completed", 1)])
+    _im_tr_cfg(box)
+    _im_tr_receipts(box, ["WOT-2026-777a"])
+    assert box.m.check_im_sin_asentar({}, {}) == []
+
+
+def test_599c_c08_pause_deadline_is_stable(box):
+    """Use the box clock for the 24-hour boundary and stable warning text.
+
+    Before: a valid paused row is timestamped relative to the injected clock.
+    During: inspect one minute before the deadline, at the deadline, and one hour later.
+    After: no warning precedes 24 hours, then the warning text is identical thereafter.
+    """
+    t0 = float(int(box.clock.now))
+    desde = dt.datetime.fromtimestamp(t0, tz=dt.timezone.utc).isoformat()
+    session = _599c_pause("IM-599-1", "thread-599", [], desde=desde)
+    _im_tr_registry(box, [session])
+    _im_tr_store(box, [_im_tr_row("thread-599")], [("thread-599", "completed", 1)])
+    _im_tr_cfg(box)
+    box.clock.now = t0 + 86400 - 60
+    first = box.m.check_im_sin_asentar({}, {})
+    box.clock.now = t0 + 86400
+    second = box.m.check_im_sin_asentar({}, {})
+    expected = [
+        (
+            "im-sin-asentar-pausada-IM-599-1",
+            "AVISO",
+            f"IM-599-1 en pausa desde {desde}; espera espera algo: "
+            "reanudala, cierrala o renueva la pausa",
+        )
+    ]
+    assert first == []
+    assert second == expected
+    box.clock.now = t0 + 90000
+    third = box.m.check_im_sin_asentar({}, {})
+    assert third == expected
+
+
+@pytest.mark.parametrize(
+    "pause",
+    [
+        None,
+        "texto",
+        {"espera": "", "tickets": [], "desde": "2026-12-26T10:00:00+00:00"},
+        {
+            "espera": "",
+            "tickets": ["WOT-2026-777a"],
+            "desde": "2026-12-26T10:00:00+00:00",
+        },
+        {"espera": "x", "tickets": []},
+        {"espera": "x", "tickets": ["WOT-2026-777a"], "desde": "naive"},
+        {"espera": 4, "tickets": [], "desde": "2026-12-26T10:00:00+00:00"},
+        {"espera": "x", "tickets": "x", "desde": "2026-12-26T10:00:00+00:00"},
+        {"espera": "x", "tickets": [4], "desde": "2026-12-26T10:00:00+00:00"},
+    ],
+    ids=[
+        "missing",
+        "text",
+        "blank",
+        "blank-with-ticket",
+        "since-missing",
+        "since-naive",
+        "number",
+        "tickets-text",
+        "ticket-number",
+    ],
+)
+def test_599c_c09_malformed_pause_is_observable(box, pause):
+    """Expone cada forma invalida de pausa con un aviso exacto.
+
+    Before: la fila tiene una pausa ausente, incompleta o con tipos inválidos.
+    During: pone una fecha reciente donde el caso la trae y anade recibos de los tickets.
+    After: la lista entera contiene el aviso canónico de dato ausente.
+    """
+    session = _im_tr_session(
+        "IM-599-1", "thread-599", status="PAUSADA", ticket="WOT-2026-777a"
+    )
+    if pause is None:
+        session["pausa"] = {"espera": "x", "tickets": [], "desde": _599c_iso(box, 60)}
+        del session["pausa"]
+    elif not isinstance(pause, dict):
+        session["pausa"] = pause
+    else:
+        session["pausa"] = dict(pause)
+        if pause.get("desde") == "naive":
+            session["pausa"]["desde"] = _599c_iso(box, 60).replace("+00:00", "")
+        elif "desde" in pause:
+            session["pausa"]["desde"] = _599c_iso(box, 60)
+    _im_tr_registry(box, [session])
+    _im_tr_store(box, [_im_tr_row("thread-599")], [("thread-599", "completed", 1)])
+    _im_tr_cfg(box)
+    if isinstance(session.get("pausa"), dict):
+        tickets = session["pausa"].get("tickets", [])
+        if isinstance(tickets, list):
+            valid_tickets = [ticket for ticket in tickets if isinstance(ticket, str)]
+            _im_tr_receipts(box, valid_tickets)
+    found = box.m.check_im_sin_asentar({}, {})
+    assert found == [
+        (
+            "im-sin-asentar-pausada-IM-599-1",
+            "AVISO",
+            "IM/TR en pausa sin dato de que espera: IM-599-1; renueva la pausa",
+        )
+    ]
+
+
+def test_599c_c10g_tick_lists_paused_without_asiento(box):
+    """List a valid paused session from the complete tick path without ASIENTO output.
+
+    Before: the temporary flight has one recent paused session with its own receipt.
+    During: run box.tick(), including the normal stall and asiento integration path.
+    After: rc 0 has no detector keys, prints the paused row, and prints no ASIENTO line.
+    """
+    _599a_tf_session(box, status="PAUSADA", ticket="WOT-2026-599a")
+    data = json.loads((box.flight / "session_registry.json").read_text())
+    data["sessions"][0]["pausa"] = {
+        "espera": "recent work",
+        "tickets": [],
+        "desde": dt.datetime.fromtimestamp(
+            box.clock.now - 60, tz=dt.timezone.utc
+        ).isoformat(),
+    }
+    (box.flight / "session_registry.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    _co_roster(box, 1)
+    result = box.tick()
+    assert result.rc == 0
+    assert result.keys == []
+    assert any(line.startswith("PAUSADA IM-599-1 ") for line in result.out.splitlines())
+    assert not any(line.startswith("ASIENTO") for line in result.out.splitlines())

@@ -247,7 +247,7 @@ productores:
       criterio_salida: "pin write-once y recibo atomico por sesion de triaje (1 fichero por invocacion; el llamador decide la ruta); sin rotacion propia hasta entonces, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/flight/**/diseno/custodia/**"
-    script_linea: "scripts/flight/asiento_sesiones.py:1135"
+    script_linea: "scripts/flight/asiento_sesiones.py:1180"
     script_contiene: "temporary.rename(destination)"
     dueno: "asiento_sesiones.py (WOT-2026-599a)"
     clase: efimero

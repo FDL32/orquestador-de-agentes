@@ -800,7 +800,8 @@ def _classify_one(item, connection, motor_root, receipt_dirs, now, flight_dir):
 
     Before: ``item`` procede de una lista seleccionada.
     During: contiene la medicion en un limite de excepciones por sesion.
-    After: devuelve ASENTAR, ESPERA, VIVA o NO_MEDIDO sin cegar hermanas.
+    After: devuelve ASENTAR, ESPERA, PAUSADA, VIVA o NO_MEDIDO sin cegar
+        hermanas; PAUSADA sustituye solo ESPERA o ASENTAR.
     """
     if item.get("pre_error"):
         return Resultado(
@@ -813,9 +814,20 @@ def _classify_one(item, connection, motor_root, receipt_dirs, now, flight_dir):
             False,
         )
     try:
-        return _classify_one_impl(
+        result = _classify_one_impl(
             item, connection, motor_root, receipt_dirs, now, flight_dir
         )
+        if item.get("session", {}).get("status") == "PAUSADA" and result.estado in {
+            "ESPERA",
+            "ASENTAR",
+        }:
+            return dataclasses.replace(
+                result,
+                estado="PAUSADA",
+                motivo=_paused_motive(item.get("session", {}).get("pausa")),
+                pendiente=False,
+            )
+        return result
     except (
         MeasurementError,
         sqlite3.Error,
@@ -836,12 +848,45 @@ def _classify_one(item, connection, motor_root, receipt_dirs, now, flight_dir):
         )
 
 
+def _paused_motive(pause):
+    """Format pause metadata or return its fail-closed diagnostic.
+
+    Before: ``pause`` is the untrusted pause field from a registry row.
+    During: require non-empty wait text, a list of non-empty text tickets, and
+        a non-empty textual start timestamp, collapsing whitespace in output.
+    After: return one stable single-line motive without raising exceptions.
+    """
+    if not isinstance(pause, dict):
+        return "sin dato de que espera"
+    espera = pause.get("espera")
+    tickets = pause.get("tickets")
+    desde = pause.get("desde")
+    if (
+        not isinstance(espera, str)
+        or not espera.strip()
+        or not isinstance(tickets, list)
+        or any(not isinstance(ticket, str) or not ticket.strip() for ticket in tickets)
+        or not isinstance(desde, str)
+        or not desde.strip()
+    ):
+        return "sin dato de que espera"
+    details = [f"espera {' '.join(espera.split())}"]
+    if tickets:
+        details.append(
+            f"tickets {', '.join(' '.join(ticket.split()) for ticket in tickets)}"
+        )
+    details.append(f"desde {' '.join(desde.split())}")
+    return "; ".join(details)
+
+
 def _classify_one_impl(item, connection, motor_root, receipt_dirs, now, flight_dir):  # noqa: C901
     """Clasifica una sesion ya seleccionada.
 
     Before: ``item`` representa un hilo existente y no asentado.
     During: mide actividad, espera y estado del arbol.
-    After: devuelve ``Resultado`` sin efectos laterales.
+    After: devuelve ``Resultado`` en los estados VIVA, NO_MEDIDO, ESPERA o
+        ASENTAR sin efectos laterales; la sustitucion por PAUSADA se hace en
+        ``_classify_one``.
     """
     thread_id = item["thread"]
     code = item["codigo"]
@@ -1202,6 +1247,11 @@ def revisa(flight_dir, store, motor_root, receipts_dirs, puesto=None, ahora=None
             own = (puesto == "supervisora" and result.clase == "TR") or (
                 puesto == "coordinadora" and result.clase in {"IM", "VP"}
             )
+            if result.estado == "PAUSADA":
+                if not own:
+                    continue
+                visible.append(result)
+                continue
             old = result.minutos is None or result.minutos >= 30
             if not own and not old:
                 continue

@@ -108,6 +108,7 @@ RC_REPLACE_BUSY = 7
 CUTOFF_DATE = "2026-11-10"  # espejo de check_cell_conformance.CUTOFF_DATE
 CANONICAL_ROLES = ("implantacion", "triaje", "orquestadora", "supervisora")
 TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}", re.IGNORECASE)
+PAUSE_TICKET_RE = re.compile(r"WOT-\d{4}-\d+[a-z]?")
 BRIEF_TICKET_RE = re.compile(
     r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_", re.IGNORECASE
 )
@@ -308,7 +309,7 @@ def _check_cierre_no_canonico(role, status, started):
             f"cierre no canonico: status recibido {status!r}; el cierre CON "
             "ENTREGA es ASENTADA (exige dos veredictos de lentes y T3 asentado); "
             "un cierre SIN entrega usa un estado de no entrega (ejemplo: "
-            "FALLIDA, CANCELADA o PARADA)",
+            "FALLIDA, CANCELADA o PARADA); una pausa es PAUSADA con --espera",
             RC_INVALID,
         )
 
@@ -766,12 +767,13 @@ def _read_traspaso_comms_ledger(path, strict):
     return rows
 
 
-def _traspaso_aviso_states(candidates, incoming, comms_ledger, sin_aviso, apply):
+def _traspaso_aviso_states(candidates, incoming, comms_ledger, sin_aviso, apply):  # noqa: C901
     """Calcula el estado R6 de cada candidato y valida las exenciones.
 
-    Before: ``candidates`` son filas vivas seleccionadas por ``_live_transfer_sessions``.
+    Before: ``candidates`` son filas ACTIVA o PAUSADA seleccionadas por
+        ``_live_transfer_sessions``.
     During: aplica el predicado de ``post_relevo_check`` para cada aviso y
-        comprueba que las exenciones sean nominales y no repetidas.
+        comprueba exenciones nominales y no repetidas; PAUSADA va exenta sin aviso.
     After: retorna un mapa ``code -> ok|FALTA|EXENTO`` o eleva rc 2 antes de
         cualquier mutacion.
     """
@@ -786,10 +788,11 @@ def _traspaso_aviso_states(candidates, incoming, comms_ledger, sin_aviso, apply)
                 f"--sin-aviso no es candidato de traspaso: {code}", RC_INVALID
             )
 
-    if apply and candidates and comms_ledger is None:
+    active_candidates = [item for item in candidates if item.get("status") != "PAUSADA"]
+    if apply and active_candidates and comms_ledger is None:
         missing_ids = ", ".join(
             f"{item['code']} (traspaso-{item['code']}-{incoming})"
-            for item in candidates
+            for item in active_candidates
             if item["code"] not in seen
         )
         suffix = f": {missing_ids}" if missing_ids else ""
@@ -807,6 +810,9 @@ def _traspaso_aviso_states(candidates, incoming, comms_ledger, sin_aviso, apply)
     for item in candidates:
         code = item["code"]
         message_id = f"traspaso-{code}-{incoming}"
+        if item.get("status") == "PAUSADA" and code not in seen:
+            states[code] = "EXENTO"
+            continue
         if code in seen:
             states[code] = "EXENTO"
             continue
@@ -854,8 +860,8 @@ def _live_transfer_sessions(data, outgoing):
 
     Before: ``data`` is a validated registry and ``outgoing`` is a coordinator
         code, never a thread identifier.
-    During: apply the canonical ``is_activa`` predicate to only the two worker
-        roles and compare their ``reporta_a`` value literally.
+    During: select ACTIVA or PAUSADA worker rows and compare their ``reporta_a``
+        value literally; PAUSADA also participates without an aviso.
     After: return the matching row dictionaries in registry order without
         mutating the registry.
     """
@@ -863,7 +869,7 @@ def _live_transfer_sessions(data, outgoing):
         item
         for item in data["sessions"]
         if item.get("role") in ("implantacion", "triaje")
-        and _IS_ACTIVA(item.get("status"))
+        and (_IS_ACTIVA(item.get("status")) or item.get("status") == "PAUSADA")
         and item.get("reporta_a") == outgoing
     ]
 
@@ -876,7 +882,7 @@ def _transfer_code_reason(item, outgoing, incoming):
 
     Before: ``item`` es la fila encontrada o ``None`` y los coordinadores son
         los codigos de salida y entrada solicitados.
-    During: comprueba identidad, rol, actividad y relacion de coordinacion en
+    During: comprueba identidad, rol, actividad o PAUSADA y relacion de coordinacion en
         el orden canonico sin mutar la fila.
     After: retorna el texto de la primera razon aplicable o ``None`` si la fila
         es un candidato valido.
@@ -887,7 +893,7 @@ def _transfer_code_reason(item, outgoing, incoming):
     if role not in _TRASPASO_ROLES.values():
         return f"no es IM ni TR (role={role})"
     status = item.get("status")
-    if not _IS_ACTIVA(status):
+    if not (_IS_ACTIVA(status) or status == "PAUSADA"):
         return f"no esta viva (status={status})"
     reporta_a = item.get("reporta_a")
     if reporta_a == incoming:
@@ -904,8 +910,8 @@ def _select_transfer_sessions(data, outgoing, incoming, puestos=None, codigos=No
 
     Before: ``data`` es un registry validado y los filtros contienen puestos o
         codigos del traspaso solicitado.
-    During: valida todos los codigos pedidos y filtra por rol, estado y
-        coordinador saliente sin mutar el registry.
+    During: valida todos los codigos pedidos y filtra por rol, estado ACTIVA o
+        PAUSADA y coordinador saliente sin mutar el registry; PAUSADA va sin aviso.
     After: retorna las filas seleccionadas en el orden del registry o eleva un
         unico ``RegistryError`` rc 2 con todos los codigos invalidos.
     """
@@ -2052,6 +2058,13 @@ def _handle_alta(args):
         preservan (nunca los tocan) y close_relief.py (WOT-2026-160f, fuera de
         alcance) es quien los escribira.
     """
+    if isinstance(args.status, str) and args.status.strip().casefold().startswith(
+        "pausada"
+    ):
+        raise RegistryError(
+            "alta no admite PAUSADA; usa asiento --espera sobre una fila ACTIVA",
+            RC_INVALID,
+        )
     path = Path(args.registry)
     item = _session_for_alta(args, _read_registry(path))
     _load_cell_checker().check_alta_cuenta(
@@ -2088,6 +2101,56 @@ def _handle_alta(args):
     return RC_OK
 
 
+def _apply_pausa_projection(before, projected, espera, espera_tickets):  # noqa: C901
+    """Decide the pause field for one projected registry row.
+
+    Before: ``before`` is the row read before the requested transition and
+        ``projected`` contains the mutable fields already projected.
+    During: validates the exact PAUSADA state, role, origin, wait text, and
+        ticket grammar, then writes or removes the complete pause object.
+    After: returns ``projected`` with a preserved, renewed, or absent pause;
+        invalid transitions raise ``RegistryError`` rc 2 without I/O.
+    """
+    tickets = list(espera_tickets or [])
+    if tickets and espera is None:
+        raise RegistryError("--espera-ticket exige --espera", RC_INVALID)
+    for ticket in tickets:
+        if not isinstance(ticket, str) or PAUSE_TICKET_RE.fullmatch(ticket) is None:
+            raise RegistryError(f"--espera-ticket invalido: {ticket!r}", RC_INVALID)
+    if espera is not None and (not isinstance(espera, str) or not espera.strip()):
+        raise RegistryError("--espera no puede estar vacio", RC_INVALID)
+
+    status = projected.get("status")
+    normalized = status.strip().casefold() if isinstance(status, str) else ""
+    if normalized.startswith("pausada"):
+        if status != "PAUSADA":
+            raise RegistryError("PAUSADA debe ser exactamente PAUSADA", RC_INVALID)
+        if projected.get("role") not in ("implantacion", "triaje"):
+            raise RegistryError("PAUSADA exige role implantacion o triaje", RC_INVALID)
+        old_status = before.get("status")
+        old_exact = old_status if isinstance(old_status, str) else ""
+        if not (
+            _IS_ACTIVA(old_status) or old_exact == "PARADA" or old_exact == "PAUSADA"
+        ):
+            raise RegistryError(
+                "PAUSADA solo puede venir de ACTIVA, PARADA o PAUSADA", RC_INVALID
+            )
+        if espera is None:
+            if old_exact != "PAUSADA":
+                raise RegistryError("PAUSADA exige --espera", RC_INVALID)
+            return projected
+        projected["pausa"] = {
+            "espera": espera.strip(),
+            "tickets": tickets,
+            "desde": _now(),
+        }
+        return projected
+    if espera is not None:
+        raise RegistryError("--espera solo puede usarse con PAUSADA", RC_INVALID)
+    projected.pop("pausa", None)
+    return projected
+
+
 def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
     """Valida o aplica cambios de transicion permitidos.
 
@@ -2104,13 +2167,20 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
     }
     if "role" in changes:
         _validate_role(changes["role"])
-    if not changes:
+    if not changes and args.espera is None and not args.espera_ticket:
         raise RegistryError("asiento sin campos a cambiar", RC_INVALID)
-    path = Path(args.registry)
-    if not args.apply:
-        item = _require_session(_read_registry(path), args.code)
-        _reject_live_reporta_a(item, changes)
-        projected = dict(item)
+    if args.status == "PAUSADA" and args.espera is None:
+        raise RegistryError("PAUSADA exige --espera", RC_INVALID)
+
+    def project(before):
+        """Project mutable asiento fields and apply the pause decision.
+
+        Before: ``before`` is the row read for this asiento projection.
+        During: copy only requested mutable fields, validate their typed values,
+            then decide the complete ``pausa`` field.
+        After: return the projected row without mutating ``before``.
+        """
+        projected = dict(before)
         for field, value in changes.items():
             if field == "lentes":
                 value = _parse_json_field(value, field, list)
@@ -2118,6 +2188,14 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
                 value = _parse_json_field(value, field, dict)
                 _validate_evidencia_ocioso(field, value)
             projected[field] = value
+        _apply_pausa_projection(before, projected, args.espera, args.espera_ticket)
+        return projected
+
+    path = Path(args.registry)
+    if not args.apply:
+        item = _require_session(_read_registry(path), args.code)
+        _reject_live_reporta_a(item, changes)
+        projected = project(item)
         if "status" in changes:
             _check_cierre_no_canonico(
                 projected["role"], changes["status"], projected.get("started")
@@ -2133,19 +2211,17 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
                 field: [item.get(field), value] for field, value in changes.items()
             },
         }
+        if item.get("pausa") != projected.get("pausa"):
+            plan["cambios"]["pausa"] = [
+                item.get("pausa"),
+                projected.get("pausa"),
+            ]
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return RC_OK
 
     item = _require_session(_read_registry(path), args.code)
     _reject_live_reporta_a(item, changes)
-    projected = dict(item)
-    for field, value in changes.items():
-        if field == "lentes":
-            value = _parse_json_field(value, field, list)
-        elif field in EVIDENCIA_OCIOSO_FIELDS:
-            value = _parse_json_field(value, field, dict)
-            _validate_evidencia_ocioso(field, value)
-        projected[field] = value
+    projected = project(item)
     if "status" in changes:
         _check_cierre_no_canonico(
             projected["role"], changes["status"], projected.get("started")
@@ -2159,14 +2235,7 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
     def mutate(data):
         item = _require_session(data, args.code)
         _reject_live_reporta_a(item, changes)
-        projected = dict(item)
-        for field, value in changes.items():
-            if field == "lentes":
-                value = _parse_json_field(value, field, list)
-            elif field in EVIDENCIA_OCIOSO_FIELDS:
-                value = _parse_json_field(value, field, dict)
-                _validate_evidencia_ocioso(field, value)
-            projected[field] = value
+        projected = project(item)
         if "status" in changes:
             _check_cierre_no_canonico(
                 projected["role"], changes["status"], projected.get("started")
@@ -2179,8 +2248,20 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
         for field, value in projected.items():
             if field in changes:
                 item[field] = value
+        if "pausa" in projected:
+            item["pausa"] = projected["pausa"]
+        elif "pausa" in item:
+            del item["pausa"]
 
     detail = f"code={args.code} campos={sorted(changes)}"
+    if args.espera is not None:
+        detail = f"code={args.code} campos={sorted(set(changes) | {'pausa'})}"
+        pause = projected.get("pausa", {})
+        tickets = ",".join(pause.get("tickets", [])) or "-"
+        detail += (
+            f" espera={json.dumps(pause.get('espera'), ensure_ascii=False)}"
+            f" tickets={tickets}"
+        )
     if args.settle_no_medido_motivo is not None:
         detail += (
             f" escape=settle-no-medido-motivo:{args.settle_no_medido_motivo.strip()}"
@@ -2305,11 +2386,11 @@ def _handle_traspaso(args, forced_suite_override=None, written=None):  # noqa: C
     Before: ``args`` names two distinct CO codes, a registry, and audit
         metadata; apply mode also supplies a roster that can pass the common
         operational gate.
-    During: select canonical live IM/TR rows reporting to ``--de``, optionally
+    During: select canonical ACTIVA/PAUSADA IM/TR rows reporting to ``--de``, optionally
         filtered by puesto or codigo. A dry-run prints a tabular inventory;
         apply mutates every selected row in one registry write and emits one
         registry ledger line per row.
-        Exempt sessions are marked in their transfer detail.
+        PAUSADA sessions are exempt from avisos and marked in their transfer detail.
     After: dry-run leaves every byte untouched; apply stores ``--a`` as a CO
         code (never a threadId), preserving settled and foreign rows.
     """
@@ -2362,6 +2443,13 @@ def _handle_traspaso(args, forced_suite_override=None, written=None):  # noqa: C
     details = []
 
     def mutate(registry):
+        for code, state in aviso_states.items():
+            if state == "EXENTO" and code not in args.sin_aviso:
+                current_item = _find_session(registry, code)
+                if current_item is None or current_item.get("status") != "PAUSADA":
+                    raise RegistryError(
+                        f"traspaso: {code} ya no esta PAUSADA", RC_INVALID
+                    )
         current = _select_transfer_sessions(
             registry, args.de, args.a, args.puesto, args.codigo
         )
@@ -2372,7 +2460,7 @@ def _handle_traspaso(args, forced_suite_override=None, written=None):  # noqa: C
                 f"code={code} reporta_a {args.de} -> {args.a} "
                 f"mensaje_id=traspaso-{code}-{args.a}"
             )
-            if aviso_states.get(code) == "EXENTO":
+            if item.get("status") == "PAUSADA" or aviso_states.get(code) == "EXENTO":
                 detail += " aviso=EXENTO"
             details.append(detail)
 
@@ -2750,6 +2838,8 @@ def _parser():
     asiento.add_argument("--code", required=True)
     for field in MUTABLE_FIELDS:
         asiento.add_argument("--" + field.replace("_", "-"), dest=field, default=None)
+    asiento.add_argument("--espera", default=None)
+    asiento.add_argument("--espera-ticket", action="append", default=None)
     asiento.add_argument("--settle-no-medido-motivo", default=None)
     traspaso = _add_common(commands.add_parser("traspaso"))
     traspaso.add_argument("--de", required=True)

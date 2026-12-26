@@ -8813,3 +8813,1272 @@ def test_586c_c24_keyboard_interrupt_frees_marker(tmp_path, monkeypatch):
         _REGISTRY_OPS_MODULE.main(argv)
     assert not paths.relevo_lock.exists()
     assert not paths.relevo_suite_mutex.exists()
+
+
+def _599c_row(
+    code="IM-599-1", status="ACTIVA", role="implantacion", reporta_a=None, **extra
+):
+    row = {
+        "code": code,
+        "role": role,
+        "slot": "slot-599c",
+        "threadId": f"thread-{code}",
+        "started": "2026-12-20T10:00:00+01:00",
+        "status": status,
+    }
+    if reporta_a is not None:
+        row["reporta_a"] = reporta_a
+    row.update(extra)
+    return row
+
+
+def _599c_asiento_args(registry, ledger, roster, *extra):
+    return [
+        "asiento",
+        "--code",
+        "IM-599-1",
+        *extra,
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--by",
+        "builder-599c",
+        "--reason",
+        "pause test",
+    ]
+
+
+def _599c_rechaza(result, before, registry, ledger, fragment):
+    """Check the complete rejection contract at the real CLI boundary.
+
+    Before: a command has captured the registry bytes and optional ledger bytes.
+    During: compare return code, case-specific diagnostic, and persistence.
+    After: the helper proves that rejection did not mutate either artifact.
+    """
+    assert result.returncode == 2
+    assert fragment in (result.stderr + result.stdout)
+    assert registry.read_bytes() == before[0]
+    if ledger.exists():
+        assert ledger.read_bytes() == before[1]
+    else:
+        assert before[1] is None
+
+
+@pytest.mark.parametrize(
+    ("initial", "wait", "apply"),
+    [
+        ("active", None, False),
+        ("active", None, True),
+        ("active", "", False),
+        ("active", "   ", False),
+        ("active", "", True),
+        ("active", "   ", True),
+        ("paused", None, False),
+        ("paused", None, True),
+    ],
+    ids=[
+        "active-missing-dry",
+        "active-missing-apply",
+        "active-empty-dry",
+        "active-blanks-dry",
+        "active-empty-apply",
+        "active-blanks-apply",
+        "paused-dry",
+        "paused-apply",
+    ],
+)
+def test_599c_c01a_requires_wait_text(tmp_path, initial, wait, apply):
+    """Reject pause without non-blank wait text through the CLI.
+
+    Before: the registry contains either an active row or an already paused row.
+    During: request PAUSADA with missing, blank, or omitted wait text in both modes.
+    After: rc 2, the pause diagnostic, and byte-identical artifacts are observed.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    row = _599c_row()
+    if initial == "paused":
+        row["status"] = "PAUSADA"
+        row["pausa"] = {
+            "espera": "old",
+            "tickets": [],
+            "desde": "2026-12-20T10:00:00+01:00",
+        }
+    write_registry(registry, [row])
+    write_roster(roster)
+    before_registry = registry.read_bytes()
+    before_ledger = ledger.read_bytes() if ledger.exists() else None
+    extra = ["--status", "PAUSADA"]
+    if wait is not None:
+        extra += ["--espera", wait]
+    if apply:
+        extra.append("--apply")
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        *extra,
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        ledger=ledger,
+        roster=roster,
+        auto_roster=False,
+    )
+    _599c_rechaza(result, (before_registry, before_ledger), registry, ledger, "espera")
+
+
+def test_599c_c01b_apply_writes_pause_and_ledger(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, [_599c_row()])
+    write_roster(roster)
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--status",
+        "PAUSADA",
+        "--espera",
+        "espera 599c",
+        "--espera-ticket",
+        "WOT-2026-599a",
+        "--espera-ticket",
+        "WOT-2026-226j",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        "--apply",
+        ledger=ledger,
+        roster=roster,
+    )
+    row = json.loads(registry.read_text())["sessions"][0]
+    assert result.returncode == 0 and row["status"] == "PAUSADA", result.stderr
+    assert row["pausa"]["espera"] == "espera 599c"
+    assert row["pausa"]["tickets"] == ["WOT-2026-599a", "WOT-2026-226j"]
+    assert datetime.fromisoformat(row["pausa"]["desde"]).utcoffset() is not None
+    assert (
+        'espera=\\"espera 599c\\" tickets=WOT-2026-599a,WOT-2026-226j'
+        in ledger.read_text()
+    )
+
+
+def test_599c_c01c_dry_run_shows_pause_plan(tmp_path):
+    """Show a complete dry-run pause plan without mutating the registry.
+
+    Before: an active row is serialized and its bytes are captured.
+    During: request PAUSADA with wait text and two wait tickets without --apply.
+    After: rc 0 prints a pause pair containing null and the new object, while bytes stay equal.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry, [_599c_row()])
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--status",
+        "PAUSADA",
+        "--espera",
+        "x",
+        "--espera-ticket",
+        "WOT-2026-599a",
+        "--espera-ticket",
+        "WOT-2026-226j",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        ledger=ledger,
+    )
+    plan = json.loads(result.stdout)
+    assert result.returncode == 0
+    assert registry.read_bytes() == before
+    assert plan["cambios"]["pausa"][0] is None
+    assert plan["cambios"]["pausa"][1]["espera"] == "x"
+    assert plan["cambios"]["pausa"][1]["tickets"] == [
+        "WOT-2026-599a",
+        "WOT-2026-226j",
+    ]
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("before_status,new_status", [("ACTIVA", "ASENTADA")])
+def test_599c_c01d_lock_recheck_rejects_stale_pause(
+    tmp_path, monkeypatch, capsys, before_status, new_status
+):
+    """Reject a pause when the locked reread observes a changed source row.
+
+    Before: the command starts from an eligible active or paused row.
+    During: the apply hook changes the row before the real mutation path runs.
+    After: rc 2 names the pause transition and leaves the already-changed bytes intact.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(
+        registry,
+        [
+            _599c_row(
+                status=before_status,
+                **(
+                    {
+                        "pausa": {
+                            "espera": "old",
+                            "tickets": [],
+                            "desde": "2026-12-20T10:00:00+01:00",
+                        }
+                    }
+                    if before_status == "PAUSADA"
+                    else {}
+                ),
+            )
+        ],
+    )
+    write_roster(roster)
+    ledger.write_bytes(b"")
+    real = _REGISTRY_OPS_MODULE._apply_change
+    stale = None
+
+    def wrapped(path, *args, **kwargs):
+        nonlocal stale
+        data = json.loads(registry.read_text())
+        data["sessions"][0]["status"] = new_status
+        write_registry(registry, data["sessions"])
+        stale = registry.read_bytes()
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_apply_change", wrapped)
+    transition = (
+        ("--status", "PAUSADA", "--espera", "x")
+        if before_status == "ACTIVA"
+        else ("--espera", "x")
+    )
+    result = _REGISTRY_OPS_MODULE.main(
+        _599c_asiento_args(registry, ledger, roster, *transition, "--apply")
+    )
+    assert result == 2
+    assert stale is not None
+    assert registry.read_bytes() == stale
+    assert "PAUSADA" in capsys.readouterr().err
+    assert ledger.read_bytes() == b""
+
+
+@pytest.mark.parametrize("status", ["pausada", "PAUSADA (x)"])
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c02a_exact_pause_state(tmp_path, status, apply):
+    """Reject non-exact PAUSADA spellings through both CLI modes.
+
+    Before: an implantacion row is active and its artifacts are captured.
+    During: request a lowercase or decorated pause state.
+    After: rc 2, the state-specific diagnostic, and unchanged artifacts are checked.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry, [_599c_row()])
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--status",
+        status,
+        "--espera",
+        "x",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        *("--apply",) if apply else (),
+        ledger=ledger,
+    )
+    _599c_rechaza(
+        result,
+        (before, None),
+        registry,
+        ledger,
+        "PAUSADA",
+    )
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c02b_role_and_origins_rejected(tmp_path, apply):
+    """Reject a pause on an active row owned by the wrong role.
+
+    Before: an orquestadora row is active with empty persistence artifacts.
+    During: request PAUSADA with a valid wait in ensayo or apply mode.
+    After: rc 2 names the role/origin rule and leaves registry and ledger unchanged.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry, [_599c_row(role="orquestadora")])
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--status",
+        "PAUSADA",
+        "--espera",
+        "x",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        *("--apply",) if apply else (),
+        ledger=ledger,
+    )
+    _599c_rechaza(
+        result,
+        (before, None),
+        registry,
+        ledger,
+        "role",
+    )
+
+
+@pytest.mark.parametrize("status", ["ASENTADA", "CANCELADA"])
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c02c_settled_and_cancelled_origins_rejected(tmp_path, status, apply):
+    """Reject settled and cancelled origins through both CLI modes.
+
+    Before: a terminal row and its exact registry bytes are prepared.
+    During: request PAUSADA with a valid wait, optionally applying it.
+    After: rc 2, an origin diagnostic, and no registry or ledger mutation are observed.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry, [_599c_row(status=status)])
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--status",
+        "PAUSADA",
+        "--espera",
+        "x",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        *("--apply",) if apply else (),
+        ledger=ledger,
+    )
+    _599c_rechaza(
+        result,
+        (before, None),
+        registry,
+        ledger,
+        "PAUSADA",
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "role"),
+    [
+        ("IM-599-1", "ACTIVA", "implantacion"),
+        ("IM-599-1", "PARADA", "implantacion"),
+        ("TR-599-1", "ACTIVA", "triaje"),
+    ],
+)
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c02d_valid_origins_pause(tmp_path, code, status, role, apply):
+    """Pause each eligible origin and verify the resulting row at the CLI boundary.
+
+    Before: an eligible implantacion or triaje row is prepared in ACTIVA or PARADA.
+    During: request PAUSADA with a wait in ensayo and apply modes.
+    After: rc 0 and a PAUSADA row with the requested pause payload are observed.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [_599c_row(code, status, role)])
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        code,
+        "--status",
+        "PAUSADA",
+        "--espera",
+        "x",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        *("--apply",) if apply else (),
+    )
+    assert result.returncode == 0, result.stderr
+    if apply:
+        row = json.loads(registry.read_text())["sessions"][0]
+        assert row["status"] == "PAUSADA"
+        assert row["pausa"]["espera"] == "x"
+
+
+@pytest.mark.parametrize("status", ["PAUSADA", "pausada (x)"])
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c02e_alta_rejects_pause_first(tmp_path, status, apply):
+    """Reject every non-ACTIVA alta status and preserve both artifacts.
+
+    Before: an empty registry and a valid implantacion alta command are prepared.
+    During: replace only the value following --status and run ensayo or --apply.
+    After: rc 2 names PAUSADA, registry bytes are unchanged, and no ledger exists.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry)
+    write_roster(roster)
+    args = _wot_183c_alta_args(role="implantacion")
+    args[args.index("--status") + 1] = status
+    args += ["--lentes-previstas", _wot_183c_lenses_json("implantacion")]
+    if apply:
+        args.append("--apply")
+    before = registry.read_bytes()
+    result = run_cli(registry, *args, ledger=ledger, roster=roster, auto_roster=False)
+    assert result.returncode == 2
+    assert "PAUSADA" in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c02e_alta_accepts_activa_control(tmp_path, apply):
+    """Keep the valid ACTIVA alta control green in both execution modes.
+
+    Before: an empty registry and the canonical implantacion alta arguments exist.
+    During: run those arguments with ACTIVA in ensayo or --apply.
+    After: rc 0 confirms the control path still accepts the same declaration.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry)
+    write_roster(roster)
+    args = _wot_183c_alta_args(role="implantacion")
+    args += ["--lentes-previstas", _wot_183c_lenses_json("implantacion")]
+    if apply:
+        args.append("--apply")
+    result = run_cli(registry, *args, ledger=ledger, roster=roster, auto_roster=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_599c_c05a_transfer_pause_and_filters(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    comms = tmp_path / "comms.jsonl"
+    rows = [
+        _599c_row("IM-599-1", reporta_a="CO-A"),
+        _599c_row("TR-599-1", status="PAUSADA", role="triaje", reporta_a="CO-A"),
+    ]
+    write_registry(registry, rows)
+    write_roster(roster)
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-IM-599-1-CO-B",
+                "a": "thread-IM-599-1",
+            }
+        )
+        + "\n"
+    )
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        ledger=ledger,
+        comms_ledger=comms,
+        roster=roster,
+    )
+    assert result.returncode == 0
+    assert registry.read_bytes() == before
+    lines = result.stdout.splitlines()
+    assert lines[0].endswith("aviso")
+    assert any(
+        line.startswith("IM-599-1\t") and line.endswith("ok") for line in lines[1:]
+    )
+    assert any(
+        line.startswith("TR-599-1\t") and line.endswith("EXENTO") for line in lines[1:]
+    )
+    assert not ledger.exists()
+
+
+def test_599c_c05b_apply_marks_only_paused_exempt(tmp_path):
+    """Apply a transfer to both rows and record the paused exemption exactly.
+
+    Before: an active IM and paused TR report to CO-A; only the IM has its aviso.
+    During: apply the CO-A to CO-B transfer with the production CLI.
+    After: both rows report CO-B, TR remains PAUSADA, and both detail lines match.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    comms = tmp_path / "comms.jsonl"
+    rows = [
+        _599c_row(reporta_a="CO-A"),
+        _599c_row("TR-599-1", "PAUSADA", "triaje", "CO-A"),
+    ]
+    write_registry(registry, rows)
+    write_roster(roster)
+    comms.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "resultado": "enviado",
+                    "mensaje_id": f"traspaso-{row['code']}-CO-B",
+                    "a": row["threadId"],
+                }
+            )
+            for row in rows[:1]
+        )
+        + "\n"
+    )
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--apply",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        ledger=ledger,
+        comms_ledger=comms,
+        roster=roster,
+    )
+    assert result.returncode == 0
+    current = json.loads(registry.read_text())["sessions"]
+    assert [row["reporta_a"] for row in current] == ["CO-B", "CO-B"]
+    assert current[1]["status"] == "PAUSADA"
+    assert _transfer_apply_details(ledger) == [
+        "code=IM-599-1 reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-599-1-CO-B",
+        "code=TR-599-1 reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-599-1-CO-B aviso=EXENTO",
+    ]
+
+
+def test_599c_c05c_pause_loss_inside_lock_rejects_all(tmp_path, monkeypatch, capsys):
+    """Reject a transfer when a paused row loses its pause inside the lock.
+
+    Before: active IM and paused TR rows are captured with CO-A ownership.
+    During: the state hook changes TR to ACTIVA and records the post-change bytes.
+    After: the error names TR, registry equals those bytes, both owners stay CO-A, and ledger has no rows.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    comms = tmp_path / "comms.jsonl"
+    rows = [
+        _599c_row(reporta_a="CO-A"),
+        _599c_row("TR-599-1", "PAUSADA", "triaje", "CO-A"),
+    ]
+    write_registry(registry, rows)
+    write_roster(roster)
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-IM-599-1-CO-B",
+                "a": "thread-IM-599-1",
+            }
+        )
+        + "\n"
+    )
+    ledger.write_bytes(b"")
+    real = _REGISTRY_OPS_MODULE._traspaso_aviso_states
+    wrapped_bytes = None
+
+    def wrapped(*args, **kwargs):
+        nonlocal wrapped_bytes
+        states = real(*args, **kwargs)
+        data = json.loads(registry.read_text())
+        data["sessions"][1]["status"] = "ACTIVA"
+        write_registry(registry, data["sessions"])
+        wrapped_bytes = registry.read_bytes()
+        return states
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_traspaso_aviso_states", wrapped)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            "traspaso",
+            "--de",
+            "CO-A",
+            "--a",
+            "CO-B",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--roster",
+            str(roster),
+            "--comms-ledger",
+            str(comms),
+            "--by",
+            "x",
+            "--reason",
+            "x",
+            "--apply",
+        ]
+    )
+    assert result == 2
+    assert "TR-599-1" in capsys.readouterr().err
+    assert wrapped_bytes is not None
+    assert registry.read_bytes() == wrapped_bytes
+    current = json.loads(registry.read_text())["sessions"]
+    assert [row["reporta_a"] for row in current] == ["CO-A", "CO-A"]
+    assert ledger.read_text() == ""
+
+
+def test_599c_c01e_paused_renewal_loss_inside_lock_rejects(
+    tmp_path, monkeypatch, capsys
+):
+    """Reject renewal when a paused row becomes active inside the lock.
+
+    Before: the row is paused and has an existing pause payload.
+    During: the apply hook changes its status before the locked mutation.
+    After: rc 2 names the pause transition and preserves the changed registry bytes.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(
+        registry,
+        [
+            _599c_row(
+                status="PAUSADA", pausa={"espera": "old", "tickets": [], "desde": "now"}
+            )
+        ],
+    )
+    write_roster(roster)
+    ledger.write_bytes(b"")
+    real = _REGISTRY_OPS_MODULE._apply_change
+    stale = None
+
+    def wrapped(path, *args, **kwargs):
+        nonlocal stale
+        data = json.loads(registry.read_text())
+        data["sessions"][0]["status"] = "ACTIVA"
+        write_registry(registry, data["sessions"])
+        stale = registry.read_bytes()
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_apply_change", wrapped)
+    result = _REGISTRY_OPS_MODULE.main(
+        _599c_asiento_args(registry, ledger, roster, "--espera", "new", "--apply")
+    )
+    assert result == 2
+    assert stale is not None
+    assert registry.read_bytes() == stale
+    assert "PAUSADA" in capsys.readouterr().err
+    assert ledger.read_bytes() == b""
+
+
+def test_599c_c05h_pause_appearing_inside_lock_is_exempt(tmp_path, monkeypatch):
+    """Record a paused row that appears during the locked transfer recheck.
+
+    Before: only an active IM exists and its comms confirmation is available.
+    During: the state hook appends a paused TR before the transfer applies.
+    After: both rows move to CO-B, TR stays paused, and the exact exemption detail is written.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    comms = tmp_path / "comms.jsonl"
+    rows = [_599c_row(reporta_a="CO-A")]
+    write_registry(registry, rows)
+    write_roster(roster)
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-IM-599-1-CO-B",
+                "a": "thread-IM-599-1",
+            }
+        )
+        + "\n"
+    )
+    real = _REGISTRY_OPS_MODULE._traspaso_aviso_states
+
+    def wrapped(*args, **kwargs):
+        states = real(*args, **kwargs)
+        data = json.loads(registry.read_text())
+        data["sessions"].append(
+            _599c_row("TR-599-1", status="PAUSADA", role="triaje", reporta_a="CO-A")
+        )
+        write_registry(registry, data["sessions"])
+        return states
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_traspaso_aviso_states", wrapped)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            "traspaso",
+            "--de",
+            "CO-A",
+            "--a",
+            "CO-B",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--roster",
+            str(roster),
+            "--comms-ledger",
+            str(comms),
+            "--by",
+            "x",
+            "--reason",
+            "x",
+            "--apply",
+        ]
+    )
+    assert result == 0
+    current = json.loads(registry.read_text())["sessions"]
+    assert [row["reporta_a"] for row in current] == ["CO-B", "CO-B"]
+    assert current[1]["status"] == "PAUSADA"
+    assert _transfer_apply_details(ledger) == [
+        "code=IM-599-1 reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-599-1-CO-B",
+        "code=TR-599-1 reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-599-1-CO-B aviso=EXENTO",
+    ]
+
+
+def test_599c_c12_document_has_pause_and_resume_orders(tmp_path):
+    """Execute both documented pause and resume orders against one toy registry.
+
+    Before: the A-25 document section is normalized and its two asiento commands are parsed.
+    During: substitute placeholders, execute both documented --apply commands, and inspect order text.
+    After: pause then resume mutate the row as documented and all ordering invariants are present.
+    """
+    import shlex
+
+    document = (
+        ROOT / ".agent" / "rules" / "common" / "arranque_coordinadora_agnostica.md"
+    ).read_text(encoding="utf-8")
+    section = document.split("<!-- ACTIVIDAD: A-25", 1)[1].split("<!-- ACTIVIDAD:", 1)[
+        0
+    ]
+    plano = " ".join(section.split())
+    steps = re.split(r" (?=[1-6]\. )", plano)
+    step_5 = next(step for step in steps if step.startswith("5. "))
+    step_6 = next(step for step in steps if step.startswith("6. "))
+    orders = re.findall(r"`([^`]+)`", plano)
+    orders = [
+        order
+        for order in orders
+        if "registry_ops.py asiento" in order and " --status " in order
+    ]
+    assert len(orders) == 2
+    assert orders[0].startswith("registry_ops.py asiento")
+    assert orders[1].startswith("registry_ops.py asiento")
+
+    filled = []
+    for order in orders:
+        command = re.sub(r"\[[^\]]*\]", "", order)
+        command = command.replace("<codigo>", "IM-599-1")
+        command = command.replace("<que espera>", "un hueco")
+        command = command.replace("<motivo>", "motivo")
+        parts = shlex.split(command)
+        assert parts[0] == "registry_ops.py"
+        filled.append([sys.executable, str(SCRIPT), *parts[1:]])
+
+    registry = tmp_path / "toy_registry.json"
+    ledger = tmp_path / "toy_ledger.jsonl"
+    roster = tmp_path / "toy_roster.json"
+    try:
+        write_registry(registry, [_599c_row()])
+        write_roster(roster)
+        for command, expected_status, expected_pause in zip(
+            filled, ("PAUSADA", "ACTIVA"), (True, False), strict=True
+        ):
+            command += [
+                "--registry",
+                str(registry),
+                "--ledger",
+                str(ledger),
+                "--roster",
+                str(roster),
+                "--by",
+                "c12",
+            ]
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False
+            )
+            assert result.returncode == 0, result.stderr
+            row = json.loads(registry.read_text())["sessions"][0]
+            assert row["status"] == expected_status
+            if expected_pause:
+                assert row["pausa"]["espera"] == "un hueco"
+            else:
+                assert "pausa" not in row
+        assert step_5.index("solo con hueco libre") < step_5.index("P10")
+        asiento_index = step_5.index("registry_ops.py asiento")
+        assert step_5.index("solo con hueco libre") < asiento_index
+        assert step_5.index("P10") < asiento_index
+        assert "Asentar una IM, TR o VP terminada" in step_6
+        assert "## Asentar una IM, TR o VP terminada" in document.splitlines()
+    finally:
+        for path in (registry, ledger, roster):
+            if path.exists():
+                path.unlink()
+
+
+def test_599c_c02f_closure_message_names_pause_wait(tmp_path):
+    """Use asiento to verify the post-cutoff closure diagnostic at the CLI boundary.
+
+    Before: a recent active implantacion row is stored in the temporary registry.
+    During: request TERMINADA through run_cli without applying a mutation.
+    After: rc 2 names PAUSADA and --espera in the real diagnostic.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [_599c_row(started="2026-12-20T10:00:00+01:00")])
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--status",
+        "TERMINADA",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+    )
+    assert result.returncode == 2
+    assert "PAUSADA" in result.stderr
+    assert "--espera" in result.stderr
+
+
+def test_599c_c03a_reopen_removes_pause(tmp_path):
+    """Reopen a paused row through the asiento CLI and remove its pause payload.
+
+    Before: an applied registry row is PAUSADA with a complete pause object.
+    During: request ACTIVA with --apply through the production command boundary.
+    After: rc 0, ACTIVA status, and no pausa key remain in the written row.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(
+        registry,
+        [
+            _599c_row(
+                status="PAUSADA", pausa={"espera": "x", "tickets": [], "desde": "now"}
+            )
+        ],
+    )
+    write_roster(roster)
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--status",
+        "ACTIVA",
+        "--apply",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        ledger=ledger,
+        roster=roster,
+    )
+    row = json.loads(registry.read_text())["sessions"][0]
+    assert result.returncode == 0
+    assert row["status"] == "ACTIVA"
+    assert "pausa" not in row
+
+
+def test_599c_c03b_renew_restarts_pause(tmp_path):
+    """Renew a pause through the CLI and replace its wait metadata.
+
+    Before: a paused row has an old wait, ticket, and timestamp.
+    During: apply a new wait without supplying new tickets.
+    After: the new text and empty ticket list are stored with a later timestamp.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    old = "2026-12-20T10:00:00+01:00"
+    write_registry(
+        registry,
+        [
+            _599c_row(
+                status="PAUSADA",
+                pausa={"espera": "old", "tickets": ["WOT-2026-599a"], "desde": old},
+            )
+        ],
+    )
+    write_roster(roster)
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--espera",
+        "new",
+        "--apply",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        ledger=ledger,
+        roster=roster,
+    )
+    pause = json.loads(registry.read_text())["sessions"][0]["pausa"]
+    assert result.returncode == 0
+    assert pause["espera"] == "new"
+    assert pause["tickets"] == []
+    assert datetime.fromisoformat(pause["desde"]) > datetime.fromisoformat(old)
+
+
+def test_599c_c03c_other_field_preserves_pause(tmp_path):
+    """Keep pausa as it was, present or missing, when another field changes.
+
+    Before: one paused row has a known pause object and IM-599-2 is paused without one.
+    During: apply a worktree change to each row through asiento.
+    After: both rows change worktree; the first keeps its pause, the second has none.
+    """
+    pause = {"espera": "x", "tickets": [], "desde": "now"}
+    registry = tmp_path / "registry.json"
+    roster = tmp_path / "roster.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(
+        registry,
+        [
+            _599c_row(status="PAUSADA", pausa=pause),
+            _599c_row("IM-599-2", status="PAUSADA"),
+        ],
+    )
+    write_roster(roster)
+    for code in ("IM-599-1", "IM-599-2"):
+        result = run_cli(
+            registry,
+            "asiento",
+            "--code",
+            code,
+            "--worktree",
+            "z",
+            "--apply",
+            "--reason",
+            "x",
+            "--by",
+            "x",
+            ledger=ledger,
+            roster=roster,
+        )
+        assert result.returncode == 0, result.stderr
+    rows = json.loads(registry.read_text())["sessions"]
+    assert [row["worktree"] for row in rows] == ["z", "z"]
+    assert rows[0]["pausa"] == pause
+    assert "pausa" not in rows[1]
+
+
+@pytest.mark.parametrize(
+    ("initial_status", "transition"),
+    [
+        ("ACTIVA", ("--espera", "x")),
+        (
+            "PAUSADA",
+            ("--status", "ACTIVA", "--espera", "x"),
+        ),
+    ],
+    ids=["active-wait", "paused-reopen-wait"],
+)
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c03d_wait_transition_rejected(
+    tmp_path, initial_status, transition, apply
+):
+    """Reject --espera from active and paused origins in both modes.
+
+    Before: the selected origin row and both artifact fingerprints are captured.
+    During: request --espera directly or while reopening a paused row.
+    After: rc 2 names PAUSADA and the registry and ledger fingerprints are unchanged.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    row = _599c_row(status=initial_status)
+    if initial_status == "PAUSADA":
+        row["pausa"] = {"espera": "old", "tickets": [], "desde": "now"}
+    write_registry(registry, [row])
+    before_registry = registry.read_bytes()
+    before_ledger = ledger.read_bytes() if ledger.exists() else None
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        *transition,
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        *("--apply",) if apply else (),
+        ledger=ledger,
+    )
+    _599c_rechaza(
+        result,
+        (before_registry, before_ledger),
+        registry,
+        ledger,
+        "PAUSADA",
+    )
+
+
+@pytest.mark.parametrize(
+    "bad", ["WT-2026-599a", "WOT-2026-599aa", "WOT-2026-599A", "599a"]
+)
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c03e_wait_ticket_grammar_rejected(tmp_path, bad, apply):
+    """Reject every malformed wait-ticket spelling at the CLI boundary.
+
+    Before: a paused row is ready for renewal and its bytes are captured.
+    During: renew with one malformed ticket, in ensayo or apply mode.
+    After: rc 2 names the ticket syntax and leaves both artifacts unchanged.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(
+        registry,
+        [
+            _599c_row(
+                status="PAUSADA", pausa={"espera": "old", "tickets": [], "desde": "now"}
+            )
+        ],
+    )
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--espera",
+        "x",
+        "--espera-ticket",
+        bad,
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        *("--apply",) if apply else (),
+        ledger=ledger,
+    )
+    _599c_rechaza(result, (before, None), registry, ledger, "ticket")
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry", "apply"])
+def test_599c_c03e_wait_ticket_requires_wait(tmp_path, apply):
+    """Reject a valid wait-ticket when --espera is absent.
+
+    Before: a paused row and its registry fingerprint are prepared.
+    During: submit the correctly spelled ticket in ensayo or --apply without --espera.
+    After: rc 2 names the missing --espera requirement and preserves both artifacts.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(
+        registry,
+        [
+            _599c_row(
+                status="PAUSADA", pausa={"espera": "old", "tickets": [], "desde": "now"}
+            )
+        ],
+    )
+    before_registry = registry.read_bytes()
+    before_ledger = ledger.read_bytes() if ledger.exists() else None
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-599-1",
+        "--espera-ticket",
+        "WOT-2026-599a",
+        "--reason",
+        "x",
+        "--by",
+        "x",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    _599c_rechaza(
+        result,
+        (before_registry, before_ledger),
+        registry,
+        ledger,
+        "--espera-ticket exige --espera",
+    )
+
+
+def test_599c_c05d_only_paused_transfer_needs_no_ledger(tmp_path):
+    """Transfer a paused row without a comms ledger and keep its status.
+
+    Before: one paused TR reports to CO-A and no comms ledger is supplied.
+    During: apply the transfer through the production command boundary.
+    After: rc 0, ownership changes to CO-B, status remains PAUSADA, and detail is exact.
+    """
+    registry = tmp_path / "registry.json"
+    roster = tmp_path / "roster.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry, [_599c_row(status="PAUSADA", reporta_a="CO-A")])
+    write_roster(roster)
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--apply",
+        "--by",
+        "x",
+        "--reason",
+        "x",
+        ledger=ledger,
+        roster=roster,
+    )
+    assert result.returncode == 0
+    row = json.loads(registry.read_text())["sessions"][0]
+    assert row["reporta_a"] == "CO-B"
+    assert row["status"] == "PAUSADA"
+    assert _transfer_apply_details(ledger) == [
+        "code=IM-599-1 reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-599-1-CO-B aviso=EXENTO"
+    ]
+
+
+@pytest.mark.parametrize("empty_comms", [False, True], ids=["missing", "empty"])
+def test_599c_c05e_active_transfer_still_needs_ledger(tmp_path, empty_comms):
+    """Require comms evidence for active rows while exempting paused rows.
+
+    Before: IM is active and TR is paused; registry bytes are captured with missing or empty comms.
+    During: apply an unfiltered transfer without usable comms evidence.
+    After: rc 2 names IM but not TR and leaves registry bytes unchanged.
+    """
+    registry = tmp_path / "registry.json"
+    roster = tmp_path / "roster.json"
+    comms = tmp_path / "comms.jsonl"
+    write_registry(registry, [_599c_row(reporta_a="CO-A")])
+    write_registry(
+        registry,
+        [
+            _599c_row("IM-599-1", reporta_a="CO-A"),
+            _599c_row("TR-599-1", "PAUSADA", "triaje", "CO-A"),
+        ],
+    )
+    write_roster(roster)
+    if empty_comms:
+        comms.write_text("")
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--apply",
+        "--by",
+        "x",
+        "--reason",
+        "x",
+        ledger=tmp_path / "changes.jsonl",
+        comms_ledger=comms if empty_comms else None,
+        roster=roster,
+    )
+    assert result.returncode == 2
+    assert "IM-599-1" in result.stderr
+    assert "TR-599-1" not in result.stderr
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("selector", "requested"),
+    [
+        (("--puesto", "IM"), "IM-599-1"),
+        (("--puesto", "TR"), "TR-599-1"),
+        (("--codigo", "IM-599-1"), "IM-599-1"),
+        (("--codigo", "TR-599-1"), "TR-599-1"),
+    ],
+    ids=["puesto-im", "puesto-tr", "codigo-im", "codigo-tr"],
+)
+def test_599c_c05f_transfer_filters_paused(tmp_path, selector, requested):
+    """Apply each selector to paused rows without comms evidence.
+
+    Before: paused IM and TR rows both report to CO-A and no comms ledger exists.
+    During: apply one puesto or codigo selector through the CLI.
+    After: rc 0 moves only the requested row to CO-B; the other remains CO-A.
+    """
+    registry = tmp_path / "registry.json"
+    roster = tmp_path / "roster.json"
+    write_registry(
+        registry,
+        [
+            _599c_row(status="PAUSADA", reporta_a="CO-A"),
+            _599c_row("TR-599-1", "PAUSADA", "triaje", "CO-A"),
+        ],
+    )
+    write_roster(roster)
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        *selector,
+        "--apply",
+        "--by",
+        "x",
+        "--reason",
+        "x",
+        roster=roster,
+    )
+    assert result.returncode == 0
+    current = json.loads(registry.read_text())["sessions"]
+    owners = {row["code"]: row["reporta_a"] for row in current}
+    assert owners[requested] == "CO-B"
+    other = "TR-599-1" if requested == "IM-599-1" else "IM-599-1"
+    assert owners[other] == "CO-A"
+
+
+def test_599c_c05g_parada_is_not_transferable(tmp_path):
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [_599c_row(status="PARADA", reporta_a="CO-A")])
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--codigo",
+        "IM-599-1",
+        "--by",
+        "x",
+        "--reason",
+        "x",
+    )
+    assert result.returncode == 2 and "no esta viva" in result.stderr

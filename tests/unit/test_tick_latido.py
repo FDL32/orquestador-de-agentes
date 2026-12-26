@@ -521,7 +521,7 @@ def test_599b_b02a_familias_y_recibo(tmp_path, monkeypatch) -> None:
 def test_599b_b02b_stall_lines_complete(tmp_path, monkeypatch) -> None:
     """Before: stall emits status lines and an unkeyed warning. During: run tick. After: every line remains intact."""
     world = Mundo(tmp_path, monkeypatch)
-    data = b"ASENTAR IM-1 hilo=x\nESPERA IM-2 hilo=y\nNO_MEDIDO IM-3 hilo=z\nASIENTO 1/3 orden\nCTX_LECTURA code=CO-901 estado=OK tramo=1\nAVISO: linea sin clave\n"
+    data = b"ASENTAR IM-1 hilo=x\nESPERA IM-2 hilo=y\nPAUSADA IM-4 hilo=w\nNO_MEDIDO IM-3 hilo=z\nASIENTO 1/3 orden\nCTX_LECTURA code=CO-901 estado=OK tramo=1\nAVISO: linea sin clave\n"
     world.responses["stall"] = (1, data, b"", "")
     assert world.tick() == 1
     for line in data.decode().splitlines():

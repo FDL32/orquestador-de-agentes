@@ -1252,7 +1252,14 @@ def _main_engine(  # noqa: C901
             lines = data.decode("utf-8", errors="backslashreplace").splitlines()
             for line in lines:
                 if line.startswith(
-                    ("ASENTAR", "ESPERA", "NO_MEDIDO", "ASIENTO", "CTX_LECTURA")
+                    (
+                        "ASENTAR",
+                        "ESPERA",
+                        "PAUSADA",
+                        "NO_MEDIDO",
+                        "ASIENTO",
+                        "CTX_LECTURA",
+                    )
                 ):
                     print(line)
                 if (

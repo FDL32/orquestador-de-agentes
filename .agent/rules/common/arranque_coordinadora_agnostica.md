@@ -173,7 +173,8 @@ obligatorias de cada programa, en su `--help`.
 Lo hace la coordinadora entrante cuando el roster la da por activa, con
 `scripts/flight/registry_ops.py traspaso --de <saliente> --a <entrante>`:
 
-1. Sin `--apply` no escribe: imprime las IM y TR vivas que reportan a la saliente y el
+1. Sin `--apply` no escribe: imprime las IM y TR vivas o en PAUSADA que reportan a la
+   saliente y el
    `mensaje_id` del aviso de cada una. Los topes son los de P10: 2 IM y 2 TR de la
    coordinadora, que pasan a la entrante sin parar su trabajo, y 1 IM y 1 TR del puesto
    de la supervisora, que son de la supervisora nueva y conservan su orden
@@ -181,13 +182,16 @@ Lo hace la coordinadora entrante cuando el roster la da por activa, con
    coordinadora con `--codigo <codigo>`, uno por sesion, y se repite el ensayo: sin
    `--codigo` ni `--puesto` se mueven todas las que reportan a la saliente. Las del
    puesto que sigan a nombre de la supervisora anterior van en otra orden, con `--de`
-   la anterior, `--a` la nueva y tambien `--codigo`.
-2. Avisar a cada sesion y registrar el envio con ese `mensaje_id`, segun
+   la anterior, `--a` la nueva y tambien `--codigo`. Con `--codigo` hay que nombrar
+   tambien las pausadas: ningun aviso dice que una se ha quedado atras.
+2. Avisar a cada sesion viva, no a las que esten en PAUSADA, y registrar el envio con ese
+   `mensaje_id`, segun
    `docs/protocol/flight_supervision.md`, «6. Envios entre sesiones».
 3. Repetir con `--apply`, los mismos `--codigo` del ensayo y `--comms-ledger` en el
    `comms_ledger.jsonl` del vuelo o de operaciones, que son los dos que mira el aviso
    del paso 4. Sin aviso registrado lo rechaza; la excepcion es `--sin-aviso <codigo>`,
-   una por sesion. Tambien lo rechaza con una suite viva o un relevo a medias: se espera
+   una por sesion. Una PAUSADA va sin aviso y sin `--sin-aviso`. Tambien lo rechaza con una
+   suite viva o un relevo a medias: se espera
    y se repite.
 4. En el tick siguiente no debe salir `traspaso-pendiente` ni `traspaso-sin-aviso`.
 
@@ -233,24 +237,29 @@ un agente no esta en el registro. No mira si trabaja ni si ya esta asentado.
 4. Una CO relevada se asienta segun P24.
 5. Si no es nada de eso, no tocarlo: anotar en la OPERACION que hilo es y escalar.
 
-<!-- ACTIVIDAD: A-25 | poner en pausa y reanudar una IM o un TR | PARCIAL | dueno=aqui | programa=scripts/flight/registry_ops.py asiento | control=ninguno | deuda=WOT-2026-599c -->
+<!-- ACTIVIDAD: A-25 | poner en pausa y reanudar una IM o un TR | TIPIFICADA | dueno=aqui | programa=scripts/flight/registry_ops.py asiento | control=scripts/flight/flight_stall_check.py#im-sin-asentar-pausada | deuda=ninguna -->
 ### Poner en pausa y reanudar una IM o un TR
 
 Para la sesion que ha hecho todo lo que podia y espera algo de fuera: otro ticket, un
 hueco o una respuesta. Una pausada no ocupa puesto (usuario
 bbdb2277-a518-4b16-a79a-7d5676bb3cb4). Nunca con turno de pruebas, hijos o tareas vivos.
 
-1. Pausar: `registry_ops.py asiento --code <codigo> --status PARADA --reason <que espera,
-   y si hay cambios sin commit> --apply`. El mismo estado sirve hoy para un cierre sin
-   entrega: el motivo es lo unico que los distingue, y empieza por «PAUSA:».
-2. El arbol se conserva. Con cambios sin commit no se retira.
+1. Pausar: `registry_ops.py asiento --code <codigo> --status PAUSADA --espera "<que espera>"
+   [--espera-ticket <WOT-...>] --reason <motivo> --apply`. Un `--espera-ticket` por ticket.
+   PARADA es otra cosa: un cierre sin entrega.
+2. El arbol se conserva y el hilo NO se asienta en T3: con el hilo asentado, la retirada
+   automatica puede llevarse un arbol que solo tenga ficheros nuevos sin anadir.
 3. La plaza se repone en el mismo tick (P2).
-4. Cada pausada, con lo que espera, va en la OPERACION y en el HANDOFF, y se repasa en
-   cada tick. Ningun aviso dice que espera ni cuando reanudarla: con PARADA deja de
-   salir en `im-sin-asentar` y de contar en los topes. Mientras su hilo siga sin
-   asentar, el tick puede proponer su asiento o pedir copia de sus cambios: es
-   esperado y no se asienta por eso.
-5. Reanudar, en este orden: si ha habido un relevo, `asiento --reporta-a <su dueno de
-   ahora>`; `--status ACTIVA`; y despues el mensaje a la sesion. El dueno se corrige con
-   la fila todavia PARADA: `traspaso` no mueve las pausadas, y en una viva el programa
-   rechaza `--reporta-a`. Lo hace quien la reanuda.
+4. El tick lista las pausadas, y avisa cuando ya se han integrado los tickets que
+   esperaba o cuando lleva 24 horas. Si debe seguir en pausa, se renueva repitiendo el paso 1.
+5. Reanudar, solo con hueco libre en su puesto dentro de los topes de P10; sin hueco,
+   sigue en pausa. En este orden: `registry_ops.py asiento --code <codigo> --status ACTIVA
+   --reason <motivo> --apply`; comprobar que la fila dice ACTIVA; y despues el mensaje a la
+   sesion. Sin `--apply` solo imprime el plan, con rc 0, y la fila sigue en pausa. Antes de
+   estar ACTIVA no puede escribir en su carpeta de D. En un relevo, `traspaso` mueve
+   tambien las pausadas, sin aviso; si alguna sigue a nombre de la anterior, antes de
+   reanudarla: `asiento --code <codigo> --reporta-a <su dueno de ahora> --reason <motivo>
+   --apply`.
+6. Una pausa no acaba al reanudar, sino al asentar: causa anotada (1), causa resuelta (4),
+   reanudada (5), trabajo acabado (commit, lentes, pruebas y LISTO) y «Asentar una IM, TR o
+   VP terminada». Si la causa ya no se va a resolver, se cierra como FALLIDA o CANCELADA.

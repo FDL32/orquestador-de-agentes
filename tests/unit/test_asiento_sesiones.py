@@ -950,3 +950,168 @@ def test_599a_store_por_defecto(caso, tmp_path, monkeypatch):
     )
     igual = Path(valor) == esperado
     assert igual
+
+
+def _599c_set_pause(mundo, code="IM-599-1", **pause):
+    """Set a paused row in the isolated session registry fixture.
+
+    Before: the fixture contains a session selected by code.
+    During: replace its status and pause metadata in the temporary registry.
+    After: the production reader can observe the requested paused payload.
+    """
+    data = json.loads((mundo.flight / "session_registry.json").read_text())
+    row = next(item for item in data["sessions"] if item["code"] == code)
+    row["status"] = "PAUSADA"
+    row["pausa"] = pause
+    (mundo.flight / "session_registry.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+
+
+def test_599c_c10a_paused_rows_show_wait_and_since(mundo):
+    """Show normalized wait text and the pause timestamp for two rows.
+
+    Before: two measured sessions are prepared, one dirty and one clean.
+    During: both rows are marked PAUSADA and reviewed through revisa.
+    After: rc 0 returns both rows with PAUSADA and their wait/since details.
+    """
+    _thread_1, tree_1 = mundo.sesion(minutos=60, commit=False)
+    (tree_1 / "dirty.txt").write_text("dirty", encoding="ascii")
+    _thread_2, _tree_2 = mundo.sesion(codigo="IM-599-2", minutos=60, commit=True)
+    _599c_set_pause(
+        mundo,
+        espera=" espera\n dirty wait ",
+        tickets=["WOT-2026-599a"],
+        desde="2026-12-26T08:00:00+01:00",
+    )
+    data = json.loads((mundo.flight / "session_registry.json").read_text())
+    data["sessions"][1]["status"] = "PAUSADA"
+    data["sessions"][1]["pausa"] = {
+        "espera": "clean wait",
+        "tickets": [],
+        "desde": "2026-12-26T09:00:00+01:00",
+    }
+    (mundo.flight / "session_registry.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    rows, rc = mundo.revisa()
+    assert rc == 0
+    assert [row.estado for row in rows] == ["PAUSADA", "PAUSADA"]
+    assert rows[0].pendiente is False
+    assert rows[1].pendiente is False
+    assert mundo.module.linea(rows[0]).startswith("PAUSADA IM-599-1 ")
+    assert "dirty wait" in mundo.module.linea(rows[0])
+    assert "2026-12-26T08:00:00+01:00" in mundo.module.linea(rows[0])
+    assert mundo.module.linea(rows[1]).startswith("PAUSADA IM-599-2 ")
+    assert "clean wait" in mundo.module.linea(rows[1])
+    assert "2026-12-26T09:00:00+01:00" in mundo.module.linea(rows[1])
+
+
+@pytest.mark.parametrize("code", ["IM-599-1", "IM-599-2"])
+def test_599c_c10b_code_paused_returns_one(mundo, code, capsys):
+    """Return rc 1 and print a paused row for the code filter.
+
+    Before: IM-599-1 has an uncommitted file and IM-599-2 a clean own commit.
+    During: invoke the public --code CLI path for the paused row.
+    After: the command returns one and prints the PAUSADA line of that code.
+    """
+    dirty = code == "IM-599-1"
+    _thread, tree = mundo.sesion(codigo=code, minutos=60, commit=not dirty)
+    if dirty:
+        (tree / "dirty.txt").write_text("dirty", encoding="ascii")
+    _599c_set_pause(
+        mundo, code=code, espera="ticket", tickets=[], desde="2026-12-26T08:00:00+01:00"
+    )
+    rc = mundo.cli("--code", code)
+    output = capsys.readouterr().out
+    assert rc == 1
+    assert output.startswith(f"PAUSADA {code} ")
+
+
+def test_599c_c10c_paused_only_own_post_even_without_minutes(mundo):
+    """Filter paused rows by their own post even when minutes differ.
+
+    Before: two IM rows are paused, one stopped 60 minutes ago and one without runs.
+    During: review once as supervisora and once as coordinadora.
+    After: supervisora sees none and coordinadora sees both.
+    """
+    mundo.sesion(codigo="IM-599-1", minutos=60)
+    mundo.sesion(codigo="IM-599-2", minutos=60)
+    mundo.sql(
+        "DELETE FROM orchestration_v2_projection_runs WHERE thread_id = ?",
+        ("thread-2",),
+    )
+    data = json.loads((mundo.flight / "session_registry.json").read_text())
+    for row in data["sessions"]:
+        row["status"] = "PAUSADA"
+        row["pausa"] = {
+            "espera": "x",
+            "tickets": [],
+            "desde": "2026-12-26T08:00:00+01:00",
+        }
+    (mundo.flight / "session_registry.json").write_text(
+        json.dumps(data), encoding="utf-8"
+    )
+    supervisora, _rc = mundo.revisa(puesto="supervisora")
+    coordinadora, _rc = mundo.revisa(puesto="coordinadora")
+    assert supervisora == []
+    assert [row.codigo for row in coordinadora] == ["IM-599-1", "IM-599-2"]
+    assert coordinadora[1].minutos is None
+
+
+def test_599c_c10d_child_alive_stays_viva(mundo):
+    """Preserve VIVA when a paused row has a live child projection.
+
+    Before: a paused session with a finished run has a running app-owned child.
+    During: classify it through the public single-row review path.
+    After: the result remains VIVA.
+    """
+    thread, _tree = mundo.sesion(minutos=60)
+    _599c_set_pause(
+        mundo, espera="child", tickets=[], desde="2026-12-26T08:00:00+01:00"
+    )
+    mundo.sql(
+        "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?)",
+        (thread, "child-thread", "app_owned", "running", None),
+    )
+    row, rc = mundo.una()
+    assert row.estado == "VIVA"
+    assert rc == 0
+
+
+def test_599c_c10e_missing_tree_stays_no_medido(mundo):
+    """Keep NO_MEDIDO when a paused row has no measurable worktree.
+
+    Before: the session payload has no worktree path.
+    During: review the row through the public CLI-backed helper.
+    After: the row is NO_MEDIDO and rc 2.
+    """
+    mundo.sesion(minutos=60, payload_extra={"worktreePath": None})
+    _599c_set_pause(mundo, espera="tree", tickets=[], desde="2026-12-26T08:00:00+01:00")
+    row, rc = mundo.una()
+    assert row.estado == "NO_MEDIDO" and rc == 2
+
+
+@pytest.mark.parametrize(
+    "pause",
+    [
+        {},
+        {"espera": "", "tickets": [], "desde": "2026-12-26T08:00:00+01:00"},
+        {"espera": 4, "tickets": [], "desde": "2026-12-26T08:00:00+01:00"},
+        {"espera": "x", "tickets": "x", "desde": "2026-12-26T08:00:00+01:00"},
+        {"espera": "x", "tickets": [4], "desde": "2026-12-26T08:00:00+01:00"},
+        {"espera": "x", "tickets": [], "desde": 4},
+    ],
+    ids=["missing", "blank", "number", "tickets-text", "ticket-number", "since-number"],
+)
+def test_599c_c10f_bad_pause_has_wait_diagnostic(mundo, pause):
+    """Diagnose malformed pause metadata without raising.
+
+    Before: a paused row receives one malformed pause shape.
+    During: classify it through the public single-row review path.
+    After: the result remains PAUSADA with the missing-wait diagnostic.
+    """
+    mundo.sesion(minutos=60)
+    _599c_set_pause(mundo, **pause)
+    row, _rc = mundo.una()
+    assert row.estado == "PAUSADA" and row.motivo == "sin dato de que espera"

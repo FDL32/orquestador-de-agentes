@@ -237,6 +237,7 @@ HUECO_FREEZE_MAX_H = 24
 GRACIA_IM_MIN = 5
 GRACIA_MIN = 15
 EXPOSICION_H = 24
+PAUSA_AVISO_H = 24
 ILEGIBLES_MAX_FRAC = 0.5
 HUERFANO_CAP_TICK = 10
 CO_TOPE = 3
@@ -5512,21 +5513,89 @@ def check_asiento_generalizado(out, st):  # noqa: C901 - cruza registry, espera 
     return found
 
 
+def _pause_resume_order(code, tickets):
+    """Build the executable registry command for a paused session.
+
+    Before: ``code`` identifies a registry row and ``tickets`` are integrated.
+    During: resolve the sibling registry, ledger, and roster paths.
+    After: return one pasteable command with only ``--by`` left symbolic.
+    """
+    registry = CFG.registry.resolve().as_posix()
+    ledger = CFG.registry.with_name("registry_changes.jsonl").resolve().as_posix()
+    roster = CFG.registry.with_name("flight_roster.json").resolve().as_posix()
+    reason = "ya integrados: " + ",".join(tickets)
+    return (
+        f'"{Path(sys.executable).as_posix()}" '
+        f'"{Path(__file__).resolve().with_name("registry_ops.py").as_posix()}" asiento '
+        f'--registry "{registry}" --ledger "{ledger}" --roster "{roster}" '
+        f'--code "{code}" --status ACTIVA --reason "{reason}" '
+        f'--by "<tu codigo>" --apply'
+    )
+
+
+def _pause_aviso(session, integrated, now):
+    """Return the first reminder applicable to one PAUSADA row.
+
+    Before: ``session`` has exact status ``PAUSADA`` and ``integrated`` is the
+        set of integration receipts visible to the detector.
+    During: validate the pause object, then check receipts and the 24-hour age.
+    After: return one AVISO tuple or ``None`` without mutating the row.
+    """
+    code = session["code"]
+    pause = session.get("pausa")
+    espera = pause.get("espera") if isinstance(pause, dict) else None
+    tickets = pause.get("tickets") if isinstance(pause, dict) else None
+    desde = pause.get("desde") if isinstance(pause, dict) else None
+    started = _im_tr_started(desde)
+    if (
+        not isinstance(espera, str)
+        or not espera.strip()
+        or not isinstance(tickets, list)
+        or any(not isinstance(ticket, str) or not ticket.strip() for ticket in tickets)
+        or started is None
+    ):
+        return (
+            f"im-sin-asentar-pausada-{code}",
+            "AVISO",
+            f"IM/TR en pausa sin dato de que espera: {code}; renueva la pausa",
+        )
+    espera_text = " ".join(espera.split())
+    if tickets and all(ticket in integrated for ticket in tickets):
+        order = _pause_resume_order(code, tickets)
+        return (
+            f"im-sin-asentar-pausada-{code}",
+            "AVISO",
+            f"{code} en pausa: ya estan integrados los tickets que esperaba "
+            f"({', '.join(tickets)}); decia: {espera_text}. Si no falta nada mas y hay "
+            f"hueco dentro de los topes de P10, reanudala: {order}; y despues "
+            f"su mensaje. Si falta algo, renueva la pausa",
+        )
+    if now - started.timestamp() >= PAUSA_AVISO_H * 60 * 60:
+        return (
+            f"im-sin-asentar-pausada-{code}",
+            "AVISO",
+            f"{code} en pausa desde {desde}; espera {espera_text}: "
+            "reanudala, cierrala o renueva la pausa",
+        )
+    return None
+
+
 def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrato
-    """Detect active IM/TR sessions whose integration is not settled.
+    """Detect unsettled IM/TR sessions and remind about PAUSADA rows.
 
     Before: ``CFG.store`` points to the T3 projection and ``CFG.registry`` points to
         the flight session registry; ``st`` is the heartbeat state.
     During: read all live projection threads, their latest runs, the registry and
         integration receipts without filtering by project or archive status.
-    After: return one AVISO per unsettled IM/TR session plus cap warnings, one
-        URGENTE per ASENTADA row whose T3 thread has reopened, or one observable
+    After: return one AVISO per unsettled IM/TR session or valid pause reminder,
+        plus cap warnings and reopened-session findings, or one observable
         fail-closed AVISO when the store or registry cannot be measured.
     """
     del st
     out["im_sin_asentar_omitidas"] = []
     out["im_sin_asentar_terminales"] = []
     out["im_sin_asentar_reabiertas"] = []
+    out["im_sin_asentar_pausadas"] = []
 
     def blind(cause):
         """Return the fixed-key finding for an unreadable measurement.
@@ -5636,6 +5705,8 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
 
     unsettled = []
     reopened = []
+    paused_findings = []
+
     for session in sessions:
         code = session.get("code")
         role = session.get("role")
@@ -5647,6 +5718,14 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             continue
         if not isinstance(code, str) or not isinstance(status, str):
             return blind("registry no medido")
+        if status == "PAUSADA":
+            out["im_sin_asentar_pausadas"].append(
+                {"code": code, "threadId": _im_tr_thread_id(session)}
+            )
+            aviso = _pause_aviso(session, integrated, time.time())
+            if aviso is not None:
+                paused_findings.append(aviso)
+            continue
         status_folded = status.casefold()
         if status_folded in {"cancelada", "parada", "fallida"}:
             out["im_sin_asentar_terminales"].append(
@@ -5689,7 +5768,7 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
 
     out["im_sin_asentar"] = unsettled
     out["im_sin_asentar_reabiertas"] = [code for code, _ in reopened]
-    found = [
+    found = paused_findings + [
         (
             f"im-sin-asentar-reabierta-{code}",
             "URGENTE",
