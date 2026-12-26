@@ -26,9 +26,11 @@ if str(ROOT) not in sys.path:
 
 def _extract_paths(payload: dict) -> list[str]:
     paths: list[str] = []
-    tool_input = payload.get("tool_input") or {}
-    result = payload.get("result") or {}
+    tool_input = payload.get("tool_input")
+    result = payload.get("result")
     for source in (tool_input, result):
+        if not isinstance(source, dict):
+            continue
         for key in ("file_path", "filePath"):
             val = source.get(key)
             if isinstance(val, str) and val:
@@ -245,9 +247,16 @@ def main() -> int:
         return 0
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         print(
             "INFO encoding_guard_skipped_no_path: invalid JSON payload\n"
+            "ACTION: NO_ACTION_REQUIRED; final gates still apply.",
+            file=sys.stderr,
+        )
+        return 0
+    if not isinstance(payload, dict):
+        print(
+            "INFO encoding_guard_skipped_no_path: no file path in payload\n"
             "ACTION: NO_ACTION_REQUIRED; final gates still apply.",
             file=sys.stderr,
         )

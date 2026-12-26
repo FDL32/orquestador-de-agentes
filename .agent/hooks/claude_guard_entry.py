@@ -131,7 +131,7 @@ def _payload_paths(data: bytes) -> list[str]:
     """
     try:
         parsed = json.loads(data.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return []
     if not isinstance(parsed, dict):
         return []

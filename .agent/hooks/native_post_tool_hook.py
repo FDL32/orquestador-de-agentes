@@ -122,9 +122,17 @@ def main() -> None:
         input_data = json.loads(sys.stdin.read())
     except Exception:
         input_data = {}
+    if not isinstance(input_data, dict):
+        input_data = {}
+    tool_input = input_data.get("tool_input")
+    if not isinstance(tool_input, dict):
+        input_data["tool_input"] = {}
+    tool_name = input_data.get("tool_name")
+    if not isinstance(tool_name, str):
+        input_data["tool_name"] = ""
 
     # Translate tool names
-    tool_name = input_data.get("tool_name", "")
+    tool_name = input_data["tool_name"]
     if tool_name == "Read":
         translated_name = "view_file"
         file_path, content, offset = _extract_read_payload(input_data)

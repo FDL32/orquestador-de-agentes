@@ -879,6 +879,14 @@ def evaluate_tool_request(
 
     tool_input = data.get("tool_input", {})
     if isinstance(tool_input, dict):
+        for key in ("file_path", "path", "target_path", "new_path"):
+            value = tool_input.get(key)
+            if value is not None and not isinstance(value, str):
+                return _deny(
+                    data,
+                    f"no se entiende la entrada: la clave {key} no es texto",
+                    repo_root,
+                )
         for path in _tool_paths(tool_input):
             blocked, reason = _is_protected_path(
                 path,
@@ -915,8 +923,31 @@ def main() -> int:
     """
     try:
         data = json.loads(sys.stdin.read())
-    except json.JSONDecodeError:
-        data = {}
+    except (ValueError, RecursionError):
+        exit_code, reason = _deny(
+            None,
+            "no se entiende la entrada: no se lee como JSON",
+            Path.cwd(),
+        )
+        print(reason, file=sys.stderr)
+        return exit_code
+
+    if not isinstance(data, dict):
+        exit_code, reason = _deny(
+            None,
+            "no se entiende la entrada: no es un objeto",
+            Path.cwd(),
+        )
+        print(reason, file=sys.stderr)
+        return exit_code
+    if "tool_input" in data and not isinstance(data["tool_input"], dict):
+        exit_code, reason = _deny(
+            data,
+            "no se entiende la entrada: tool_input no es un objeto",
+            Path.cwd(),
+        )
+        print(reason, file=sys.stderr)
+        return exit_code
 
     _config_override = os.environ.get("GUARD_PATHS_CONFIG")
     config_path = (

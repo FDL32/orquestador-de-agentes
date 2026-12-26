@@ -143,13 +143,40 @@ def evaluate_channel_identity(data: dict[str, object]) -> tuple[int, str | None]
     return 0, None
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Run the channel identity hook.
+
+    Before: receives one JSON PreToolUse payload from standard input.
+    During: rejects malformed payload shapes or evaluates channel identity.
+    After: prints one diagnostic and returns zero or two.
+    """
     try:
         payload = json.loads(sys.stdin.read())
-    except json.JSONDecodeError:
-        payload = {}
+    except (ValueError, RecursionError):
+        print(
+            "guard_channel_identity: no se entiende la entrada: no se lee como JSON",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not isinstance(payload, dict):
+        print(
+            "guard_channel_identity: no se entiende la entrada: no es un objeto",
+            file=sys.stderr,
+        )
+        return 2
+    if "tool_input" in payload and not isinstance(payload["tool_input"], dict):
+        print(
+            "guard_channel_identity: no se entiende la entrada: tool_input no es un objeto",
+            file=sys.stderr,
+        )
+        return 2
 
     exit_code, reason = evaluate_channel_identity(payload)
     if exit_code != 0 and reason:
         print(reason, file=sys.stderr)
-    sys.exit(exit_code)
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
