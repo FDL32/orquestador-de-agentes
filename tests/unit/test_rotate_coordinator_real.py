@@ -845,7 +845,7 @@ def test_phase_a_sin_supervisora_previa_rechaza_sin_escribir(tmp_path: Path) -> 
 def test_phase_a_fallo_en_escritura_atomica_deja_roster_valido_y_sin_campo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An _atomic_write_json failure inside write_ancestro_directo leaves the roster untouched.
+    """An atomic write failure restores the roster to phase-A entry bytes.
 
     Before: phase_a has already written the orchestrator rotation; a wrapper around
         write_ancestro_directo snapshots the roster bytes right before delegating to the
@@ -854,14 +854,14 @@ def test_phase_a_fallo_en_escritura_atomica_deja_roster_valido_y_sin_campo(
         exactly "m03_sin_inyeccion" (the negative control that skips the injection).
     During: phase_a runs once.
     After: with the injection active, the failure propagates out of phase_a, the wrapper
-        ran exactly once, and the roster is byte-identical to the pre-write snapshot, with
-        no ancestro_directo field. Without the injection (the negative control), phase_a
-        does not raise, so pytest.raises itself fails the test -- the intended discriminator.
+        ran exactly once, and the roster is byte-identical to phase-A entry bytes while
+        differing from the pre-write snapshot, with no ancestro_directo field.
     """
     module = _load_module_under_test()
     fl_dir = _make_fixtures(tmp_path)
     backups_dir = tmp_path / "backups"
     backups_dir.mkdir()
+    before = (fl_dir / "flight_roster.json").read_bytes()
 
     snapshot: dict[str, bytes] = {}
     calls = {"count": 0}
@@ -893,7 +893,8 @@ def test_phase_a_fallo_en_escritura_atomica_deja_roster_valido_y_sin_campo(
 
     assert calls["count"] == 1
     after = Path(fl_dir / "flight_roster.json").read_bytes()
-    assert after == snapshot["bytes"]
+    assert after == before
+    assert after != snapshot["bytes"]
     roster = json.loads(after.decode("utf-8"))
     assert "ancestro_directo" not in roster["active_roles"]
 
@@ -1253,6 +1254,678 @@ def test_phase_a_allows_unit_suite_and_records_forced_override(
     assert not module._coordination.resolve_coordination_paths(
         fl_dir
     ).relevo_lock.exists()
+
+
+def _state_586c(fl: Path) -> dict[str, bytes | None]:
+    """Capture roster, registry, and journal bytes before a phase-A call."""
+    return {
+        name: (fl / name).read_bytes() if (fl / name).exists() else None
+        for name in (
+            "flight_roster.json",
+            "session_registry.json",
+            "relevo_journal.json",
+        )
+    }
+
+
+def _world_586c(tmp_path: Path, *, journal: bool = True):
+    """Build the isolated phase-A world required by the WOT-2026-586c table."""
+    module = _load_module_under_test()
+    fl = _make_fixtures(tmp_path)
+    if journal:
+        _write_json(
+            fl / "relevo_journal.json",
+            {
+                "relevo_id": "previo",
+                "state": "B_DONE",
+                "out_thread": "mcp:a",
+                "in_thread": "mcp:b",
+            },
+        )
+    (fl / "roster_changes.jsonl").write_bytes(b'{"change": "seed"}\n')
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    return module, fl, backups
+
+
+def _marker_586c(module, fl: Path) -> Path:
+    """Resolve the shared coordination marker without assuming its location."""
+    return module._coordination.resolve_coordination_paths(fl).relevo_lock
+
+
+def _edit_registry_586c(fl: Path, change) -> None:
+    """Apply one mutation to the isolated session registry."""
+    path = fl / "session_registry.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data)
+    _write_json(path, data)
+
+
+def _assert_nothing_written_586c(
+    module, fl: Path, backups: Path, before: dict[str, bytes | None]
+) -> None:
+    """Assert that rejected phase A left every tracked surface untouched."""
+    assert _state_586c(fl) == before
+    assert (fl / "roster_changes.jsonl").read_bytes() == b'{"change": "seed"}\n'
+    assert list(backups.iterdir()) == []
+    assert not _marker_586c(module, fl).exists()
+
+
+def _copies_586c(backups: Path) -> tuple[str, str]:
+    """Return the two phase-A backup paths named by restoration diagnostics."""
+    return (
+        str(backups / "flight_roster.json.pre_rotacion_co11"),
+        str(backups / "session_registry.json.pre_rotacion_co11"),
+    )
+
+
+def _run_a_586c(module, fl: Path, backups: Path, **over):
+    """Run phase A with the compact fixture arguments."""
+    return module.phase_a(fl, _make_phase_a_args(**over), backups, "SUP-1")
+
+
+def _fail_586c(
+    monkeypatch,
+    owner,
+    name: str,
+    error: OSError,
+    *,
+    at: int | None = 1,
+    on_fail=None,
+):
+    """Wrap one callable, preserving its real side effects before failure."""
+    calls = []
+
+    def wrapped(*args, **kwargs):
+        calls.append(len(calls) + 1)
+        result = getattr(owner, name + "_real")(*args, **kwargs)
+        if at is None or calls[-1] == at:
+            if on_fail is not None:
+                on_fail()
+            raise error
+        return result
+
+    real = getattr(owner, name)
+    monkeypatch.setattr(owner, name + "_real", real, raising=False)
+    monkeypatch.setattr(owner, name, wrapped)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("case", "payload"),
+    [
+        ("bom", b'\xef\xbb\xbf{"state": "B_DONE"}'),
+        ("truncated", b'{"state": "B_'),
+        ("unknown", b'{"state": "NOPE"}'),
+    ],
+)
+def test_586c_c01_unreadable_journal(case, payload, tmp_path, capsys) -> None:
+    """Reject every unreadable or unknown prior journal before copying."""
+    module, fl, backups = _world_586c(tmp_path)
+    (fl / "relevo_journal.json").write_bytes(payload)
+    before = _state_586c(fl)
+    with pytest.raises(module.RotationRejectedError, match="journal"):
+        _run_a_586c(module, fl, backups)
+    _assert_nothing_written_586c(module, fl, backups, before)
+
+
+@pytest.mark.parametrize(
+    "with_journal", [False, True], ids=["without_journal", "with_journal"]
+)
+def test_586c_c02_healthy_phase_a(with_journal, tmp_path, capsys) -> None:
+    """Complete a healthy phase A with and without a prior journal."""
+    module, fl, backups = _world_586c(tmp_path, journal=with_journal)
+    before = _state_586c(fl)
+    _run_a_586c(module, fl, backups)
+    roster = json.loads((fl / "flight_roster.json").read_text(encoding="utf-8"))
+    registry = json.loads((fl / "session_registry.json").read_text(encoding="utf-8"))
+    journal = json.loads((fl / "relevo_journal.json").read_text(encoding="utf-8"))
+    assert journal["state"] == "A_DONE"
+    assert roster["active_roles"]["orquestador"]["session_code"] == IN_CODE
+    assert roster["active_roles"]["orquestador"]["estado"] == "PENDIENTE_ACK"
+    assert registry["orquestador_activo"] == IN_CODE
+    assert _marker_586c(module, fl).exists()
+    assert (backups / "flight_roster.json.pre_rotacion_co11").read_bytes() == before[
+        "flight_roster.json"
+    ]
+    assert (backups / "session_registry.json.pre_rotacion_co11").read_bytes() == before[
+        "session_registry.json"
+    ]
+    assert "FASE A FALLIDA" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("missing", [OUT_CODE, "SUP-1"], ids=["outgoing", "supervisor"])
+def test_586c_c03_missing_row(missing, tmp_path, capsys) -> None:
+    """Reject a registry missing either required identity row."""
+    module, fl, backups = _world_586c(tmp_path)
+    _edit_registry_586c(
+        fl,
+        lambda data: data["sessions"].__setitem__(
+            slice(None),
+            [row for row in data["sessions"] if row["code"] != missing],
+        ),
+    )
+    before = _state_586c(fl)
+    with pytest.raises(module.RotationRejectedError, match=missing) as info:
+        _run_a_586c(module, fl, backups)
+    assert "PRE-A" not in str(info.value)
+    _assert_nothing_written_586c(module, fl, backups, before)
+
+
+def test_586c_c04_missing_chain(tmp_path, capsys) -> None:
+    """Reject a registry without cadena_consulta."""
+    module, fl, backups = _world_586c(tmp_path)
+    _edit_registry_586c(fl, lambda data: data.pop("cadena_consulta"))
+    before = _state_586c(fl)
+    with pytest.raises(module.RotationRejectedError, match="cadena_consulta") as info:
+        _run_a_586c(module, fl, backups)
+    assert "PRE-A" not in str(info.value)
+    _assert_nothing_written_586c(module, fl, backups, before)
+
+
+def test_586c_c05_row_without_code(tmp_path, capsys) -> None:
+    """Reject a registry row without code."""
+    module, fl, backups = _world_586c(tmp_path)
+    _edit_registry_586c(fl, lambda data: data["sessions"].append({"role": "triaje"}))
+    before = _state_586c(fl)
+    with pytest.raises(module.RotationRejectedError, match="code") as info:
+        _run_a_586c(module, fl, backups)
+    assert "PRE-A" not in str(info.value)
+    _assert_nothing_written_586c(module, fl, backups, before)
+
+
+def test_586c_c06_entrant_of_another_thread(tmp_path, capsys) -> None:
+    """Reject an incoming pending row belonging to another thread."""
+    module, fl, backups = _world_586c(tmp_path)
+    _edit_registry_586c(
+        fl,
+        lambda data: next(
+            row for row in data["sessions"] if row["code"] == IN_CODE
+        ).__setitem__("threadId", "mcp:otro"),
+    )
+    before = _state_586c(fl)
+    with pytest.raises(AssertionError, match="NO como PENDIENTE"):
+        _run_a_586c(module, fl, backups)
+    assert "NO como PENDIENTE" not in capsys.readouterr().err
+    _assert_nothing_written_586c(module, fl, backups, before)
+
+
+def test_586c_c07_retry_keeps_backups(tmp_path, capsys) -> None:
+    """Reject a retry and preserve all artifacts from the first phase A."""
+    module, fl, backups = _world_586c(tmp_path)
+    _run_a_586c(module, fl, backups)
+    assert _marker_586c(module, fl).exists()
+    after_first = _state_586c(fl)
+    log_after_first = (fl / "roster_changes.jsonl").read_bytes()
+    backups_after_first = {path.name: path.read_bytes() for path in backups.iterdir()}
+    module._finish_relevo(module._coordination.resolve_coordination_paths(fl))
+    with pytest.raises(AssertionError, match="estado inicial esperado"):
+        _run_a_586c(
+            module,
+            fl,
+            backups,
+            actor_thread=OUT_THREAD,
+            actor_code=OUT_CODE,
+        )
+    assert _state_586c(fl) == after_first
+    assert (fl / "roster_changes.jsonl").read_bytes() == log_after_first
+    assert {
+        path.name: path.read_bytes() for path in backups.iterdir()
+    } == backups_after_first
+    assert not _marker_586c(module, fl).exists()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("roster_pendiente", ["roster1"]),
+        ("roster_identidad", ["roster1", "roster2"]),
+        ("registro", ["roster1", "roster2", "registro"]),
+        ("ancestro", ["roster1", "roster2", "registro", "roster3"]),
+        ("supervisora", ["roster1", "roster2", "registro", "roster3", "roster4"]),
+        ("diario", ["roster1", "roster2", "registro", "roster3", "roster4", "diario"]),
+        (
+            "actor",
+            ["roster1", "roster2", "registro", "roster3", "roster4", "diario", "actor"],
+        ),
+        (
+            "override",
+            [
+                "roster1",
+                "roster2",
+                "registro",
+                "roster3",
+                "roster4",
+                "diario",
+                "actor",
+                "override",
+            ],
+        ),
+    ],
+)
+def test_586c_c08_any_failed_write_is_undone(
+    failure, expected, tmp_path, monkeypatch, capsys
+) -> None:
+    """Undo each of the eight durable phase-A write points."""
+    module, fl, backups = _world_586c(tmp_path)
+    if failure == "override":
+        _init_fixture_git(fl)
+        _write_suite_lock(module, fl, level="all")
+    before = _state_586c(fl)
+    error = OSError(f"fallo {failure}")
+    writes = []
+    observed = {}
+    failure_label = {
+        "roster_pendiente": "roster1",
+        "roster_identidad": "roster2",
+        "ancestro": "roster3",
+        "supervisora": "roster4",
+    }.get(failure, failure)
+
+    def maybe_fail(label):
+        writes.append(label)
+        if label == failure_label:
+            observed["state"] = _state_586c(fl)
+            observed["marker"] = _marker_586c(module, fl).exists()
+            raise error
+
+    real_atomic = module.W._atomic_write_json
+    atomic_count = 0
+
+    def atomic(path, data):
+        nonlocal atomic_count
+        result = real_atomic(path, data)
+        if Path(path).name == "flight_roster.json":
+            atomic_count += 1
+            maybe_fail(f"roster{atomic_count}")
+        return result
+
+    monkeypatch.setattr(module.W, "_atomic_write_json", atomic)
+
+    def wrap(name, label):
+        real = getattr(module, name)
+
+        def wrapped(*args, **kwargs):
+            result = real(*args, **kwargs)
+            maybe_fail(label)
+            return result
+
+        monkeypatch.setattr(module, name, wrapped)
+
+    wrap("save_registry", "registro")
+    wrap("_write_journal", "diario")
+    wrap("_append_actor_identity_record", "actor")
+    wrap("_append_override", "override")
+    over = {"force_rotacion_con_suite_viva": "motivo"} if failure == "override" else {}
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups, **over)
+    assert info.value is error
+    assert writes == expected
+    assert observed["state"] != before
+    assert observed["marker"] is True
+    assert _state_586c(fl) == before
+    assert not _marker_586c(module, fl).exists()
+    err = capsys.readouterr().err
+    assert "FASE A FALLIDA Y RESTAURADA:" in err
+    assert "SIN RESTAURAR" not in err
+    assert module.W._atomic_write_json is atomic
+
+
+def test_586c_c08_linea_cambios(tmp_path, monkeypatch, capsys) -> None:
+    """Restore after the first ledger line and after the failure annotation."""
+    module, fl, backups = _world_586c(tmp_path)
+    before = _state_586c(fl)
+    error = OSError("fallo linea_cambios")
+    writes = []
+    change_calls = []
+    observed = {}
+
+    real_atomic = module.W._atomic_write_json
+
+    def atomic(path, data):
+        result = real_atomic(path, data)
+        if Path(path).name == "flight_roster.json":
+            writes.append("roster1")
+        return result
+
+    monkeypatch.setattr(module.W, "_atomic_write_json", atomic)
+    real_change = module.W._append_change_line
+
+    def append_change(*args, **kwargs):
+        real_change(*args, **kwargs)
+        change_calls.append(1)
+        observed.setdefault("state", _state_586c(fl))
+        observed.setdefault("marker", _marker_586c(module, fl).exists())
+        raise error
+
+    monkeypatch.setattr(module.W, "_append_change_line", append_change)
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert writes == ["roster1"]
+    assert len(change_calls) == 2
+    assert observed["state"] != before
+    assert observed["marker"] is True
+    assert _state_586c(fl) == before
+    assert not _marker_586c(module, fl).exists()
+    err = capsys.readouterr().err
+    assert "FASE A FALLIDA Y RESTAURADA:" in err
+    assert "SIN RESTAURAR" not in err
+    assert module.W._atomic_write_json is atomic
+
+
+def test_586c_c09_new_journal_is_removed(tmp_path, monkeypatch) -> None:
+    """Remove a journal created before a later phase-A failure."""
+    module, fl, backups = _world_586c(tmp_path, journal=False)
+    before = _state_586c(fl)
+    error = OSError("actor")
+
+    def journal_seen():
+        assert (fl / "relevo_journal.json").exists()
+
+    _fail_586c(
+        monkeypatch,
+        module,
+        "_append_actor_identity_record",
+        error,
+        on_fail=journal_seen,
+    )
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert _state_586c(fl)["relevo_journal.json"] is None
+    assert _state_586c(fl)["flight_roster.json"] == before["flight_roster.json"]
+    assert _state_586c(fl)["session_registry.json"] == before["session_registry.json"]
+    assert not _marker_586c(module, fl).exists()
+
+
+def test_586c_c10_locked_journal(tmp_path, monkeypatch, capsys) -> None:
+    """Restore the other surfaces when the journal replacement is locked."""
+    module, fl, backups = _world_586c(tmp_path)
+    before = _state_586c(fl)
+    real_replace = module.os.replace
+
+    def replace(src, dst):
+        if Path(dst).name == "relevo_journal.json":
+            raise error
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(module.os, "replace", replace)
+    error = PermissionError("journal bloqueado")
+    with pytest.raises(PermissionError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert _state_586c(fl) == before
+    assert list(fl.glob("relevo_journal.json*.tmp")) == []
+    err = capsys.readouterr().err
+    assert "FASE A FALLIDA Y RESTAURADA:" in err
+    assert "SIN RESTAURAR" not in err
+
+
+def test_586c_c11_failure_is_logged_after_restoring(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Record phase_a_failed only after the three surfaces are restored."""
+    module, fl, backups = _world_586c(tmp_path)
+    before = _state_586c(fl)
+    error = OSError("registro roto")
+    _fail_586c(monkeypatch, module, "save_registry", error)
+    observed = {}
+
+    real_change = module.W._append_change_line
+
+    def append_change(*args, **kwargs):
+        if kwargs.get("change") == "phase_a_failed":
+            observed["state"] = _state_586c(fl)
+        return real_change(*args, **kwargs)
+
+    monkeypatch.setattr(module.W, "_append_change_line", append_change)
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert observed["state"] == before
+    lines = (fl / "roster_changes.jsonl").read_text(encoding="utf-8").splitlines()
+    rows = [json.loads(line) for line in lines]
+    failed = [row for row in rows if row["change"] == "phase_a_failed"]
+    assert len(failed) == 1
+    assert lines[0] == '{"change": "seed"}'
+    assert failed[0] is rows[-1]
+    assert "CO-10 -> CO-11" in failed[0]["detail"]
+    assert "restaurado=si" in failed[0]["detail"]
+    assert "OSError" in failed[0]["detail"]
+    assert "registro roto" in failed[0]["detail"]
+
+
+def test_586c_c12_marker_is_released(tmp_path, monkeypatch) -> None:
+    """Release the marker after a phase-A write failure."""
+    module, fl, backups = _world_586c(tmp_path)
+    error = OSError("registro original")
+    marker_seen = []
+
+    def on_fail():
+        marker_seen.append(_marker_586c(module, fl).exists())
+
+    _fail_586c(
+        monkeypatch,
+        module,
+        "save_registry",
+        error,
+        on_fail=on_fail,
+    )
+    with pytest.raises(OSError):
+        _run_a_586c(module, fl, backups)
+    assert marker_seen == [True]
+    assert not _marker_586c(module, fl).exists()
+
+
+def test_586c_c12b_marker_release_failure(tmp_path, monkeypatch, capsys) -> None:
+    """Preserve the original phase-A error when marker release also fails."""
+    module, fl, backups = _world_586c(tmp_path)
+    before = _state_586c(fl)
+    error = OSError("registro original")
+    _fail_586c(monkeypatch, module, "save_registry", error)
+
+    def finish(paths):
+        raise PermissionError("fin")
+
+    monkeypatch.setattr(module, "_finish_relevo", finish)
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert "fin" in capsys.readouterr().err
+    assert _state_586c(fl) == before
+
+
+def test_586c_c12c_read_failure_frees_marker(tmp_path, monkeypatch) -> None:
+    """Release the marker when the pre-write roster read fails."""
+    module, fl, backups = _world_586c(tmp_path)
+    before = _state_586c(fl)
+    error = OSError("roster read")
+
+    real = module.W._read_roster
+    calls = []
+
+    def read(path):
+        calls.append(1)
+        if len(calls) == 1:
+            assert _marker_586c(module, fl).exists()
+            raise error
+        return real(path)
+
+    monkeypatch.setattr(module.W, "_read_roster", read)
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    _assert_nothing_written_586c(module, fl, backups, before)
+
+
+def test_586c_c13_failed_restoration(tmp_path, monkeypatch, capsys) -> None:
+    """Report restoration failure and the two preserved backup paths."""
+    module, fl, backups = _world_586c(tmp_path)
+    before = _state_586c(fl)
+    error = OSError("registro original")
+    real_save = module.save_registry
+    active = False
+
+    def save(path, data):
+        nonlocal active
+        real_save(path, data)
+        active = True
+        raise error
+
+    real_replace = module.os.replace
+
+    def replace(src, dst):
+        if active and Path(dst).name == "flight_roster.json":
+            raise PermissionError("roster protegido")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(module, "save_registry", save)
+    monkeypatch.setattr(module.os, "replace", replace)
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    err = capsys.readouterr().err
+    assert "FASE A FALLIDA SIN RESTAURAR:" in err
+    assert "flight_roster.json" in err
+    assert _copies_586c(backups)[0] in err
+    assert _copies_586c(backups)[1] in err
+    assert Path(_copies_586c(backups)[0]).read_bytes() == before["flight_roster.json"]
+    assert (
+        Path(_copies_586c(backups)[1]).read_bytes() == before["session_registry.json"]
+    )
+    assert "Y RESTAURADA" not in err
+    lines = (fl / "roster_changes.jsonl").read_text(encoding="utf-8").splitlines()
+    assert "restaurado=no" in lines[-1]
+
+
+@pytest.mark.parametrize("which", ["roster", "registro", "diario"])
+def test_586c_c17a_foreign_write_after_ours(
+    which, tmp_path, monkeypatch, capsys
+) -> None:
+    """Refuse restoration after a foreign write replaces a tracked surface."""
+    module, fl, backups = _world_586c(tmp_path)
+    targets = {
+        "roster": fl / "flight_roster.json",
+        "registro": fl / "session_registry.json",
+        "diario": fl / "relevo_journal.json",
+    }
+    observed = {}
+
+    def foreign_write():
+        targets[which].write_bytes(b"ajeno\n")
+        observed["state"] = _state_586c(fl)
+
+    error = OSError("actor")
+    _fail_586c(
+        monkeypatch,
+        module,
+        "_append_actor_identity_record",
+        error,
+        on_fail=foreign_write,
+    )
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert _state_586c(fl) == observed["state"]
+    err = capsys.readouterr().err
+    assert "SIN RESTAURAR:" in err
+    assert targets[which].name in err
+    assert _copies_586c(backups)[0] in err
+    assert _copies_586c(backups)[1] in err
+    assert "Y RESTAURADA" not in err
+
+
+def test_586c_c17b_foreign_write_before_ours(tmp_path, monkeypatch, capsys) -> None:
+    """Preserve a registry write that arrives before phase A's registry write."""
+    module, fl, backups = _world_586c(tmp_path)
+    observed = {}
+    real_change = module.W._append_change_line
+
+    def append_change(*args, **kwargs):
+        result = real_change(*args, **kwargs)
+        if kwargs.get("change") == "orquestador_rotation":
+            _edit_registry_586c(fl, lambda data: data.update({"ajeno": 1}))
+        return result
+
+    monkeypatch.setattr(module.W, "_append_change_line", append_change)
+    error = OSError("registro")
+    _fail_586c(
+        monkeypatch,
+        module,
+        "save_registry",
+        error,
+        on_fail=lambda: observed.update(state=_state_586c(fl)),
+    )
+    with pytest.raises(OSError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert _state_586c(fl) == observed["state"]
+    assert json.loads((fl / "session_registry.json").read_text())["ajeno"] == 1
+    err = capsys.readouterr().err
+    assert "SIN RESTAURAR:" in err
+    assert "session_registry.json" in err
+
+
+def test_586c_c17c_foreign_write_without_failure(tmp_path, monkeypatch, capsys) -> None:
+    """Keep a foreign registry field when phase A completes successfully."""
+    module, fl, backups = _world_586c(tmp_path)
+    real_change = module.W._append_change_line
+
+    def append_change(*args, **kwargs):
+        result = real_change(*args, **kwargs)
+        if kwargs.get("change") == "orquestador_rotation":
+            _edit_registry_586c(fl, lambda data: data.update({"ajeno": 1}))
+        return result
+
+    monkeypatch.setattr(module.W, "_append_change_line", append_change)
+    _run_a_586c(module, fl, backups)
+    registry = json.loads((fl / "session_registry.json").read_text(encoding="utf-8"))
+    assert registry["ajeno"] == 1
+    assert json.loads((fl / "relevo_journal.json").read_text())["state"] == "A_DONE"
+    assert "FASE A FALLIDA" not in capsys.readouterr().err
+
+
+def test_586c_c14_rehearsal_bad_journal(tmp_path) -> None:
+    """Reject a rehearsal with an unreadable journal without touching real files."""
+    module, fl, backups = _world_586c(tmp_path)
+    (fl / "relevo_journal.json").write_bytes(b'\xef\xbb\xbf{"state": "B_DONE"}')
+    before = _state_586c(fl)
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl),
+        "--backups-dir",
+        str(backups),
+        "--rehearsal",
+    )
+    assert result.returncode != 0
+    assert "journal" in result.stderr
+    assert _state_586c(fl) == before
+    assert (fl / "roster_changes.jsonl").read_bytes() == b'{"change": "seed"}\n'
+    assert list(backups.iterdir()) == []
+    assert module is not None
+
+
+def test_586c_c14b_rehearsal_good_journal(tmp_path) -> None:
+    """Complete a rehearsal while leaving its real files intact."""
+    _module, fl, backups = _world_586c(tmp_path)
+    before = _state_586c(fl)
+    log_before = (fl / "roster_changes.jsonl").read_bytes()
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl),
+        "--backups-dir",
+        str(backups),
+        "--rehearsal",
+    )
+    assert result.returncode == 0
+    assert "FICHEROS REALES INTACTOS: True" in result.stdout
+    assert _state_586c(fl) == before
+    assert (fl / "roster_changes.jsonl").read_bytes() == log_before
 
 
 def test_phase_a_missing_level_blocks_fail_closed(tmp_path: Path) -> None:

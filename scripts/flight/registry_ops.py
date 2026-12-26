@@ -17,6 +17,7 @@ After: imprime un plan JSON o aplica una mutacion durable frente a un crash del
     3 = gate operativo compartido por todo subcomando --apply;
     4 = conflicto de identidad; 5 = lock no disponible tras reintentos;
     6 = mutacion aplicada pero fallo un paso posterior al commit (cierre del ledger o liberacion del lock).
+    Incluye el final del traspaso: soltar el marcador o el mutex del relevo con las filas ya escritas.
     7 = registro ocupado: no se pudo reemplazar tras reintentos; la fila quedo en el libro.
 
 El snapshot de reconcile trae ``cuenta`` ya resuelta por quien lo genera (una
@@ -385,6 +386,21 @@ class LockReleaseError(RegistryError):
             f"la mutacion SE APLICO y el registry quedo escrito, pero fallo la liberacion del lock: {path} ({detail})",
             RC_LOCK_RELEASE,
         )
+
+
+class RelevoFinishError(RegistryError):
+    """El cierre del relevo fallo en uno o mas ficheros concretos.
+
+    Before: el traspaso ya termino o fallo y ``paths`` identifica su marcador
+        y mutex de coordinacion.
+    During: conserva todos los fallos de lectura, borrado y liberacion.
+    After: expone rc 6 y un diagnostico completo sin perder la primera causa.
+    """
+
+    def __init__(self, failures):
+        self.failures = list(failures)
+        detail = "; ".join(f"{name}: {error}" for name, error in failures)
+        super().__init__(f"fallo al cerrar el relevo: {detail}", RC_LOCK_RELEASE)
 
 
 class CommitFinalizeError(RegistryError):
@@ -2245,18 +2261,45 @@ def _start_relevo(args):
 
 
 def _finish_relevo(paths):
-    """Remove R6's marker only when this process owns it."""
-    if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
-        return
+    """Remove this process's handoff marker and report every close failure.
+
+    Before: ``paths`` contains the suite mutex and handoff marker paths.
+    During: acquire the mutex, inspect/delete the owned marker, and always try
+        to release the mutex while accumulating OSError paths.
+    After: return normally on success or an unavailable mutex; otherwise raise
+        ``RelevoFinishError`` with every observed failure.
+    """
     try:
-        holder = _coordination.read_live_relevo_holder(paths.relevo_lock)
-        if holder is not None and holder.pid == os.getpid():
-            paths.relevo_lock.unlink(missing_ok=True)
+        acquired = _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex)
+    except OSError as exc:
+        raise RelevoFinishError([(str(paths.relevo_suite_mutex), str(exc))]) from exc
+    if not acquired:
+        print(
+            f"no se pudo tomar el mutex final; queda el marcador {paths.relevo_lock}",
+            file=sys.stderr,
+        )
+        return
+    failures = []
+    try:
+        try:
+            holder = _coordination.read_live_relevo_holder(paths.relevo_lock)
+            if holder is not None and holder.pid == os.getpid():
+                try:
+                    paths.relevo_lock.unlink(missing_ok=True)
+                except OSError as exc:
+                    failures.append((str(paths.relevo_lock), str(exc)))
+        except OSError as exc:
+            failures.append((str(paths.relevo_lock), str(exc)))
     finally:
-        _coordination.release_relevo_suite_mutex(paths.relevo_suite_mutex)
+        try:
+            _coordination.release_relevo_suite_mutex(paths.relevo_suite_mutex)
+        except OSError as exc:
+            failures.append((str(paths.relevo_suite_mutex), str(exc)))
+    if failures:
+        raise RelevoFinishError(failures)
 
 
-def _handle_traspaso(args, forced_suite_override=None):
+def _handle_traspaso(args, forced_suite_override=None, written=None):  # noqa: C901
     """Inventory or atomically reassign selected live IM/TR rows.
 
     Before: ``args`` names two distinct CO codes, a registry, and audit
@@ -2348,7 +2391,55 @@ def _handle_traspaso(args, forced_suite_override=None):
             else None
         ),
     )
+    if written is not None:
+        written.extend(details)
     return RC_OK
+
+
+def _run_traspaso_apply(args):
+    """Run apply mode while preserving the original error over finalization.
+
+    Before: ``args`` has passed parser and path-collision validation.
+    During: run the transfer, then finalize the relevo marker independently;
+        distinguish written rows from an empty candidate set.
+    After: return the transfer rc, or raise the transfer/finalization error
+        according to the registry_ops rc-6 contract.
+    """
+    paths, override = _start_relevo(args)
+    written = []
+    operation_error = None
+    result = RC_OK
+    try:
+        result = _handle_traspaso(args, override, written=written)
+    except BaseException as exc:
+        operation_error = exc
+    finally_error = None
+    try:
+        _finish_relevo(paths)
+    except Exception as exc:
+        finally_error = exc
+    if operation_error is not None:
+        if finally_error is not None:
+            print(f"fallo al finalizar el traspaso: {finally_error}", file=sys.stderr)
+        raise operation_error
+    if finally_error is not None:
+        if written:
+            failures = (
+                finally_error.failures
+                if isinstance(finally_error, RelevoFinishError)
+                else [("cierre del relevo", str(finally_error))]
+            )
+            detail = "; ".join(f"{filename}: {cause}" for filename, cause in failures)
+            raise RegistryError(
+                f"el traspaso ESTA ESCRITO en {Path(args.registry)}, no lo repitas; "
+                f"fallo el cierre: {detail}; mira si queda ese fichero y si su pid sigue vivo",
+                RC_LOCK_RELEASE,
+            ) from finally_error
+        print(
+            f"traspaso sin candidatas; fallo al finalizar: {finally_error}",
+            file=sys.stderr,
+        )
+    return result
 
 
 def _handle_nota(args):
@@ -2742,6 +2833,8 @@ def main(argv=None):
         es uno de los siete codigos de arriba. El codigo 6 indica que la mutacion
         se aplico y el registry quedo escrito, pero fallo un paso posterior al
         commit (cierre del ledger o liberacion del lock), nombrado en stderr.
+        Incluye el final del traspaso: soltar el marcador o el mutex del relevo
+        con las filas ya escritas.
         El codigo 7 indica que el registry no cambio tras agotar reintentos de
         reemplazo; la fila quedo en el libro y repetir es seguro.
     """
@@ -2761,11 +2854,7 @@ def main(argv=None):
         if args.command == "traspaso":
             if not args.apply:
                 return _handle_traspaso(args)
-            paths, override = _start_relevo(args)
-            try:
-                return _handle_traspaso(args, override)
-            finally:
-                _finish_relevo(paths)
+            return _run_traspaso_apply(args)
         if args.command == "nota":
             return _handle_nota(args)
         return _handle_reconcile(args)

@@ -10,6 +10,7 @@ No toca el bloque `autoridad` del registro (la autoridad es de la coordinadora p
 """
 
 import argparse
+import contextlib
 import copy
 import datetime
 import hashlib
@@ -262,13 +263,32 @@ def _write_journal(path, data):
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
     try:
-        tmp.write_bytes(
-            json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
-        )
+        tmp.write_bytes(_journal_bytes(data))
         os.replace(tmp, target)
     except (OSError, TypeError, ValueError):
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _registry_bytes(data):
+    """Return the canonical bytes emitted by ``save_registry``.
+
+    Before: ``data`` is the validated registry mapping to persist.
+    During: serialize it with the same indentation and UTF-8 policy as the
+        production registry writer.
+    After: return the exact bytes that ``save_registry`` would replace.
+    """
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+
+
+def _journal_bytes(data):
+    """Return the canonical bytes emitted by ``_write_journal``.
+
+    Before: ``data`` is a journal mapping accepted by the journal writer.
+    During: serialize it with the journal's canonical formatting.
+    After: return the exact UTF-8 bytes written to the journal temporary file.
+    """
+    return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
 
 
 def _read_journal(fl):
@@ -692,13 +712,228 @@ def load_registry(path):
 
 
 def save_registry(path, data):
-    out = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+    out = _registry_bytes(data)
     tmp = Path(str(path) + ".tmp")
     tmp.write_bytes(out)
     os.replace(tmp, path)
 
 
-def _phase_a_impl(fl, a, backups, actor):
+class _PhaseAState:
+    """Track and restore the three phase-A durable surfaces.
+
+    Before: the flight directory contains the pre-rotation roster, registry,
+        and journal (the journal may be absent).
+    During: record every byte sequence that phase A itself is allowed to leave
+        and detect an intervening writer before another write or restoration.
+    After: ``restore`` either restores all three surfaces or reports why it
+        refused to overwrite an external or unreadable change.
+    """
+
+    _NAMES = ("flight_roster.json", "session_registry.json", "relevo_journal.json")
+    _UNREADABLE = object()
+
+    def __init__(self, fl):
+        self.fl = Path(fl)
+        self.paths = {name: self.fl / name for name in self._NAMES}
+        self.previous = {}
+        for name, path in self.paths.items():
+            try:
+                self.previous[name] = path.read_bytes()
+            except FileNotFoundError:  # noqa: PERF203
+                self.previous[name] = None
+        self.known = {name: [value] for name, value in self.previous.items()}
+        self._issues: list[tuple[str, str]] = []
+
+    def _read(self, name):
+        path = self.paths[name]
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            self._issues.append((name, f"ilegible: {exc}"))
+            return self._UNREADABLE
+
+    def check(self):
+        """Compare all tracked surfaces with bytes recognized by phase A.
+
+        Before: phase A is about to perform a write or restore.
+        During: read each durable surface once and retain every mismatch or
+            non-ENOENT read failure permanently.
+        After: return the accumulated ``(filename, reason)`` issues.
+        """
+        for name in self._NAMES:
+            current = self._read(name)
+            if current is self._UNREADABLE:
+                continue
+            if current not in self.known[name]:
+                self._issues.append((name, "bytes ajenos a la fase A"))
+        return list(dict.fromkeys(self._issues))
+
+    def note(self, name, data):
+        """Register bytes that a phase-A writer is about to install.
+
+        Before: ``data`` is the exact serialized payload for ``name``.
+        During: append it while preserving the previous recognized payload.
+        After: the caller may collapse recognition to this payload after a
+            successful write.
+        """
+        self.known[name].append(data)
+
+    def successful(self, name, data):
+        """Mark a completed phase-A write as the sole recognized payload."""
+        self.known[name] = [data]
+
+    def write(self, name, payload, action):
+        """Track one phase-A write without replacing the production callable.
+
+        Before: ``name`` identifies one of the three tracked durable files and
+            ``payload`` is the exact byte sequence the action will install.
+        During: check the recognized state, record the attempted payload, and
+            run ``action`` under the caller's original function.
+        After: retain only ``payload`` when the action returns; retain both
+            byte sequences when it raises after replacing the file.
+        """
+        self.check()
+        self.note(name, payload)
+        result = action()
+        self.successful(name, payload)
+        return result
+
+    def install(self):
+        """Wrap the roster writer for phase-A tracking.
+
+        Before: the production roster writer is available on ``W``.
+        During: the wrapper checks before writing and records exact bytes;
+            registry and journal callers use ``write`` by their module names.
+        After: restore the original functions even when phase A raises.
+        """
+        state = self
+        original_atomic = W._atomic_write_json
+
+        def atomic(path, data):
+            path = Path(path)
+            if path.name != "flight_roster.json":
+                return original_atomic(path, data)
+            payload = (
+                json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8") + b"\n"
+            )
+            return state.write(
+                "flight_roster.json",
+                payload,
+                lambda: original_atomic(path, data),
+            )
+
+        @contextlib.contextmanager
+        def context():
+            W._atomic_write_json = atomic
+            try:
+                yield
+            finally:
+                W._atomic_write_json = original_atomic
+
+        return context()
+
+    def restore(self):
+        """Restore all recognized surfaces unless an external write is seen.
+
+        Before: phase A failed after at least one tracked write.
+        During: refuse the entire restore on any mismatch; otherwise replace
+            differing files independently and clean sibling temporaries.
+        After: return every obstruction, including final byte verification.
+        """
+        issues = self.check()
+        if issues:
+            return issues
+        failures = []
+        for name in self._NAMES:
+            path = self.paths[name]
+            expected = self.previous[name]
+            current = self._read(name)
+            if current is self._UNREADABLE or current == expected:
+                continue
+            tmp = path.with_name(path.name + ".restore.tmp")
+            try:
+                if expected is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    tmp.write_bytes(expected)
+                    os.replace(tmp, path)
+            except OSError as exc:
+                failures.append((name, str(exc)))
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+        for name in self._NAMES:
+            current = self._read(name)
+            if current is self._UNREADABLE or current != self.previous[name]:
+                failures.append((name, "no coincide con los bytes previos"))
+        return list(dict.fromkeys(failures))
+
+
+def _check_phase_a_inputs(fl, a):  # noqa: C901
+    """Validate every phase-A input before the first durable write.
+
+    Before: ``fl`` contains the initial roster, registry, and optional journal.
+    During: validate roster identity, journal readability, and registry shape in
+        the contract order.
+    After: return the previous journal and the previous supervisor identity.
+    """
+    roster = W._read_roster(Path(fl) / "flight_roster.json")
+    orq = orchestrator_entry(roster["active_roles"])
+    sup = roster["active_roles"].get("supervisor")
+    if (
+        not isinstance(sup, dict)
+        or not isinstance(sup.get("threadId"), str)
+        or not sup.get("threadId")
+        or not isinstance(sup.get("session_code"), str)
+        or not sup.get("session_code")
+    ):
+        raise RotationRejectedError("phase-a-ancestro-supervisor-not-computable")
+    if not (
+        orq["threadId"] == a.out_thread and orq.get("estado", "ACTIVO") == "ACTIVO"
+    ):
+        raise AssertionError(
+            "el roster no esta en el estado inicial esperado (saliente ACTIVO)"
+        )
+    if orq.get("session_code") != a.out_code:
+        raise AssertionError("session_code del saliente no coincide")
+    old_sup_thread, old_sup_code = sup["threadId"], sup["session_code"]
+    if not (a.in_thread != a.out_thread and a.in_thread != old_sup_thread):
+        raise AssertionError(
+            "la identidad entrante coincide con una identidad existente"
+        )
+    journal_path = _journal_path(fl)
+    previous = _read_journal(fl) if journal_path.exists() else {}
+    reg = load_registry(Path(fl) / "session_registry.json")
+    sessions = reg.get("sessions")
+    if not isinstance(sessions, list):
+        raise RotationRejectedError("registro sin filas sessions")
+    by_code = {}
+    for row in sessions:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("code"), str)
+            or not row.get("code")
+        ):
+            raise RotationRejectedError("registro contiene una fila sin code")
+        by_code[row["code"]] = row
+    for code in (a.out_code, old_sup_code):
+        if code not in by_code:
+            raise RotationRejectedError(f"registro sin fila {code}")
+    if not isinstance(reg.get("cadena_consulta"), dict):
+        raise RotationRejectedError("registro sin cadena_consulta")
+    incoming = by_code.get(a.in_code)
+    if incoming is not None and not (
+        incoming.get("threadId") == a.in_thread
+        and str(incoming.get("status", "")).startswith("PENDIENTE")
+    ):
+        raise AssertionError(
+            "el entrante figura en el registro pero NO como PENDIENTE de este hilo"
+        )
+    return previous, old_sup_thread, old_sup_code
+
+
+def _phase_a_impl(fl, a, backups, actor, state, old_sup_thread, old_sup_code):
     roster_p, reg_p, log_p = (
         fl / "flight_roster.json",
         fl / "session_registry.json",
@@ -708,30 +943,6 @@ def _phase_a_impl(fl, a, backups, actor):
         shutil.copy2(
             p,
             backups / (p.name + f".pre_rotacion_{a.in_code.lower().replace('-', '')}"),
-        )
-    r0 = W._read_roster(roster_p)
-    orq0 = orchestrator_entry(r0["active_roles"])
-    sup0 = r0["active_roles"].get("supervisor")
-    if (
-        not isinstance(sup0, dict)
-        or not isinstance(sup0.get("threadId"), str)
-        or not sup0.get("threadId")
-        or not isinstance(sup0.get("session_code"), str)
-        or not sup0.get("session_code")
-    ):
-        raise RotationRejectedError("phase-a-ancestro-supervisor-not-computable")
-    if not (
-        orq0["threadId"] == a.out_thread and orq0.get("estado", "ACTIVO") == "ACTIVO"
-    ):
-        raise AssertionError(
-            "el roster no esta en el estado inicial esperado (saliente ACTIVO)"
-        )
-    if orq0.get("session_code") != a.out_code:
-        raise AssertionError("session_code del saliente no coincide")
-    old_sup_thread, old_sup_code = sup0["threadId"], sup0["session_code"]
-    if not (a.in_thread != a.out_thread and a.in_thread != old_sup_thread):
-        raise AssertionError(
-            "la identidad entrante coincide con una identidad existente"
         )
     reason = a.reason
     # 1) el saliente congela su ranura
@@ -782,13 +993,6 @@ def _phase_a_impl(fl, a, backups, actor):
     ts = now()
     sess = {s["code"]: s for s in reg["sessions"]}
     pre = sess.get(a.in_code)
-    if pre is not None and not (
-        pre["threadId"] == a.in_thread
-        and str(pre.get("status", "")).startswith("PENDIENTE")
-    ):  # PARCHE CO-72 17:40: el entrante ya figura como PENDIENTE
-        raise AssertionError(
-            "el entrante figura en el registro pero NO como PENDIENTE de este hilo"
-        )
     sess[a.out_code]["role"] = "supervisora"
     sess[a.out_code]["status"] = (
         f"SUPERVISORA directa de {a.in_code} (desde {ts}; vigila con su latido, sin autoridad)"
@@ -850,7 +1054,11 @@ def _phase_a_impl(fl, a, backups, actor):
     )
     cc["registrado_por"], cc["registrado"] = actor, ts
     reg["actualizado"] = ts
-    save_registry(reg_p, reg)
+    state.write(
+        "session_registry.json",
+        _registry_bytes(reg),
+        lambda: save_registry(reg_p, reg),
+    )
     W._append_change_line(
         log_p,
         by=actor,
@@ -1269,8 +1477,16 @@ def _append_override(log_path: Path, override: dict) -> None:
         )
 
 
-def phase_a(fl, a, backups, actor):
-    """Run phase A behind the suite barrier and leave its marker for phase B."""
+def phase_a(fl, a, backups, actor):  # noqa: C901
+    """Run phase A behind the suite barrier and leave its marker for phase B.
+
+    Before: ``fl`` has a roster, registry, and optional journal; ``a`` carries
+        the requested handoff and ``actor`` is the current supervisor code.
+    During: validate every input before copying, then track and atomically
+        restore the three phase-A durable surfaces around all writes.
+    After: leave an ``A_DONE`` journal and marker for phase B, or re-raise the
+        original failure after best-effort restoration and marker release.
+    """
     actor_thread = _require_actor_thread(a, "A")
     pre_rc, pre_out = guard(fl, actor_thread, role=ACTOR_ROLE_SUPERVISOR)
     if pre_rc != 0:
@@ -1279,9 +1495,27 @@ def phase_a(fl, a, backups, actor):
         )
     paths, override = _start_relevo(fl, "A", actor, a)
     try:
+        state = _PhaseAState(fl)
+        previous, old_sup_thread, old_sup_code = _check_phase_a_inputs(fl, a)
         roster_before = W._read_roster(Path(fl) / "flight_roster.json")
         registry_before = load_registry(Path(fl) / "session_registry.json")
-        _phase_a_impl(fl, a, backups, actor)
+    except Exception:
+        try:
+            _finish_relevo(paths)
+        except OSError as exc:
+            print(f"no se pudo liberar el marcador de relevo: {exc}", file=sys.stderr)
+        raise
+    try:
+        with state.install():
+            _phase_a_impl(
+                fl,
+                a,
+                backups,
+                actor,
+                state,
+                old_sup_thread,
+                old_sup_code,
+            )
         roster_path = Path(fl) / "flight_roster.json"
         registry_path = Path(fl) / "session_registry.json"
         log_path = Path(fl) / "roster_changes.jsonl"
@@ -1294,7 +1528,6 @@ def phase_a(fl, a, backups, actor):
             )
             for path in (roster_path, registry_path, log_path)
         }
-        previous = _read_journal(fl) if _journal_path(fl).exists() else {}
         same_identity = bool(previous) and (
             previous.get("out_thread") == a.out_thread
             and previous.get("in_thread") == a.in_thread
@@ -1319,32 +1552,32 @@ def phase_a(fl, a, backups, actor):
             if reusable
             else f"{a.out_code}->{a.in_code}:{a.in_thread}:{phase_a_ts}"
         )
-        _write_journal(
-            _journal_path(fl),
-            {
-                "relevo_id": relevo_id,
-                "out_code": a.out_code,
-                "out_thread": a.out_thread,
-                "in_code": a.in_code,
-                "in_thread": a.in_thread,
-                "phase_a_ts": phase_a_ts,
-                "ack_deadline": (
-                    phase_a_dt + datetime.timedelta(seconds=900)
-                ).isoformat(timespec="seconds"),
-                "version_after_a": orchestrator_entry(
-                    W._read_roster(roster_path)["active_roles"]
-                )["version"],
-                "backup_hashes": {
-                    name: sha(path) for name, path in backup_paths.items()
-                },
-                "backup_paths": backup_paths,
-                "snapshot": _snapshot_for_rollback(roster_before, registry_before),
-                "consumed_nonces": consumed_nonces,
-                "nonce_history": nonce_history,
-                "actor_thread": actor_thread,
-                "actor_code": actor,
-                "state": "A_DONE",
-            },
+        journal_data = {
+            "relevo_id": relevo_id,
+            "out_code": a.out_code,
+            "out_thread": a.out_thread,
+            "in_code": a.in_code,
+            "in_thread": a.in_thread,
+            "phase_a_ts": phase_a_ts,
+            "ack_deadline": (phase_a_dt + datetime.timedelta(seconds=900)).isoformat(
+                timespec="seconds"
+            ),
+            "version_after_a": orchestrator_entry(
+                W._read_roster(roster_path)["active_roles"]
+            )["version"],
+            "backup_hashes": {name: sha(path) for name, path in backup_paths.items()},
+            "backup_paths": backup_paths,
+            "snapshot": _snapshot_for_rollback(roster_before, registry_before),
+            "consumed_nonces": consumed_nonces,
+            "nonce_history": nonce_history,
+            "actor_thread": actor_thread,
+            "actor_code": actor,
+            "state": "A_DONE",
+        }
+        state.write(
+            "relevo_journal.json",
+            _journal_bytes(journal_data),
+            lambda: _write_journal(_journal_path(fl), journal_data),
         )
         _append_actor_identity_record(
             Path(fl) / "roster_changes.jsonl",
@@ -1354,8 +1587,43 @@ def phase_a(fl, a, backups, actor):
         )
         if override is not None:
             _append_override(Path(fl) / "roster_changes.jsonl", override)
-    except Exception:
-        _finish_relevo(paths)
+    except Exception as exc:
+        restore_errors = state.restore()
+        restored = not restore_errors
+        if restored:
+            print(
+                "FASE A FALLIDA Y RESTAURADA: roster, registro y diario estan como antes",
+                file=sys.stderr,
+            )
+        else:
+            details = "; ".join(f"{name}: {reason}" for name, reason in restore_errors)
+            print(
+                "FASE A FALLIDA SIN RESTAURAR: "
+                f"{details}; copias previas: "
+                f"{Path(backups) / ('flight_roster.json.pre_rotacion_' + a.in_code.lower().replace('-', ''))}, "
+                f"{Path(backups) / ('session_registry.json.pre_rotacion_' + a.in_code.lower().replace('-', ''))}",
+                file=sys.stderr,
+            )
+        try:
+            W._append_change_line(
+                Path(fl) / "roster_changes.jsonl",
+                by=actor,
+                change="phase_a_failed",
+                detail=(
+                    f"relevo {a.out_code} -> {a.in_code}; restaurado={'si' if restored else 'no'}; "
+                    f"causa={type(exc).__name__}: {exc}"
+                ),
+                reason=a.reason,
+            )
+        except Exception as log_exc:
+            print(f"no se pudo anotar phase_a_failed: {log_exc}", file=sys.stderr)
+        try:
+            _finish_relevo(paths)
+        except OSError as finish_exc:
+            print(
+                f"no se pudo liberar el marcador de relevo: {finish_exc}",
+                file=sys.stderr,
+            )
         raise
 
 
@@ -1720,6 +1988,8 @@ def main():  # noqa: C901
         fl.mkdir()
         for p in FILES:
             shutil.copy2(real / p, fl / p)
+        if _journal_path(real).exists():
+            shutil.copy2(_journal_path(real), _journal_path(fl))
         bk = backups_dir
         rc, out = guard(fl, a.out_thread)
         print(

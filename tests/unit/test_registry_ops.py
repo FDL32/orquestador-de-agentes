@@ -8571,3 +8571,245 @@ def test_226j_c19_missing_notice_of_a_selected_row_is_rejected(tmp_path):
     assert result.returncode == 2
     assert "TR-LIVE" in result.stderr and "IM-LIVE" not in result.stderr
     assert _transfer_snapshot(registry, ledger) == before
+
+
+def _transfer_586c(tmp_path, *, state="ACTIVO", sessions=None):
+    """Build the in-process transfer command and its isolated fixture files."""
+    sessions = _transfer_fixture_sessions() if sessions is None else sessions
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, sessions)
+    write_roster(roster, state)
+    comms.write_text("", encoding="utf-8")
+    paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
+    candidates = [row for row in sessions if row.get("reporta_a") == "CO-A"]
+    argv = [
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--comms-ledger",
+        str(comms),
+        "--roster",
+        str(roster),
+    ]
+    if candidates:
+        argv.extend(["--sin-aviso", "IM-LIVE", "--sin-aviso", "TR-LIVE"])
+    return argv, registry, paths
+
+
+def _second_call_586c(monkeypatch, name, effect):
+    """Run the real coordination function once, then inject on its second call."""
+    coordination = _REGISTRY_OPS_MODULE._coordination
+    real = getattr(coordination, name)
+    calls = []
+
+    def wrapped(*args, **kwargs):
+        calls.append((args, kwargs))
+        if len(calls) == 2:
+            return effect(real, *args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(coordination, name, wrapped)
+    return calls
+
+
+def _unlink_fails_586c(monkeypatch, marker, error):
+    """Inject one marker unlink failure and record the attempted marker path."""
+    real = Path.unlink
+    calls = []
+
+    def wrapped(path, *args, **kwargs):
+        if path.name == marker.name:
+            assert path.exists()
+            calls.append(path)
+            raise error
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", wrapped)
+    return calls
+
+
+def _moved_586c(registry):
+    """Return whether only the two live IM/TR rows changed owner."""
+    rows = {row["code"]: row for row in json.loads(registry.read_text())["sessions"]}
+    return (
+        rows["IM-LIVE"]["reporta_a"] == "CO-B"
+        and rows["TR-LIVE"]["reporta_a"] == "CO-B"
+        and rows["IM-SETTLED"]["reporta_a"] == "CO-A"
+        and rows["IM-OTHER"]["reporta_a"] == "CO-X"
+    )
+
+
+def test_586c_c18_healthy_transfer(tmp_path, capsys):
+    """Complete a healthy transfer and release both coordination files."""
+    argv, registry, paths = _transfer_586c(tmp_path)
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 0
+    assert _moved_586c(registry)
+    assert err == ""
+    assert not paths.relevo_lock.exists()
+    assert not paths.relevo_suite_mutex.exists()
+
+
+def test_586c_c18b_final_acquire_fails(tmp_path, monkeypatch, capsys):
+    """Report a final mutex acquisition failure after the transfer."""
+    argv, registry, paths = _transfer_586c(tmp_path)
+    error = PermissionError("c18b acquire final")
+    calls = _second_call_586c(
+        monkeypatch,
+        "acquire_relevo_suite_mutex",
+        lambda _real, *_: (_ for _ in ()).throw(error),
+    )
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 6 and len(calls) == 2 and _moved_586c(registry)
+    assert "ESTA ESCRITO" in err and "no lo repitas" in err
+    assert str(registry) in err and str(paths.relevo_suite_mutex) in err
+    assert str(error) in err
+
+
+def test_586c_c19_marker_unlink_fails(tmp_path, monkeypatch, capsys):
+    """Report a marker deletion failure after the transfer."""
+    argv, registry, paths = _transfer_586c(tmp_path)
+    error = PermissionError("c19 unlink marker")
+    calls = _unlink_fails_586c(monkeypatch, paths.relevo_lock, error)
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 6 and len(calls) == 1 and _moved_586c(registry)
+    assert "ESTA ESCRITO" in err and "no lo repitas" in err
+    assert str(registry) in err and str(paths.relevo_lock) in err
+    assert str(error) in err
+    assert not paths.relevo_suite_mutex.exists()
+
+
+def test_586c_c20_final_release_fails(tmp_path, monkeypatch, capsys):
+    """Report a final mutex release failure after the transfer."""
+    argv, registry, paths = _transfer_586c(tmp_path)
+    error = PermissionError("c20 release final")
+
+    def fail_after_real(real, path):
+        real(path)
+        raise error
+
+    calls = _second_call_586c(
+        monkeypatch, "release_relevo_suite_mutex", fail_after_real
+    )
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 6 and len(calls) == 2 and _moved_586c(registry)
+    assert "ESTA ESCRITO" in err and "no lo repitas" in err
+    assert str(registry) in err and str(paths.relevo_suite_mutex) in err
+    assert str(error) in err
+
+
+def test_586c_c20b_unlink_and_release_fail(tmp_path, monkeypatch, capsys):
+    """Report both independent finalization failures."""
+    argv, registry, paths = _transfer_586c(tmp_path)
+    unlink_error = PermissionError("c20b unlink marker")
+    release_error = PermissionError("c20b release final")
+    unlink_calls = _unlink_fails_586c(monkeypatch, paths.relevo_lock, unlink_error)
+
+    def fail_after_real(real, path):
+        real(path)
+        raise release_error
+
+    release_calls = _second_call_586c(
+        monkeypatch, "release_relevo_suite_mutex", fail_after_real
+    )
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 6 and _moved_586c(registry)
+    assert len(unlink_calls) == 1 and len(release_calls) == 2
+    assert "ESTA ESCRITO" in err and "no lo repitas" in err
+    assert str(registry) in err
+    assert str(paths.relevo_lock) in err and str(paths.relevo_suite_mutex) in err
+    assert str(unlink_error) in err and str(release_error) in err
+
+
+@pytest.mark.parametrize("failure", ["acquire", "unlink", "none"])
+def test_586c_c21_transfer_error_wins(tmp_path, monkeypatch, capsys, failure):
+    """Keep the pre-transfer gate error when finalization also has a fault."""
+    argv, registry, paths = _transfer_586c(tmp_path, state="PENDIENTE_ACK")
+    before = registry.read_bytes()
+    injected = PermissionError(f"c21 {failure} final")
+    if failure == "acquire":
+        _second_call_586c(
+            monkeypatch,
+            "acquire_relevo_suite_mutex",
+            lambda _real, *_: (_ for _ in ()).throw(injected),
+        )
+    elif failure == "unlink":
+        _unlink_fails_586c(monkeypatch, paths.relevo_lock, injected)
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 3 and "PENDIENTE_ACK" in err
+    assert registry.read_bytes() == before
+    if failure == "none":
+        assert "ESTA ESCRITO" not in err
+    else:
+        assert str(injected) in err
+
+
+def test_586c_c22_final_acquire_returns_false(tmp_path, monkeypatch, capsys):
+    """Leave the marker and warn once when the final mutex is unavailable."""
+    argv, registry, paths = _transfer_586c(tmp_path)
+    calls = _second_call_586c(
+        monkeypatch, "acquire_relevo_suite_mutex", lambda _real, *_: False
+    )
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    err = capsys.readouterr().err
+    assert rc == 0 and len(calls) == 2 and _moved_586c(registry)
+    assert len(err.splitlines()) == 1 and str(paths.relevo_lock) in err
+    assert paths.relevo_lock.exists()
+
+
+@pytest.mark.parametrize("failure", ["unlink_fails", "healthy"])
+def test_586c_c23_no_candidates(tmp_path, monkeypatch, capsys, failure):
+    """Keep an empty transfer at rc zero without a durable-write claim."""
+    sessions = _transfer_fixture_sessions()
+    for row in sessions:
+        row["reporta_a"] = "CO-X"
+    argv, registry, paths = _transfer_586c(tmp_path, sessions=sessions)
+    before = registry.read_bytes()
+    injected = PermissionError("c23 unlink marker")
+    calls = []
+    if failure == "unlink_fails":
+        calls = _unlink_fails_586c(monkeypatch, paths.relevo_lock, injected)
+    rc = _REGISTRY_OPS_MODULE.main(argv)
+    captured = capsys.readouterr()
+    out, err = captured.out, captured.err
+    assert rc == 0 and registry.read_bytes() == before
+    assert "escrito" not in (out + err).lower()
+    if failure == "unlink_fails":
+        assert len(calls) == 1 and str(injected) in err
+    else:
+        assert err == ""
+
+
+def test_586c_c24_keyboard_interrupt_frees_marker(tmp_path, monkeypatch):
+    """Free both coordination files when the transfer is interrupted."""
+    argv, _registry, paths = _transfer_586c(tmp_path)
+
+    def interrupted(*_args, **_kwargs):
+        assert paths.relevo_lock.exists()
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_handle_traspaso", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _REGISTRY_OPS_MODULE.main(argv)
+    assert not paths.relevo_lock.exists()
+    assert not paths.relevo_suite_mutex.exists()
