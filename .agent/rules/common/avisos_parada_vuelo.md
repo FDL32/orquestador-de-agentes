@@ -93,8 +93,8 @@ gana). Las rutas relativas del CHECK (`--latido-file`, `--roster-path`) se resue
 - Los roles los declara quien invoca el check: dos latidos sinteticos correctos pasan.
 - Con `core.autocrlf` una diferencia SOLO de finales de linea del script no cambia el hash que compara
   git: no se detecta.
-- No se exige `--ops-dir` en las ordenes del inventario (`FLIGHT_OPS_DIR` lo cubre y comms_alert falla
-  en voz alta si falta).
+- Se exige `--ops-dir` en cada orden cuya plantilla lo lleva, incluida la del propio check; `FLIGHT_OPS_DIR`
+  no suple su falta en el latido.
 - Resolver una ruta UNC consulta la red: por eso se rechaza ANTES de resolver.
 - El denylist usa prefijos para cubrir abreviaturas peligrosas; por eso puede producir falsos FAIL
   en una opcion legitima que empiece por el mismo prefijo. Es una sobreamplitud deliberada del
@@ -139,12 +139,12 @@ orden de resolución solo actualiza el aviso que corresponda.
 
 ## 6. Ordenes exactas de un latido migrado
 
-`<MOTOR>` es la raiz del worktree autorizado (donde viven `scripts/flight/` y `.venv`); `<PY>` es
-`<MOTOR>/.venv/Scripts/python.exe`; `<OPS>` el directorio de operacion; `<VUELO>` el directorio del
-vuelo. Una orden por linea de codigo en linea, rutas ABSOLUTAS (con `/` o con la barra de Windows).
+`<MOTOR>` es la raiz del worktree autorizado (donde viven `scripts/flight/` y `.venv`); `<PY>` es `<MOTOR>/.venv/Scripts/python.exe`;
+`<OPS>` el directorio de operacion; `<VUELO>` el directorio del vuelo; `<MONITOR>` el guion `.ps1` del monitor de uso;
+`<PROBE>` la sonda `.py` de codex; `<CODEX_HOME>` el directorio de codex.
+Una orden por linea de codigo en linea, rutas ABSOLUTAS (con `/` o con la barra de Windows).
 Escribe cada orden completa (tambien las de `--ack` y `--resolve`, no solo `comms_alert.py --ack`) y
 nunca `URGENTE` y `AVISO` unidos con una barra vertical sin comillas.
-
 Coordinadora:
 
 ```
@@ -155,7 +155,7 @@ Coordinadora:
 <PY> <MOTOR>/scripts/flight/comms_alert.py --ops-dir <OPS> --resolve <clave>
 <PY> <MOTOR>/scripts/flight/flight_stall_check.py --ops-dir <OPS> --flight-dir <VUELO>
 <PY> <MOTOR>/scripts/flight/flight_stall_check.py --ops-dir <OPS> --flight-dir <VUELO> --self-check
-<PY> <MOTOR>/scripts/flight/quota_tick.py --flight-dir <VUELO> > <OPS>/quota_last.txt
+<PY> <MOTOR>/scripts/flight/quota_tick.py --flight-dir <VUELO> --monitor <MONITOR> --probe <PROBE> --codex-home <CODEX_HOME> > <OPS>/quota_last.txt
 <PY> <MOTOR>/scripts/flight/check_latido_alert_wiring.py --alert --ops-dir <OPS> --flight-dir <VUELO> --roster-path <VUELO>/flight_roster.json --latido-file coordinadora=<LATIDO_COORDINADORA> --latido-file supervisora=<LATIDO_SUPERVISORA>
 ```
 
@@ -163,7 +163,7 @@ Supervisora:
 
 ```
 C:/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -File <MOTOR>/scripts/flight/notify_user.ps1 -Title "<titulo>" -Message "<mensaje>"
-<PY> <MOTOR>/scripts/flight/quota_tick.py --flight-dir <VUELO>
+<PY> <MOTOR>/scripts/flight/quota_tick.py --flight-dir <VUELO> --monitor <MONITOR> --probe <PROBE> --codex-home <CODEX_HOME> > <OPS>/quota_last.txt
 ```
 
 Retirada manual: borrar la clave del estado de `comms_alert` se hace con `--resolve`; un bloqueo del

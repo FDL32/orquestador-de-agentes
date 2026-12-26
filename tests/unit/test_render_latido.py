@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 import scripts.flight.render_latido as render_latido_module
+from scripts.flight.check_latido_alert_wiring import tokenize
+from scripts.flight.flight_stall_check import QUOTA_NAME
 from scripts.flight.render_latido import (
     _main,
     _template_reset_block,
@@ -550,11 +552,40 @@ def test_real_flight_start_date_does_not_reject_current_heartbeat_path(
     assert "ORDEN NO VALIDADA" not in rendered
 
 
+def _quota_orders(rendered: str) -> list[str]:
+    """Return the step-7 quota order and one quota order from each tick block.
+
+    Before: ``rendered`` is a complete generated heartbeat.
+    During: extract the backtick command and quota lines from both tick blocks.
+    After: return exactly three stripped quota orders in document order.
+    """
+    step7 = next(
+        line for line in rendered.splitlines() if line.startswith("7. Mide cupo")
+    )
+    orders = [re.search(r"`([^`]*quota_tick\.py[^`]*)`", step7).group(1)]
+    for marker, end in (
+        (
+            "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->",
+            "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->",
+        ),
+        (
+            "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
+            "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
+        ),
+    ):
+        block = rendered.split(marker, 1)[1].split(end, 1)[0]
+        orders.extend(
+            line.strip() for line in re.findall(r"(?m)^.*quota_tick\.py.*$", block)
+        )
+    return orders
+
+
 @pytest.mark.parametrize(
     ("script", "selector", "required_flag"),
     [
         ("flight_stall_check.py", "--self-check", "--flight-dir"),
         ("check_latido_alert_wiring.py", "--alert", "--roster-path"),
+        ("check_latido_alert_wiring.py", "--alert", "--ops-dir"),
         ("ctx_tick.py", "", "--thread-id"),
     ],
 )
@@ -583,6 +614,199 @@ def test_k222_required_flags_match_literal_rendered_template_orders(
     assert required_flag in render_latido_module._TICK_ORDER_REQUIRED_FLAGS[script]
     assert orders
     assert all(required_flag in line for line in orders)
+    assert "ORDEN NO VALIDADA" not in rendered
+
+
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_399d_cupo_precede_al_detector(tmp_path: Path, role: str) -> None:
+    """Before: a rendered heartbeat contains both quota and stall orders.
+    During: compare their order inside the versioned tick block.
+    After: the quota order precedes the first stall detector order.
+    """
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / f"{role}.md"
+    result = _run_from_template(
+        tmp_path,
+        roster,
+        out,
+        role=role,
+        comando_cupo_opcional=_complete_quota_command(tmp_path),
+    )
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    rendered = out.read_text(encoding="utf-8")
+    block = rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
+        "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
+    )[0]
+    quota = [line for line in block.splitlines() if "quota_tick.py" in line]
+    stall = [line for line in block.splitlines() if "flight_stall_check.py" in line]
+    assert len(quota) == 1
+    assert block.splitlines().index(quota[0]) < block.splitlines().index(stall[0])
+
+
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_399d_cupo_escribe_donde_lee_el_detector(tmp_path: Path, role: str) -> None:
+    """Before: both tick blocks and step 7 contain the composed quota order.
+    During: tokenize each order and inspect its final redirection.
+    After: all three orders write the detector's quota file.
+    """
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / f"{role}.md"
+    result = _run_from_template(
+        tmp_path,
+        roster,
+        out,
+        role=role,
+        comando_cupo_opcional=_complete_quota_command(tmp_path),
+    )
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    rendered = out.read_text(encoding="utf-8")
+    orders = _quota_orders(rendered)
+    assert len(orders) == 3
+    assert len(set(orders)) == 1, repr(orders)
+    for order in orders:
+        tokens = tokenize(order)
+        assert [value for kind, value in tokens if kind == "op"] == [">"]
+        assert (
+            Path([value for kind, value in tokens if kind == "word"][-1])
+            == tmp_path / "ops" / QUOTA_NAME
+        )
+
+
+def test_399d_valor_de_cupo_idempotente_y_opcional(tmp_path: Path) -> None:
+    """Before: optional quota command values cover plain and quoted paths.
+    During: compose each value and compose the result a second time.
+    After: valid values are unchanged on the second composition.
+    """
+    compose = render_latido_module._compose_quota_command
+    base = "py quota_tick.py --flight-dir F"
+    value, problems = compose(base, "C:/x/ops")
+    assert (value, problems) == (
+        "py quota_tick.py --flight-dir F > C:/x/ops/quota_last.txt",
+        [],
+    )
+    assert compose(value, "C:/x/ops") == (value, [])
+    for raw in ("py quota_tick.py --probe <PROBE>", "py QUOTA_TICK.PY --flight-dir F"):
+        assert compose(raw, "C:/x/ops")[1] == []
+        assert " > C:/x/ops/quota_last.txt" in compose(raw, "C:/x/ops")[0]
+    assert compose("", "C:/x/ops") == ("", [])
+    assert compose(None, "C:/x/ops") == (None, [])
+    assert compose("NO MEDIDO", "C:/x/ops") == ("NO MEDIDO", [])
+    assert compose("py otro.py > x", "C:/x/ops") == ("py otro.py > x", [])
+    spaced, problems = compose(base, "C:/a b/ops")
+    assert problems == []
+    assert spaced.endswith(' > "C:/a b/ops/quota_last.txt"')
+    assert compose(spaced, "C:/a b/ops") == (spaced, [])
+    quoted, problems = compose(base, "C:/d'x/ops")
+    assert quoted.endswith(' > "C:/d\'x/ops/quota_last.txt"')
+    assert problems == []
+    assert compose(quoted, "C:/d'x/ops") == (quoted, [])
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " > {ops}/otro.txt",
+        " >> {ops}/quota_last.txt",
+        " 2> {ops}/quota_last.txt",
+        " | more",
+        " && echo x",
+        " ; echo x",
+        " > {ops}/quota_last.txt extra",
+        " > {ops}/quota_last.txt > {ops}/quota_last.txt",
+        "\necho x",
+        ' "sin cerrar',
+    ],
+)
+def test_399d_redireccion_ajena_falla_cerrado(tmp_path: Path, suffix: str) -> None:
+    """Before: a quota command has a non-canonical shell suffix.
+    During: render it through the production CLI.
+    After: rc 2 reports differences and does not write the output file.
+    """
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+    ops = tmp_path / "ops"
+    value = _complete_quota_command(tmp_path) + suffix.format(ops=ops)
+    result = _run_from_template(tmp_path, roster, out, comando_cupo_opcional=value)
+    output = result.stdout.decode("utf-8")
+    assert result.returncode == 2
+    assert "DIFERENCIAS:" in output
+    assert "--comando-cupo-opcional: " in output
+    assert "quota_last.txt" in output
+    assert not out.exists()
+
+
+def test_399d_check_sin_ops_dir_se_marca(tmp_path: Path) -> None:
+    """Before: a temporary template omits the check's ops-dir marker.
+    During: render the template with otherwise complete values.
+    After: the rendered check order is marked as not validated.
+    """
+    template = tmp_path / "template.md"
+    text = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    old = "check_latido_alert_wiring.py --alert --ops-dir {{OPS_DIR}}"
+    assert old in text
+    template.write_text(
+        text.replace(old, "check_latido_alert_wiring.py --alert", 1), encoding="utf-8"
+    )
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+    result = _run_from_template(
+        tmp_path,
+        roster,
+        out,
+        template=template,
+        comando_cupo_opcional=_complete_quota_command(tmp_path),
+    )
+    assert result.returncode == 0
+    assert any(
+        "check_latido_alert_wiring.py" in line
+        and "ORDEN NO VALIDADA: falta --ops-dir" in line
+        for line in out.read_text(encoding="utf-8").splitlines()
+    )
+
+
+def test_399d_avisos_orden_de_cupo(tmp_path: Path) -> None:
+    """Before: the template and operational notice use literal marker values.
+    During: render and extract the three quota orders and the notice legend.
+    After: rendered orders match both documented quota orders and marker names.
+    """
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+    value = "<PY> <MOTOR>/scripts/flight/quota_tick.py --flight-dir <VUELO> --monitor <MONITOR> --probe <PROBE> --codex-home <CODEX_HOME>"
+    args = _from_template_args(tmp_path, roster, out, comando_cupo_opcional=value)
+    for marker, replacement in (
+        ("--motor-root", "<MOTOR>"),
+        ("--flight-dir", "<VUELO>"),
+        ("--python", "<PY>"),
+        ("--backlog", "<BACKLOG>"),
+        ("--latido-coordinadora", "<LATIDO_COORDINADORA>"),
+        ("--latido-supervisora", "<LATIDO_SUPERVISORA>"),
+    ):
+        args[args.index(marker) + 1] = replacement
+    args[args.index("--ops-dir") + 1] = "<OPS>"
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/flight/render_latido.py"), *args],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    rendered = _quota_orders(out.read_text(encoding="utf-8"))
+    notices = [
+        line
+        for line in (ROOT / ".agent/rules/common/avisos_parada_vuelo.md")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.startswith("<PY> ") and "quota_tick.py" in line
+    ]
+    assert len(notices) == 2
+    assert len(set(notices)) == 1
+    assert rendered == [notices[0], notices[0], notices[0]], repr((rendered, notices))
+    legend = (
+        (ROOT / ".agent/rules/common/avisos_parada_vuelo.md")
+        .read_text(encoding="utf-8")
+        .split("## 6.", 1)[1]
+        .split("Coordinadora:", 1)[0]
+    )
+    assert all(f"`<{name}>`" in legend for name in ("MONITOR", "PROBE", "CODEX_HOME"))
 
 
 def test_from_template_d02_missing_marker_value_is_fail_closed(
@@ -696,6 +920,7 @@ def test_from_template_d03_wiring_gate_and_tr194_negative_control(
     """
 
     roster = _from_template_roster(tmp_path)
+    (tmp_path / "ops").mkdir()
     coordinator = tmp_path / "latido-coordinadora.md"
     supervisor = tmp_path / "latido-supervisora.md"
     for role, output in (

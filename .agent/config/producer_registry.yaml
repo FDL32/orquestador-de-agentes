@@ -30,7 +30,7 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; herramienta de archivado 158c PENDIENTE, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
-    script_linea: "scripts/flight/render_latido.py:1599"
+    script_linea: "scripts/flight/render_latido.py:1689"
     script_contiene: "args.out.write_text"
     dueno: "render_latido.py"
     clase: efimero

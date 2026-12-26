@@ -35,8 +35,8 @@ After: rc 0 todo correcto; 1 violacion (rol u orden obligatoria que falta, ruta 
 
 Limites declarados: (a) los roles los declara el invocador; (b) se mide el FICHERO, no la copia que
 T3 ejecuta; (c) con ``core.autocrlf`` una diferencia SOLO de finales de linea no cambia el hash
-que compara git (no se detecta); (d) no se exige ``--ops-dir`` en las ordenes del inventario
-(``FLIGHT_OPS_DIR`` lo cubre y comms_alert falla en voz alta); (e) B1 (sonda en
+que compara git (no se detecta); (d) se exige ``--ops-dir`` en cada orden cuya plantilla lo lleva,
+incluida la del propio check; ``FLIGHT_OPS_DIR`` no suple su falta en el latido; (e) B1 (sonda en
 ``collect_system_health.py``) no existe: lo cubren el gate de cierre (A) y este check en cada tick (B2);
 (f) ``_is_candidate`` descarta ordenes que no citan un script del inventario ni un interprete
 conocido; (g) los valores de
@@ -2506,7 +2506,7 @@ def _alert_and_report(
     return diag if ok else max(diag, EXIT_UNREADABLE)
 
 
-def _diagnose(args: argparse.Namespace, env: dict[str, str]) -> tuple[int, list[str]]:
+def _diagnose(args: argparse.Namespace, env: dict[str, str]) -> tuple[int, list[str]]:  # noqa: C901
     """Resuelve motor, roster y latidos y diagnostica; los errores de uso son rc 2."""
     roster = args.roster_path or env.get(ROSTER_ENV) or None
     parity_requested = args.parity is not None or args.arranque_file is not None
@@ -2554,7 +2554,11 @@ def _diagnose(args: argparse.Namespace, env: dict[str, str]) -> tuple[int, list[
         }.get(rc, "ILEGIBLE")
         lines[0] = f"latido-check: {label}"
         lines.extend(parity_lines)
-    extra = ["--alert"] if args.alert else []
+    extra = ["--alert", "--dry-run"] if args.alert else []
+    if args.alert:
+        ops_dir = args.ops_dir or env.get(OPS_DIR_ENV)
+        if ops_dir:
+            extra += ["--ops-dir", _quote(ops_dir)]
     if args.python_exe:
         extra += ["--python-exe", _quote(args.python_exe)]
     if args.git_exe:

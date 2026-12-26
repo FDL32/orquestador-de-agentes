@@ -4706,6 +4706,138 @@ def test_fila_160_real_subproceso_dry_run_de_extremo_a_extremo(box, tmp_path):
     assert not (box.ops / "comms_alert_state.json").exists()
 
 
+def test_399d_latido_anterior_rc1_y_regenerado_rc0(tmp_path):
+    """Before: generated coordinator and supervisor heartbeats use the current template.
+    During: remove only the coordinator check's ops-dir flag and run the gate.
+    After: the regenerated pair passes and the mutated pair returns rc 1.
+    """
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    good = _run_real_template_gate(coordinator, supervisor, roster)
+    assert good.returncode == 0, good.stdout + good.stderr
+    text = coordinator.read_text(encoding="utf-8")
+    old = re.search(r"(?m)^.*check_latido_alert_wiring\.py --alert.*$", text)
+    assert old is not None and "--ops-dir" in old.group(0)
+    mutated = coordinator.with_name("old-coordinadora.md")
+    mutated.write_text(
+        re.sub(
+            r"(?m)(^.*check_latido_alert_wiring\.py --alert) --ops-dir "
+            + re.escape(str(tmp_path / "ops")),
+            r"\1",
+            text,
+            count=1,
+        ),
+        encoding="utf-8",
+    )
+    bad = _run_real_template_gate(mutated, supervisor, roster)
+    output = bad.stdout + bad.stderr
+    assert bad.returncode == 1
+    assert any(
+        "falta una orden VALIDA de check_latido_alert_wiring.py" in line
+        and "--ops-dir" in line
+        for line in output.splitlines()
+    ), output
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_399d_orden_renderizada_puede_avisar(tmp_path, request, dry_run):
+    """Before: a real rendered coordinator heartbeat exists.
+    During: execute its alert order with the requested dry-run flag.
+    After: the alert completes with rc 0 and the guard records the child.
+    """
+    real_root = tmp_path / "real"
+    real_root.mkdir()
+    coord, _sup, _roster = _real_template_latidos(real_root)
+    raw_line = next(
+        line
+        for line in coord.read_text(encoding="utf-8").splitlines()
+        if "check_latido_alert_wiring.py" in line and "--alert" in line
+    )
+    line = raw_line.strip()
+    command = line + " --python-exe " + str(sys.executable)
+    if dry_run:
+        command += " --dry-run"
+    env = dict(os.environ)
+    env.pop(chk.OPS_DIR_ENV, None)
+    result = subprocess.run(  # noqa: S602 - orden generada por el renderer
+        command, shell=True, check=False, capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, f"{command}\\n{result.stdout}{result.stderr}"
+    assert result.stdout.strip().splitlines()[-1] == "diag_rc=0 alert=ok"
+    assert (
+        "INTERCEPTED run check --alert"
+        in request.node._alert_subprocess_guard_log.read_text(encoding="utf-8")
+    )
+
+
+@pytest.mark.parametrize("source", ["argument", "environment"])
+def test_399d_reproducir_en_seco_con_ops_dir(box, capsys, monkeypatch, source):
+    """Before: a malformed heartbeat and a valid supervisor heartbeat are present.
+    During: reproduce the alert check from its emitted command in dry-run mode.
+    After: the child preserves rc 1, alert success, and the requested ops path.
+    """
+    malo = box.latido("malo.md", ["nada"])
+    sup = box.latido("s.md", box.sup_orders())
+    monkeypatch.setattr(chk, "emit_alert", lambda *args, **kwargs: True)
+    argv = box.argv(malo, sup, ("--alert", "--ops-dir", str(box.ops)))
+    if source == "environment":
+        argv = box.argv(malo, sup, ("--alert",))
+        monkeypatch.setenv(chk.OPS_DIR_ENV, str(box.ops))
+    rc = chk.main(argv)
+    output = capsys.readouterr().out
+    assert rc == 1
+    assert "reproducir y revalidar:" in output, output
+    reproduce = next(
+        line.split("reproducir y revalidar:", 1)[1].strip()
+        for line in output.splitlines()
+        if line.startswith("reproducir y revalidar:")
+    )
+    tokens = chk.tokenize(reproduce)
+    words = [value for kind, value in tokens if kind == "word"]
+    assert words.count("--alert") == 1
+    assert words.count("--dry-run") == 1
+    ops_index = words.index("--ops-dir")
+    assert words[ops_index + 1] == str(box.ops)
+    env = dict(os.environ)
+    env.pop(chk.OPS_DIR_ENV, None)
+    child = subprocess.run(  # noqa: S602 - orden emitida por el check
+        reproduce, shell=True, check=False, capture_output=True, text=True, env=env
+    )
+    assert child.returncode == 1
+    assert child.stdout.strip().splitlines()[-1] == "diag_rc=1 alert=ok"
+    assert not (box.ops / "comms_alert_state.json").exists()
+
+
+def test_399d_reproducir_sin_alert_o_sin_ops_dir(box, capsys, monkeypatch):
+    """Before: the box has valid heartbeat files and no ops environment fallback.
+    During: inspect reproduction with no alert and with alert but no ops-dir.
+    After: only the latter includes alert and dry-run, and neither includes ops-dir.
+    """
+    coord, sup = box.good()
+    monkeypatch.delenv(chk.OPS_DIR_ENV, raising=False)
+    rc = chk.main(box.argv(coord, sup, ("--ops-dir", str(box.ops))))
+    output = capsys.readouterr().out
+    assert rc == 0
+    plain = next(
+        line
+        for line in output.splitlines()
+        if line.startswith("reproducir y revalidar:")
+    )
+    assert all(flag not in plain for flag in ("--alert", "--dry-run", "--ops-dir"))
+    monkeypatch.setattr(chk, "emit_alert", lambda *args, **kwargs: True)
+    rc = chk.main(box.argv(coord, sup, ("--alert",)))
+    output = capsys.readouterr().out
+    assert rc == 0
+    alert = next(
+        line
+        for line in output.splitlines()
+        if line.startswith("reproducir y revalidar:")
+    )
+    words = [value for kind, value in chk.tokenize(alert) if kind == "word"]
+    assert words.count("--alert") == 1
+    assert words.count("--dry-run") == 1
+    assert "--ops-dir" not in words
+
+
 # ------------------------------------------------------------------ gate de cierre (161-165)
 @pytest.fixture
 def rosterf(tmp_path) -> str:

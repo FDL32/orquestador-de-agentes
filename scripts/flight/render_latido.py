@@ -1124,6 +1124,7 @@ _TICK_ORDER_REQUIRED_FLAGS = {
     "tick_trace.py": ("--ops-dir", "--coordinator"),
     "check_latido_alert_wiring.py": (
         "--alert",
+        "--ops-dir",
         "--latido-file",
         "--roster-path",
     ),
@@ -1144,6 +1145,89 @@ _TICK_ORDER_REQUIRED_FLAGS = {
     ),
     "post_relevo_check.py": ("--flight-dir", "--ops-dir", "--backlog"),
 }
+_QUOTA_NAME = "quota_last.txt"
+
+
+def _load_order_tokenizer():
+    """Load and return the sibling shell-order tokenizer lazily.
+
+    Before: the renderer module is imported without requiring sibling modules.
+    During: load ``check_latido_alert_wiring.py`` from this directory.
+    After: return its ``tokenize`` function or raise the loading error.
+    """
+    module_path = Path(__file__).resolve().with_name("check_latido_alert_wiring.py")
+    module_name = "_flt_check_latido_alert_wiring_for_quota"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError("no se pudo cargar check_latido_alert_wiring.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.tokenize
+
+
+def _compose_quota_command(
+    valor: str | None, ops_dir: str | None
+) -> tuple[str | None, list[str]]:
+    """Compose and validate the quota command's canonical output redirection.
+
+    Before: ``valor`` is the optional quota command and ``ops_dir`` is the
+        operation directory supplied to the template render.
+    During: lazily load the sibling tokenizer, identify a quota command, and
+        accept only one final redirection to ``quota_last.txt``.
+    After: return the unchanged or composed command and diagnostics; invalid
+        redirections return the original command with a prefixed problem.
+    """
+    if valor is None or "quota_tick.py" not in valor.lower():
+        return valor, []
+
+    expected = f"{ops_dir}/{_QUOTA_NAME}" if ops_dir else None
+    try:
+        tokenize = _load_order_tokenizer()
+    except Exception as exc:
+        suffix = f"; ruta esperada: {expected}" if expected else ""
+        return valor, [
+            f"--comando-cupo-opcional: no se pudo cargar tokenize: {exc}{suffix}"
+        ]
+    try:
+        tokens = tokenize(valor)
+    except ValueError as exc:
+        suffix = f"; ruta esperada: {expected}" if expected else ""
+        return valor, [f"--comando-cupo-opcional: {exc}{suffix}"]
+    words = [value for kind, value in tokens if kind == "word"]
+    if not any(
+        Path(word.replace("\\", "/")).name.lower() == "quota_tick.py" for word in words
+    ):
+        return valor, []
+    if not ops_dir:
+        return valor, ["--comando-cupo-opcional: falta ops_dir"]
+    stripped = valor.strip()
+    if len([line for line in stripped.splitlines() if line.strip()]) > 1:
+        return valor, [
+            f"--comando-cupo-opcional: hay mas de una linea; ruta esperada: {expected}"
+        ]
+    try:
+        expected_tokens = tokenize(expected)
+    except ValueError:
+        route = f'"{expected}"'
+        expected_tokens = []
+    route = expected if expected_tokens == [("word", expected)] else f'"{expected}"'
+    operators = [
+        (index, value) for index, (kind, value) in enumerate(tokens) if kind == "op"
+    ]
+    if not operators:
+        return f"{stripped} > {route}", []
+    if (
+        len(operators) == 1
+        and operators[0][1] == ">"
+        and operators[0][0] == len(tokens) - 2
+        and tokens[-1][0] == "word"
+        and Path(tokens[-1][1]) == Path(expected)
+    ):
+        return stripped, []
+    found = ", ".join(value for _, value in operators)
+    return valor, [
+        f"--comando-cupo-opcional: operador o redireccion no admitidos ({found}); solo vale una redireccion final a {expected}"
+    ]
 
 
 def _template_roster_values(  # noqa: C901
@@ -1474,8 +1558,9 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
 
     Before: ``args`` contains the new mode's template, full roster, role, and
     explicit D2 flag values; historical mode arguments are already excluded.
-    During: validate template/roster/digest/value completeness, substitute only
-    declared markers, and prepend the D4 source header.
+    During: validate template/roster/digest/value completeness, compose the
+        quota command once, substitute only declared markers, and prepend the
+        D4 source header.
     After: return rc 0 and a marker-free document, or rc 2 with DIFERENCIAS
     diagnostics and no write side effect.
     """
@@ -1508,6 +1593,11 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
             for marker, attribute in _TEMPLATE_FLAG_MARKERS.items()
         },
     }
+    quota_command, quota_problems = _compose_quota_command(
+        values["COMANDO_CUPO_OPCIONAL"], args.ops_dir
+    )
+    values["COMANDO_CUPO_OPCIONAL"] = quota_command
+    problems.extend(quota_problems)
     missing = sorted(
         marker
         for marker in declared_markers
