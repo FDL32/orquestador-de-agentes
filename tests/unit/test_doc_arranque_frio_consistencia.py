@@ -7,6 +7,7 @@ After: las contradicciones de los contratos documentales producen un fallo legib
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -172,16 +173,89 @@ def test_relief_alarm_section_no_old_figures():
 
 
 def test_relief_flight_tooling_home_line():
-    """Before: relief cita el rotador base. During: cuenta solo los nombres v2. After: cada utilidad vive una vez."""
+    """Before: relief cita el rotador real. During: cuenta sus nombres. After: cada utilidad vive una vez."""
     text = _read(CLOSED_DOCUMENTS[1])
     sub = _region(
         text, "### Relevos encadenados autorizados (WOT-2026-153z)", "### Cuando aplica"
     )
-    for name in ("rotate_coordinator_v2.py", "ctx_acumulado.py"):
+    for name in ("rotate_coordinator_real.py", "ctx_acumulado.py"):
         assert sub.count(name) == 1
         assert text.count(name) == 1
         assert _read(CLOSED_DOCUMENTS[0]).count(name) == 0
         assert _read(CLOSED_DOCUMENTS[3]).count(name) == 0
+
+
+def _rotator_options(source: str) -> set[str]:
+    """Before: `source` contiene el codigo del rotador. During: inspecciona `main` con AST. After: devuelve sus opciones declaradas."""
+    tree = ast.parse(source)
+    main = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    options = set()
+    for node in ast.walk(main):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "add_argument":
+            continue
+        options.update(
+            value.value
+            for value in node.args
+            if isinstance(value, ast.Constant)
+            and isinstance(value.value, str)
+            and value.value.startswith("--")
+        )
+    return options
+
+
+def test_relief_documents_name_existing_scripts():
+    """Before: los documentos citan scripts. During: comprueba rutas completas y nombres de la region. After: existe cada ruta scripts/ de los dos documentos y cada nombre .py de la region del prompt."""
+    documents = (CLOSED_DOCUMENTS[1], CLOSED_DOCUMENTS[6])
+    route_pattern = r"scripts/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.py"
+    for document in documents:
+        text = _read(document)
+        routes = sorted(set(re.findall(route_pattern, text)))
+        absent = [route for route in routes if not (MOTOR_ROOT / route).is_file()]
+        assert routes, f"documento sin rutas scripts: {document}"
+        assert not absent, f"{document}: rutas ausentes: {absent}"
+
+    prompt = _read(CLOSED_DOCUMENTS[1])
+    sub = _region(
+        prompt,
+        "### Relevos encadenados autorizados (WOT-2026-153z)",
+        "### Cuando aplica",
+    )
+    names = re.findall(r"(?:[A-Za-z0-9_.-]+/)*([A-Za-z0-9_.-]+\.py)", sub)
+    assert names, "region de relevo sin nombres .py"
+    absent_names = sorted(
+        {
+            name
+            for name in names
+            if not (MOTOR_ROOT / "scripts" / "flight" / name).is_file()
+        }
+    )
+    assert not absent_names, (
+        f"region de relevo: nombres ausentes en scripts/flight: {absent_names}"
+    )
+    assert "scripts/flight/rotate_coordinator_real.py" in _read(CLOSED_DOCUMENTS[6])
+    assert {"rotate_coordinator_real.py", "ctx_acumulado.py"}.issubset(names)
+
+
+def test_flight_supervision_rotator_options_exist():
+    """Before: el protocolo enumera opciones del rotador. During: compara AST y bloque. After: ninguna opcion documentada falta en `main`."""
+    protocol = _read(CLOSED_DOCUMENTS[6])
+    block = _region(protocol, "El rotador versionado es", "La regla de cuenta define")
+    documented = {
+        option
+        for option in re.findall(r"--[a-z][a-z0-9-]*", block)
+        if option != "--help"
+    }
+    rotator = MOTOR_ROOT / "scripts" / "flight" / "rotate_coordinator_real.py"
+    declared = _rotator_options(_read(rotator))
+    missing = sorted(documented - declared)
+    assert not missing, f"opciones documentadas ausentes en el rotador: {missing}"
+    assert {"--ack-sin-t3", "--rollback", "--approved-by"}.issubset(documented)
 
 
 def test_interaction_modes_foreground_scoped():

@@ -422,9 +422,9 @@ El sucesor **reporta sus propios PIDs** y estados medidos por sus propias herram
 
 El hogar normativo y el procedimiento ejecutable se remiten a
 `docs/protocol/flight_supervision.md` y
-`scripts/flight/rotate_coordinator.py`. Este prompt no duplica sus limites ni
+`scripts/flight/rotate_coordinator_real.py`. Este prompt no duplica sus limites ni
 sus condiciones de parada (X-09).
-El utillaje exclusivo del vuelo activo (`rotate_coordinator_v2.py`, `ctx_acumulado.py`) vive en el motor, bajo `scripts/flight/` (WOT-2026-161b).
+El utillaje de contexto del vuelo (`ctx_acumulado.py`) vive en el motor, bajo `scripts/flight/` (WOT-2026-161b).
 
 ### Cuando aplica
 

@@ -90,53 +90,53 @@ interesada. El ledger de consumo compuesto `(messageId, step)` es
 `autorizacion_cadena.ledger.jsonl` y se mantiene separado de
 `PushAuthorityLedger`.
 
-El rotador versionado es `scripts/flight/rotate_coordinator.py`. Exige
-`--approved-by` como UUID36 de la autorizacion real: no existe valor por
-defecto ni se acepta prosa de supervisora. La fase A solo puede ejecutarse
-despues de `revalidate_chain_authorization`; consume un paso fail-closed y
-despues instala la identidad del entrante en el roster y registro, y deja
-`PENDIENTE_ACK`. La fase B recibe del ejecutor la medicion del ACK y solo
-entonces marca `ACTIVO`. El plazo de 900 s empieza al inicio de A; B solo
-acepta un ACK medido de edad <= 900 s. Si el ACK falta o llega tarde, B
-rechaza sin mutar: el ejecutor conserva el backup de A y ejecuta el rollback
-del estado previo. `--rehearsal` copia los cinco ficheros mutables a un
-directorio temporal y nunca escribe el vuelo real.
+El rotador versionado es `scripts/flight/rotate_coordinator_real.py`; sus datos de
+entrada se ven con `rotate_coordinator_real.py --help`. Las fases las ejecuta la
+supervisora anterior al relevo: la fase A comprueba con el guard del roster que
+`--actor-thread` es el hilo del supervisor, y la fase B y la vuelta atras exigen el mismo
+`--actor` y `--actor-thread` que anoto la fase A (repetir una B ya cerrada no cambia
+roster ni registro). `--approved-by` admite `user-msg:<messageId>`, que se contrasta con
+los mensajes del usuario, u `order:<documento>#<ancla>`, del que solo se mira que exista
+`diseno/<documento>.md`.
 
-Las fases A y B mantienen una exclusión común por vuelo desde el snapshot hasta
-el final de las escrituras o del rollback (`.rotate_coordinator.lock`). El
-journal de rollback registra los bytes propios incluso si una escritura falla
-después de modificar parcialmente un fichero; por eso un fallo propio restaura
-roster, registro y log byte a byte. Un escritor que no respete la exclusión
-puede introducir una carrera TOCTOU: la detección depende de que el cambio
-ajeno difiera de los bytes capturados como propios; si el cambio ajeno es
-byte-idéntico a esos bytes capturados, la carrera no se detecta. Cuando la diferencia ajena
-es demostrable, el rotador falla cerrado con `rollback-conflict:<ficheros>`,
-conserva el estado observado y no declara el relevo completado. Si queda un lock tras terminación
-del proceso, el ejecutor verifica que no haya un rotador vivo antes de retirarlo
-como parte de la recuperación manual.
+La fase A real no empieza si el paquete de relevo no es conforme. Antes de escribir copia
+`flight_roster.json`, `session_registry.json` y `roster_changes.jsonl` a `--backups-dir`,
+con el sufijo `.pre_rotacion_<codigo entrante en minusculas y sin guiones>`. Despues
+instala la entrante en roster y registro a la espera del ACK, pasa la saliente a
+supervisora y escribe el diario `relevo_journal.json`. La fase B recibe del ejecutor la
+medicion del ACK y solo entonces marca `ACTIVO`: lee el recibo `diseno/RECIBO_ACK_<codigo
+entrante>.json` (o el de `--ack-receipt`), que en el vuelo real la herramienta no crea, y
+lo exige dentro de los 900 s desde la fase A. Exige ademas que conste en T3 un envio de
+la entrante posterior a la fase A: si no consta, o T3 no se puede leer, B sale con rc 3
+sin escribir, y se repite cuando haya enviado. Solo si ese envio no puede constar se usa
+`--ack-sin-t3 MOTIVO`: completa B sin el, no sin el recibo, y anota causa y motivo en el
+diario y en `roster_changes.jsonl`. El recibo lleva `relevo_id`, los hilos y codigos de
+las dos sesiones, `actor_thread`, `actor_code`, `ack_ts`, `nonce` y `by`. Si B quedo a
+medias con el ACK ya aceptado, se repite B. La fase A tambien se niega, antes de copiar
+nada, si roster, registro o diario no estan como espera.
 
-Una terminacion del proceso entre escrituras no es una excepcion capturable del
-rotador. El ejecutor debe detener el relevo, no reintentar la fase, y restaurar
-desde `pre_rotate` estos cuatro ficheros: `flight_roster.json`,
-`session_registry.json`, `roster_changes.jsonl` y `autorizacion_cadena.json`.
-El ledger `autorizacion_cadena.ledger.jsonl` y su directorio de locks se
-conservan con el paso consumido: es un bloqueo fail-closed y no se borra ni se
-edita a mano ni se rehabilita el paso. Tras restaurar, el ejecutor pide al usuario un GO
-nuevo con otro `messageId` y deja aviso de la terminacion parcial; nunca
-declara el relevo completado. Es recuperacion desde backups `pre_rotate`, no
-una garantia de atomicidad frente a terminacion del proceso.
+Si el ACK falta o llega tarde, B rechaza sin cambiar roster ni registro. Vencidos los 900
+s, y si B no empezo, `--rollback` los restaura desde el diario: exige el mismo ejecutor,
+las copias intactas y el roster como lo dejo la fase A; `roster_changes.jsonl` no se
+recorta, gana una linea. `--rehearsal` ensaya las dos fases sobre copias de esos tres
+ficheros y del diario, si lo hay, con un ACK que fabrica el propio ensayo y sin mirar T3;
+deja copias en `--backups-dir`, asi que no se le da la carpeta de un relevo real.
 
-Las paradas de seguridad son: ventana vencida o fuera del tope duro de doce
-horas, reloj sin zona, mas de doce pasos, separacion menor de treinta minutos,
-registro corrupto, guard de roster no verde, ACK ausente y cualquier fallo de
-revalidacion. Una separacion menor de treinta minutos detiene la fase y emite
-el evento URGENTE `relevo-separacion` mediante `comms_alert`; el ejecutor debe
-proporcionar `--ops-dir` para el ledger de avisos. El ejecutor declara las mediciones de guard, ventana, cupo y
-ACK que entrega al rotador; el rotador las valida y rechaza valores ausentes,
-invalidos o fuera de rango. Un rechazo conserva el estado anterior y no se
-convierte en autorizacion implicita. Los pasos 2 a N los ejecuta el runner
-fijo de la coordinadora saliente, con la misma revalidacion y consumo por
-paso; no se delegan en una nueva sesion LLM.
+Si la fase A falla a mitad, deja roster, registro y diario como estaban y dice `FASE A
+FALLIDA Y RESTAURADA`. Si dice `FASE A FALLIDA SIN RESTAURAR`, o si el proceso se corta
+(Ctrl-C o matado) antes de escribir el diario, no se repite la fase A: se para, se
+conservan las copias y se avisa al usuario. Ese corte no lo deshace ninguna orden:
+`--rollback` no restaura, aunque diga que ha aplicado (lee un diario anterior).
+
+Cada fase, mientras corre, deja un marcador `relevo.lock` y se rechaza si ve otro rotador
+vivo o una suite canonica viva de otro worktree (la salida es
+`--force-rotacion-con-suite-viva`, con motivo). Entre A y B no hay marcador vigente, y el
+escritor del roster no lo mira. La herramienta no usa la autorizacion de cadena: la lee
+`scripts/ensemble_dispatch.py`, y su caducidad y su tope de doce horas los mira
+`scripts/flight/verify_user_authorization.py`. El ledger
+`autorizacion_cadena.ledger.jsonl` y sus locks no se borran ni se editan a mano, ni se
+rehabilita un paso consumido. La separacion de treinta minutos y el tope de doce pasos no
+los aplica nadie.
 
 La regla de cuenta define cuando mover un hilo entre cuentas: `cuenta preferida`
 y `cuenta de refugio` (con `proveedor de cuenta de refugio`). Este documento
