@@ -94,20 +94,18 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 <!-- ACTIVIDAD: A-02 | programar y deshabilitar el latido | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
 <!-- ACTIVIDAD: A-03 | paquete de relevo ARRANQUE + HANDOFF | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md:1 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-04 | fases A/B, ACK y roster | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:93 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-05 | traspaso R6 | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
-<!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | PARCIAL | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-07 | settle P24 | PARCIAL | dueno=prompts/t3_role_session_relief.md:530 | deuda=pendiente -->
+<!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:26 | deuda=ninguna -->
+<!-- ACTIVIDAD: A-07 | settle P24 | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:107 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-08 | lanzar un IM | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-09 | lanzar un TR | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | PARCIAL | dueno=prompts/t3_role_session_relief.md:504 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-13 | alta de backlog con recibo | TIPIFICADA | dueno=prompts/backlog_admit.md:88 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-14 | archivar fila y enmendar ficha | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
-<!-- ACTIVIDAD: A-15 | bucle de lentes P34, cierre, V1 | PARCIAL | dueno=prompts/ensemble_loop.md:40 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-16 | cupo y cambio de cuenta D5 | PARCIAL | dueno=docs/protocol/ciclo_cuentas_madre_hija.md:3 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-17 | vigilancia de hilos huerfanos | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
+<!-- ACTIVIDAD: A-13 | alta de backlog con recibo | TIPIFICADA | dueno=prompts/backlog_admit.md:54 | deuda=ninguna -->
+<!-- ACTIVIDAD: A-14 | archivar fila y enmendar ficha | PARCIAL | dueno=.agent/rules/common/session_artifacts.md:32 | deuda=WOT-2026-090z -->
+<!-- ACTIVIDAD: A-15 | bucle de lentes P34 | TIPIFICADA | dueno=docs/protocol/sistema_agnostico_celdas_y_lentes.md:89 | deuda=ninguna -->
+<!-- ACTIVIDAD: A-16 | cupo y cambio de cuenta D5 | PARCIAL | dueno=docs/protocol/ciclo_cuentas_madre_hija.md:86 | deuda=pendiente -->
+<!-- ACTIVIDAD: A-18 | medir el contexto y avisar del relevo | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:36 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-19 | aviso GO residual, sin puerta | TIPIFICADA | dueno=.agent/rules/common/avisos_parada_vuelo.md:224 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-20 | mensajeria entre sesiones | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:375 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-21 | push, suite y congelacion | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
+<!-- ACTIVIDAD: A-20 | mensajeria entre sesiones | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:371 | deuda=ninguna -->
+<!-- ACTIVIDAD: A-21 | push, suite y congelacion | PARCIAL | dueno=.agent/rules/common/flight_push_policy.md:69 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-22 | retirada de disco P7 | TIPIFICADA | dueno=docs/protocol/rotacion_disco_vuelo.md:72 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-23 | tick_trace, stall y post_relevo | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:53 | deuda=ninguna -->
 
@@ -153,3 +151,100 @@ Todo envio posterior al settle obliga a repetir los pasos 2 a 4. Dueno del
 aviso im-sin-asentar-reabierta-<codigo> (o im-sin-asentar-<codigo>, si la fila
 aun no es ASENTADA) de un hilo reabierto: la coordinadora activa; espera fin de
 turno y cola vacia, repite settle, relee y lo anota en su OPERACION.
+
+## Actividades de coordinacion
+
+Las actividades del mapa salen siempre de su documento canonico, y las dudas se
+escalan (orden del usuario ea20befd-366d-42d9-86d7-15c9b10545b8, 2026-12-25). Si el
+procedimiento no cubre un caso, no se escribe un guion propio ni se copia el de otra
+sesion: se busca en el orden de P32 y, si no basta, se escala segun P3. Se anota y se
+sigue con lo que no depende. Aqui solo se nombran las opciones que deciden algo; las
+obligatorias de cada programa, en su `--help`.
+
+<!-- ACTIVIDAD: A-05 | traspaso R6 | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+### Traspaso de sesiones en un relevo
+
+Lo hace la coordinadora entrante cuando el roster la da por activa, con
+`scripts/flight/registry_ops.py traspaso --de <saliente> --a <entrante>`:
+
+1. Sin `--apply` no escribe: imprime las IM y TR vivas que reportan a la saliente y el
+   `mensaje_id` del aviso de cada una. Los topes son los de P10: 2 IM y 2 TR de la
+   coordinadora, que pasan a la entrante sin parar su trabajo, y 1 IM y 1 TR del puesto
+   de la supervisora, que son de la supervisora nueva y conservan su orden
+   (`celda_asignacion.orden.messageId`). Si salen mezcladas, se nombran solo las de la
+   coordinadora con `--codigo <codigo>`, uno por sesion, y se repite el ensayo: sin
+   `--codigo` ni `--puesto` se mueven todas las que reportan a la saliente. Las del
+   puesto que sigan a nombre de la supervisora anterior van en otra orden, con `--de`
+   la anterior, `--a` la nueva y tambien `--codigo`.
+2. Avisar a cada sesion y registrar el envio con ese `mensaje_id`, segun
+   `docs/protocol/flight_supervision.md`, «6. Envios entre sesiones».
+3. Repetir con `--apply`, los mismos `--codigo` del ensayo y `--comms-ledger` en el
+   `comms_ledger.jsonl` del vuelo o de operaciones, que son los dos que mira el aviso
+   del paso 4. Sin aviso registrado lo rechaza; la excepcion es `--sin-aviso <codigo>`,
+   una por sesion. Tambien lo rechaza con una suite viva o un relevo a medias: se espera
+   y se repite.
+4. En el tick siguiente no debe salir `traspaso-pendiente` ni `traspaso-sin-aviso`.
+
+<!-- ACTIVIDAD: A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+### Verificar un LISTO
+
+1. Leer el LISTO y comprobar en el arbol de la IM el commit que declara, su padre, que
+   no queda nada sin guardar y que el diff solo toca las rutas de la ficha.
+2. Cumplir las tres condiciones de `prompts/t3_role_session_relief.md`, «Precondicion
+   mecanica», y P28. El informe de la IM no es evidencia.
+3. `scripts/flight/integrate_ticket.py --check-family` da rc 0. No fusiona ni escribe.
+
+<!-- ACTIVIDAD: A-12 | integrar un IM y verificar | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+### Integrar una IM
+
+1. De una en una, sobre el arbol del vuelo limpio. Con varias en cola, antes,
+   `espera_trabajo_paralelo.md`, «Varias entregas en cola».
+2. Solo `scripts/flight/integrate_ticket.py`: por avance rapido o con `--cherry-pick`.
+   Nunca `git merge` ni `git cherry-pick` a mano: no dejan el recibo que pide el cierre.
+3. rc 0: integrada y con recibo. rc 1: no pasa; se devuelve a la IM con la salida
+   literal. rc 2: no se ha podido comprobar; se resuelve lo que dice (arbol sucio,
+   turno de pruebas) y se repite. Ni con rc 1 ni con rc 2 se integra por otra via. Si
+    la salida dice que el HEAD ya avanzo o que hay commits ajenos en M, no se repite.
+    Con el HEAD ya avanzado, se arregla lo que impidio escribir el recibo y, tras un
+    avance rapido, se usa `--attest`; en los demas casos, se escala.
+4. Despues, en el orden de P10: anotar el commit en la fila del backlog, asentar el
+   hilo («Asentar una IM, TR o VP terminada») y, solo entonces, ASENTADA en el registro.
+   La fila se archiva despues del push (A-14; usuario
+   b62b22dc-eb83-4392-8248-11343a65d5a4). Avisar a las sesiones que esperaban ese commit.
+
+<!-- ACTIVIDAD: A-17 | vigilancia de hilos huerfanos | PARCIAL | dueno=aqui | deuda=pendiente -->
+### Hilo huerfano
+
+`flight_stall_check.py` da `huerfano-<clave>` cuando un hilo de primer nivel lanzado por
+un agente no esta en el registro. No mira si trabaja ni si ya esta asentado.
+
+1. Leer el hilo (`t3_thread_read`): quien lo lanzo, para que y si sigue vivo.
+2. Si es una IM o un TR de este vuelo, darle de alta: «Alta y asiento de IM y TR» de
+   `t3_lanzamiento_hilos_vuelo.md`. Si ya ha terminado, asentarlo sin preguntar, como
+   cualquier otro («Asentar una IM, TR o VP terminada»).
+3. Una VP no lleva fila en el registro: el aviso es esperado y se asienta cuando toque
+   («Asentar una IM, TR o VP terminada»).
+4. Una CO relevada se asienta segun P24.
+5. Si no es nada de eso, no tocarlo: anotar en la OPERACION que hilo es y escalar.
+
+<!-- ACTIVIDAD: A-25 | poner en pausa y reanudar una IM o un TR | PARCIAL | dueno=aqui | deuda=WOT-2026-599c -->
+### Poner en pausa y reanudar una IM o un TR
+
+Para la sesion que ha hecho todo lo que podia y espera algo de fuera: otro ticket, un
+hueco o una respuesta. Una pausada no ocupa puesto (usuario
+bbdb2277-a518-4b16-a79a-7d5676bb3cb4). Nunca con turno de pruebas, hijos o tareas vivos.
+
+1. Pausar: `registry_ops.py asiento --code <codigo> --status PARADA --reason <que espera,
+   y si hay cambios sin commit> --apply`. El mismo estado sirve hoy para un cierre sin
+   entrega: el motivo es lo unico que los distingue, y empieza por «PAUSA:».
+2. El arbol se conserva. Con cambios sin commit no se retira.
+3. La plaza se repone en el mismo tick (P2).
+4. Cada pausada, con lo que espera, va en la OPERACION y en el HANDOFF, y se repasa en
+   cada tick. Ningun aviso dice que espera ni cuando reanudarla: con PARADA deja de
+   salir en `im-sin-asentar` y de contar en los topes. Mientras su hilo siga sin
+   asentar, el tick puede proponer su asiento o pedir copia de sus cambios: es
+   esperado y no se asienta por eso.
+5. Reanudar, en este orden: si ha habido un relevo, `asiento --reporta-a <su dueno de
+   ahora>`; `--status ACTIVA`; y despues el mensaje a la sesion. El dueno se corrige con
+   la fila todavia PARADA: `traspaso` no mueve las pausadas, y en una viva el programa
+   rechaza `--reporta-a`. Lo hace quien la reanuda.

@@ -42,6 +42,11 @@ El asiento a `ASENTADA` exige `--lentes` con cada veredicto en forma canonica
 
 El detalle (formas invalidas, dos lentes distintas, fecha de corte) vive en los mensajes de rc 2 de `registry_ops.py`; esta regla no los redeclara.
 
+Lo que cambia de una sesion sin cambiar su estado se anota con el mismo programa, nunca
+editando el fichero. Sin `--append` sustituye la nota anterior:
+
+    registry_ops.py nota --code <CODE> --nota <TEXTO> --append --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
+
 <!-- ACTIVIDAD: A-10 | brief IM desde el borrador de un TR | TIPIFICADA | dueno=aqui | deuda=ninguna -->
 ## Documentos de lanzamiento
 
