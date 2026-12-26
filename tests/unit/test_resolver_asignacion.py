@@ -1,5 +1,6 @@
 """Pruebas de la declaracion y resolucion de asignaciones del vuelo."""
 
+import ast
 import contextlib
 import copy
 import datetime
@@ -332,19 +333,151 @@ def test_200b_g07b_laboratorio_del_verificador_y_otros_revisores_desconocidos():
         )
 
 
+def _definiciones_de_tabla(root: Path) -> list[Path]:
+    """Before: root contiene scripts y hooks Python con posibles menciones.
+    During: recorre los modulos y cuenta asignaciones de nivel de modulo a la tabla;
+        una anotacion sin valor no asigna nada y no cuenta, y no ve copias dentro
+        de funciones, clases o bloques.
+    After: devuelve una ruta por definicion, conservando el orden de recorrido.
+    """
+    hits = []
+    files = [*root.glob("scripts/**/*.py"), *root.glob(".agent/**/*.py")]
+    for path in files:
+        source = path.read_text(encoding="utf-8-sig")
+        if "LINEAS_POR_FAMILIA" not in source:
+            continue
+        tree = ast.parse(source, filename=str(path))
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign):
+                targets = statement.targets
+                has_definition = any(
+                    any(
+                        isinstance(node, ast.Name)
+                        and node.id == "LINEAS_POR_FAMILIA"
+                        and isinstance(node.ctx, ast.Store)
+                        for node in ast.walk(target)
+                    )
+                    for target in targets
+                )
+            elif isinstance(statement, ast.AnnAssign):
+                has_definition = (
+                    statement.value is not None
+                    and isinstance(statement.target, ast.Name)
+                    and statement.target.id == "LINEAS_POR_FAMILIA"
+                )
+            else:
+                has_definition = False
+            if has_definition:
+                hits.append(path)
+    return hits
+
+
 def test_200b_g19_la_tabla_de_lineas_tiene_un_unico_dueno():
     """Before: la tabla canonica vive en el resolvedor.
-    During: se inspecciona el fichero fuente sin importar tablas vecinas.
+    During: se inspeccionan solo las definiciones de nivel de modulo.
     After: solo hay una definicion de LINEAS_POR_FAMILIA.
     """
-    root = MODULE_PATH.parents[2]
-    files = [*root.glob("scripts/**/*.py"), *root.glob(".agent/**/*.py")]
-    hits = [
-        path
-        for path in files
-        if "LINEAS_POR_FAMILIA" in path.read_text(encoding="utf-8")
-    ]
+    hits = _definiciones_de_tabla(MODULE_PATH.parents[2])
     assert hits == [MODULE_PATH]
+
+
+@pytest.mark.parametrize(
+    "ruta, texto, esperadas",
+    [
+        (None, None, ("scripts/flight/resolver_asignacion.py",)),
+        (
+            "scripts/otro.py",
+            'LINEAS_POR_FAMILIA = {"claude": ()}',
+            (
+                "scripts/flight/resolver_asignacion.py",
+                "scripts/otro.py",
+            ),
+        ),
+        (
+            ".agent/hooks/otro.py",
+            "LINEAS_POR_FAMILIA: dict = {}",
+            (
+                "scripts/flight/resolver_asignacion.py",
+                ".agent/hooks/otro.py",
+            ),
+        ),
+        (
+            "scripts/otro.py",
+            "from scripts.flight.resolver_asignacion import LINEAS_POR_FAMILIA\n"
+            "\ndef usa():\n"
+            "    from scripts.flight.resolver_asignacion import LINEAS_POR_FAMILIA\n"
+            "    return LINEAS_POR_FAMILIA\n",
+            ("scripts/flight/resolver_asignacion.py",),
+        ),
+        (
+            "scripts/otro.py",
+            '# LINEAS_POR_FAMILIA = {}\n"""\nLINEAS_POR_FAMILIA = {}\n"""\n',
+            ("scripts/flight/resolver_asignacion.py",),
+        ),
+        (
+            "scripts/flight/resolver_asignacion.py",
+            "LINEAS_POR_FAMILIA = {}\nLINEAS_POR_FAMILIA = {}\n",
+            (
+                "scripts/flight/resolver_asignacion.py",
+                "scripts/flight/resolver_asignacion.py",
+            ),
+        ),
+        (
+            "scripts/otro.py",
+            "LINEAS_POR_FAMILIA, OTRA = {}, 1",
+            (
+                "scripts/flight/resolver_asignacion.py",
+                "scripts/otro.py",
+            ),
+        ),
+        (
+            "scripts/otro.py",
+            "(OTRA, [*LINEAS_POR_FAMILIA]) = 1, [2]",
+            (
+                "scripts/flight/resolver_asignacion.py",
+                "scripts/otro.py",
+            ),
+        ),
+        (
+            "scripts/otro.py",
+            "LINEAS_POR_FAMILIA: dict",
+            ("scripts/flight/resolver_asignacion.py",),
+        ),
+        (
+            "scripts/otro.py",
+            "d = {}\nd[LINEAS_POR_FAMILIA] = 1",
+            ("scripts/flight/resolver_asignacion.py",),
+        ),
+    ],
+    ids=[
+        "sola",
+        "copia_sin_anotar",
+        "copia_anotada",
+        "import",
+        "comentario_y_texto",
+        "dos_en_el_mismo",
+        "desempaquetado",
+        "desempaquetado_anidado",
+        "anotacion_sin_valor",
+        "indice",
+    ],
+)
+def test_200c_g19_cuenta_definiciones_no_menciones(
+    tmp_path, ruta, texto, esperadas
+) -> None:
+    """Before: hay definiciones y menciones de la tabla en ficheros temporales.
+    During: cuenta solo asignaciones de nivel de modulo, incluidas las repetidas.
+    After: devuelve exactamente las rutas esperadas por definicion.
+    """
+    resolver = tmp_path / "scripts" / "flight" / "resolver_asignacion.py"
+    resolver.parent.mkdir(parents=True)
+    resolver.write_text("LINEAS_POR_FAMILIA = {}\n", encoding="utf-8")
+    if ruta is not None:
+        extra = tmp_path / ruta
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_text(texto, encoding="utf-8")
+    hits = _definiciones_de_tabla(tmp_path)
+    assert sorted(hits) == sorted(tmp_path / relative for relative in esperadas)
 
 
 def _valid_uuid(number="f130d0e9-6480-4a2c-adb0-b68fd31b9fc0"):
