@@ -4,10 +4,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,12 @@ PATH = Path(
     os.environ.get("ACCOUNT_CYCLE_UNDER_TEST")
     or Path(__file__).resolve().parents[2] / "scripts" / "flight" / "account_cycle.py"
 )
+N = datetime(2026, 12, 26, tzinfo=timezone.utc)
+
+
+def _test_394e_iso(seconds=0):
+    """Render a fixture instant relative to the common reset-watch ``N``."""
+    return (N + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
 
 
 def load_module():
@@ -1442,3 +1449,983 @@ def test_r3m5_checked_at_iso_aware_rc10(tmp_path):
     payload = json.loads(result.stdout)
     assert result.returncode == 10
     assert payload["accion"] == "MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR"
+
+
+def _test_394e_files(
+    tmp_path,
+    *,
+    checked_at=None,
+    weekly=20,
+    session=50,
+    tasks=(),
+):
+    """Create the isolated panel, meter cache, and read-only store fixtures."""
+    checked_at = _test_394e_iso() if checked_at is None else checked_at
+    panel = tmp_path / "panel.json"
+    panel.write_text(
+        json.dumps(
+            {
+                "asignaciones": {
+                    "tr.triador": {
+                        "candidatos": [{"familia": "claude", "cuenta": "cuenta_x"}]
+                    },
+                    "im.revisor": {
+                        "candidatos": [{"familia": "claude", "cuenta": "cuenta_x"}]
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cache = tmp_path / "cache.json"
+    cache.write_text(
+        json.dumps(
+            {
+                "cuenta_x": {
+                    "checked_at": checked_at,
+                    "weekly_pct": weekly,
+                    "weekly_resets": _test_394e_iso(172800),
+                    "pct": session,
+                    "resets": _test_394e_iso(7200),
+                },
+                "alvarovans": {
+                    "checked_at": checked_at,
+                    "weekly_pct": 20,
+                    "weekly_resets": _test_394e_iso(172800),
+                    "pct": 100,
+                    "resets": _test_394e_iso(10800),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = tmp_path / "state.sqlite"
+    connection = sqlite3.connect(store)
+    connection.execute(
+        "CREATE TABLE scheduled_tasks (task_id TEXT, title TEXT, enabled INTEGER, schedule_json TEXT, thread_id TEXT)"
+    )
+    connection.commit()
+    connection.close()
+    for task in tasks:
+        _test_394e_add_task(store, **task)
+    return panel, cache, store
+
+
+def _test_394e_call(tmp_path, capsys, extra=(), tasks=(), mutate=None, **kwargs):
+    """Mount fixtures, invoke reset-watch, and require exactly one JSON line.
+
+    DoD: r-01/r-02/r-03/r-04/r-05/r-06 centralize every synthetic reset-watch
+    invocation and reject ambiguous stdout before decoding the payload.
+    """
+    panel, cache, store = _test_394e_files(tmp_path, tasks=tasks, **kwargs)
+    if mutate is not None:
+        mutate(panel, cache, store)
+    module = load_module()
+    rc = module.main(
+        [
+            "reset-watch",
+            "--cache",
+            str(cache),
+            "--thread-id",
+            "hilo-1",
+            "--store",
+            str(store),
+            "--panel",
+            str(panel),
+            "--now",
+            _test_394e_iso(),
+            *extra,
+        ]
+    )
+    output = capsys.readouterr().out.splitlines()
+    assert len(output) == 1
+    return rc, json.loads(output[0]), output[0]
+
+
+@pytest.mark.parametrize(
+    ("tasks", "session", "extra", "expected", "expected_rc"),
+    [
+        ((), 50, (), "ARMAR", 10),
+        (
+            ({"task_id": "own", "run_at": _test_394e_iso(7321)},),
+            50,
+            (),
+            "REARMAR",
+            10,
+        ),
+        (
+            ({"task_id": "own", "run_at": _test_394e_iso(7260)},),
+            50,
+            (),
+            "NINGUNA",
+            0,
+        ),
+        (
+            (),
+            10,
+            ("--disparo", "5h", "--despertar", _test_394e_iso()),
+            "MOVER",
+            10,
+        ),
+        ((), 50, (), "NO_MEDIDO", 9),
+    ],
+)
+def test_394e_contract(tasks, session, extra, expected, expected_rc, capsys, tmp_path):
+    """DoD r-02: five resolutions expose the ordered thirteen-key contract."""
+    kwargs = {"session": session}
+    if expected == "NO_MEDIDO":
+        kwargs["checked_at"] = _test_394e_iso(-1201)
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, extra, tasks=tasks, **kwargs)
+    expected_keys = (
+        "resolucion",
+        "medida",
+        "causa",
+        "cuenta",
+        "ventana_agotada",
+        "reset_esperado_utc",
+        "wake_at_utc",
+        "run_at_propuesto_utc",
+        "ventana_disparo",
+        "once",
+        "lectura_fresca",
+        "checked_at_utc",
+        "rc",
+    )
+    assert list(payload) == list(expected_keys)
+    assert rc == payload["rc"] == expected_rc
+    assert payload["resolucion"] == expected
+    assert payload["cuenta"] == "cuenta_x"
+    expected_cause = (
+        "cache_vieja_para_actuar" if expected == "NO_MEDIDO" else "saldo_ambas"
+    )
+    assert payload["causa"] == expected_cause
+    proposed = (
+        _test_394e_iso(7260) if expected in {"ARMAR", "REARMAR", "MOVER"} else None
+    )
+    assert payload["run_at_propuesto_utc"] == proposed
+    expected_window = "5h" if proposed is not None else None
+    assert payload["ventana_disparo"] == expected_window
+    if expected == "ARMAR":
+        assert payload == {
+            "resolucion": "ARMAR",
+            "medida": "MEDIDO",
+            "causa": "saldo_ambas",
+            "cuenta": "cuenta_x",
+            "ventana_agotada": None,
+            "reset_esperado_utc": _test_394e_iso(7200),
+            "wake_at_utc": _test_394e_iso(7260),
+            "run_at_propuesto_utc": _test_394e_iso(7260),
+            "ventana_disparo": "5h",
+            "once": None,
+            "lectura_fresca": True,
+            "checked_at_utc": _test_394e_iso(),
+            "rc": 10,
+        }
+    elif expected == "MOVER":
+        assert payload == {
+            "resolucion": "MOVER",
+            "medida": "MEDIDO",
+            "causa": "saldo_ambas",
+            "cuenta": "cuenta_x",
+            "ventana_agotada": None,
+            "reset_esperado_utc": _test_394e_iso(7200),
+            "wake_at_utc": _test_394e_iso(7260),
+            "run_at_propuesto_utc": _test_394e_iso(7260),
+            "ventana_disparo": "5h",
+            "once": None,
+            "lectura_fresca": True,
+            "checked_at_utc": _test_394e_iso(),
+            "rc": 10,
+        }
+
+
+def test_394e_cuenta_del_panel(capsys, tmp_path):
+    """DoD r-03: panel account and its reset determine the returned wake."""
+
+    def mutate(panel, cache, _store):
+        panel.write_text(
+            panel.read_text(encoding="utf-8").replace("cuenta_x", "cuenta_panel"),
+            encoding="utf-8",
+        )
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        data["cuenta_panel"] = data.pop("cuenta_x")
+        data["cuenta_panel"]["resets"] = _test_394e_iso(14400)
+        cache.write_text(json.dumps(data), encoding="utf-8")
+
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, mutate=mutate)
+    assert rc == payload["rc"] == 10
+    assert payload["cuenta"] == "cuenta_panel"
+    assert payload["wake_at_utc"] == _test_394e_iso(14460)
+
+
+@pytest.mark.parametrize(
+    "panel_change",
+    [
+        "different_accounts",
+        "no_claude_triador",
+        "first_claude_without_account",
+        "missing_revisor",
+    ],
+)
+def test_394e_cuenta_no_resuelta(panel_change, capsys, tmp_path):
+    """DoD r-03: every unresolved panel shape fails closed without proposals."""
+
+    def mutate(panel, _cache, _store):
+        data = json.loads(panel.read_text(encoding="utf-8"))
+        if panel_change == "different_accounts":
+            data["asignaciones"]["im.revisor"]["candidatos"][0]["cuenta"] = "otra"
+        elif panel_change == "no_claude_triador":
+            data["asignaciones"]["tr.triador"]["candidatos"] = [
+                {"familia": "opencode", "cuenta": "cuenta_x"}
+            ]
+        elif panel_change == "first_claude_without_account":
+            data["asignaciones"]["tr.triador"]["candidatos"] = [
+                {"familia": "claude"},
+                {"familia": "claude", "cuenta": "cuenta_x"},
+            ]
+        else:
+            del data["asignaciones"]["im.revisor"]
+        panel.write_text(json.dumps(data), encoding="utf-8")
+
+    extra = ("--disparo", "5h", "--despertar", _test_394e_iso())
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, extra, mutate=mutate)
+    assert rc == payload["rc"] == 9
+    assert payload["resolucion"] == payload["medida"] == "NO_MEDIDO"
+    assert payload["causa"] == "cuenta_panel_no_resuelta"
+    assert payload["cuenta"] is None
+    assert payload["run_at_propuesto_utc"] is None
+    assert payload["ventana_disparo"] is None
+
+
+def test_394e_hilo_vacio(capsys, tmp_path):
+    """DoD r-03: whitespace-only thread ids are absent and never proposed."""
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, extra=("--thread-id", " "))
+    assert rc == payload["rc"] == 9
+    assert payload["resolucion"] == payload["medida"] == "NO_MEDIDO"
+    assert payload["causa"] == "thread_ausente"
+    assert payload["run_at_propuesto_utc"] is None
+    assert payload["ventana_disparo"] is None
+
+
+def _test_394e_add_task(
+    store,
+    task_id,
+    run_at,
+    enabled=True,
+    title="latido-reset prueba",
+    thread_id="hilo-1",
+    schedule_type="once",
+):
+    """Insert one synthetic scheduled task into the isolated store."""
+    connection = sqlite3.connect(store)
+    connection.execute(
+        "INSERT INTO scheduled_tasks VALUES (?, ?, ?, ?, ?)",
+        (
+            task_id,
+            title,
+            int(enabled),
+            json.dumps({"type": schedule_type, "runAt": run_at}),
+            thread_id,
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+
+def test_394e_cli_help_real(tmp_path):
+    """DoD r-01: the subprocess CLI selects the reset-watch parser."""
+    result = subprocess.run(
+        [sys.executable, str(PATH), "reset-watch", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "--disparo" in result.stdout and "--thread-id" in result.stdout
+    assert "--estado" not in result.stdout
+
+
+def test_394e_cli_real_arma(tmp_path):
+    """DoD r-01: the real process emits ARMAR with synthetic paths."""
+    panel, cache, store = _test_394e_files(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(PATH),
+            "reset-watch",
+            "--cache",
+            str(cache),
+            "--thread-id",
+            "hilo-1",
+            "--store",
+            str(store),
+            "--panel",
+            str(panel),
+            "--now",
+            "2026-12-26T00:00:00Z",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(result.stdout)
+    assert result.returncode == payload["rc"] == 10
+    assert payload["resolucion"] == "ARMAR"
+
+
+@pytest.mark.parametrize("flag", ["--estado", "--guardar", "--cuenta"])
+def test_394e_cli_flags_antiguos(flag, capsys, tmp_path):
+    """DoD r-01: reset-watch rejects legacy flags with rc 2."""
+    panel, cache, store = _test_394e_files(tmp_path)
+    value = () if flag == "--guardar" else ("x",)
+    with pytest.raises(SystemExit) as caught:
+        load_module().main(
+            [
+                "reset-watch",
+                "--cache",
+                str(cache),
+                "--thread-id",
+                "hilo-1",
+                "--store",
+                str(store),
+                "--panel",
+                str(panel),
+                flag,
+                *value,
+            ]
+        )
+    assert caught.value.code == 2
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (30, "REARMAR"),
+        (59, "REARMAR"),
+        (60, "NINGUNA"),
+        (120, "NINGUNA"),
+        (121, "REARMAR"),
+    ],
+)
+def test_394e_ventana(seconds, expected, capsys, tmp_path):
+    """DoD r-04: the task interval includes exactly reset plus 60 through 120."""
+    rc, payload, _ = _test_394e_call(
+        tmp_path,
+        capsys,
+        tasks=({"task_id": "t", "run_at": _test_394e_iso(7200 + seconds)},),
+    )
+    assert rc == payload["rc"] == (0 if expected == "NINGUNA" else 10)
+    assert payload["resolucion"] == expected
+    assert payload["wake_at_utc"] == _test_394e_iso(7260)
+    assert payload["run_at_propuesto_utc"] == (
+        _test_394e_iso(7260) if expected == "REARMAR" else None
+    )
+    assert payload["ventana_disparo"] == ("5h" if expected == "REARMAR" else None)
+
+
+@pytest.mark.parametrize(
+    ("tasks", "expected", "once"),
+    [
+        ((), "ARMAR", None),
+        (
+            (
+                {
+                    "task_id": "disabled",
+                    "run_at": _test_394e_iso(7260),
+                    "enabled": False,
+                },
+            ),
+            "REARMAR",
+            {
+                "task_id": "disabled",
+                "run_at_utc": _test_394e_iso(7260),
+                "enabled": False,
+            },
+        ),
+        (
+            ({"task_id": "outside", "run_at": _test_394e_iso(8200)},),
+            "REARMAR",
+            {"task_id": "outside", "run_at_utc": _test_394e_iso(8200), "enabled": True},
+        ),
+        (
+            (
+                {
+                    "task_id": "other",
+                    "run_at": _test_394e_iso(7260),
+                    "thread_id": "otro",
+                },
+            ),
+            "ARMAR",
+            None,
+        ),
+        (
+            (
+                {
+                    "task_id": "prefixed",
+                    "run_at": _test_394e_iso(7260),
+                    "title": "mi latido-reset",
+                },
+            ),
+            "ARMAR",
+            None,
+        ),
+        (
+            (
+                {
+                    "task_id": "case",
+                    "run_at": _test_394e_iso(7260),
+                    "title": "Latido-Reset x",
+                },
+            ),
+            "ARMAR",
+            None,
+        ),
+        (
+            (
+                {
+                    "task_id": "interval",
+                    "run_at": _test_394e_iso(7260),
+                    "schedule_type": "interval",
+                },
+            ),
+            "ARMAR",
+            None,
+        ),
+    ],
+)
+def test_394e_aislamiento(tasks, expected, once, capsys, tmp_path):
+    """DoD r-05: only own enabled once latido-reset tasks affect resolution."""
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, tasks=tasks)
+    assert rc == payload["rc"] == (0 if expected == "NINGUNA" else 10)
+    assert payload["resolucion"] == expected
+    assert payload["once"] == once
+
+
+def test_394e_once_elegida(capsys, tmp_path):
+    """DoD r-05: selection prefers enabled, then latest runAt, then task id."""
+    tasks = (
+        {"task_id": "a", "run_at": _test_394e_iso(500), "enabled": False},
+        {"task_id": "c", "run_at": _test_394e_iso(400)},
+        {"task_id": "b", "run_at": _test_394e_iso(400)},
+        {"task_id": "0", "run_at": _test_394e_iso(350)},
+    )
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, tasks=tasks)
+    assert rc == payload["rc"] == 10
+    assert payload["resolucion"] == "REARMAR"
+    assert payload["once"] == {
+        "task_id": "b",
+        "run_at_utc": _test_394e_iso(400),
+        "enabled": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [-600, 0, 300, -601, 301],
+)
+def test_394e_disparo_pendiente(offset, capsys, tmp_path):
+    """DoD r-06: the pending tick boundary is inclusive at -600 and +300."""
+    rc, payload, _ = _test_394e_call(
+        tmp_path,
+        capsys,
+        tasks=({"task_id": "pending", "run_at": _test_394e_iso(offset)},),
+    )
+    pending = offset in {-600, 0, 300}
+    assert rc == payload["rc"] == (0 if pending else 10)
+    assert payload["resolucion"] == ("NINGUNA" if pending else "REARMAR")
+    assert payload["causa"] == ("disparo_pendiente" if pending else "saldo_ambas")
+
+
+def test_394e_disparo_pendiente_deshabilitada(capsys, tmp_path):
+    """DoD r-06: a disabled task at now does not block rearming."""
+    rc, payload, _ = _test_394e_call(
+        tmp_path,
+        capsys,
+        tasks=({"task_id": "disabled", "run_at": _test_394e_iso(), "enabled": False},),
+    )
+    assert rc == payload["rc"] == 10
+    assert payload["resolucion"] == "REARMAR"
+    assert payload["causa"] == "saldo_ambas"
+
+
+def test_394e_disparo_pendiente_no_reemplaza_once_elegida(capsys, tmp_path):
+    """DoD r-06: pending resolution keeps the independently selected latest task."""
+    tasks = (
+        {"task_id": "pending", "run_at": _test_394e_iso()},
+        {"task_id": "future", "run_at": _test_394e_iso(99999)},
+    )
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, tasks=tasks)
+    assert rc == payload["rc"] == 0
+    assert payload["resolucion"] == "NINGUNA"
+    assert payload["causa"] == "disparo_pendiente"
+    assert payload["once"] == {
+        "task_id": "future",
+        "run_at_utc": _test_394e_iso(99999),
+        "enabled": True,
+    }
+
+
+@pytest.mark.parametrize(
+    (
+        "dispatch",
+        "weekly",
+        "session",
+        "wake",
+        "expected",
+        "cause",
+        "proposed",
+        "window",
+        "exhausted",
+    ),
+    [
+        ("5h", 20, 10, 0, "MOVER", "saldo_ambas", 7260, "5h", None),
+        ("5h", 20, 85, 0, "ARMAR", "saldo_ambas", 7260, "5h", None),
+        ("5h", 20, 0, 0, "MOVER", "sesion_sin_abrir", 1800, "5h", None),
+        ("semanal", 10, 10, 0, "MOVER", "saldo_ambas", 7260, "5h", None),
+        ("semanal", 90, 10, 0, "ARMAR", "saldo_ambas", 7260, "semanal", None),
+        ("5h", 20, 100, 0, "ARMAR", "sesion_agotada", 7260, "5h", "5h"),
+        (
+            "semanal",
+            100,
+            50,
+            0,
+            "ARMAR",
+            "semanal_agotada",
+            172860,
+            "semanal",
+            "semanal",
+        ),
+        ("5h", 100, 50, 0, "ARMAR", "semanal_agotada", 172860, "semanal", "semanal"),
+        ("5h", 20, 10, 1, "ARMAR", "saldo_ambas", 7260, "5h", None),
+        (None, 20, 10, None, "ARMAR", "saldo_ambas", 7260, "5h", None),
+        ("5h", 20, None, 0, "MOVER", "sesion_sin_abrir", 1800, "5h", None),
+        ("semanal", 90, 0, 0, "ARMAR", "sesion_sin_abrir", 1800, "semanal", None),
+        ("semanal", 10, 100, 0, "ARMAR", "sesion_agotada", 7260, "semanal", "5h"),
+        ("semanal", 10, 0, 0, "MOVER", "sesion_sin_abrir", 1800, "5h", None),
+    ],
+)
+def test_394e_disparo(
+    dispatch,
+    weekly,
+    session,
+    wake,
+    expected,
+    cause,
+    proposed,
+    window,
+    exhausted,
+    capsys,
+    tmp_path,
+):
+    """DoD r-07: fourteen explicit and tick dispatch cases expose exact decisions."""
+    extra = (
+        ()
+        if dispatch is None
+        else (
+            "--disparo",
+            dispatch,
+            "--despertar",
+            _test_394e_iso(wake),
+        )
+    )
+    rc, payload, _ = _test_394e_call(
+        tmp_path,
+        capsys,
+        extra,
+        weekly=weekly,
+        session=session,
+    )
+    expected_rc = 0 if expected == "NINGUNA" else 10
+    assert rc == payload["rc"] == expected_rc
+    assert payload["resolucion"] == expected
+    assert payload["causa"] == cause
+    assert payload["run_at_propuesto_utc"] == (
+        None if proposed is None else _test_394e_iso(proposed)
+    )
+    assert payload["ventana_disparo"] == (window if proposed is not None else None)
+    assert payload["ventana_agotada"] == exhausted
+
+
+@pytest.mark.parametrize(
+    ("run_at_offset", "expected", "expected_rc", "proposed", "window"),
+    [
+        (900, "REARMAR", 10, 7260, "5h"),
+        (0, "REARMAR", 10, 7260, "5h"),
+        (7260, "NINGUNA", 0, None, None),
+    ],
+)
+def test_394e_disparo_antes_de_hora(
+    run_at_offset, expected, expected_rc, proposed, window, capsys, tmp_path
+):
+    """DoD r-07: an explicit dispatch ignores the pending-tick rule before its hour."""
+    rc, payload, _ = _test_394e_call(
+        tmp_path,
+        capsys,
+        ("--disparo", "5h", "--despertar", _test_394e_iso(1)),
+        tasks=(
+            {
+                "task_id": "before-hour",
+                "run_at": _test_394e_iso(run_at_offset),
+            },
+        ),
+        session=10,
+    )
+    assert rc == payload["rc"] == expected_rc
+    assert payload["resolucion"] == expected
+    assert payload["causa"] == "saldo_ambas"
+    assert payload["run_at_propuesto_utc"] == (
+        None if proposed is None else _test_394e_iso(proposed)
+    )
+    assert payload["ventana_disparo"] == window
+    assert payload["once"]["task_id"] == "before-hour"
+
+
+@pytest.mark.parametrize(
+    ("dispatch", "expected_flag"),
+    [("5h", "session"), ("semanal", "weekly"), (None, "session")],
+)
+def test_394e_una_sola_lectura(dispatch, expected_flag, monkeypatch, capsys, tmp_path):
+    """DoD H1: the selected reset-watch path measures exactly once."""
+    panel, cache, store = _test_394e_files(tmp_path, session=10, weekly=10)
+    module = load_module()
+    real_measure = module._reset_watch_measure
+    flags = []
+
+    def measure(account, cache_path, now, flag):
+        flags.append(flag)
+        return real_measure(account, cache_path, now, flag)
+
+    monkeypatch.setattr(module, "_reset_watch_measure", measure)
+    argv = [
+        "reset-watch",
+        "--cache",
+        str(cache),
+        "--thread-id",
+        "hilo-1",
+        "--store",
+        str(store),
+        "--panel",
+        str(panel),
+        "--now",
+        _test_394e_iso(),
+    ]
+    if dispatch is not None:
+        argv.extend(("--disparo", dispatch, "--despertar", _test_394e_iso()))
+    module.main(argv)
+    capsys.readouterr()
+    assert flags == [expected_flag]
+
+
+@pytest.mark.parametrize(
+    "extra", [("--disparo", "5h"), ("--despertar", _test_394e_iso())]
+)
+def test_394e_disparo_incompleto(extra, capsys, tmp_path):
+    """DoD r-07: both incomplete dispatch pairs are parser errors."""
+    panel, cache, store = _test_394e_files(tmp_path)
+    with pytest.raises(SystemExit) as caught:
+        load_module().main(
+            [
+                "reset-watch",
+                "--cache",
+                str(cache),
+                "--thread-id",
+                "",
+                "--store",
+                str(store),
+                "--panel",
+                str(panel),
+                *extra,
+            ]
+        )
+    assert caught.value.code == 2
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--now", ""),
+        ("--now", "ayer"),
+        ("--now", "2026-12-26T00:00:00"),
+        ("--now", _test_394e_iso(), "--disparo", "5h", "--despertar", ""),
+        (
+            "--now",
+            _test_394e_iso(),
+            "--disparo",
+            "5h",
+            "--despertar",
+            "2026-12-26T00:00:00",
+        ),
+        (
+            "--now",
+            _test_394e_iso(),
+            "--disparo",
+            "5h",
+            "--despertar",
+            "0001-01-01T00:00:00+01:00",
+        ),
+    ],
+)
+def test_394e_hora_invalida(extra, capsys, tmp_path):
+    """DoD E: six invalid empty or timezone-less reset-watch times exit 2."""
+    panel, cache, store = _test_394e_files(tmp_path)
+    with pytest.raises(SystemExit) as caught:
+        load_module().main(
+            [
+                "reset-watch",
+                "--cache",
+                str(cache),
+                "--thread-id",
+                "hilo-1",
+                "--store",
+                str(store),
+                "--panel",
+                str(panel),
+                *extra,
+            ]
+        )
+    assert caught.value.code == 2
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("age", "dispatch", "expected", "cause", "fresh", "proposed", "window"),
+    [
+        (1200, None, "ARMAR", "saldo_ambas", True, 7260, "5h"),
+        (1201, None, "NO_MEDIDO", "cache_vieja_para_actuar", False, None, None),
+        (7201, None, "NO_MEDIDO", "cache_vieja", False, None, None),
+        (
+            1201,
+            "semanal",
+            "NO_MEDIDO",
+            "cache_vieja_para_actuar",
+            False,
+            300,
+            "semanal",
+        ),
+        (7201, "semanal", "NO_MEDIDO", "cache_vieja", False, 300, "semanal"),
+    ],
+)
+def test_394e_frescura(
+    age, dispatch, expected, cause, fresh, proposed, window, capsys, tmp_path
+):
+    """DoD r-08: five freshness boundaries preserve exact stale causes."""
+    checked = N - timedelta(seconds=age)
+    extra = (
+        ()
+        if dispatch is None
+        else (
+            "--disparo",
+            dispatch,
+            "--despertar",
+            _test_394e_iso(),
+        )
+    )
+    rc, payload, _ = _test_394e_call(
+        tmp_path,
+        capsys,
+        extra,
+        checked_at=checked.isoformat().replace("+00:00", "Z"),
+    )
+    assert rc == payload["rc"] == (10 if expected == "ARMAR" else 9)
+    assert payload["resolucion"] == expected
+    assert payload["causa"] == cause
+    assert payload["lectura_fresca"] is fresh
+    assert payload["run_at_propuesto_utc"] == (
+        None if proposed is None else _test_394e_iso(proposed)
+    )
+    assert payload["ventana_disparo"] == window
+
+
+@pytest.mark.parametrize(
+    ("kind", "dispatch"),
+    [
+        ("absent", None),
+        ("not_sqlite", None),
+        ("no_table", None),
+        ("no_thread_id", None),
+        ("bad_x", None),
+        ("bad_list", None),
+        ("bad_type", None),
+        ("bad_run_at", None),
+        ("absent", "5h"),
+        ("not_sqlite", "5h"),
+        ("no_table", "5h"),
+        ("no_thread_id", "5h"),
+        ("bad_x", "5h"),
+        ("bad_list", "5h"),
+        ("bad_type", "5h"),
+        ("bad_run_at", "5h"),
+        ("bad_utf8", None),
+        ("bad_utf8", "5h"),
+    ],
+)
+def test_394e_store(kind, dispatch, capsys, tmp_path):
+    """DoD r-09: sixteen store failures are measured read-only and fail closed."""
+
+    def mutate(_panel, _cache, store):
+        if kind == "absent":
+            store.unlink()
+        elif kind == "not_sqlite":
+            store.write_bytes(b"not sqlite")
+        elif kind == "no_table":
+            store.unlink()
+            connection = sqlite3.connect(store)
+            connection.execute("CREATE TABLE other (value TEXT)")
+            connection.commit()
+            connection.close()
+        elif kind == "no_thread_id":
+            store.unlink()
+            connection = sqlite3.connect(store)
+            connection.execute(
+                "CREATE TABLE scheduled_tasks (task_id TEXT, title TEXT, enabled INTEGER, schedule_json TEXT)"
+            )
+            connection.commit()
+            connection.close()
+        else:
+            values = {
+                "bad_x": "{x",
+                "bad_list": "[]",
+                "bad_type": json.dumps({"type": "once"}),
+                "bad_run_at": json.dumps(
+                    {"type": "once", "runAt": _test_394e_iso()[:-1]}
+                ),
+                "bad_utf8": b"\xff\xfe{",
+            }
+            connection = sqlite3.connect(store)
+            connection.execute(
+                "INSERT INTO scheduled_tasks VALUES (?, ?, ?, ?, ?)",
+                ("bad", "latido-reset prueba", 1, values[kind], "hilo-1"),
+            )
+            connection.commit()
+            connection.close()
+
+        snapshot["names"] = sorted(path.name for path in tmp_path.iterdir())
+        snapshot["hashes"] = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in tmp_path.iterdir()
+        }
+
+    snapshot = {}
+
+    extra = (
+        ()
+        if dispatch is None
+        else (
+            "--disparo",
+            dispatch,
+            "--despertar",
+            _test_394e_iso(),
+        )
+    )
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, extra, mutate=mutate, session=10)
+    assert rc == payload["rc"] == 9
+    assert payload["resolucion"] == "NO_MEDIDO"
+    assert payload["medida"] == "MEDIDO"
+    assert payload["causa"] == (
+        "tarea_ilegible"
+        if kind.startswith("bad_")
+        else "store_sin_esquema"
+        if kind in {"no_table", "no_thread_id"}
+        else "store_no_medido"
+    )
+    assert payload["once"] is None
+    assert payload["run_at_propuesto_utc"] is None
+    assert payload["ventana_disparo"] is None
+    assert sorted(path.name for path in tmp_path.iterdir()) == snapshot["names"]
+    assert {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in tmp_path.iterdir()
+    } == snapshot["hashes"]
+
+
+def test_394e_store_solo_lectura(monkeypatch, capsys, tmp_path):
+    """DoD r-09: the store connection uses an URI with mode=ro and uri=True."""
+    calls = []
+
+    def mutate(_panel, _cache, _store):
+        module = load_module()
+        real_connect = module.sqlite3.connect
+
+        def connect(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real_connect(*args, **kwargs)
+
+        monkeypatch.setattr(module.sqlite3, "connect", connect)
+
+    rc, payload, _ = _test_394e_call(tmp_path, capsys, mutate=mutate)
+    assert rc == payload["rc"] == 10
+    assert calls
+    assert calls[-1][0][0].endswith("?mode=ro")
+    assert calls[-1][1]["uri"] is True
+
+
+@pytest.mark.parametrize(
+    ("tasks", "extra", "expected"),
+    [
+        ((), (), "ARMAR"),
+        (({"task_id": "future", "run_at": _test_394e_iso(9999)},), (), "REARMAR"),
+        (({"task_id": "now", "run_at": _test_394e_iso(7260)},), (), "NINGUNA"),
+        ((), ("--disparo", "5h", "--despertar", _test_394e_iso()), "MOVER"),
+    ],
+)
+def test_394e_sin_efectos(tasks, extra, expected, capsys, tmp_path):
+    """DoD r-10: four resolutions leave every fixture byte and name unchanged."""
+    snapshot = {}
+
+    def capture(_panel, _cache, _store):
+        snapshot["names"] = sorted(path.name for path in tmp_path.iterdir())
+        snapshot["hashes"] = {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in tmp_path.iterdir()
+        }
+
+    rc, payload, _ = _test_394e_call(
+        tmp_path,
+        capsys,
+        extra,
+        tasks=tasks,
+        mutate=capture,
+        session=10,
+    )
+    assert rc == payload["rc"] == (0 if expected == "NINGUNA" else 10)
+    assert payload["resolucion"] == expected
+    assert sorted(path.name for path in tmp_path.iterdir()) == snapshot["names"]
+    assert {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in tmp_path.iterdir()
+    } == snapshot["hashes"]
+
+
+def test_394e_sin_agendar():
+    """DoD r-10: reset-watch contains no scheduling call."""
+    assert "schedule_task" not in PATH.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("tasks", "expected", "rc"),
+    [
+        ((), "ARMAR", 10),
+        (({"task_id": "far", "run_at": _test_394e_iso(3 * 86400)},), "REARMAR", 10),
+        (
+            ({"task_id": "disabled", "run_at": _test_394e_iso(600), "enabled": False},),
+            "REARMAR",
+            10,
+        ),
+        (({"task_id": "near", "run_at": _test_394e_iso(600)},), "NINGUNA", 0),
+        (({"task_id": "at-probe-end", "run_at": _test_394e_iso(1800)},), "NINGUNA", 0),
+        (({"task_id": "late", "run_at": _test_394e_iso(1801)},), "REARMAR", 10),
+    ],
+)
+def test_394e_sonda(tasks, expected, rc, capsys, tmp_path):
+    """DoD r-12: six unopened-session cases enforce the strict probe interval."""
+    result, payload, _ = _test_394e_call(tmp_path, capsys, tasks=tasks, session=0)
+    assert result == payload["rc"] == rc
+    assert payload["resolucion"] == expected
+    assert payload["causa"] == "sesion_sin_abrir"
+    assert payload["reset_esperado_utc"] is None
+    assert payload["run_at_propuesto_utc"] == (
+        None if expected == "NINGUNA" else _test_394e_iso(1800)
+    )
+    assert payload["ventana_disparo"] == (None if expected == "NINGUNA" else "5h")

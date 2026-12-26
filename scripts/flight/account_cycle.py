@@ -10,14 +10,16 @@ import argparse
 import contextlib
 import copy
 import hashlib
+import importlib.util
 import json
 import math
 import os
+import sqlite3
 import sys
 import tempfile
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -573,6 +575,449 @@ def _save_state(path, state):
         raise
 
 
+def _reset_watch_parse(argv):
+    """Parse reset-watch and return ``(args, now, wake)``.
+
+    Before: ``argv`` contains only arguments after the literal subcommand.
+    During: enforce explicit cache/thread inputs and paired, zoned timestamps.
+    After: return ``(args, now, wake)``; an empty thread returns
+    ``(args, None, None)``.
+    """
+    parser = argparse.ArgumentParser(
+        description="Observa el siguiente latido de reset", allow_abbrev=False
+    )
+    parser.add_argument("--cache", required=True)
+    parser.add_argument("--thread-id", required=True)
+    parser.add_argument("--store")
+    parser.add_argument("--panel")
+    parser.add_argument("--disparo", choices=("5h", "semanal"))
+    parser.add_argument("--despertar")
+    parser.add_argument("--now")
+    args = parser.parse_args(argv)
+    if (args.disparo is None) != (args.despertar is None):
+        parser.error("--disparo y --despertar deben ir juntos")
+    try:
+        now = (
+            _reset_watch_timestamp(args.now)
+            if args.now is not None
+            else datetime.now(timezone.utc)
+        )
+        wake = (
+            _reset_watch_timestamp(args.despertar)
+            if args.despertar is not None
+            else None
+        )
+    except (ValueError, OverflowError) as exc:
+        parser.error(str(exc))
+    if not args.thread_id.strip():
+        return args, None, None
+    return args, now, wake
+
+
+def _reset_watch_timestamp(value):
+    """Parse one required ISO timestamp with an explicit timezone.
+
+    Before: ``value`` is a user-provided ISO string.
+    During: accept ``Z`` or an explicit numeric offset and normalize to UTC.
+    After: return an aware UTC datetime or raise ``ValueError``.
+    """
+    if not isinstance(value, str) or not value:
+        raise ValueError("instante ISO invalido")
+    text = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        raise ValueError("instante sin zona horaria")
+    return parsed.astimezone(timezone.utc)
+
+
+def _reset_watch_iso(value):
+    """Format one UTC datetime with the contract's ``Z`` suffix."""
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _reset_watch_emit(payload):
+    """Emit one compact ASCII JSON line for reset-watch."""
+    print(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
+
+
+def _reset_watch_panel(path):
+    """Resolve the preferred account from the two required panel positions.
+
+    Before: ``path`` points to the panel JSON or is absent for the engine panel.
+    During: read UTF-8 with BOM tolerance and find the first Claude candidate.
+    After: return the shared non-empty account or raise a typed panel failure.
+    """
+    panel_path = (
+        Path(path)
+        if path
+        else Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
+    )
+    try:
+        panel = json.loads(panel_path.read_text(encoding="utf-8-sig"))
+        assignments = panel["asignaciones"]
+        accounts = []
+        for position in ("tr.triador", "im.revisor"):
+            candidates = assignments[position]["candidatos"]
+            candidate = next(
+                candidate
+                for candidate in candidates
+                if isinstance(candidate, dict) and candidate.get("familia") == "claude"
+            )
+            account = candidate.get("cuenta")
+            if not isinstance(account, str) or not account.strip():
+                raise ValueError("cuenta_panel_no_resuelta")
+            accounts.append(account)
+        if accounts[0] != accounts[1]:
+            raise ValueError("cuenta_panel_no_resuelta")
+        return accounts[0]
+    except (
+        OSError,
+        UnicodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        StopIteration,
+        json.JSONDecodeError,
+        RecursionError,
+    ) as exc:
+        raise ValueError("cuenta_panel_no_resuelta") from exc
+
+
+def _reset_watch_measure(account, cache, now, flag):
+    """Load and invoke the sibling reset meter inside the new command branch.
+
+    Before: ``account``, cache, time, and return hint are validated inputs.
+    During: import the sibling by file location and call its canonical measure.
+    After: return the meter's structured result, or a typed cache failure.
+    """
+    meter_path = Path(__file__).resolve().with_name("next_reset_runat.py")
+    try:
+        spec = importlib.util.spec_from_file_location("reset_watch_meter", meter_path)
+        if spec is None or spec.loader is None:
+            raise OSError("medidor no cargable")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.measure(
+            account, cache, now=now, retorno_ventana_agotada_antes=flag
+        )
+    except (OSError, ValueError, OverflowError):
+        return {"medida": "NO_MEDIDO", "causa": "cache_ilegible", "checked_at": None}
+
+
+def _reset_watch_store_rows(path, thread_id):
+    """Read the selected store rows with a read-only SQLite connection.
+
+    Before: ``path`` and ``thread_id`` identify the state database and owner.
+    During: enforce the scheduled-task schema and query only the requested thread.
+    After: return raw rows, or a typed store failure string.
+    """
+    if not path:
+        path = os.environ.get("T3_STATE_DB") or str(
+            Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+        )
+    connection = None
+    try:
+        database = Path(path).resolve()
+        uri = database.as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.execute("PRAGMA query_only=ON")
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(scheduled_tasks)")
+        }
+        required = {"task_id", "title", "enabled", "schedule_json", "thread_id"}
+        if not required.issubset(columns):
+            return None, "store_sin_esquema"
+        rows = list(
+            connection.execute(
+                "SELECT task_id, title, enabled, schedule_json FROM scheduled_tasks WHERE thread_id = ?",
+                (thread_id,),
+            )
+        )
+        return rows, None
+    except (OSError, sqlite3.Error):
+        return None, "store_no_medido"
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _reset_watch_task(row):
+    """Validate one own once task row and normalize its public fields.
+
+    Before: ``row`` may be any selected store row; this function filters the
+    ``latido-reset`` title prefix itself.
+    During: parse only the once schedule and enforce its timestamp and enabled flag.
+    After: return a normalized task, ``None`` for another schedule type, or fail.
+    """
+    task_id, title, enabled, schedule_json = row
+    if not isinstance(title, str) or not title.startswith("latido-reset"):
+        return None
+    try:
+        schedule = json.loads(schedule_json)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("tarea_ilegible") from exc
+    if not isinstance(schedule, dict):
+        raise ValueError("tarea_ilegible")
+    if schedule.get("type") != "once":
+        return None
+    try:
+        run_at = _reset_watch_timestamp(schedule.get("runAt"))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("tarea_ilegible") from exc
+    if enabled not in (0, 1):
+        raise ValueError("tarea_ilegible")
+    return {"task_id": task_id, "run_at": run_at, "enabled": bool(enabled)}
+
+
+def _reset_watch_store(path, thread_id):
+    """Read own once tasks from the T3 store without permitting writes.
+
+    Before: ``path`` identifies a SQLite state database and ``thread_id`` is exact.
+    During: open read-only, assert the schema, filter SQL by thread, and validate JSON.
+    After: return all valid own once tasks plus the selected task, or a store failure.
+    """
+    rows, store_error = _reset_watch_store_rows(path, thread_id)
+    if store_error:
+        return [], None, store_error
+    try:
+        tasks = [task for row in rows if (task := _reset_watch_task(row)) is not None]
+        selected = sorted(
+            tasks,
+            key=lambda item: (
+                -item["enabled"],
+                -item["run_at"].timestamp(),
+                item["task_id"],
+            ),
+        )
+        return tasks, selected[0] if selected else None, None
+    except ValueError as exc:
+        return [], None, str(exc)
+
+
+def _reset_watch_payload(**values):
+    """Build the fixed reset-watch JSON payload.
+
+    Before: callers provide normalized values for the thirteen public fields.
+    During: preserve key order and serialize timestamps separately upstream.
+    After: return the JSON-compatible ordered mapping.
+    """
+    names = (
+        "resolucion",
+        "medida",
+        "causa",
+        "cuenta",
+        "ventana_agotada",
+        "reset_esperado_utc",
+        "wake_at_utc",
+        "run_at_propuesto_utc",
+        "ventana_disparo",
+        "once",
+        "lectura_fresca",
+        "checked_at_utc",
+        "rc",
+    )
+    return {name: values.get(name) for name in names}
+
+
+def _reset_watch_prepare(measured, account, now):
+    """Prepare the common measured fields and clock boundaries.
+
+    Before: ``measured`` is the sibling meter result and ``now`` is UTC.
+    During: apply the 1200-second action freshness rule and derive reset/wake.
+    After: return the payload base, validity, clock, run-at, and reset datetimes.
+    """
+    checked_at = measured.get("checked_at")
+    checked_dt = None
+    if checked_at:
+        try:
+            checked_dt = _reset_watch_timestamp(checked_at)
+        except ValueError:
+            measured = {
+                "medida": "NO_MEDIDO",
+                "causa": "cache_ilegible",
+                "checked_at": None,
+            }
+    fresh = checked_dt is not None and now - checked_dt <= timedelta(seconds=1200)
+    if measured.get("medida") == "MEDIDO" and not fresh:
+        measured = dict(measured)
+        measured.update({"medida": "NO_MEDIDO", "causa": "cache_vieja_para_actuar"})
+    base = _reset_watch_payload(
+        resolucion="NO_MEDIDO",
+        medida=measured.get("medida"),
+        causa=measured.get("causa"),
+        cuenta=account,
+        lectura_fresca=fresh,
+        checked_at_utc=measured.get("checked_at"),
+        rc=9,
+    )
+    if measured.get("medida") != "MEDIDO" or not fresh:
+        return base, False, None, None, None, measured
+    clock = measured["reloj_ventana"]
+    run_at = _reset_watch_timestamp(measured["runAt_utc"])
+    reset = None if clock == "sonda" else run_at - timedelta(seconds=30)
+    wake = run_at if reset is None else reset + timedelta(seconds=60)
+    base.update(
+        {
+            "reset_esperado_utc": None if reset is None else _reset_watch_iso(reset),
+            "wake_at_utc": _reset_watch_iso(wake),
+            "ventana_agotada": "semanal"
+            if measured.get("causa") == "semanal_agotada"
+            else "5h"
+            if measured.get("causa") == "sesion_agotada"
+            else None,
+        }
+    )
+    return base, True, clock, run_at, reset, measured
+
+
+def _reset_watch_interval(now, run_at, reset, clock):
+    """Return the task interval shared by both resolution modes."""
+    if clock == "sonda":
+        return now, run_at, False
+    return reset + timedelta(seconds=60), reset + timedelta(seconds=120), True
+
+
+def _reset_watch_valid_task(tasks, now, run_at, reset, clock):
+    """Tell whether an enabled task falls in the current reset interval.
+
+    Before: ``tasks`` contains validated own tasks and the meter clock is known.
+    During: derive the interval once; with ``sonda`` the start is exclusive,
+    otherwise both reset boundaries are inclusive.
+    After: return whether at least one enabled task is actionable.
+    """
+    start, end, inclusive_start = _reset_watch_interval(now, run_at, reset, clock)
+    return any(
+        task["enabled"]
+        and (start <= task["run_at"] if inclusive_start else start < task["run_at"])
+        and task["run_at"] <= end
+        for task in tasks
+    )
+
+
+def _reset_watch_resolve(args, now, wake, measured, tasks, clock, run_at, reset):
+    """Apply tick or explicit-dispatch interval rules.
+
+    Before: the meter clock and validated own tasks are available.
+    During: choose pending, valid, rearm, arm, or move according to the contract.
+    After: return resolution and cause without mutating external state.
+    """
+    if args.disparo:
+        eligible = bool(measured.get("elegible_retorno")) or (
+            args.disparo == "5h" and clock == "sonda"
+        )
+        if now >= wake and eligible:
+            return "MOVER", measured.get("causa")
+        valid = _reset_watch_valid_task(tasks, now, run_at, reset, clock)
+        return ("NINGUNA" if valid else "REARMAR" if tasks else "ARMAR"), measured.get(
+            "causa"
+        )
+    pending = any(
+        task["enabled"]
+        and now - timedelta(seconds=600)
+        <= task["run_at"]
+        <= now + timedelta(seconds=300)
+        for task in tasks
+    )
+    valid = _reset_watch_valid_task(tasks, now, run_at, reset, clock)
+    if pending:
+        return "NINGUNA", "disparo_pendiente"
+    if valid:
+        return "NINGUNA", measured.get("causa")
+    return ("REARMAR" if tasks else "ARMAR"), measured.get("causa")
+
+
+def _reset_watch_main(argv):
+    """Execute reset-watch and emit its one-line, side-effect-free decision.
+
+    Before: ``argv`` begins after the literal reset-watch selector.
+    During: resolve panel, measure, inspect store, apply interval rules, and choose rc.
+    After: print exactly one ASCII-safe JSON payload and return its process code.
+    """
+    args, now, wake = _reset_watch_parse(argv)
+    if now is None:
+        payload = _reset_watch_payload(
+            resolucion="NO_MEDIDO",
+            medida="NO_MEDIDO",
+            causa="thread_ausente",
+            cuenta=None,
+            lectura_fresca=False,
+            checked_at_utc=None,
+            rc=9,
+        )
+        _reset_watch_emit(payload)
+        return 9
+    try:
+        account = _reset_watch_panel(args.panel)
+    except ValueError:
+        payload = _reset_watch_payload(
+            resolucion="NO_MEDIDO",
+            medida="NO_MEDIDO",
+            causa="cuenta_panel_no_resuelta",
+            cuenta=None,
+            lectura_fresca=False,
+            checked_at_utc=None,
+            rc=9,
+        )
+        _reset_watch_emit(payload)
+        return 9
+    measured = _reset_watch_measure(
+        account,
+        args.cache,
+        now,
+        "weekly" if args.disparo == "semanal" else "session",
+    )
+    base, measured_ok, clock, run_at, reset, measured = _reset_watch_prepare(
+        measured, account, now
+    )
+    if not measured_ok:
+        if args.disparo:
+            base["run_at_propuesto_utc"] = _reset_watch_iso(
+                now + timedelta(seconds=300)
+            )
+            base["ventana_disparo"] = args.disparo
+        _reset_watch_emit(base)
+        return 9
+    tasks, selected, store_error = _reset_watch_store(args.store, args.thread_id)
+    if store_error:
+        base["causa"] = store_error
+        _reset_watch_emit(base)
+        return 9
+    base["once"] = (
+        None
+        if selected is None
+        else {
+            "task_id": selected["task_id"],
+            "run_at_utc": _reset_watch_iso(selected["run_at"]),
+            "enabled": selected["enabled"],
+        }
+    )
+    resolution, cause = _reset_watch_resolve(
+        args, now, wake, measured, tasks, clock, run_at, reset
+    )
+    wake_dt = _reset_watch_timestamp(base["wake_at_utc"])
+    base.update(
+        {
+            "resolucion": resolution,
+            "causa": cause,
+            "rc": 0 if resolution == "NINGUNA" else 10,
+            "run_at_propuesto_utc": _reset_watch_iso(wake_dt)
+            if resolution in {"ARMAR", "REARMAR", "MOVER"}
+            else None,
+            "ventana_disparo": (
+                "5h"
+                if resolution == "MOVER"
+                else "semanal"
+                if (args.disparo == "semanal" or clock == "semanal")
+                else "5h"
+            )
+            if resolution in {"ARMAR", "REARMAR", "MOVER"}
+            else None,
+        }
+    )
+    _reset_watch_emit(base)
+    return base["rc"]
+
+
 def main(argv=None):
     """Ejecuta la CLI y emite una única línea JSON.
 
@@ -580,6 +1025,9 @@ def main(argv=None):
     During: valida, decide y guarda solo cuando se solicita explícitamente.
     After: devuelve rc 0, 10 o 9; los eventos retirados terminan con argparse rc 2.
     """
+    effective_argv = sys.argv[1:] if argv is None else argv
+    if effective_argv and effective_argv[0] == "reset-watch":
+        return _reset_watch_main(effective_argv[1:])
     parser = argparse.ArgumentParser(description="Guard del ciclo de workers IM/TR")
     parser.add_argument("--cache", default=os.environ.get("CC_USAGE_CACHE"))
     parser.add_argument("--estado", default=os.environ.get("ACCOUNT_CYCLE_STATE"))
