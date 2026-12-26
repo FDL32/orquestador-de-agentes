@@ -188,12 +188,12 @@ productores:
       parametro: "sobrescritura atomica completa por ejecucion (temporal + os.replace; 1 fichero vigente, sin acumulacion)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-preflight.json"
-    script_linea: "scripts/flight/suite_preflight.py:1481"
+    script_linea: "scripts/flight/suite_preflight.py:1794"
     script_contiene: "output_path.write_text("
     dueno: "suite_preflight.py (WOT-2026-370e)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/suite_preflight.py:1476"
+      herramienta_linea: "scripts/flight/suite_preflight.py:1789"
       herramienta_contiene: "last-run.json"
       parametro: "sobrescritura completa por ejecucion (1 fichero vigente, sin acumulacion; el guard impide escribir los artefactos canonicos del runner)"
 

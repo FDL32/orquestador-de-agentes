@@ -1977,7 +1977,7 @@ def test_working_tree_parsing_preserves_unstaged_path_and_rename_tokens(
 
 
 def _stub_428a_sources(monkeypatch, *, producer_status="green", tests=None):
-    """Install deterministic four-source fixtures for the 428a turn tests."""
+    """Install deterministic five-source fixtures for the 428a turn tests."""
     selected = (
         tests if tests is not None else ["tests/unit/test_turn_428a.py::test_turn"]
     )
@@ -1986,6 +1986,7 @@ def _stub_428a_sources(monkeypatch, *, producer_status="green", tests=None):
         "_source_diff",
         "_source_importers",
         "_source_non_py_consumers",
+        "_source_path_consumers",
     ):
         monkeypatch.setattr(sp, name, lambda *_args, _payload=payload: _payload)
     producer = {"status": producer_status, "tests": selected}
@@ -2235,7 +2236,7 @@ def test_428c_direct_cli_still_starts(tmp_path: Path) -> None:
 def _set_428d_sources(
     monkeypatch: pytest.MonkeyPatch, source_tests: dict[str, list[str]]
 ) -> None:
-    """Install stable included source payloads for WOT-2026-428d.
+    """Install stable included five-source payloads for WOT-2026-428d.
 
     Before: source names map to candidate node-ids.
     During: replace the four ticket source readers with those payloads.
@@ -2245,6 +2246,7 @@ def _set_428d_sources(
         "_source_diff",
         "_source_importers",
         "_source_non_py_consumers",
+        "_source_path_consumers",
         "_source_producer_citations",
     ):
         payload = {"status": "included", "tests": source_tests.get(name, [])}
@@ -3191,3 +3193,279 @@ def test_428f_derive_ticket_focales_reports_without_running(
     result = sp.derive_and_run_ticket_focales(tmp_path, [], [])
     assert result["status"] == "green"
     assert result["status"] != "derived"
+
+
+def _428e_repo(
+    tmp_path: Path,
+    test_files: dict[str, bytes],
+    extra_files: dict[str, bytes] | None = None,
+) -> Path:
+    """Create a tiny tracked repository for path-consumer derivation tests.
+
+    Before: ``tmp_path`` is an empty temporary directory and ``test_files``
+        contains the complete test corpus for one case.
+    During: write the source, registry, and test files, then commit them.
+    After: return a Git repository whose test census is deterministic.
+    """
+    repo = tmp_path / "repo-428e"
+    repo.mkdir()
+    source = repo / "docs" / "y.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("old\n", encoding="utf-8")
+    registry = repo / ".agent" / "config" / "producer_registry.yaml"
+    registry.parent.mkdir(parents=True)
+    registry.write_text("productores: []\n", encoding="utf-8")
+    for relative, content in test_files.items():
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    for relative, content in (extra_files or {}).items():
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    _init_fixture_git(
+        repo,
+        *[
+            "docs/y.md",
+            ".agent/config/producer_registry.yaml",
+            *test_files,
+            *(extra_files or {}),
+        ],
+    )
+    return repo
+
+
+def test_428e_d_10b_invalid_utf8_falls_back_to_text(tmp_path: Path) -> None:
+    """A non-UTF-8 test remains visible through the byte-text fallback."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/unit/test_bad_428e.py": b"\xff docs/y.md\n",
+            "tests/unit/test_clean_428e.py": b"VALUE = 'other.md'\n",
+        },
+    )
+    result = sp.derive_ticket_focales(repo, ["docs/y.md"], [])
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_bad_428e.py"
+    ]
+
+
+def _428e_path_case(tmp_path: Path, source: str, body: bytes, control: bytes):
+    """Build a duplicate-basename path-consumer fixture and derive it."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/unit/test_route_428e.py": body,
+            "tests/unit/test_control_428e.py": control,
+        },
+        {source: b"old\n", "other/x.py": b"old\n", "other/x4.py": b"old\n"},
+    )
+    return sp.derive_ticket_focales(repo, [source], [])
+
+
+def test_428e_d_04a_full_route_and_ambiguous_control(tmp_path: Path) -> None:
+    """The full route beats an ambiguous bare basename."""
+    result = _428e_path_case(
+        tmp_path,
+        "herramienta/sub/x.py",
+        b'VALUE="herramienta/sub/x.py"',
+        b'VALUE="x.py"',
+    )
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_route_428e.py"
+    ]
+
+
+def test_428e_d_04b_folder_suffix_and_ambiguous_control(tmp_path: Path) -> None:
+    """A folder-qualified route matches while a bare duplicate does not."""
+    result = _428e_path_case(
+        tmp_path, "herramienta/sub/x.py", b'VALUE="sub/x.py"', b'VALUE="x.py"'
+    )
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_route_428e.py"
+    ]
+
+
+def test_428e_d_04c_split_route_and_ambiguous_control(tmp_path: Path) -> None:
+    """Split route literals match without reconstructing a path."""
+    result = _428e_path_case(
+        tmp_path, "herramienta/sub/x.py", b'VALUE="sub" / "x.py"', b'VALUE="x.py"'
+    )
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_route_428e.py"
+    ]
+
+
+def test_428e_d_04d_dotted_module_and_bare_control(tmp_path: Path) -> None:
+    """A dotted module variant matches while its bare control does not."""
+    result = _428e_path_case(
+        tmp_path, "scripts/x4.py", b'VALUE=import_module("scripts.x4")', b'VALUE="x4"'
+    )
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_route_428e.py"
+    ]
+
+
+def test_428e_d_04e_f_string_suffix_and_ambiguous_control(tmp_path: Path) -> None:
+    """An f-string literal suffix matches after leading-slash normalization."""
+    result = _428e_path_case(
+        tmp_path,
+        "herramienta/sub/x.py",
+        b'ROOT="r"; VALUE=f"{ROOT}/sub/x.py"',
+        b'VALUE="x.py"',
+    )
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_route_428e.py"
+    ]
+
+
+def test_428e_d_05a_repeated_skill_name_uses_folder_component(tmp_path: Path) -> None:
+    """A repeated skill basename requires the changed folder component."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/unit/test_skill_a_428e.py": b'VALUE = "skills/a"\n"SKILL.md"',
+            "tests/unit/test_skill_b_428e.py": b'VALUE = "skills/b"\n"SKILL.md"',
+            "tests/unit/test_skill_plain_428e.py": b'VALUE = "SKILL.md"',
+        },
+        {"skills/a/SKILL.md": b"a\n", "skills/b/SKILL.md": b"b\n"},
+    )
+    result = sp.derive_ticket_focales(repo, ["skills/a/SKILL.md"], [])
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_skill_a_428e.py"
+    ]
+
+
+def test_428e_d_05b_docstrings_and_comments_do_not_consume(tmp_path: Path) -> None:
+    """Only the ordinary string among docstrings and comments consumes."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/unit/test_module_doc_428e.py": b'"docs/y.md"',
+            "tests/unit/test_function_doc_428e.py": b'def f():\n    "docs/y.md"',
+            "tests/unit/test_class_doc_428e.py": b'class C:\n    "docs/y.md"',
+            "tests/unit/test_comment_only_428e.py": b"# docs/y.md",
+            "tests/unit/test_normal_428e.py": b'VALUE = 1\n"docs/y.md"',
+        },
+    )
+    result = sp.derive_ticket_focales(repo, ["docs/y.md"], [])
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_normal_428e.py"
+    ]
+
+
+def test_428e_d_06b_deleted_unique_name_consumes(tmp_path: Path) -> None:
+    """A deleted uniquely named file remains a second-tranche consumer."""
+    repo = _428e_repo(
+        tmp_path,
+        {"tests/unit/test_deleted_name_428e.py": b'VALUE="x.md"'},
+        {"docs/x.md": b"x\n"},
+    )
+    _git(repo, "rm", "docs/x.md")
+    _git(repo, "commit", "-q", "-m", "delete")
+    result = sp.derive_ticket_focales(repo, [], ["docs/x.md"])
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_deleted_name_428e.py"
+    ]
+
+
+def test_428e_d_09c_uncovered_deleted_is_reported(tmp_path: Path) -> None:
+    """An uncovered deletion is reported without deriving a focal."""
+    repo = _428e_repo(tmp_path, {}, {"docs/z.md": b"z\n"})
+    _git(repo, "rm", "docs/z.md")
+    _git(repo, "commit", "-q", "-m", "delete")
+    result = sp.derive_ticket_focales(repo, [], ["docs/z.md"])
+    assert result["status"] == "empty"
+    assert result["sources"]["path_consumers"]["uncovered"] == ["docs/z.md"]
+
+
+def test_428e_d_02_real_tree_derives_two_stall_tests() -> None:
+    """The real tree derives both stall-related focal tests."""
+    result = sp.derive_ticket_focales(
+        PROJECT_ROOT, ["scripts/flight/flight_stall_check.py"], []
+    )
+    files = {candidate.split("::", 1)[0] for candidate in result["candidates"]}
+    assert "tests/unit/test_flight_stall_check.py" in files
+    assert "tests/unit/test_check_backlog_admission.py" in files
+
+
+def test_428e_e_01_excludes_evals(tmp_path: Path) -> None:
+    """Tests under evals are excluded from path-consumer discovery."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/evals/test_eval_428e.py": b'VALUE="docs/y.md"',
+            "tests/unit/test_unit_428e.py": b'VALUE="docs/y.md"',
+        },
+    )
+    result = sp.derive_ticket_focales(repo, ["docs/y.md"], [])
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_unit_428e.py"
+    ]
+
+
+def test_428e_e_02_name_first_then_importer(tmp_path: Path) -> None:
+    """Name-derived and importer-derived candidates both remain in order."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/unit/test_calc_extra.py": b"def test_extra():\n    assert True\n",
+            "tests/unit/test_importer_428e.py": b'from lib.calc import value\nPATH = "lib/calc.py"\n\ndef test_importer():\n    assert value() == 1\n',
+        },
+        {"lib/calc.py": b"def value():\n    return 1\n"},
+    )
+    result = sp.derive_ticket_focales(repo, ["lib/calc.py"], [])
+    assert result["candidates"] == [
+        "tests/unit/test_calc_extra.py::test_extra",
+        "tests/unit/test_importer_428e.py::test_importer",
+    ]
+    assert result["sources"]["path_consumers"]["second"] == []
+
+
+def test_428e_e_03_changed_test_is_excluded_but_reader_enters(tmp_path: Path) -> None:
+    """A changed test is excluded while an independent reader enters."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/unit/test_changed_428e.py": b"def test_changed():\n    assert True\n",
+            "tests/unit/test_reader_428e.py": b'VALUE="docs/y.md"',
+        },
+    )
+    result = sp.derive_ticket_focales(
+        repo, ["tests/unit/test_changed_428e.py", "docs/y.md"], []
+    )
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_reader_428e.py"
+    ]
+    assert result["sources"]["path_consumers"]["uncovered"] == []
+
+
+def test_428e_e_04_one_test_reads_two_sources(tmp_path: Path) -> None:
+    """One reader covers two changed paths exactly once."""
+    repo = _428e_repo(
+        tmp_path,
+        {"tests/unit/test_two_428e.py": b'VALUE="docs/y.md"\nOTHER="docs/w.md"'},
+        {"docs/w.md": b"w\n"},
+    )
+    result = sp.derive_ticket_focales(repo, ["docs/y.md", "docs/w.md"], [])
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_two_428e.py"
+    ]
+    assert result["sources"]["path_consumers"]["uncovered"] == []
+
+
+def test_428e_d_08b_conftest_has_only_path_second_tranche(tmp_path: Path) -> None:
+    """A changed conftest is never selected by the production-name rule."""
+    repo = _428e_repo(
+        tmp_path,
+        {
+            "tests/unit/test_conftest_extra.py": b"def test_extra():\n    assert True\n",
+            "tests/unit/test_conftest_reader.py": b'VALUE = "tests/conftest.py"',
+        },
+        {"tests/conftest.py": b"VALUE = 1\n"},
+    )
+    result = sp.derive_ticket_focales(repo, ["tests/conftest.py"], [])
+    assert result["candidates"] == []
+    assert result["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_conftest_reader.py"
+    ]

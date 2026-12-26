@@ -1542,3 +1542,518 @@ def test_428d_gate_runs_the_diff_test_first_and_stops_on_red(
         "[suite-preflight] tests/unit/test_zzz_diff_428d.py 0.0s rojo"
     ]
     _assert_nothing_integrated(world, head_before)
+
+
+def _428e_refresh_tip(world) -> None:
+    """Refresh candidate evidence after adding a second fixture commit."""
+    world.tip = _git(world.cand, "rev-parse", "HEAD")
+    _write_family_evidence(
+        world.destino,
+        world.tip,
+        [("nan_api", "deepseek-v4-flash"), ("kilo", "nan/glm5.3-flash")],
+    )
+
+
+def _428e_reloj(monkeypatch, duraciones: dict[str, float], rojos=()):
+    """Inject the bounded focal clock and record every production launch."""
+    reloj = [0.0]
+    llamadas = []
+    rojos = set(rojos)
+
+    def monotonic():
+        return reloj[0]
+
+    def run_candidate(command, _run_kwargs, timeout):
+        fichero = next(
+            argument.split("::", 1)[0]
+            for argument in command
+            if argument.startswith("tests/")
+        )
+        llamadas.append((fichero, timeout))
+        duracion = duraciones[fichero]
+        if duracion > timeout:
+            reloj[0] += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+        reloj[0] += duracion
+        return subprocess.CompletedProcess(
+            command, 1 if fichero in rojos else 0, "", ""
+        )
+
+    monkeypatch.setattr(sp.time, "monotonic", monotonic)
+    monkeypatch.setattr(sp, "_run_candidate_with_tree_timeout", run_candidate)
+    return llamadas
+
+
+def _428e_reader_body(path: str, expected: str = "old\n") -> str:
+    """Build a real test that reads one resultant-tree path."""
+    return (
+        "from pathlib import Path\n\n\n"
+        "def test_reader_428e():\n"
+        f"    assert Path({path!r}).read_text() == {expected!r}\n"
+    )
+
+
+def _428e_reader_world(
+    tmp_path: Path,
+    source: str,
+    reader: str,
+    *,
+    new_content: str = "new\n",
+    reader_body: str | None = None,
+    extra: dict[str, str] | None = None,
+):
+    """Create a real non-FF integration fixture with one source reader."""
+    files = {source: "old\n", reader: reader_body or _428e_reader_body(source)}
+    files.update(extra or {})
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files=files,
+        candidate_change=(source, new_content, f"{TICKET}: cambia {source}"),
+    )
+    return world
+
+
+def _428e_integrate_reader(
+    tmp_path: Path,
+    source: str,
+    reader: str,
+    *,
+    new_content: str = "new\n",
+    reader_body: str | None = None,
+    extra: dict[str, str] | None = None,
+):
+    """Create and integrate a real non-FF fixture with one source reader."""
+    world = _428e_reader_world(
+        tmp_path,
+        source,
+        reader,
+        new_content=new_content,
+        reader_body=reader_body,
+        extra=extra,
+    )
+    return world, it.integrate(TICKET, "candidate", world.destino, world.motor)
+
+
+def _428e_integrate_reader_checked(
+    tmp_path: Path,
+    source: str,
+    reader: str,
+    **kwargs,
+):
+    """Integrate a fixture and return its pre-gate HEAD for no-integration checks."""
+    world = _428e_reader_world(tmp_path, source, reader, **kwargs)
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    return (
+        world,
+        head_before,
+        it.integrate(TICKET, "candidate", world.destino, world.motor),
+    )
+
+
+def test_428e_d_01_route_loaded_module_blocks(tmp_path: Path) -> None:
+    """A broken module loaded by file route blocks the real integration."""
+    world, head_before, result = _428e_integrate_reader_checked(
+        tmp_path,
+        "scripts/flight/flight_stall_check.py",
+        "tests/unit/test_flight_stall_check.py",
+        new_content="VALUE = 2\n",
+        reader_body=(
+            "import importlib.util\n"
+            "from pathlib import Path\n\n\n"
+            "def test_loaded():\n"
+            "    path = Path('scripts/flight/flight_stall_check.py')\n"
+            "    spec = importlib.util.spec_from_file_location('stall', path)\n"
+            "    module = importlib.util.module_from_spec(spec)\n"
+            "    spec.loader.exec_module(module)\n"
+            "    assert module.VALUE == 1\n"
+        ),
+    )
+    rc, lines = result
+    assert rc == 1
+    assert "test_flight_stall_check.py" in lines[0]
+    _assert_nothing_integrated(world, head_before)
+
+
+def _428e_outside_case(tmp_path: Path, source: str, monkeypatch):
+    """Run an outside-root integration with stale-view isolation only here."""
+    reader = f"tests/unit/test_{Path(source).stem}_428e.py"
+    monkeypatch.setattr(it, "check_pilares_views", lambda *_args, **_kwargs: (0, []))
+    world, head_before, result = _428e_integrate_reader_checked(
+        tmp_path, source, reader
+    )
+    _assert_nothing_integrated(world, head_before)
+    return result
+
+
+@pytest.mark.parametrize(
+    ("source", "needle"),
+    [
+        ("prompts/x.md", "test_x_428e"),
+        ("skills/a/SKILL.md", "test_SKILL_428e"),
+        ("docs/y.md", "test_y_428e"),
+        ("AGENTS.md", "test_AGENTS_428e"),
+    ],
+    ids=["a", "b", "c", "d"],
+)
+def test_428e_d_03a_outside_root_readers_block(
+    tmp_path: Path, monkeypatch, source: str, needle: str
+) -> None:
+    """Each outside-root reader is run by real integration and blocks."""
+    result = _428e_outside_case(tmp_path, source, monkeypatch)
+    rc, lines = result
+    assert rc == 1
+    assert needle in lines[0]
+
+
+def test_428e_d_06_deleted_reader_blocks(tmp_path: Path) -> None:
+    """A deleted prompt reader blocks before the motor HEAD can move."""
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "prompts/x.md": "old\n",
+            "tests/unit/test_deleted_428e.py": _428e_reader_body("prompts/x.md"),
+        },
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    _git(world.cand, "rm", "prompts/x.md")
+    _git(world.cand, "commit", "-q", "-m", f"{TICKET}: borra prompts/x.md")
+    _428e_refresh_tip(world)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1
+    assert "test_deleted_428e" in lines[0]
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428e_r_07a_second_timeout_integrates_with_full_warnings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The size-ordered second tranche reports every unfinished file."""
+    files = {
+        "docs/y.md": "old\n",
+        "tests/unit/test_reader_z_428e.py": 'VALUE = "docs/y.md"\n\ndef test_reader_428e():\n    assert True\n',
+        "tests/unit/test_reader_m_428e.py": _428e_reader_body("docs/y.md")
+        + "\n\ndef test_second_reader():\n    assert True\n",
+        "tests/unit/test_reader_a_428e.py": _428e_reader_body("docs/y.md")
+        + "# a\n" * 30,
+    }
+    world = _non_ff_world(tmp_path, extra_base_files=files)
+    _commit(world.cand, "docs/y.md", "new\n", f"{TICKET}: cambia docs/y.md")
+    _428e_refresh_tip(world)
+    calls = _428e_reloj(
+        monkeypatch,
+        {
+            "tests/unit/test_reader_z_428e.py": 100,
+            "tests/unit/test_reader_m_428e.py": 900,
+            "tests/unit/test_reader_a_428e.py": 10,
+        },
+    )
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    assert (
+        "OK 1 focal(es) derivados en verde: tests/unit/test_reader_z_428e.py::test_reader_428e"
+        in lines
+    )
+    assert [line for line in lines if line.startswith("AVISO")] == [
+        "AVISO focales sin correr (2): tests/unit/test_reader_m_428e.py, tests/unit/test_reader_a_428e.py",
+        "AVISO sin prueba que lo lea: src/a.py",
+        "AVISO sin prueba que lo lea: src/b.py",
+    ]
+    assert calls == [
+        ("tests/unit/test_reader_z_428e.py", 600),
+        ("tests/unit/test_reader_m_428e.py", 500),
+    ]
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+
+
+def test_428e_r_07b_second_red_stops_before_c(tmp_path: Path, monkeypatch) -> None:
+    """A red second-tranche focal blocks and leaves the motor untouched."""
+    files = {
+        "docs/y.md": "old\n",
+        "tests/unit/test_reader_z_428e.py": _428e_reader_body("docs/y.md"),
+        "tests/unit/test_reader_m_428e.py": _428e_reader_body("docs/y.md")
+        + "\n\ndef test_second_reader():\n    assert True\n",
+        "tests/unit/test_reader_a_428e.py": _428e_reader_body("docs/y.md")
+        + "# a\n" * 30,
+    }
+    world = _non_ff_world(tmp_path, extra_base_files=files)
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    _commit(world.cand, "docs/y.md", "new\n", f"{TICKET}: cambia docs/y.md")
+    _428e_refresh_tip(world)
+    calls = _428e_reloj(
+        monkeypatch,
+        {name: 100 for name in files if name.startswith("tests/")},
+        rojos={"tests/unit/test_reader_m_428e.py"},
+    )
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1
+    assert "test_reader_m_428e.py" in lines[0]
+    assert calls == [
+        ("tests/unit/test_reader_z_428e.py", 600),
+        ("tests/unit/test_reader_m_428e.py", 500),
+    ]
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428e_r_07c_second_command_too_long(tmp_path: Path, monkeypatch) -> None:
+    """A command-length failure is unverifiable and does not integrate."""
+    world = _428e_reader_world(tmp_path, "docs/y.md", "tests/unit/test_only_428e.py")
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    monkeypatch.setattr(sp, "CMDLINE_BUDGET", 1)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2
+    assert lines[0].startswith("NO VERIFICABLE ejecucion de focales derivados")
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428e_r_07d_first_red_skips_second(tmp_path: Path, monkeypatch) -> None:
+    """A first-tranche red stops execution and preserves the motor HEAD."""
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "docs/y.md": "old\n",
+            "tests/unit/test_reader_428e.py": _428e_reader_body("docs/y.md"),
+        },
+        candidate_change=(
+            "tests/unit/test_first_428e.py",
+            "def test_first():\n    assert True\n",
+            f"{TICKET}: first",
+        ),
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    _commit(world.cand, "docs/y.md", "new\n", f"{TICKET}: docs")
+    _428e_refresh_tip(world)
+    calls = _428e_reloj(
+        monkeypatch,
+        {"tests/unit/test_first_428e.py": 1},
+        rojos={"tests/unit/test_first_428e.py"},
+    )
+    rc, _ = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1
+    assert calls == [("tests/unit/test_first_428e.py", 3600)]
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428e_r_07e_first_timeout_warns_second(tmp_path: Path, monkeypatch) -> None:
+    """A first-tranche timeout warns about the unstarted second tranche."""
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "docs/y.md": "old\n",
+            "tests/unit/test_reader_428e.py": _428e_reader_body("docs/y.md"),
+        },
+        candidate_change=(
+            "tests/unit/test_first_428e.py",
+            "def test_first():\n    assert True\n",
+            f"{TICKET}: first",
+        ),
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    _commit(world.cand, "docs/y.md", "new\n", f"{TICKET}: docs")
+    _428e_refresh_tip(world)
+    calls = _428e_reloj(monkeypatch, {"tests/unit/test_first_428e.py": 4000})
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2
+    assert "AVISO focales sin correr (1): tests/unit/test_reader_428e.py" in lines
+    assert calls == [("tests/unit/test_first_428e.py", 3600)]
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428e_r_08_named_first_uses_3600(tmp_path: Path, monkeypatch) -> None:
+    """A module-named focal remains in the first tranche with a 3600s budget."""
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "lib/calc.py": "old\n",
+            "tests/unit/test_calc.py": "def test_calc():\n    assert True\n",
+        },
+        candidate_change=("lib/calc.py", "new\n", f"{TICKET}: calc"),
+    )
+    calls = _428e_reloj(monkeypatch, {"tests/unit/test_calc.py": 700})
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    assert not any(line.startswith("AVISO focales sin correr") for line in lines)
+    assert calls == [("tests/unit/test_calc.py", 3600)]
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+
+
+@pytest.mark.parametrize("kind", ["second", "both"], ids=["second", "both"])
+def test_428e_t_01_one_turn_wraps_all_tranches(
+    tmp_path: Path, monkeypatch, kind: str
+) -> None:
+    """One turn encloses either one or both tranche executions."""
+    extra = {
+        "docs/y.md": "old\n",
+        "tests/unit/test_reader_428e.py": _428e_reader_body("docs/y.md", "new\n"),
+    }
+    if kind == "both":
+        candidate_change = (
+            "tests/unit/test_first_428e.py",
+            "def test_first():\n    assert True\n",
+            f"{TICKET}: first",
+        )
+    else:
+        candidate_change = ("docs/y.md", "new\n", f"{TICKET}: docs")
+    world = _non_ff_world(
+        tmp_path, extra_base_files=extra, candidate_change=candidate_change
+    )
+    if kind == "both":
+        _commit(world.cand, "docs/y.md", "new\n", f"{TICKET}: docs")
+    _428e_refresh_tip(world)
+    events = []
+
+    @contextmanager
+    def turn():
+        events.append("enter")
+        yield None
+        events.append("exit")
+
+    monkeypatch.setattr(it, "_pytest_turn", lambda *_args: turn())
+
+    def run(_root, candidates, **_kwargs):
+        events.append(list(candidates))
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", run)
+    rc, _lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    expected = (
+        [
+            "enter",
+            ["tests/unit/test_reader_428e.py::test_reader_428e"],
+            "exit",
+        ]
+        if kind == "second"
+        else [
+            "enter",
+            ["tests/unit/test_first_428e.py::test_first"],
+            ["tests/unit/test_reader_428e.py::test_reader_428e"],
+            "exit",
+        ]
+    )
+    assert events == expected
+
+
+def test_428e_t_02_turn_refusal_reports_second_ids(tmp_path: Path, monkeypatch) -> None:
+    """A refused turn reports second-tranche ids without integrating."""
+    world = _428e_reader_world(tmp_path, "docs/y.md", "tests/unit/test_reader_428e.py")
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+
+    @contextmanager
+    def refused():
+        yield "turno ocupado"
+
+    monkeypatch.setattr(it, "_pytest_turn", lambda *_args: refused())
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2
+    assert lines == [
+        "turno ocupado",
+        "Focales derivados (1): tests/unit/test_reader_428e.py::test_reader_428e",
+        "AVISO sin prueba que lo lea: src/a.py",
+        "AVISO sin prueba que lo lea: src/b.py",
+    ]
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428e_d_09_uncovered_source_reports_full_warning_list(tmp_path: Path) -> None:
+    """The integration gate reports every uncovered changed path."""
+    world, result = _428e_integrate_reader(
+        tmp_path,
+        "docs/z.md",
+        "tests/unit/test_unrelated_428e.py",
+        reader_body="def test_unrelated():\n    assert True\n",
+    )
+    rc, lines = result
+    assert rc == 0
+    assert lines.count("OK 0 focales derivados") == 1
+    assert [line for line in lines if line.startswith("AVISO sin prueba")] == [
+        "AVISO sin prueba que lo lea: docs/z.md",
+        "AVISO sin prueba que lo lea: src/a.py",
+        "AVISO sin prueba que lo lea: src/b.py",
+    ]
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+
+
+def test_428e_d_09b_registry_and_comment_do_not_hide_sources(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Registry citations and comments do not hide importer or source gaps."""
+    registry = (
+        "productores:\n"
+        '  - ruta_o_patron: "herramienta/productor.py"\n'
+        '    script_linea: "tests/unit/test_check_producer_registry.py:1"\n'
+    )
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            ".agent/config/producer_registry.yaml": registry,
+            ".agent/config/extra_428e.json": "old\n",
+            "herramienta/productor.py": "old\n",
+            "lib/calc.py": "def value():\n    return 1\n",
+            "tests/unit/test_check_producer_registry.py": "def test_registry():\n    assert True\n",
+            "tests/unit/test_comment_428e.py": (
+                "# .agent/config/extra_428e.json\n"
+                "def test_comment():\n"
+                "    assert True\n"
+            ),
+            "tests/unit/test_importer_428e.py": "from lib.calc import value\n\n\ndef test_importer():\n    assert value() == 2\n",
+        },
+        candidate_change=(
+            "herramienta/productor.py",
+            "new\n",
+            f"{TICKET}: productor",
+        ),
+    )
+    _commit(
+        world.cand, "lib/calc.py", "def value():\n    return 2\n", f"{TICKET}: calc"
+    )
+    _commit(world.cand, ".agent/config/extra_428e.json", "new\n", f"{TICKET}: data")
+    _428e_refresh_tip(world)
+    monkeypatch.setattr(
+        it, "_candidate_citations_gate", lambda *_args, **_kwargs: (0, [])
+    )
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    assert [line for line in lines if line.startswith("AVISO sin prueba")] == [
+        "AVISO sin prueba que lo lea: herramienta/productor.py",
+        "AVISO sin prueba que lo lea: src/a.py",
+        "AVISO sin prueba que lo lea: src/b.py",
+    ]
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+
+
+def test_428e_d_09d_covered_and_uncovered_docs_are_distinguished(
+    tmp_path: Path,
+) -> None:
+    """A covered document is omitted while an uncovered document is warned."""
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "docs/y.md": "old\n",
+            "docs/z.md": "old\n",
+            "tests/unit/test_docs_428e.py": _428e_reader_body("docs/y.md", "new\n"),
+        },
+        candidate_change=("docs/y.md", "new\n", f"{TICKET}: docs y"),
+    )
+    _commit(world.cand, "docs/z.md", "new\n", f"{TICKET}: docs z")
+    _428e_refresh_tip(world)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    assert [line for line in lines if line.startswith("AVISO sin prueba")] == [
+        "AVISO sin prueba que lo lea: docs/z.md",
+        "AVISO sin prueba que lo lea: src/a.py",
+        "AVISO sin prueba que lo lea: src/b.py",
+    ]
+
+
+def test_428e_d_10_invalid_syntax_falls_back_to_text(tmp_path: Path) -> None:
+    """A syntax-invalid reader is retained by the replacement-text fallback."""
+    world, head_before, result = _428e_integrate_reader_checked(
+        tmp_path,
+        "docs/y.md",
+        "tests/unit/test_broken_428e.py",
+        reader_body="def test_broken(:\n    # docs/y.md\n",
+    )
+    rc, lines = result
+    assert rc == 1
+    assert "test_broken_428e.py" in lines[0]
+    _assert_nothing_integrated(world, head_before)

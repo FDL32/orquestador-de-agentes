@@ -843,7 +843,7 @@ def _ticket_window_focales_gate(  # noqa: C901
     cand: str,
     merge_base: str | None,
 ) -> tuple[int, list[str]]:
-    """Derive the diff's focales and run them on the RESULTANT tree (WOT-2026-428a).
+    """Derive and report both focal tranches on the RESULTANT tree (WOT-2026-428a).
 
     Before: called only inside `integrate()`'s `if not attest:` branch, after
         gitleaks and before `_finish`; `head`/`cand`/`merge_base` are the same
@@ -854,9 +854,10 @@ def _ticket_window_focales_gate(  # noqa: C901
         `suite_preflight._diff_files` and builds a short-path detached
         checkout of the tree the merge/cherry-pick WOULD produce (never
         `motor_root`'s live HEAD); checks pillar-view freshness there and then
-        runs `derive_and_run_ticket_focales` there
-        with project and pytest selection variables stripped from the subprocess
-        environment and the resultant tree's ``.agent`` first on ``PYTHONPATH``,
+        runs `derive_and_run_ticket_focales` there, including its bounded second
+        tranche for tests that consume changed paths, with project and pytest
+        selection variables stripped from the subprocess environment and the
+        resultant tree's ``.agent`` first on ``PYTHONPATH``,
         acquiring the shared pytest turn with a separate 3600-second wait
         ceiling. All output inside the gate goes to stderr.
     After: rc 0 ("0 focales derivados" or all green); rc 1 FAIL naming the red
@@ -865,7 +866,8 @@ def _ticket_window_focales_gate(  # noqa: C901
         focales; rc 2 NO VERIFICABLE for an error checking those views, an
         illegible mandatory source, a timeout/command_too_long execution, a
         turn refusal or a checkout failure, no merge/recibo. The temp worktree
-        is always removed; a removal failure adds an exact warning line.
+        is always removed; the two focal-warning forms are added after the
+        primary contract line, and a removal failure adds an exact warning line.
     """
     base_for_diff = merge_base if mode == "cherry-pick" else head
     changed = _diff_files(motor_root, base_for_diff, cand)
@@ -900,7 +902,30 @@ def _ticket_window_focales_gate(  # noqa: C901
             )
         status = result["status"]
         candidates = result.get("candidates", [])
-        focales_text = ", ".join(candidates) if candidates else "(ninguno)"
+        second_candidates = result.get("second_candidates", [])
+        unfinished_files = result.get("unfinished_files", [])
+        all_candidates = [*candidates, *second_candidates]
+        focales_text = ", ".join(all_candidates) if all_candidates else "(ninguno)"
+        uncovered = (
+            result.get("sources", {}).get("path_consumers", {}).get("uncovered", [])
+        )
+
+        not_run = list(unfinished_files)
+        if status == "timeout":
+            not_run.extend(
+                path
+                for path in result.get("sources", {})
+                .get("path_consumers", {})
+                .get("second", [])
+                if path not in not_run
+            )
+        warnings = []
+        if not_run:
+            warnings.append(
+                f"AVISO focales sin correr ({len(not_run)}): " + ", ".join(not_run)
+            )
+        warnings.extend(f"AVISO sin prueba que lo lea: {path}" for path in uncovered)
+
         if status == "unverifiable":
             result_rc, result_lines = (
                 2,
@@ -911,15 +936,27 @@ def _ticket_window_focales_gate(  # noqa: C901
                 2,
                 [
                     result["cause"],
-                    f"Focales derivados ({len(candidates)}): {focales_text}",
+                    f"Focales derivados ({len(all_candidates)}): {focales_text}",
                 ],
             )
         elif status == "empty":
             result_rc, result_lines = 0, ["OK 0 focales derivados"]
         elif status == "green":
+            unfinished = set(unfinished_files)
+            green_candidates = [
+                candidate
+                for candidate in all_candidates
+                if candidate.split("::", 1)[0] not in unfinished
+            ]
+            green_text = (
+                ", ".join(green_candidates) if green_candidates else "(ninguno)"
+            )
             result_rc, result_lines = (
                 0,
-                [f"OK {len(candidates)} focal(es) derivados en verde: {focales_text}"],
+                [
+                    f"OK {len(green_candidates)} focal(es) derivados en verde: "
+                    f"{green_text}"
+                ],
             )
         elif status == "red":
             culprit = result["execution"]["first_red"]
@@ -927,7 +964,7 @@ def _ticket_window_focales_gate(  # noqa: C901
                 1,
                 [
                     f"FAIL focal derivado en rojo: {culprit}",
-                    f"Focales derivados ({len(candidates)}): {focales_text}",
+                    f"Focales derivados ({len(all_candidates)}): {focales_text}",
                 ],
             )
         elif status == "timeout":
@@ -938,7 +975,8 @@ def _ticket_window_focales_gate(  # noqa: C901
                 [
                     "NO VERIFICABLE ejecucion de focales derivados: timeout "
                     f"({DERIVED_FOCALES_TIMEOUT_SECONDS}s)",
-                    f"Focales derivados ({len(candidates)}): {focales_text}",
+                    f"Focales derivados ({len(candidates)}): "
+                    f"{', '.join(candidates) if candidates else '(ninguno)'}",
                     f"Focales sin terminar: {unfinished_text}",
                 ],
             )
@@ -949,6 +987,8 @@ def _ticket_window_focales_gate(  # noqa: C901
                     f"NO VERIFICABLE ejecucion de focales derivados: {result['execution']}"
                 ],
             )
+        if status != "unverifiable":
+            result_lines.extend(warnings)
     finally:
         removal_lines = _remove_resultant_tree(motor_root, tmp_path)
         if removal_lines:

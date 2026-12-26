@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 import yaml
@@ -28,6 +28,7 @@ if str(_MOTOR_ROOT) not in sys.path:
 
 SCHEMA_VERSION = 1
 CMDLINE_BUDGET = 28000
+SECOND_TRANCHE_BUDGET_SECONDS = 600
 DEFAULT_HISTORY = Path(".agent/runtime/pytest-safe/run_history.jsonl")
 DEFAULT_OUTPUT = Path(".agent/runtime/pytest-safe/last-preflight.json")
 DEFAULT_LAST_RUN = Path(".agent/runtime/pytest-safe/last-run.json")
@@ -968,6 +969,272 @@ def _source_diff(changed_files: list[str], project_root: Path) -> dict:
     }
 
 
+def _module_names_for_paths(
+    changed_files: list[str], deleted_files: list[str]
+) -> dict[str, set[str]]:
+    """Map production Python module stems to their ticket paths.
+
+    Before: ``changed_files`` and ``deleted_files`` contain repository paths.
+    During: ignore test paths and group Python paths by basename stem.
+    After: return a deterministic stem-to-path mapping for name matching.
+    """
+    modules: dict[str, set[str]] = {}
+    for path in [*changed_files, *deleted_files]:
+        normalised = _normalise_path(path)
+        if normalised.endswith(".py") and not _is_test_file(normalised):
+            modules.setdefault(Path(normalised).stem, set()).add(normalised)
+    return modules
+
+
+def _is_module_named_test(test_file: str, module_names: set[str]) -> bool:
+    """Return whether a test filename follows a changed Python module name.
+
+    Before: ``test_file`` is a candidate test path and ``module_names`` contains
+        production Python module stems from the ticket.
+    During: compare the test basename with every supplied module stem.
+    After: return whether the conventional ``test_<module>[_suffix].py`` rule
+        matches, without reading the filesystem.
+    """
+    filename = Path(_normalise_path(test_file)).name
+    return any(
+        filename == f"test_{module}.py"
+        or (filename.startswith(f"test_{module}_") and filename.endswith(".py"))
+        for module in module_names
+    )
+
+
+def _consumer_strings(tree: ast.AST) -> set[str]:
+    """Extract normalized non-docstring string constants from a test AST.
+
+    Before: ``tree`` is a syntactically valid test AST.
+    During: collect ordinary and f-string literal pieces, excluding module,
+        class, function, and async-function docstrings.
+    After: return normalized strings with leading separators removed.
+    """
+    docstring_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and node.body
+        ):
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                docstring_nodes.add(id(first.value))
+    return {
+        _normalise_path(node.value).lstrip("/")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstring_nodes
+    }
+
+
+def _consumer_needles(
+    source_path: str, name_counts: dict[str, int]
+) -> tuple[str, set[str], set[str]]:
+    """Prepare exact route, name, and module needles for one source path.
+
+    Before: ``source_path`` is normalized and ``name_counts`` covers tracked
+        paths plus deleted paths.
+    During: derive route finals with at least one directory and dotted module
+        variants once, before scanning tests.
+    After: return the basename, route needles, and dotted module variants.
+    """
+    parts = source_path.split("/")
+    route_needles = {"/".join(parts[index:]) for index in range(len(parts) - 1)}
+    if name_counts.get(parts[-1]) == 1:
+        route_needles.add(parts[-1])
+    variants = {variant for variant in _module_variants(source_path) if "." in variant}
+    return parts[-1], route_needles, variants
+
+
+def _consumer_matches(
+    strings: set[str],
+    source_path: str,
+    name: str,
+    route_needles: set[str],
+    variants: set[str],
+) -> bool:
+    """Return whether normalized test strings consume one source path.
+
+    Before: ``strings`` and all needles are normalized without a leading slash.
+    During: apply exact full-route, folder-qualified, unique-name, ambiguous
+        folder-component, and dotted-module rules.
+    After: return one boolean without reading or mutating state.
+    """
+    if source_path in strings or route_needles.intersection(strings):
+        return True
+    if name in strings:
+        parent = source_path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
+        if any(
+            value.rstrip("/").split("/")[-1] == parent for value in strings if value
+        ):
+            return True
+    return bool(variants.intersection(strings))
+
+
+def _scan_consumer_test(
+    project_root: Path,
+    test_file: str,
+    paths: list[str],
+    prepared: dict[str, tuple[str, set[str], set[str]]],
+) -> set[str]:
+    """Scan one test once and return its path matches and covered sources.
+
+    Before: ``test_file`` is tracked and ``prepared`` contains exact needles
+        for every changed or deleted non-test path.
+    During: parse UTF-8 AST strings or use the required replacement-text
+        fallback, evaluating every source independently.
+    After: return whether this test matched and the exact covered source paths.
+    """
+    data = (project_root / Path(test_file)).read_bytes()
+    try:
+        tree = ast.parse(data.decode("utf-8"), filename=str(project_root / test_file))
+    except (UnicodeDecodeError, SyntaxError, ValueError):
+        text = data.decode("utf-8", errors="replace")
+        covered = {
+            source_path
+            for source_path in paths
+            if any(
+                needle in text
+                for needle in (
+                    source_path,
+                    prepared[source_path][0],
+                    *prepared[source_path][1],
+                    *prepared[source_path][2],
+                )
+            )
+        }
+        return covered
+    strings = _consumer_strings(tree)
+    covered = {
+        source_path
+        for source_path in paths
+        if _consumer_matches(strings, source_path, *prepared[source_path])
+    }
+    return covered
+
+
+def _uncovered_consumer_paths(
+    paths: list[str], covered_paths: set[str], project_root: Path
+) -> list[str]:
+    """Return changed paths not covered by any consumer or existing source.
+
+    Before: ``paths`` is the normalized ticket set and ``covered_paths`` is the
+        path/name coverage found by the new source.
+    During: reuse static-import and runtime-text consumer finders for each gap.
+    After: return unique uncovered paths in ticket order.
+    """
+    return [
+        source_path
+        for source_path in paths
+        if source_path not in covered_paths
+        and not find_static_importers(project_root, [source_path])
+        and not find_runtime_text_consumers(project_root, [source_path])
+    ]
+
+
+def _source_path_consumers(
+    changed_files: list[str], deleted_files: list[str], project_root: Path
+) -> dict:
+    """Find tests that consume changed or deleted paths by exact AST strings.
+
+    Before: ``changed_files`` and ``deleted_files`` describe the ticket window
+        and ``project_root`` is the resultant Git tree.
+    During: inspect each live test once, excluding ``tests/evals``; use strings
+        outside docstrings, text fallback for unreadable Python, and filename
+        conventions for changed production modules.
+    After: return the path-consumer source, its node-ids, matched test files,
+        second-tranche files, and uncovered ticket paths in deterministic order.
+    """
+    paths = sorted(
+        {
+            _normalise_path(path)
+            for path in [*changed_files, *deleted_files]
+            if not _is_test_file(path)
+        }
+    )
+    tracked = {
+        _normalise_path(path)
+        for path in _run_git(project_root, "ls-files", "-z", raw=True).split("\0")
+        if path
+    }
+    all_paths = tracked | set(paths)
+    name_counts: dict[str, int] = {}
+    for path in all_paths:
+        name = Path(path).name
+        name_counts[name] = name_counts.get(name, 0) + 1
+
+    test_files = [
+        path
+        for path in _test_files(project_root)
+        if "evals" not in _normalise_path(path).split("/")
+    ]
+    path_matched_files: set[str] = set()
+    covered_paths: set[str] = set()
+    prepared = {
+        source_path: _consumer_needles(source_path, name_counts)
+        for source_path in paths
+    }
+    for test_file in test_files:
+        covered = _scan_consumer_test(project_root, test_file, paths, prepared)
+        if covered:
+            path_matched_files.add(test_file)
+            covered_paths.update(covered)
+
+    module_paths = _module_names_for_paths(
+        [
+            path
+            for path in changed_files
+            if not _normalise_path(path).startswith("tests/")
+        ],
+        [
+            path
+            for path in deleted_files
+            if not _normalise_path(path).startswith("tests/")
+        ],
+    )
+    named_files = {
+        test_file
+        for test_file in test_files
+        if _is_module_named_test(test_file, set(module_paths))
+    }
+    for module_name, module_paths_for_name in module_paths.items():
+        if any(
+            _is_module_named_test(test_file, {module_name}) for test_file in named_files
+        ):
+            covered_paths.update(module_paths_for_name)
+    tests = sorted(
+        {
+            nodeid
+            for test_file in named_files
+            for nodeid in _nodeids_for_file(project_root, test_file)
+        }
+    )
+    files = sorted(path_matched_files)
+    uncovered = _uncovered_consumer_paths(paths, covered_paths, project_root)
+    if not tests and not files:
+        status = "partial"
+        cause = "ninguna prueba consume por ruta un fichero del diff"
+    else:
+        status = "included"
+        cause = "consumo por ruta, cadena AST o nombre de prueba detectado"
+    return {
+        "status": status,
+        "tests": tests,
+        "files": files,
+        "cause": cause,
+        "second": files,
+        "uncovered": uncovered,
+    }
+
+
 def _source_importers(changed_files: list[str], project_root: Path) -> dict:
     """Build the AST importer source and its explicit partial fallback."""
     import_files = find_static_importers(project_root, changed_files)
@@ -1016,7 +1283,7 @@ def _order_focal_candidates(
     """Order focal candidates by diff priority and then by file and node-id.
 
     Before: ``candidates`` is the exact union of focal node-ids and paths from
-        the four ticket sources; changed and deleted paths describe the ticket.
+        the five ticket sources; changed and deleted paths describe the ticket.
     During: classify each candidate by its file path, prioritizing changed
         tests, tests named after changed or deleted non-test Python modules,
         and finally all remaining candidates.
@@ -1024,23 +1291,15 @@ def _order_focal_candidates(
         and the original string within each file.
     """
     changed = {_normalise_path(path) for path in changed_files}
-    module_names = {
-        Path(_normalise_path(path)).stem
-        for path in [*changed_files, *deleted_files]
-        if _normalise_path(path).endswith(".py") and not _is_test_file(path)
-    }
+
+    module_names = set(_module_names_for_paths(changed_files, deleted_files))
 
     def _group(candidate: str) -> int:
         file_path = _normalise_path(candidate.split("::", 1)[0])
         if file_path in changed:
             return 0
-        filename = Path(file_path).name
-        for module_name in module_names:
-            prefix = f"test_{module_name}"
-            if filename == f"{prefix}.py" or (
-                filename.startswith(f"{prefix}_") and filename.endswith(".py")
-            ):
-                return 1
+        if _is_module_named_test(file_path, module_names):
+            return 1
         return 2
 
     return sorted(
@@ -1324,20 +1583,24 @@ def derive_ticket_focales(
 
     Before: ``project_root`` is the tree to inspect and the two file lists are
         the ticket diff window.
-    During: call the four canonical source readers; deleted names join the
+    During: call the five canonical source readers; deleted names join the
         importer and non-Python consumer sources but never the diff source.
         Only the producer-citations source can report a genuine read failure:
         ``partial`` there means an illegible registry, while ``partial`` in
-        the other three sources means no match. A genuine failure is
+        the other four sources means no match. A genuine failure is
         fail-closed before any candidate runs. Order candidates as changed
         tests, module-named tests and the remaining candidates.
     After: return ``unverifiable``, ``empty`` or ``derived`` with exactly the
         source and candidate information needed by a caller that may execute.
+        A ``derived`` result may have an empty ``candidates`` list when only
+        the second tranche exists; that tranche travels in
+        ``sources["path_consumers"]["second"]``.
     """
     diff_source = _source_diff(changed_files, project_root)
     source_files = sorted(set(changed_files) | set(deleted_files))
     importers = _source_importers(source_files, project_root)
     non_py_consumers = _source_non_py_consumers(source_files, project_root)
+    path_consumers = _source_path_consumers(changed_files, deleted_files, project_root)
     producer_citations = _source_producer_citations(
         changed_files, deleted_files, project_root
     )
@@ -1345,6 +1608,7 @@ def derive_ticket_focales(
         "diff": diff_source,
         "importers": importers,
         "non_py_consumers": non_py_consumers,
+        "path_consumers": path_consumers,
         "producer_citations": producer_citations,
     }
     if producer_citations["status"] == "partial":
@@ -1358,11 +1622,20 @@ def derive_ticket_focales(
         set(diff_source["tests"])
         | set(importers["tests"])
         | set(non_py_consumers["tests"])
+        | set(path_consumers["tests"])
         | set(producer_citations["tests"]),
         changed_files,
         deleted_files,
     )
-    if not candidates:
+    first_files = {candidate.split("::", 1)[0] for candidate in candidates}
+    second_files = [
+        path for path in path_consumers.get("files", []) if path not in first_files
+    ]
+    second_files.sort(
+        key=lambda path: ((project_root / Path(path)).stat().st_size, path)
+    )
+    path_consumers["second"] = second_files
+    if not candidates and not second_files:
         return {"status": "empty", "candidates": [], "sources": sources}
     return {"status": "derived", "candidates": candidates, "sources": sources}
 
@@ -1384,42 +1657,43 @@ def derive_and_run_ticket_focales(
         ticket window's diff (``ACMR``/``D``), never the suite-wide
         ``previous_failures``/``tests_since_green`` sources that ``run_preflight``
         also unions for its own informational gate.
-    During: derive candidates with ``derive_ticket_focales``; if derivation is
-        successful, optionally acquire the shared turn once after derivation.
-        Its context must yield ``None`` before candidates execute. An empty or
-        unverifiable derivation returns before pytest is invoked. Execution
-        reports one timing line per launched file on stderr.
-    After: return ``{"status": ..., "candidates": [...], "sources": {...}}``
-        with ``status`` one of ``"unverifiable"`` (mandatory source illegible,
-        declared via ``cause``), ``"empty"`` (0 focales derivados, no pytest
-        invoked), ``"no_turn"`` (the shared pytest turn was refused), or whatever
-        ``_run_candidates`` reports (``"green"``,
-        ``"red"``, ``"timeout"``, ``"command_too_long"``) when candidates exist;
-        on execution, an ``"execution"`` key carries its full result.
+    During: derive the first tranche and the ordered second-tranche files with
+        ``derive_ticket_focales``; acquire one shared turn and run the first
+        tranche with its existing budget, then run ``second_candidates`` with a
+        600-second total budget when the first tranche is green or empty.
+    After: return ``{"status": ..., "candidates": [...],
+        "second_candidates": [...], "unfinished_files": [...], ...}``; a
+        timeout in the second tranche becomes ``green`` with unfinished files,
+        while a first-tranche timeout remains ``timeout``. The shared turn
+        context must yield ``None`` before any candidate runs. Empty and
+        unverifiable derivations return without requesting the turn or invoking
+        pytest. Otherwise ``status`` is ``no_turn`` when the turn is refused,
+        or the execution status (``green``, ``red``, ``timeout`` or
+        ``command_too_long``), with the full execution under ``execution``.
     """
     derived = derive_ticket_focales(project_root, changed_files, deleted_files)
     if derived["status"] != "derived":
-        return derived
+        return {**derived, "second_candidates": [], "unfinished_files": []}
     candidates = derived["candidates"]
     sources = derived["sources"]
-    if turn is None:
-        execution = _run_candidates(
-            project_root,
-            candidates,
-            budget_seconds=budget_seconds,
-            env=env,
-            kill_process_tree=budget_seconds is not None,
-            report_files=True,
-        )
-    else:
-        with turn() as cause:
-            if cause is not None:
-                return {
-                    "status": "no_turn",
-                    "candidates": candidates,
-                    "sources": sources,
-                    "cause": cause,
-                }
+    second_candidates = [
+        nodeid
+        for path in sources["path_consumers"].get("second", [])
+        for nodeid in _nodeids_for_file(project_root, path)
+    ]
+    context = nullcontext() if turn is None else turn()
+    with context as cause:
+        if cause is not None:
+            return {
+                "status": "no_turn",
+                "candidates": candidates,
+                "second_candidates": second_candidates,
+                "sources": sources,
+                "unfinished_files": [],
+                "cause": cause,
+            }
+        execution = None
+        if candidates:
             execution = _run_candidates(
                 project_root,
                 candidates,
@@ -1428,11 +1702,50 @@ def derive_and_run_ticket_focales(
                 kill_process_tree=budget_seconds is not None,
                 report_files=True,
             )
+        if execution is not None and execution["status"] != "green":
+            return {
+                "status": execution["status"],
+                "candidates": candidates,
+                "second_candidates": second_candidates,
+                "sources": sources,
+                "execution": execution,
+                "unfinished_files": [],
+            }
+        if not second_candidates:
+            return {
+                "status": "green",
+                "candidates": candidates,
+                "second_candidates": [],
+                "sources": sources,
+                "execution": execution or {"status": "green", "first_red": None},
+                "unfinished_files": [],
+            }
+        second_execution = _run_candidates(
+            project_root,
+            second_candidates,
+            budget_seconds=SECOND_TRANCHE_BUDGET_SECONDS,
+            env=env,
+            kill_process_tree=True,
+            report_files=True,
+        )
+    unfinished_candidates = second_execution.get("unfinished_candidates", [])
+    unfinished_files = list(
+        dict.fromkeys(
+            candidate.split("::", 1)[0] for candidate in unfinished_candidates
+        )
+    )
+    status = (
+        "green"
+        if second_execution["status"] == "timeout"
+        else second_execution["status"]
+    )
     return {
-        "status": execution["status"],
+        "status": status,
         "candidates": candidates,
+        "second_candidates": second_candidates,
         "sources": sources,
-        "execution": execution,
+        "execution": second_execution,
+        "unfinished_files": unfinished_files,
     }
 
 
