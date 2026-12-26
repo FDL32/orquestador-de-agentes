@@ -47,7 +47,7 @@ editando el fichero. Sin `--append` sustituye la nota anterior:
 
     registry_ops.py nota --code <CODE> --nota <TEXTO> --append --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
 
-<!-- ACTIVIDAD: A-10 | brief IM desde el borrador de un TR | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+<!-- ACTIVIDAD: A-10 | brief IM desde el borrador de un TR | TIPIFICADA | dueno=aqui | programa=scripts/flight/gen_brief_roles.py brief-im | control=ninguno | deuda=ninguna -->
 ## Documentos de lanzamiento
 
 Estos documentos los escribe `scripts/flight/gen_brief_roles.py`, no una persona; sus opciones se consultan con `--help`.

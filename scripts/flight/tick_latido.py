@@ -49,6 +49,7 @@ _OUTPUT_RE = re.compile(
 )
 _WIRING: Any | None = None
 _ROSTER_ROLE_KEY: Any | None = None
+_GUIONES: Any | None = None
 
 
 def _wiring():
@@ -88,6 +89,26 @@ def _roster_role_key():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     _ROSTER_ROLE_KEY = module
+    return module
+
+
+def _guiones():
+    """Carga el detector de guiones propios por la ruta del motor.
+
+    Before: ``guiones_propios.py`` vive junto a este guion.
+    During: carga una unica vez el modulo de deteccion sin usar imports globales.
+    After: devuelve el modulo cargado o propaga un error legible.
+    """
+    global _GUIONES
+    if _GUIONES is not None:
+        return _GUIONES
+    path = Path(__file__).with_name("guiones_propios.py")
+    spec = importlib.util.spec_from_file_location("tick_latido_guiones_propios", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"guiones propios ilegible: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _GUIONES = module
     return module
 
 
@@ -1266,6 +1287,17 @@ def _main_engine(  # noqa: C901
             ops, args.rol, roster, now
         )
         control_lines.extend(receipt_lines)
+        try:
+            own_lines, own_rc = _guiones().revisa(
+                args.rol, ops, roster.parent, MOTOR, now
+            )
+        except Exception as exc:
+            own_lines, own_rc = (
+                [f"NO_MEDIDO guion-propio: {type(exc).__name__}: {exc}"],
+                2,
+            )
+        control_lines.extend(own_lines)
+        control_rc = max(control_rc, own_rc)
         if not bindings.get("{{COMANDO_CUPO_OPCIONAL}}"):
             control_lines.append("NO_MEDIDO cupo: el latido no trae orden de cupo")
             control_rc = max(control_rc, 1)

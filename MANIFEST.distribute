@@ -65,6 +65,10 @@ prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md
 prompts/vuelo_pilares_views/ACTIVITY_MAP.md
 # WOT-2026-585a: plantilla de arranque citada desde ACTIVITY_MAP.md.
 prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md
+# WOT-2026-231y: programas y controles citados desde ACTIVITY_MAP.md.
+scripts/backlog_admit_atomic.py
+scripts/check_push_authority.py
+scripts/closeout_steps/gates.py
 prompts/vuelo_pilares_views/vista_CO.md
 prompts/vuelo_pilares_views/vista_IM.md
 prompts/vuelo_pilares_views/vista_TR.md

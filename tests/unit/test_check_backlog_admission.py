@@ -404,7 +404,7 @@ def _d01_d02_activity_tree(tmp_path: Path, debt: str, *, with_followup: bool) ->
     lines = [
         "<"
         + "!-- ACTIVIDAD: "
-        + f"A-01 | derivar el latido | PARCIAL | dueno=aqui | deuda={debt} -->"
+        + f"A-01 | derivar el latido | PARCIAL | dueno=aqui | programa=ninguno | control=ninguno | deuda={debt} -->"
     ]
     if with_followup:
         lines.append("procedimiento real tras el ancla")

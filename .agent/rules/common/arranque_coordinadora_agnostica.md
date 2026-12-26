@@ -17,7 +17,7 @@ Antes de operar, la sesion confirma su identidad y rol contra el flight roster:
 
 ## Paso 2: Activacion del latido de 15 minutos (latido)
 
-<!-- ACTIVIDAD: A-01 | derivar el latido | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+<!-- ACTIVIDAD: A-01 | derivar el latido | TIPIFICADA | dueno=aqui | programa=scripts/flight/render_latido.py | control=scripts/flight/flight_stall_check.py#tick-fuera-de-guion | deuda=ninguna -->
 Tras tomar posesion (Fase B), definir la primera accion y activar el latido:
 - **Primero la plantilla (AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k):**
   el latido se genera desde la plantilla (via 2), tambien cuando hay predecesor.
@@ -54,7 +54,7 @@ Tras tomar posesion (Fase B), definir la primera accion y activar el latido:
   - `bindToCurrentThread`: `true` (el pulso retorna a este hilo de coordinacion).
 - El latido actua como red de seguridad periodica (P8/P9) y debe mantenerse activo.
 
-<!-- ACTIVIDAD: A-02 | programar y deshabilitar el latido | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+<!-- ACTIVIDAD: A-02 | programar y deshabilitar el latido | TIPIFICADA | dueno=aqui | programa=scripts/flight/tick_latido.py --programar | control=scripts/flight/tick_latido.py#scheduled_tasks | deuda=ninguna -->
 En un relevo, el latido de los DOS puestos lo genera la supervisora que lo ejecuta, con
 `render_latido.py --from-template` y el roster del momento. Cada sesion programa el suyo con
 lo que imprime `tick_latido.py --programar`. Ningun paso copia ni desplaza el latido, el guion
@@ -98,24 +98,24 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 - Mantener la directriz de backend vigente establecida para el vuelo.
 
 <!-- ANCLAS_REMOTAS_TRANSITORIAS: las mueve el lote P4 que libere cada dueno. -->
-<!-- ACTIVIDAD: A-03 | paquete de relevo ARRANQUE + HANDOFF | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md:1 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-04 | fases A/B, ACK y roster | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:93 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:26 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-07 | settle P24 | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:107 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-08 | lanzar un IM | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-09 | lanzar un TR | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-13 | alta de backlog con recibo | TIPIFICADA | dueno=prompts/backlog_admit.md:54 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-14 | archivar fila y enmendar ficha | PARCIAL | dueno=.agent/rules/common/session_artifacts.md:32 | deuda=WOT-2026-090z -->
-<!-- ACTIVIDAD: A-15 | bucle de lentes P34 | TIPIFICADA | dueno=docs/protocol/sistema_agnostico_celdas_y_lentes.md:89 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-16 | cupo y cambio de cuenta D5 | PARCIAL | dueno=docs/protocol/ciclo_cuentas_madre_hija.md:86 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-18 | medir el contexto y avisar del relevo | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:36 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-19 | aviso GO residual, sin puerta | TIPIFICADA | dueno=.agent/rules/common/avisos_parada_vuelo.md:224 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-20 | mensajeria entre sesiones | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:371 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-21 | push, suite y congelacion | PARCIAL | dueno=.agent/rules/common/flight_push_policy.md:69 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-22 | retirada de disco P7 | TIPIFICADA | dueno=docs/protocol/rotacion_disco_vuelo.md:72 | deuda=ninguna -->
-<!-- ACTIVIDAD: A-23 | tick_trace, stall y post_relevo | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:53 | deuda=ninguna -->
+<!-- ACTIVIDAD: A-03 | paquete de relevo ARRANQUE + HANDOFF | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md#<!-- Marcadores declarados: | programa=scripts/flight/gen_brief_roles.py arranque,scripts/flight/render_latido.py --handoff | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-04 | fases A/B, ACK y roster | TIPIFICADA | dueno=docs/protocol/flight_supervision.md#El rotador versionado es `scripts/flight/rotate_coordinator_real.py`; sus datos de | programa=scripts/flight/rotate_coordinator_real.py | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md### Alta y asiento de IM y TR | programa=scripts/flight/registry_ops.py alta,scripts/flight/registry_ops.py asiento,scripts/flight/registry_ops.py nota | control=scripts/flight/guiones_propios.py#guion-propio | deuda=ninguna -->
+<!-- ACTIVIDAD: A-07 | settle P24 | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md#Asiento de coordinadoras relevadas (paso manual aprobado por el usuario, | programa=ninguno | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-08 | lanzar un IM | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md### Procedimiento | programa=ninguno | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-09 | lanzar un TR | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md### Procedimiento | programa=ninguno | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-13 | alta de backlog con recibo | TIPIFICADA | dueno=prompts/backlog_admit.md### Flujo | programa=scripts/backlog_admit_atomic.py | control=scripts/check_backlog_admission.py#BACKLOG-ADMISSION-RECIBO | deuda=ninguna -->
+<!-- ACTIVIDAD: A-14 | archivar fila y enmendar ficha | PARCIAL | dueno=.agent/rules/common/session_artifacts.md#- **Cerrar un ticket es un TRASPASO entre DOS superficies, no un cambio de etiqueta** | programa=ninguno | control=scripts/flight/guiones_propios.py#guion-propio | deuda=WOT-2026-090z -->
+<!-- ACTIVIDAD: A-15 | bucle de lentes P34 | TIPIFICADA | dueno=docs/protocol/sistema_agnostico_celdas_y_lentes.md#### 4.1 Lentes P34 ejecutadas por una | programa=scripts/flight/record_t3_lens.py record,scripts/ensemble_dispatch.py emit-nonce | control=scripts/flight/integrate_ticket.py#check_family | deuda=ninguna -->
+<!-- ACTIVIDAD: A-16 | cupo y cambio de cuenta D5 | PARCIAL | dueno=docs/protocol/ciclo_cuentas_madre_hija.md### Deber de revivir de la coordinadora | programa=scripts/flight/quota_tick.py | control=ninguno | deuda=pendiente -->
+<!-- ACTIVIDAD: A-18 | medir el contexto y avisar del relevo | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md#9. Contexto y relevo: | programa=scripts/flight/ctx_tick.py | control=scripts/flight/flight_stall_check.py#tick-fuera-de-guion | deuda=ninguna -->
+<!-- ACTIVIDAD: A-19 | aviso GO residual, sin puerta | TIPIFICADA | dueno=.agent/rules/common/avisos_parada_vuelo.md#Las etiquetas hist | programa=scripts/flight/comms_alert.py --event | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-20 | mensajeria entre sesiones | TIPIFICADA | dueno=docs/protocol/flight_supervision.md### 6. Envios entre sesiones | programa=scripts/flight/send_with_ledger.py | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-21 | push, suite y congelacion | PARCIAL | dueno=.agent/rules/common/flight_push_policy.md##### Procedimiento minimo de cierre manual y recibo PP (WOT-2026-239z) | programa=scripts/flight/close_pipeline.py --cierre-vuelo | control=scripts/check_push_authority.py#verify_user_authorization | deuda=pendiente -->
+<!-- ACTIVIDAD: A-22 | retirada de disco P7 | TIPIFICADA | dueno=docs/protocol/rotacion_disco_vuelo.md#### m-01 P7, contrato de aplicacion y dueno unico | programa=scripts/flight/retire_worktree.py,scripts/flight/p7_retire.py | control=scripts/flight/guiones_propios.py#guion-propio | deuda=ninguna -->
+<!-- ACTIVIDAD: A-23 | tick_trace, stall y post_relevo | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md#<!-- LATIDO_TICK_BLOCK_VERSION: | programa=scripts/flight/flight_stall_check.py,scripts/flight/tick_trace.py,scripts/flight/post_relevo_check.py | control=scripts/flight/flight_stall_check.py#tick-fuera-de-guion | deuda=ninguna -->
 
-<!-- ACTIVIDAD: A-24 | asentar IM, TR o VP terminada | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+<!-- ACTIVIDAD: A-24 | asentar IM, TR o VP terminada | TIPIFICADA | dueno=aqui | programa=ninguno | control=ninguno | deuda=ninguna -->
 ## Asentar una IM, TR o VP terminada
 
 Es un automatismo (usuario 5462892d-e573-46b3-ac8e-df2fe3d827df y
@@ -167,7 +167,7 @@ sesion: se busca en el orden de P32 y, si no basta, se escala segun P3. Se anota
 sigue con lo que no depende. Aqui solo se nombran las opciones que deciden algo; las
 obligatorias de cada programa, en su `--help`.
 
-<!-- ACTIVIDAD: A-05 | traspaso R6 | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+<!-- ACTIVIDAD: A-05 | traspaso R6 | TIPIFICADA | dueno=aqui | programa=scripts/flight/registry_ops.py traspaso | control=scripts/flight/guiones_propios.py#guion-propio | deuda=ninguna -->
 ### Traspaso de sesiones en un relevo
 
 Lo hace la coordinadora entrante cuando el roster la da por activa, con
@@ -191,7 +191,7 @@ Lo hace la coordinadora entrante cuando el roster la da por activa, con
    y se repite.
 4. En el tick siguiente no debe salir `traspaso-pendiente` ni `traspaso-sin-aviso`.
 
-<!-- ACTIVIDAD: A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+<!-- ACTIVIDAD: A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | TIPIFICADA | dueno=aqui | programa=scripts/flight/integrate_ticket.py --check-family | control=ninguno | deuda=ninguna -->
 ### Verificar un LISTO
 
 1. Leer el LISTO y comprobar en el arbol de la IM el commit que declara, su padre, que
@@ -200,7 +200,7 @@ Lo hace la coordinadora entrante cuando el roster la da por activa, con
    mecanica», y P28. El informe de la IM no es evidencia.
 3. `scripts/flight/integrate_ticket.py --check-family` da rc 0. No fusiona ni escribe.
 
-<!-- ACTIVIDAD: A-12 | integrar un IM y verificar | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+<!-- ACTIVIDAD: A-12 | integrar un IM y verificar | TIPIFICADA | dueno=aqui | programa=scripts/flight/integrate_ticket.py | control=scripts/closeout_steps/gates.py#integration_receipts | deuda=ninguna -->
 ### Integrar una IM
 
 1. De una en una, sobre el arbol del vuelo limpio. Con varias en cola, antes,
@@ -218,7 +218,7 @@ Lo hace la coordinadora entrante cuando el roster la da por activa, con
    La fila se archiva despues del push (A-14; usuario
    b62b22dc-eb83-4392-8248-11343a65d5a4). Avisar a las sesiones que esperaban ese commit.
 
-<!-- ACTIVIDAD: A-17 | vigilancia de hilos huerfanos | PARCIAL | dueno=aqui | deuda=pendiente -->
+<!-- ACTIVIDAD: A-17 | vigilancia de hilos huerfanos | PARCIAL | dueno=aqui | programa=scripts/flight/flight_stall_check.py | control=ninguno | deuda=pendiente -->
 ### Hilo huerfano
 
 `flight_stall_check.py` da `huerfano-<clave>` cuando un hilo de primer nivel lanzado por
@@ -233,7 +233,7 @@ un agente no esta en el registro. No mira si trabaja ni si ya esta asentado.
 4. Una CO relevada se asienta segun P24.
 5. Si no es nada de eso, no tocarlo: anotar en la OPERACION que hilo es y escalar.
 
-<!-- ACTIVIDAD: A-25 | poner en pausa y reanudar una IM o un TR | PARCIAL | dueno=aqui | deuda=WOT-2026-599c -->
+<!-- ACTIVIDAD: A-25 | poner en pausa y reanudar una IM o un TR | PARCIAL | dueno=aqui | programa=scripts/flight/registry_ops.py asiento | control=ninguno | deuda=WOT-2026-599c -->
 ### Poner en pausa y reanudar una IM o un TR
 
 Para la sesion que ha hecho todo lo que podia y espera algo de fuera: otro ticket, un

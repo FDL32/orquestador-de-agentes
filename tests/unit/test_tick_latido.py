@@ -69,12 +69,24 @@ class Mundo:
         self.root, self.ops, self.flight = root, root / "ops", root / "flight"
         self.ops.mkdir(parents=True)
         self.flight.mkdir()
+        (self.flight / "diseno").mkdir()
         self.roster = self.flight / "flight_roster.json"
         self.latidos = {
             "coordinadora": self.flight / "LATIDO_CO-901_v1.md",
             "supervisora": self.flight / "LATIDO_CO-900_sup_v1.md",
         }
         self.write_roster("CO-901", "CO-900")
+        monkeypatch.setattr(
+            tick_latido._guiones(),
+            "indice_actividades",
+            lambda _motor: {
+                "A-99": {
+                    "nombre": "actividad sintetica",
+                    "programa": "scripts/flight/inventa_cosa.py",
+                    "dueno": "activity.md:1",
+                }
+            },
+        )
         self.motor = motor
         for role, cadence in (("coordinadora", 15), ("supervisora", 30)):
             self.render(role, cadence, cupo, template)
@@ -161,6 +173,7 @@ class Mundo:
                 coordinator_key: {
                     "threadId": HANDLES[coordinator],
                     "session_code": coordinator,
+                    "since": "2020-01-01T00:00:00+00:00",
                 },
                 "supervisor": {
                     "threadId": HANDLES[supervisor],
@@ -406,6 +419,51 @@ def test_599b_b01_dos_puestos_y_orden(tmp_path, monkeypatch, role, expected) -> 
     assert world.views == expected_views
     assert "DE EVENTO" in world.output
     assert len(world.receipts()) == 1
+
+
+@pytest.mark.parametrize("role", ("coordinadora", "supervisora"))
+def test_231y_y13_tick_dos_puestos(tmp_path, monkeypatch, role: str) -> None:
+    """y13-tick: both roles receive the own-script notice and state it."""
+    world = Mundo(tmp_path, monkeypatch)
+    (world.ops / "own.py").write_text("inventa_cosa.py\n", encoding="utf-8")
+    assert world.tick(role) == 1
+    assert (
+        "AVISO guion-propio A-99 actividad sintetica: ops/own.py | manda activity.md:1"
+        in world.output.splitlines()
+    )
+    assert world.receipts()[-1]["familias"] == {"guion-propio": 1}
+    assert world.receipts()[-1]["rc"] == 1
+    assert world.tick(role) == 0
+    assert world.receipts()[-1]["familias"] == {}
+    assert world.receipts()[-1]["rc"] == 0
+
+
+def test_231y_y13_mapa_real(tmp_path, monkeypatch) -> None:
+    """y13-mapa-real: the real activity index exposes A-05 and A-06 programs."""
+    real = tick_latido._guiones().indice_actividades
+    world = Mundo(tmp_path, monkeypatch)
+    module = tick_latido._guiones()
+    monkeypatch.setattr(module, "indice_actividades", real)
+    (world.ops / "own.py").write_text("registry_ops.py asiento\n", encoding="utf-8")
+    assert world.tick("coordinadora") == 1
+    assert "AVISO guion-propio A-05" in world.output
+    assert "AVISO guion-propio A-06" in world.output
+
+
+def test_231y_y13_excepcion(tmp_path, monkeypatch) -> None:
+    """y13-excepcion: detector failures preserve one receipt with rc 2."""
+    world = Mundo(tmp_path, monkeypatch)
+    module = tick_latido._guiones()
+
+    def broken(*_args, **_kwargs):
+        """Before: detector is called. During: raise a synthetic failure. After: no result exists."""
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setattr(module, "revisa", broken)
+    assert world.tick("coordinadora") == 2
+    assert "NO_MEDIDO guion-propio" in world.output
+    assert len(world.receipts()) == 1
+    assert world.receipts()[0]["rc"] == 2
 
 
 def test_599b_b02a_familias_y_recibo(tmp_path, monkeypatch) -> None:
