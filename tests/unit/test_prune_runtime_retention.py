@@ -1006,6 +1006,346 @@ def test_070j_c13_an_unreadable_candidate_is_left_out_and_named(
     assert {entry["rel"] for entry in entries} == {readable.name}
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows device-path contract")
+@pytest.mark.parametrize("layout", ["direct", "nested"])
+def test_070l_c01_device_path_inside_pytest_safe_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture, layout: str
+) -> None:
+    """Protects the pytest-safe boundary when the list uses a device path."""
+    root = _070j_root(tmp_path)
+    absolute_root = str(root.absolute())
+    if layout == "direct":
+        raw_destination = f"{absolute_root}\\approved.jsonl"
+    else:
+        (root / "nested").mkdir()
+        raw_destination = f"{absolute_root}\\nested\\approved.jsonl"
+    destination = "\\\\?\\" + raw_destination
+    before = _070j_disk_snapshot(tmp_path)
+
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            destination,
+        )
+        != 0
+    )
+    assert "outside pytest-safe" in capsys.readouterr().err
+    assert _070j_disk_snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "normal",
+        pytest.param(
+            "device",
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows device-path contract"
+            ),
+        ),
+        "sibling",
+        "dotdot",
+        "missing-root",
+    ],
+)
+def test_070l_c02_outside_destination_is_still_accepted(
+    tmp_path: Path, layout: str
+) -> None:
+    """Protects accepted list destinations outside pytest-safe, including lookalikes."""
+    if layout == "missing-root":
+        (tmp_path / ".agent").mkdir()
+        root = tmp_path / ".agent" / "runtime" / "pytest-safe"
+        assert not root.exists()
+        destination = tmp_path / "approved.jsonl"
+    else:
+        root = _070j_root(tmp_path)
+        if layout == "normal":
+            destination = tmp_path / "approved.jsonl"
+        elif layout == "device":
+            destination = Path(
+                "\\\\?\\" + str((tmp_path / "approved.jsonl").absolute())
+            )
+        elif layout == "dotdot":
+            destination = root / ".." / "approved.jsonl"
+        else:
+            destination = (
+                tmp_path / ".agent" / "runtime" / "pytest-safe-lists" / "approved.jsonl"
+            )
+            destination.parent.mkdir()
+
+    before_safe = _070j_disk_snapshot(root) if layout == "dotdot" else []
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(destination),
+        )
+        == 0
+    )
+    assert destination.read_text(encoding="utf-8") == ""
+    if layout == "dotdot":
+        assert _070j_disk_snapshot(root) == before_safe
+
+
+def _070l_mock_tasklist(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    output: str | None = None,
+    returncode: int = 0,
+    failure: BaseException | None = None,
+) -> None:
+    """Install a deterministic tasklist subprocess replacement for WOT-2026-070l."""
+    import shutil
+    import subprocess as child_subprocess
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "tasklist")
+
+    def fake_run(*_args, **_kwargs):
+        if failure is not None:
+            raise failure
+        tasklist_output = output if output is not None else f'"python","{os.getpid()}"'
+        return child_subprocess.CompletedProcess([], returncode, tasklist_output, "")
+
+    monkeypatch.setattr(child_subprocess, "run", fake_run)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tasklist contract")
+@pytest.mark.parametrize(
+    "kind", ["missing", "oserror", "timeout", "status", "empty", "no-self"]
+)
+def test_070l_c03_failed_tasklist_is_reported_without_a_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    kind: str,
+) -> None:
+    """Protects reporting and no-write behavior for every basic tasklist failure."""
+    import shutil
+    import subprocess as child_subprocess
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    list_path = tmp_path / "approved.jsonl"
+    if kind == "missing":
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+    elif kind == "oserror":
+        _070l_mock_tasklist(monkeypatch, failure=OSError("tasklist unavailable"))
+    elif kind == "timeout":
+        _070l_mock_tasklist(
+            monkeypatch, failure=child_subprocess.TimeoutExpired("tasklist", 30)
+        )
+    elif kind == "status":
+        _070l_mock_tasklist(monkeypatch, returncode=1)
+    elif kind == "empty":
+        _070l_mock_tasklist(monkeypatch, output="")
+    else:
+        _070l_mock_tasklist(monkeypatch, output='"python","123456789"')
+
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        != 0
+    )
+    assert "tasklist" in capsys.readouterr().err
+    assert not list_path.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tasklist contract")
+@pytest.mark.parametrize("bad_row", ["", '"python"', '"python","not-a-pid"'])
+def test_070l_c04_malformed_tasklist_row_is_reported_without_a_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    bad_row: str,
+) -> None:
+    """Protects reporting and no-write behavior for malformed tasklist rows."""
+    root = _070j_root(tmp_path)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    list_path = tmp_path / "approved.jsonl"
+    output = f'"python","{os.getpid()}"\n{bad_row}\n"python","123456789"'
+    _070l_mock_tasklist(monkeypatch, output=output)
+
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        != 0
+    )
+    assert "tasklist" in capsys.readouterr().err
+    assert not list_path.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tasklist contract")
+def test_070l_c05_csv_error_is_reported_without_traceback_or_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Protects reporting and no-write behavior for a real CSV field-size error."""
+    import csv
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    list_path = tmp_path / "approved.jsonl"
+    oversized = "x" * (csv.field_size_limit() + 1)
+    _070l_mock_tasklist(
+        monkeypatch, output=f'"{oversized}","1"\n"python","{os.getpid()}"'
+    )
+
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        != 0
+    )
+    captured = capsys.readouterr()
+    assert "tasklist" in captured.err
+    assert "Traceback" not in captured.err
+    assert not list_path.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tasklist contract")
+def test_070l_c06_tasklist_failure_without_list_is_not_sticky(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Protects one-run tasklist failure reporting when no output list is requested."""
+    import shutil
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert _070j_cli(root, "--dry-run", "--heartbeat-days", "7") != 0
+    assert "tasklist" in capsys.readouterr().err
+
+    _070l_mock_tasklist(monkeypatch)
+    assert _070j_cli(root, "--dry-run", "--heartbeat-days", "7") == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_070l_c07_recent_artifacts_do_not_query_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Protects the no-query path when no artifact is old enough to inspect."""
+    import scripts.prune_runtime_retention as mod
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / "heartbeat-999999999.jsonl", age_days=0)
+    list_path = tmp_path / "approved.jsonl"
+
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("process lookup must not run without old artifacts")
+
+    monkeypatch.setattr(mod, "_alive_pids_windows", fail_if_called)
+    monkeypatch.setattr(mod, "_pid_is_alive", fail_if_called)
+    if os.name == "nt":
+        import shutil
+
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    assert list_path.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tasklist contract")
+def test_070l_c08_good_tasklist_lists_only_dead_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Protects exclusion of live PIDs after a valid tasklist query."""
+    import json
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / f"heartbeat-{os.getpid()}.jsonl")
+    dead = _070j_old(root / "hang-999999999.txt")
+    list_path = tmp_path / "approved.jsonl"
+    _070l_mock_tasklist(
+        monkeypatch, output=f'"python","{os.getpid()}"\n"python","123456789"'
+    )
+
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    records = [json.loads(line) for line in list_path.read_text().splitlines()]
+    assert [record["rel"] for record in records] == [dead.name]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process contract")
+def test_070l_c10_posix_permission_doubt_stays_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Protects POSIX PermissionError-as-alive and ProcessLookupError-as-dead behavior."""
+    import json
+
+    root = _070j_root(tmp_path)
+    alive = _070j_old(root / "heartbeat-111111111.jsonl")
+    dead = _070j_old(root / "hang-222222222.txt")
+    list_path = tmp_path / "approved.jsonl"
+
+    def fake_kill(pid: int, _signal: int) -> None:
+        if pid == 111111111:
+            raise PermissionError(pid)
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    records = [
+        json.loads(line) for line in list_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [record["rel"] for record in records] == [dead.name]
+    assert alive.name not in {record["rel"] for record in records}
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # WOT-2026-013v: reviews/ recency semantics are DIRECTORY mtime (made explicit)
 # ═══════════════════════════════════════════════════════════════════════════

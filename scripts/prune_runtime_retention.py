@@ -48,7 +48,7 @@ During:
   - --apply: removes the selected candidates (rmtree for review dirs, unlink for
     packet/bak files).
 After:
-  - Returns 0 on success, 1 on usage/path errors. dry-run NEVER deletes. The heartbeat-days flag never deletes; it lists for P7.
+  - Returns 0 on success, 1 on usage/path errors, unreadable candidates, or process-query failures. dry-run NEVER deletes. The heartbeat-days flag never deletes; it lists for P7.
 """
 
 from __future__ import annotations
@@ -232,6 +232,10 @@ def select_all(project_root: Path, keeps: dict[str, int]) -> dict[str, list[Path
 # --- Suite artifact listing --------------------------------------------------
 
 
+class _ProcessQueryError(RuntimeError):
+    """A platform process query failed and cannot identify live PIDs safely."""
+
+
 def _suite_artifact_pid(name: str) -> int | None:
     """Before: ``name`` is a direct runtime entry name.
     During: accept only the two exact PID-based suite artifact families.
@@ -249,8 +253,8 @@ def _suite_artifact_pid(name: str) -> int | None:
 
 def _alive_pids(pids: set[int]) -> set[int]:
     """Before: ``pids`` contains PIDs found in old suite artifacts.
-    During: query the platform once and fail closed whenever liveness is uncertain.
-    After: return the subset that is known alive, or all input PIDs on doubt.
+    During: query the platform once; Windows raises on query failure and POSIX treats doubt as alive.
+    After: return known-alive PIDs, or raise ``_ProcessQueryError`` for a failed Windows query.
     """
     import os
 
@@ -261,18 +265,45 @@ def _alive_pids(pids: set[int]) -> set[int]:
     return _alive_pids_posix(pids)
 
 
+def _tasklist_pids(stdout: str) -> set[int]:
+    """Before: ``stdout`` contains CSV output from one tasklist query.
+    During: parse and validate every row and convert each PID to an integer.
+    After: return all parsed PIDs, or raise ``_ProcessQueryError`` for invalid output.
+    """
+    import csv
+
+    try:
+        rows = list(csv.reader(stdout.splitlines()))
+    except csv.Error as exc:
+        raise _ProcessQueryError(f"tasklist CSV error: {exc}") from exc
+    if not rows:
+        raise _ProcessQueryError("tasklist output is empty")
+    seen: set[int] = set()
+    for row in rows:
+        if not row:
+            raise _ProcessQueryError("tasklist output contains an empty row")
+        if len(row) < 2 or not row[1]:
+            raise _ProcessQueryError("tasklist output has no PID column")
+        if not all("0" <= char <= "9" for char in row[1]):
+            raise _ProcessQueryError("tasklist output has a non-numeric PID")
+        try:
+            seen.add(int(row[1]))
+        except ValueError as exc:
+            raise _ProcessQueryError("tasklist output has an invalid PID") from exc
+    return seen
+
+
 def _alive_pids_windows(pids: set[int]) -> set[int]:
     """Before: ``pids`` is non-empty and Windows is the active platform.
     During: query one CSV tasklist and validate that the result includes this process.
-    After: return known-alive PIDs, or all input PIDs whenever the query is doubtful.
+    After: return known-alive PIDs, or raise when the query is doubtful.
     """
-    import csv
     import os
     import subprocess
 
     tasklist = shutil.which("tasklist")
     if tasklist is None:
-        return set(pids)
+        raise _ProcessQueryError("tasklist was not found")
     try:
         result = subprocess.run(  # noqa: S603
             [tasklist, "/FO", "CSV", "/NH"],
@@ -282,22 +313,13 @@ def _alive_pids_windows(pids: set[int]) -> set[int]:
             timeout=30,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return set(pids)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _ProcessQueryError(f"tasklist query failed: {exc}") from exc
     if result.returncode != 0:
-        return set(pids)
-    seen: set[int] = set()
-    rows = list(csv.reader(result.stdout.splitlines()))
-    if not rows:
-        return set(pids)
-    for row in rows:
-        if not row:
-            return set(pids)
-        if len(row) < 2 or not row[1] or not all("0" <= char <= "9" for char in row[1]):
-            return set(pids)
-        seen.add(int(row[1]))
+        raise _ProcessQueryError(f"tasklist exited with status {result.returncode}")
+    seen = _tasklist_pids(result.stdout)
     if os.getpid() not in seen:
-        return set(pids)
+        raise _ProcessQueryError("tasklist output does not include this process")
     return {pid for pid in pids if pid in seen}
 
 
@@ -325,7 +347,7 @@ def _alive_pids_posix(pids: set[int]) -> set[int]:
     return {pid for pid in pids if _pid_is_alive(pid)}
 
 
-def select_suite_artifacts(project_root: Path, days: int) -> list[Path]:
+def _select_suite_artifacts(project_root: Path, days: int) -> list[Path]:
     """Before: ``project_root`` is a project root and ``days`` is a retention age.
     During: scan only direct regular, non-reparse suite artifacts older than age.
     After: return old artifacts whose PIDs are not known alive, sorted by name.
@@ -362,6 +384,40 @@ def select_suite_artifacts(project_root: Path, days: int) -> list[Path]:
     )
 
 
+def select_suite_artifacts(project_root: Path, days: int) -> list[Path]:
+    """Before: ``project_root`` is a project root and ``days`` is a retention age.
+    During: select old suite artifacts and convert process-query doubt to no candidates.
+    After: return old artifacts whose PIDs are not known alive, or ``[]`` on doubt.
+    """
+    try:
+        return _select_suite_artifacts(project_root, days)
+    except _ProcessQueryError:
+        return []
+
+
+def _ensure_destination_outside_pytest_safe(root: Path, destination: Path) -> None:
+    """Before: ``root`` is the pytest-safe directory and destination is the list path.
+    During: compare existing resolved destination parents by filesystem identity.
+    After: return when no parent is pytest-safe, or raise for an unsafe destination.
+    """
+    import os
+
+    try:
+        root.stat()
+    except FileNotFoundError:
+        return
+
+    def samefile_if_present(parent: Path) -> bool:
+        try:
+            return os.path.samefile(parent, root)
+        except FileNotFoundError:
+            return False
+
+    parents = destination.resolve().parents
+    if any(samefile_if_present(parent) for parent in parents):
+        raise ValueError("heartbeat-list must be outside pytest-safe")
+
+
 def write_retirement_list(
     candidates: list[Path], root: Path, destination: Path
 ) -> list[Path]:
@@ -379,6 +435,7 @@ def write_retirement_list(
         or root_resolved in destination_resolved.parents
     ):
         raise ValueError("heartbeat-list must be outside pytest-safe")
+    _ensure_destination_outside_pytest_safe(root, destination)
     if destination.exists():
         raise ValueError(f"heartbeat-list already exists: {destination}")
     records: list[tuple[str, str]] = []
@@ -500,7 +557,8 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help=(
             "List old heartbeat-<pid>.jsonl and hang-<pid>.txt files older than N "
-            "days, only with --dry-run; never deletes; retirement is separate via P7."
+            "days, only with --dry-run; live processes are excluded; never deletes; "
+            "retirement is separate via P7."
         ),
     )
     parser.add_argument(
@@ -537,7 +595,7 @@ def _collect_suite_artifacts(
     """
     if days is None:
         return [], []
-    candidates = select_suite_artifacts(project_root, days)
+    candidates = _select_suite_artifacts(project_root, days)
     unreadable = (
         write_retirement_list(
             candidates,
@@ -554,12 +612,12 @@ def _collect_suite_artifacts_checked(
     project_root: Path, days: int | None, destination: Path | None
 ) -> tuple[list[Path], list[Path]] | None:
     """Before: heartbeat options are ready for the family-only operation.
-    During: catch only family ValueError and OSError failures and report them.
+    During: catch family, process-query, and OSError failures and report them.
     After: return the family result, or ``None`` after writing a stderr error.
     """
     try:
         return _collect_suite_artifacts(project_root, days, destination)
-    except (ValueError, OSError) as exc:
+    except (_ProcessQueryError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return None
 
