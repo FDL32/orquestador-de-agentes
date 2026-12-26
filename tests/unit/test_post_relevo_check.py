@@ -1893,6 +1893,7 @@ def test_supervisora_puesto_marker_excludes_traspaso_pendiente(
             "started": "2026-11-16T16:30:00+00:00",
             "status": "ACTIVA",
             "reporta_a": "CO-OUT",
+            "nota": "puesto_supervisora:CO-OUT",
             "celda_asignacion": {
                 "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
             },
@@ -1906,6 +1907,7 @@ def test_supervisora_puesto_marker_excludes_traspaso_pendiente(
             "started": "2026-11-16T16:30:00+00:00",
             "status": "ACTIVA",
             "reporta_a": "CO-OUT",
+            "nota": "puesto_supervisora:CO-OUT",
             "celda_asignacion": {
                 "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
             },
@@ -1942,6 +1944,7 @@ def test_supervisora_puesto_marker_excludes_created_after(
             "started": "2026-11-16T17:08:00+00:00",
             "status": "ACTIVA",
             "reporta_a": "CO-IN",
+            "nota": "puesto_supervisora:CO-IN",
             "celda_asignacion": {
                 "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
             },
@@ -1955,6 +1958,7 @@ def test_supervisora_puesto_marker_excludes_created_after(
             "started": "2026-11-16T17:08:30+00:00",
             "status": "ACTIVA",
             "reporta_a": "CO-IN",
+            "nota": "puesto_supervisora:CO-IN",
             "celda_asignacion": {
                 "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
             },
@@ -1997,6 +2001,333 @@ def test_missing_marker_still_counts_as_coordinator_capacity(
     result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
 
     assert any("TR-UNMARKED" in reason for reason in result.reasons)
+
+
+_226K_NOTE_MISSING = object()
+
+
+def _226k_supervisora_row(code, role, *, note_marker=True, note=_226K_NOTE_MISSING):
+    """Build one toy active IM/TR row reporting to the outgoing supervisor.
+
+    Before: the caller supplies a role and optional note shape.
+    During: create one active row with a valid toy supervisor order.
+    After: return the mutable row for a focused detector fixture.
+    """
+    row = {
+        "code": code,
+        "role": role,
+        "threadId": f"thread-{code.casefold()}",
+        "started": "2026-11-16T16:30:00+00:00",
+        "status": "ACTIVA",
+        "reporta_a": "CO-OUT",
+        "celda_asignacion": {
+            "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
+        },
+    }
+    if note_marker and note is _226K_NOTE_MISSING:
+        row["nota"] = "puesto_supervisora:CO-OUT"
+    elif note is not _226K_NOTE_MISSING:
+        row["nota"] = note
+    return row
+
+
+def _226k_pending_result(tmp_path, monkeypatch, store, rows):
+    """Evaluate a toy outgoing-supervisor registry and return its result.
+
+    Before: ``rows`` are toy IM/TR rows and ``tmp_path`` is isolated.
+    During: materialize the outgoing supervisor and run one detector tick.
+    After: return the detector result without touching real flight artifacts.
+    """
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    next(item for item in registry["sessions"] if item["code"] == "CO-OUT")["role"] = (
+        "supervisora"
+    )
+    registry["sessions"].extend(rows)
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(store, "thread-co-out", settled=False)
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+    return module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+
+def _226k_pending_codes(result):
+    """Extract the exact pending-code list from the detector reason.
+
+    Before: ``result`` contains a pending-transfer reason.
+    During: isolate the text between the outgoing list and its semicolon.
+    After: return the exact ordered code list used by the assertions.
+    """
+    reason = next(reason for reason in result.reasons if "traspaso-pendiente" in reason)
+    listed = reason.split("vivos en la saliente ", 1)[1].split(";", 1)[0]
+    return listed.split(", ") if listed else []
+
+
+def test_226k_unmarked_row_is_claimed(tmp_path, monkeypatch, _t3_store) -> None:
+    """Before: IM and TR report to a supervisor without a note marker.
+
+    During: evaluate the outgoing-supervisor pending transfer.
+    After: both rows remain claimed by the coordinator.
+    """
+    rows = [
+        _226k_supervisora_row("IM-226K-1", "implantacion", note_marker=False),
+        _226k_supervisora_row("TR-226K-1", "triaje", note_marker=False),
+    ]
+    result = _226k_pending_result(tmp_path, monkeypatch, _t3_store, rows)
+    assert _226k_pending_codes(result) == ["IM-226K-1", "TR-226K-1"]
+
+
+def test_226k_marked_row_is_not_claimed(tmp_path, monkeypatch, _t3_store) -> None:
+    """Before: one IM has the exact marker and one does not.
+
+    During: evaluate pending transfer ownership.
+    After: only the unmarked IM is claimed.
+    """
+    rows = [
+        _226k_supervisora_row("IM-226K-MARKED", "implantacion"),
+        _226k_supervisora_row("IM-226K-PLAIN", "implantacion", note_marker=False),
+    ]
+    result = _226k_pending_result(tmp_path, monkeypatch, _t3_store, rows)
+    assert _226k_pending_codes(result) == ["IM-226K-PLAIN"]
+
+
+def test_226k_alert_says_how_to_mark(tmp_path, monkeypatch, _t3_store) -> None:
+    """Before: an outgoing supervisor has one unmarked live row.
+
+    During: evaluate the pending-transfer alert.
+    After: its final instruction names the exact note command.
+    """
+    row = _226k_supervisora_row("IM-226K-ALERT", "implantacion", note_marker=False)
+    result = _226k_pending_result(tmp_path, monkeypatch, _t3_store, [row])
+    assert _226k_pending_codes(result) == ["IM-226K-ALERT"]
+    reason = next(reason for reason in result.reasons if "traspaso-pendiente" in reason)
+    assert reason.endswith(
+        "; si alguna es del puesto de la supervisora, anota "
+        "puesto_supervisora:CO-OUT con registry_ops.py nota --append"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        pytest.param(lambda row: None, True, id="solo"),
+        pytest.param(
+            lambda row: row.update(nota="algo | puesto_supervisora:CO-OUT"),
+            True,
+            id="tramos",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="a | puesto_supervisora:CO-OUT | b"),
+            True,
+            id="medio",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="  puesto_supervisora:CO-OUT  "),
+            True,
+            id="espacios",
+        ),
+        pytest.param(
+            lambda row: row.update(
+                nota="puesto_supervisora:CO-OTRA | puesto_supervisora:CO-OUT"
+            ),
+            True,
+            id="dos",
+        ),
+        pytest.param(lambda row: row.update(role="triaje"), True, id="triaje"),
+        pytest.param(
+            lambda row: row.update(
+                reporta_a="thread-co-out", nota="puesto_supervisora:thread-co-out"
+            ),
+            True,
+            id="thread",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="puesto_supervisora:CO-OTRA"),
+            False,
+            id="otro",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="xpuesto_supervisora:CO-OUT"),
+            False,
+            id="prefijo",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="puesto_supervisora:CO-OUT1"),
+            False,
+            id="sufijo",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="es puesto_supervisora:CO-OUT de hoy"),
+            False,
+            id="frase",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="PUESTO_SUPERVISORA:co-out"),
+            False,
+            id="mayusculas",
+        ),
+        pytest.param(
+            lambda row: row.update(nota="puesto_supervisora: CO-OUT"),
+            False,
+            id="espacio-colon",
+        ),
+        pytest.param(lambda row: row.update(nota=""), False, id="vacia"),
+        pytest.param(lambda row: row.pop("nota"), False, id="sin-clave"),
+        pytest.param(lambda row: row.update(nota=None), False, id="none"),
+        pytest.param(lambda row: row.update(nota=7), False, id="numero"),
+        pytest.param(
+            lambda row: row.update(nota=["puesto_supervisora:CO-OUT"]),
+            False,
+            id="lista",
+        ),
+        pytest.param(
+            lambda row: row.update(
+                reporta_a="thread-missing", nota="puesto_supervisora:thread-missing"
+            ),
+            False,
+            id="otro-padre",
+        ),
+        pytest.param(
+            lambda row: row.pop("celda_asignacion"),
+            False,
+            id="sin-celda",
+        ),
+        pytest.param(
+            lambda row: row.update(
+                celda_asignacion={
+                    "orden": {"messageId": "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"}
+                }
+            ),
+            False,
+            id="uuid-invalido",
+        ),
+        pytest.param(
+            lambda row: row.update(
+                reporta_a="CO-ORQ", nota="puesto_supervisora:CO-ORQ"
+            ),
+            False,
+            id="padre-orquestadora",
+        ),
+        pytest.param(
+            lambda row: row.update(role="orquestadora"),
+            False,
+            id="rol-orquestadora",
+        ),
+    ],
+)
+def test_226k_twins_agree(mutate, expected) -> None:
+    """Before: one toy row exercises one supervisor-marker edge case.
+
+    During: load both production modules by path and evaluate the same row.
+    After: both twins return the expected identity result.
+    """
+    row = _226k_supervisora_row("IM-226K-TWIN", "implantacion")
+    identity = {
+        "CO-OUT": {"role": "supervisora"},
+        "CO-ORQ": {"role": "orquestadora"},
+        "thread-co-out": {"role": "supervisora"},
+    }
+    mutate(row)
+    post_relevo = _load_module()
+    path = MODULE_PATH.with_name("flight_stall_check.py")
+    spec = importlib.util.spec_from_file_location("flight_stall_check_reference", path)
+    assert spec is not None and spec.loader is not None
+    flight_stall = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(flight_stall)
+    assert post_relevo._is_supervisora_puesto(row, identity) is expected
+    assert flight_stall._is_supervisora_puesto(row, identity) is expected
+
+
+def test_226k_odd_notes_do_not_break_the_tick(tmp_path, monkeypatch, _t3_store) -> None:
+    """Before: three outgoing rows have absent, null, and numeric notes.
+
+    During: run one detector tick.
+    After: all three are claimed and no malformed note raises an exception.
+    """
+    rows = [
+        _226k_supervisora_row("IM-226K-MISSING", "implantacion", note_marker=False),
+        _226k_supervisora_row("IM-226K-NONE", "implantacion", note=None),
+        _226k_supervisora_row("IM-226K-NUMBER", "implantacion", note=7),
+    ]
+    result = _226k_pending_result(tmp_path, monkeypatch, _t3_store, rows)
+    assert _226k_pending_codes(result) == [
+        "IM-226K-MISSING",
+        "IM-226K-NONE",
+        "IM-226K-NUMBER",
+    ]
+
+
+def test_226k_real_shape_claims_only_unattended(
+    tmp_path, monkeypatch, _t3_store
+) -> None:
+    """Before: realistic IM/TR rows mix ordinary notes and the exact marker.
+
+    During: evaluate the transfer tick.
+    After: only the two unattended IM rows are claimed.
+    """
+    rows = [
+        _226k_supervisora_row("IM-808-1", "implantacion", note="seguimiento"),
+        _226k_supervisora_row("IM-825-1", "implantacion", note="nota corriente"),
+        _226k_supervisora_row(
+            "TR-878-1", "triaje", note="seguimiento | puesto_supervisora:CO-OUT"
+        ),
+        _226k_supervisora_row(
+            "TR-879-1", "triaje", note="nota corriente | puesto_supervisora:CO-OUT"
+        ),
+    ]
+    result = _226k_pending_result(tmp_path, monkeypatch, _t3_store, rows)
+    assert _226k_pending_codes(result) == ["IM-808-1", "IM-825-1"]
+
+
+def test_226k_unmarked_row_counts_as_created_capacity(
+    tmp_path, monkeypatch, _t3_store
+) -> None:
+    """Before: an IM after activation lacks the written supervisor marker.
+
+    During: evaluate the created-after capacity rule.
+    After: it is not removed from coordinator capacity.
+    """
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    registry["sessions"][0]["role"] = "supervisora"
+    registry["sessions"].append(
+        _226k_supervisora_row("IM-226K-CREATED", "implantacion", note_marker=False)
+        | {"reporta_a": "CO-IN", "started": "2026-11-16T17:08:00+00:00"}
+    )
+    _write_json(flight / "session_registry.json", registry)
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    assert "sin IM/TR creados tras el ACTIVO con reporta_a" not in result.reasons
+
+
+def test_226k_p10_names_the_marker_and_views_are_fresh() -> None:
+    """Before: P10 and its generated views are the repository artifacts.
+
+    During: check the marker wording and invoke the view freshness checker.
+    After: P10 names the marker once and the checker exits successfully.
+    """
+    root = MODULE_PATH.parents[2]
+    p10 = next(
+        line
+        for line in (root / ".agent" / "rules" / "common" / "vuelo_pilares.md")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.startswith("| P10 |")
+    )
+    marker = (
+        "es un UUID valido y su nota lleva el tramo exacto "
+        "puesto_supervisora:<reporta_a> (WOT-2026-226k); esas filas no computan"
+    )
+    assert p10.count(marker) == 1
+    result = subprocess.run(
+        [sys.executable, "scripts/flight/check_pilares_views_fresh.py", "--check"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0
 
 
 def test_invalid_uuid_marker_still_counts_as_coordinator_capacity(

@@ -721,12 +721,32 @@ def _has_supervisora_order(session):
     )
 
 
+def _has_supervisora_marker(session):
+    """Return whether a row carries its exact supervisor-post note marker.
+
+    Before: ``session`` may have any JSON-compatible value in ``nota`` or
+        ``reporta_a``.
+    During: split a textual note into trimmed pipe-delimited segments and
+        compare one segment with the row's literal ``reporta_a`` value.
+    After: return false for malformed or non-textual marker data.
+    """
+    reporta_a = session.get("reporta_a")
+    nota = session.get("nota")
+    if not isinstance(reporta_a, str) or not reporta_a:
+        return False
+    if not isinstance(nota, str):
+        return False
+    marker = f"puesto_supervisora:{reporta_a}"
+    return any(segment.strip() == marker for segment in nota.split("|"))
+
+
 def _is_supervisora_puesto(session, identity):
     """Return whether an IM/TR row belongs to the ordered supervisor post.
 
     Before: ``session`` is an IM/TR registry row and ``identity`` resolves registry ids.
-    During: require a supervisor parent and the row's own valid order marker.
-    After: return true only for an explicitly ordered supervisor-owned row.
+    During: require a supervisor parent, the row's own valid order marker, and
+        its exact written supervisor-post note marker.
+    After: return true only for an explicitly marked, ordered supervisor-owned row.
     """
     if session.get("role") not in ("implantacion", "triaje"):
         return False
@@ -735,6 +755,7 @@ def _is_supervisora_puesto(session, identity):
         isinstance(parent, dict)
         and parent.get("role") == "supervisora"
         and _has_supervisora_order(session)
+        and _has_supervisora_marker(session)
     )
 
 

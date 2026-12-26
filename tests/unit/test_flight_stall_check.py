@@ -6975,6 +6975,7 @@ def _supervisora_post(code, role, supervisor_code="SUP-1", order=True):
     row = _im_tr_session(code, code.casefold(), ticket=f"T-{code}")
     row["role"] = role
     row["reporta_a"] = supervisor_code
+    row["nota"] = f"puesto_supervisora:{supervisor_code}"
     if order:
         row["celda_asignacion"] = {
             "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
@@ -7093,6 +7094,35 @@ def test_wot146r_r04_requires_supervisora_and_uuid_order(box):
     assert box.m._is_supervisora_puesto(valid, identity)
     assert not box.m._is_supervisora_puesto(without_order, identity)
     assert not box.m._is_supervisora_puesto(coordinator, identity)
+
+
+def test_226k_split_needs_the_written_marker(box) -> None:
+    """Before: one supervisor IM is marked and an equal IM is unmarked.
+
+    During: split live IM/TR rows and measure supervisor-post capacity.
+    After: only the marked row is in the supervisor partition.
+    """
+    supervisor = _supervisora_session()
+    marked = _supervisora_post("IM-226K-MARKED", "implantacion")
+    unmarked = _supervisora_post("IM-226K-UNMARKED", "implantacion")
+    unmarked.pop("nota")
+    sessions = [supervisor, marked, unmarked]
+    _write_posts_fixture(box, sessions)
+    checker = box.m._load_cell_checker()
+    connection, _, settled = checker._store_lookup(box.m.CFG.store)
+    try:
+        coord_ims, coord_trs, sup_ims, sup_trs = box.m._live_im_tr_split(
+            sessions, settled, checker
+        )
+    finally:
+        connection.close()
+    assert [row["code"] for row in coord_ims] == ["IM-226K-UNMARKED"]
+    assert coord_trs == []
+    assert [row["code"] for row in sup_ims] == ["IM-226K-MARKED"]
+    assert sup_trs == []
+    out = {}
+    box.m.check_hueco_puestos(out, {})
+    assert out["puesto_supervisora"] == {"IM": 1, "TR": 0}
 
 
 @pytest.mark.parametrize(
