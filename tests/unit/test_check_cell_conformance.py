@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -2042,15 +2043,47 @@ def test_registro_vivo_solo_lectura_mide_rc_distinto_de_3():
     assert hashlib.sha256(registry.read_bytes()).digest() == before
 
 
-def test_policy_declara_comprobador_wired():
-    from scripts.check_guard_wiring import _load_policy
+def test_policy_declara_comprobador_wired(monkeypatch, tmp_path):
+    """Before: la politica y el detector pueden divergir del cableado real.
+    During: verifica la politica, la arista productiva y la carga ejecutada.
+    After: conserva las tres evidencias de cableado de WOT-2026-440g.
+    """
+    from scripts.check_guard_wiring import _load_policy, wiring_edges
+    from scripts.flight import flight_stall_check
 
-    policy = _load_policy(Path("scripts/guard_wiring_policy.yaml"))
-    entry = policy["wired_via"].get("check_cell_conformance")
-    assert entry
-    assert "Probe:" in entry
-    assert "flight_stall_check.py" in entry
-    assert "check_cell_conformance.py|live_ims" in entry
+    root = Path(__file__).resolve().parents[2]
+    policy_path = root / "scripts" / "guard_wiring_policy.yaml"
+    policy = _load_policy(policy_path)
+    assert "check_cell_conformance" not in policy["wired_via"], (
+        "la politica vuelve a declarar un cableado obsoleto"
+    )
+    assert "check_cell_conformance" not in policy["known_unwired"], (
+        "la politica declara el comprobador como no cableado"
+    )
+
+    edges = wiring_edges(root, policy)
+    assert "scripts/flight/registry_ops.py" in edges.get(
+        "check_cell_conformance", set()
+    ), "el cableado real ya no alcanza registry_ops.py"
+
+    registry = tmp_path / "registry.json"
+    store = tmp_path / "state.sqlite"
+    _write_registry(registry, [])
+    _write_store(store, [])
+    monkeypatch.setattr(flight_stall_check, "_CELL_CHECKER", None)
+    monkeypatch.setattr(
+        flight_stall_check,
+        "CFG",
+        type("Config", (), {"registry": registry, "store": store})(),
+    )
+    monkeypatch.setitem(sys.modules, "check_cell_conformance", checker)
+
+    flight_stall_check.check_hueco_puestos({}, {})
+    loaded = flight_stall_check._CELL_CHECKER
+    assert loaded is not None, "flight_stall_check no cargo el comprobador"
+    assert Path(loaded.__file__).resolve() == (
+        root / "scripts" / "flight" / "check_cell_conformance.py"
+    ), "flight_stall_check cargo un comprobador fuera de la raiz"
 
 
 def test_c09_canon_pilares_declara_cuatro_filas():
