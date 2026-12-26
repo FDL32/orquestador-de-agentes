@@ -3647,3 +3647,362 @@ def test_059s_baseline_shrink_must_transfer_to_retired_with_fidelity() -> None:
                 f"original ({original_prose!r})"
             )
     assert not errors, "; ".join(errors)
+
+
+def _587a_row(priority: str, ticket: str, react: str = "-") -> str:
+    """Build a canonical backlog row for WOT-2026-587a tests."""
+    return f"| {priority} | {ticket} | title deliverable_type: code | motor/x | pending | - | hallazgo | {react} |\n"
+
+
+def _587a_repo(
+    tmp_path: Path,
+    base_rows: str,
+    today_rows: str,
+    archive_rows: str,
+    base_archive_rows: str = "",
+    origin: bool = True,
+) -> None:
+    """Create a real git base and mutate the working tree."""
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    collab = tmp_path / ".agent" / "collaboration"
+    archive = collab / "_archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    (collab / "backlog.md").write_text(_HEADER + base_rows, encoding="utf-8")
+    if base_archive_rows is not None:
+        (archive / "backlog_done.md").write_text(
+            base_archive_rows or "# archive\n", encoding="utf-8"
+        )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=test@test.com",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "base",
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    if origin:
+        subprocess.run(
+            ["git", "update-ref", "refs/remotes/origin/main", "HEAD"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+    (collab / "backlog.md").write_text(_HEADER + today_rows, encoding="utf-8")
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "backlog_done.md").write_text(archive_rows, encoding="utf-8")
+
+
+def _587a_absorbed(ticket: str, absorbent: str, priority: str = "Media") -> str:
+    """Build a canonical absorbed archive row."""
+    return f"| {priority} | {ticket} | absorbed title | motor/x | absorbed | - | hallazgo | {absorbent} |\n"
+
+
+def test_587a_f01_priority_degrades(tmp_path: Path) -> None:
+    """Reject lower absorbent priority and name both IDs."""
+    a, b = "WOT-2026-900a", "WOT-2026-900b"
+    _587a_repo(
+        tmp_path, _587a_row("Media", a), _587a_row("Baja", b), _587a_absorbed(a, b)
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_PRIORITY_DEGRADES" in errors[0]
+    assert a in errors[0] and b in errors[0] and warnings == []
+
+
+def test_587a_f02_uses_base_priority(tmp_path: Path) -> None:
+    """Use the absorbed live row priority from the base."""
+    a, b = "WOT-2026-901a", "WOT-2026-901b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Alta", a),
+        _587a_row("Media", b),
+        _587a_absorbed(a, b, "Baja"),
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_PRIORITY_DEGRADES" in errors[0]
+    assert (
+        a in errors[0]
+        and b in errors[0]
+        and "Alta" in errors[0]
+        and "Media" in errors[0]
+    )
+    assert warnings == []
+
+
+def test_587a_f03_reactivation_condition_lost(tmp_path: Path) -> None:
+    """Reject a lost condition and name both IDs."""
+    a, b = "WOT-2026-902a", "WOT-2026-902b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a, "condition:llega-la-api"),
+        _587a_row("Media", b),
+        _587a_absorbed(a, b),
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_REACTIVATION_LOST" in errors[0]
+    assert a in errors[0] and b in errors[0] and "condition:llega-la-api" in errors[0]
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    "react", ["absorbida por la fusion", "absorbed-en:WOT-2026-903a"]
+)
+def test_587a_f04_no_absorbent_id(tmp_path: Path, react: str) -> None:
+    """Reject an absorption with no distinct absorbent ID."""
+    a = "WOT-2026-903a"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a),
+        "",
+        f"| Media | {a} | absorbed | motor/x | absorbed | - | hallazgo | {react} |\n",
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_LOST_TRACE" in errors[0] and a in errors[0]
+    assert warnings == []
+
+
+def test_587a_f05_absorbent_id_has_no_row(tmp_path: Path) -> None:
+    """Name an absorbent ID that has no row."""
+    a, b = "WOT-2026-904a", "WOT-2026-999z"
+    _587a_repo(tmp_path, _587a_row("Media", a), "", _587a_absorbed(a, b))
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_LOST_TRACE" in errors[0] and b in errors[0]
+    assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("base_rows", "today_rows", "archive_rows"),
+    [
+        (
+            _587a_row("Media", "WOT-2026-905a"),
+            _587a_row("Media", "WOT-2026-905b"),
+            _587a_absorbed("WOT-2026-905a", "WOT-2026-905b"),
+        ),
+        (
+            _587a_row("Baja", "WOT-2026-906a"),
+            _587a_row("Alta", "WOT-2026-906b"),
+            _587a_absorbed("WOT-2026-906a", "WOT-2026-906b", "Baja"),
+        ),
+        (
+            _587a_row("Media", "WOT-2026-907a", "condition: llega la API"),
+            _587a_row("Media", "WOT-2026-907b").replace(
+                "title deliverable_type",
+                "title CONDITION:llega   la api deliverable_type",
+            ),
+            _587a_absorbed("WOT-2026-907a", "WOT-2026-907b"),
+        ),
+        (
+            _587a_row("Media", "WOT-2026-919a", "condition: llega la API"),
+            "",
+            "| Media | WOT-2026-919a | absorbed | motor/x | absorbed | - | hallazgo | WOT-2026-919b |\n"
+            "| Media | WOT-2026-919b | title CONDITION:llega   la api | motor/x | completed | - | hallazgo | commit:abc1234 |\n",
+        ),
+        (
+            _587a_row("Media", "WOT-2026-920a"),
+            _587a_row("Media", "WOT-2026-920b"),
+            "| Media | WOT-2026-920a | absorbed | motor/x | absorbed | - | hallazgo | WOT-2026-920a absorbed_by:WOT-2026-920b |\n",
+        ),
+        (
+            _587a_row("Baja", "WOT-2026-921a"),
+            _587a_row("Media", "WOT-2026-921b"),
+            "| Baja | WOT-2026-921a | [CERRADA, ABSORBIDA POR WOT-2026-921b (TR-845-1, 2026-12-24; `diseno/x.md`; si del usuario: 0). Residuo aceptado. Si se cerrara sin implantar, esta fila se reabre.] t deliverable_type: code | motor/x | absorbed | - | hallazgo | WOT-2026-921b |\n",
+        ),
+    ],
+)
+def test_587a_f06_missing_cases(
+    tmp_path: Path, base_rows: str, today_rows: str, archive_rows: str
+) -> None:
+    """Accept the remaining valid absorption forms."""
+    _587a_repo(tmp_path, base_rows, today_rows, archive_rows)
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert errors == [] and warnings == []
+
+
+@pytest.mark.parametrize("condition", ["-", "", "n/a", "TBD", "Pendiente"])
+def test_587a_f07_vague_conditions_are_optional(tmp_path: Path, condition: str) -> None:
+    """Do not require vague Reactivation values."""
+    a, b = "WOT-2026-908a", "WOT-2026-908b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a, condition),
+        _587a_row("Media", b),
+        _587a_absorbed(a, b),
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert errors == [] and warnings == []
+
+
+def test_587a_f08_old_absorption_is_not_rejudged(tmp_path: Path) -> None:
+    """Judge only a newly absorbed ID."""
+    a, b, c = "WOT-2026-909a", "WOT-2026-909b", "WOT-2026-909c"
+    old = _587a_absorbed(a, b, "Alta")
+    _587a_repo(
+        tmp_path,
+        _587a_row("Alta", a) + _587a_row("Media", c),
+        _587a_row("Baja", b),
+        old + _587a_absorbed(c, b, "Media"),
+        old,
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and c in errors[0] and a not in errors[0] and warnings == []
+
+
+@pytest.mark.parametrize("origin,base_archive", [(False, ""), (True, None)])
+def test_587a_f09_skips_without_safe_base(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    origin: bool,
+    base_archive: str | None,
+) -> None:
+    """Skip safely for missing origin or missing archive in the base."""
+    a, b = "WOT-2026-910a", "WOT-2026-910b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a),
+        _587a_row("Baja", b),
+        _587a_absorbed(a, b),
+        base_archive,
+        origin,
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert errors == [] and len(warnings) == 1 and "SKIP absorciones" in warnings[0]
+    assert cbc.main(["--project-root", str(tmp_path)]) == 0
+    assert "SKIP absorciones" in capsys.readouterr().err
+
+
+def test_587a_f10_main_blocks_then_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Expose the absorption violation through the CLI."""
+    a, b = "WOT-2026-911a", "WOT-2026-911b"
+    _587a_repo(
+        tmp_path, _587a_row("Media", a), _587a_row("Baja", b), _587a_absorbed(a, b)
+    )
+    assert cbc.main(["--project-root", str(tmp_path)]) == 1
+    assert "ABSORPTION_PRIORITY_DEGRADES" in capsys.readouterr().err
+    (tmp_path / ".agent" / "collaboration" / "backlog.md").write_text(
+        _HEADER + _587a_row("Media", b), encoding="utf-8"
+    )
+    assert cbc.main(["--project-root", str(tmp_path)]) == 0
+    assert "ABSORPTION_PRIORITY_DEGRADES" not in capsys.readouterr().err
+
+
+def test_587a_f14_compact_absorbent_warns(tmp_path: Path) -> None:
+    """Warn when the absorbent exists only in the compact archive."""
+    a, b = "WOT-2026-912a", "WOT-2026-912b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a),
+        "",
+        _587a_absorbed(a, b) + f"| {b} | completed | note | commit:abc1234 |\n",
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert errors == [] and len(warnings) == 1 and a in warnings[0] and b in warnings[0]
+
+
+def test_587a_f14_compact_absorbed_without_base_row(tmp_path: Path) -> None:
+    """Warn when only the absorbent has a live base row."""
+    a, b = "WOT-2026-913a", "WOT-2026-913b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", b),
+        _587a_row("Media", b),
+        f"| {a} | absorbed | absorbida por {b} | commit:abc1234 |\n",
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert errors == [] and len(warnings) == 1 and a in warnings[0] and b in warnings[0]
+
+
+def test_587a_f15_compact_absorbed_row(tmp_path: Path) -> None:
+    """Accept a compact absorbed row and reject lower priority."""
+    a, b = "WOT-2026-914a", "WOT-2026-914b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a),
+        _587a_row("Media", b),
+        f"| {a} | absorbed | absorbida por {b} | commit:abc1234 |\n",
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert errors == [] and warnings == []
+    (tmp_path / ".agent" / "collaboration" / "backlog.md").write_text(
+        _HEADER + _587a_row("Baja", b), encoding="utf-8"
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_PRIORITY_DEGRADES" in errors[0]
+
+
+def test_587a_column_shifted_row(tmp_path: Path) -> None:
+    """Check a pipe-shifted archived absorption row."""
+    a, b = "WOT-2026-914x", "WOT-2026-914y"
+    shifted = f"| Media | {a} | parte uno | parte dos | motor/x | absorbed | - | hallazgo | {b} |\n"
+    _587a_repo(tmp_path, _587a_row("Media", a), _587a_row("Baja", b), shifted)
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_PRIORITY_DEGRADES" in errors[0]
+    assert a in errors[0] and b in errors[0] and warnings == []
+
+
+def test_587a_a5_two_absorbed_rows(tmp_path: Path) -> None:
+    """Use the first distinct absorbent across multiple absorbed rows."""
+    a, b = "WOT-2026-915a", "WOT-2026-915b"
+    first = f"| {a} | absorbed | cerrada en agosto | commit:abc1234 |\n"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a),
+        _587a_row("Baja", b),
+        first + _587a_absorbed(a, b),
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert (
+        len(errors) == 1
+        and "ABSORPTION_PRIORITY_DEGRADES" in errors[0]
+        and warnings == []
+    )
+
+
+def test_587a_a4_live_absorbent_wins_over_archive(tmp_path: Path) -> None:
+    """Prefer live absorbent rows over archived rows."""
+    a, b = "WOT-2026-916a", "WOT-2026-916b"
+    base = _587a_row("Media", a, "condition:llega la API")
+    today = _587a_row("Baja", b)
+    archive = (
+        _587a_absorbed(a, b)
+        + "| Alta | WOT-2026-916b | title condition:llega la API | motor/x | completed | - | hallazgo | commit:abc |\n"
+    )
+    _587a_repo(tmp_path, base, today, archive)
+    errors, _warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 2
+    assert any("ABSORPTION_PRIORITY_DEGRADES" in error for error in errors)
+    assert any("ABSORPTION_REACTIVATION_LOST" in error for error in errors)
+
+
+def test_587a_a3_ficha_row_is_not_queue(tmp_path: Path) -> None:
+    """Ignore an id-only ficha table in today's backlog."""
+    a, b = "WOT-2026-917a", "WOT-2026-917b"
+    today = "### ficha\n| WOT-2026-917b | nota |\n"
+    _587a_repo(tmp_path, _587a_row("Media", a), today, _587a_absorbed(a, b))
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert len(errors) == 1 and "ABSORPTION_LOST_TRACE" in errors[0] and b in errors[0]
+    assert warnings == []
+
+
+def test_587a_a2_five_cell_archive_row(tmp_path: Path) -> None:
+    """Treat a five-cell compact row as an existing non-absorbed row."""
+    a, b = "WOT-2026-918a", "WOT-2026-918b"
+    _587a_repo(
+        tmp_path,
+        _587a_row("Media", a),
+        "",
+        _587a_absorbed(a, b)
+        + f"| {b} | completed | commit:abc1234 | deliverable_type: code | nota |\n",
+    )
+    errors, warnings = cbc.validate_absorptions(tmp_path)
+    assert errors == [] and len(warnings) == 1 and a in warnings[0] and b in warnings[0]

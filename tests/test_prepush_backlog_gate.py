@@ -497,3 +497,112 @@ def test_058x_census_does_not_mask_a_real_violation(tmp_path: Path) -> None:
     assert result.passed is False
     assert result.is_blocking is True
     assert "WOT-2026-901a" in result.output
+
+
+def _587a_prepush_row(priority: str, ticket: str, react: str = "-") -> str:
+    """Build a canonical row for the prepush absorption regression."""
+    return f"| {priority} | {ticket} | title deliverable_type: code | motor/x | pending | - | session-test | {react} |\n"
+
+
+def _587a_prepush_repo(tmp_path: Path, b_priority: str) -> None:
+    """Create a real git base and mutate the working tree."""
+    import json
+    import subprocess
+
+    cfg = tmp_path / ".agent" / "config"
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "motor_destination_link.json").write_text(
+        json.dumps({"ticket_prefix": "WOT"}), encoding="utf-8"
+    )
+    collab = tmp_path / ".agent" / "collaboration"
+    archive = collab / "_archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    a, b = "WOT-2026-920a", "WOT-2026-920b"
+    (collab / "backlog.md").write_text(
+        LIVE_HEADER + _587a_prepush_row("Media", a), encoding="utf-8"
+    )
+    (archive / "backlog_done.md").write_text("# archive\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=test@test.com",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "base",
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", "HEAD"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    (collab / "backlog.md").write_text(
+        LIVE_HEADER + _587a_prepush_row(b_priority, b), encoding="utf-8"
+    )
+    (archive / "backlog_done.md").write_text(
+        f"| Media | {a} | absorbed title | motor/x | absorbed | - | hallazgo | {b} |\n",
+        encoding="utf-8",
+    )
+
+
+def test_587a_f11_prepush_blocks_and_then_passes(tmp_path: Path) -> None:
+    """Wire the absorption violation into the closeout gate."""
+    _587a_prepush_repo(tmp_path, "Baja")
+    result = run_backlog_contract_check(tmp_path)
+    assert result.passed is False and result.is_blocking is True
+    assert "ABSORPTION_PRIORITY_DEGRADES" in result.output
+    backlog = tmp_path / ".agent" / "collaboration" / "backlog.md"
+    backlog.write_text(
+        LIVE_HEADER + _587a_prepush_row("Media", "WOT-2026-920b"), encoding="utf-8"
+    )
+    assert run_backlog_contract_check(tmp_path).passed is True
+
+
+def test_587a_compact_warning_reaches_prepush_output(tmp_path: Path) -> None:
+    """Expose a non-blocking compact warning without a live absorbent row."""
+    _587a_prepush_repo(tmp_path, "Media")
+    backlog = tmp_path / ".agent" / "collaboration" / "backlog.md"
+    backlog.write_text(LIVE_HEADER, encoding="utf-8")
+    archive = tmp_path / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    archive.write_text(
+        "| Media | WOT-2026-920a | absorbed title | motor/x | absorbed | - | hallazgo | WOT-2026-920b |\n"
+        "| WOT-2026-920b | completed | nota | commit:abc1234 |\n",
+        encoding="utf-8",
+    )
+    result = run_backlog_contract_check(tmp_path)
+    assert result.passed is True
+    assert "WARN absorcion" in result.output
+    assert "WOT-2026-920a" in result.output and "WOT-2026-920b" in result.output
+
+
+def test_587a_imports_absorptions_in_both_import_branches() -> None:
+    """Keep package and standalone import branches symmetric."""
+    import ast
+    import inspect
+
+    import scripts.prepush_check as pc
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(pc.run_backlog_contract_check)))
+    imports = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.module
+        and node.module.endswith("check_backlog_contract")
+    ]
+    assert len(imports) == 2
+    assert all(
+        any(alias.name == "validate_absorptions" for alias in node.names)
+        for node in imports
+    )

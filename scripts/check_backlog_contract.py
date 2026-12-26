@@ -34,6 +34,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 
 # ruff: noqa: S603,S607 - subprocess calls use trusted git binary with hardcoded commands
@@ -2597,6 +2598,232 @@ def validate_lost_ids(root: Path, base_ref: str | None = None) -> list[str]:
     return violations
 
 
+class _AbsorptionRow(NamedTuple):
+    """Normalized row data used by the absorption contract."""
+
+    ticket: str
+    state: str
+    priority: str | None
+    trace: str
+    text: str
+
+
+def _absorption_row(line: str) -> _AbsorptionRow | None:
+    """Parse one live or archived row for the absorption contract.
+
+    Before: ``line`` is a markdown row from a backlog surface.
+    During: split the cells and recognize the full or compact layout.
+    After: return a normalized row with its complete source text, or ``None``.
+    """
+    stripped = line.strip()
+    if not stripped.startswith("| "):
+        return None
+    cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+    if cells and _require(_TICKET_ROW_CELL_RE).match(cells[0]):
+        if len(cells) <= 4:
+            trace = cells[2] if len(cells) >= 3 else ""
+            return _AbsorptionRow(cells[0], cells[1].casefold(), None, trace, stripped)
+        return _AbsorptionRow(cells[0], "", None, "", stripped)
+    ticket = _row_ticket_id(stripped)
+    if ticket:
+        if len(cells) >= 8:
+            return _AbsorptionRow(
+                ticket,
+                _archive_row_state(cells),
+                cells[0],
+                _archive_row_reactivation(cells),
+                stripped,
+            )
+        return _AbsorptionRow(ticket, "", cells[0], "", stripped)
+    return None
+
+
+def _absorption_rows(text: str, live_only: bool = False) -> list[_AbsorptionRow]:
+    """Return recognized rows, optionally limiting them to complete live rows."""
+    rows = []
+    for line in text.splitlines():
+        row = _absorption_row(line)
+        if row is not None and (not live_only or row.priority is not None):
+            rows.append(row)
+    return rows
+
+
+def _absorption_priority(value: str | None) -> int | None:
+    """Map a readable priority to its ordering, or return ``None``."""
+    return {"alta": 3, "media": 2, "baja": 1}.get((value or "").casefold())
+
+
+def _absorption_normalize(value: str) -> str:
+    """Normalize a condition for whitespace-insensitive comparison."""
+    return "".join(value.casefold().split())
+
+
+def validate_absorptions(root: Path) -> tuple[list[str], list[str]]:  # noqa: C901
+    """Validate priority and Reactivation preservation for new absorptions.
+
+    Before: root is the destino root and ticket patterns may be unbound.
+    During: compare newly absorbed archive rows with the merge-base backlog and
+        archive, checking the absorbent's priority and copied condition.
+    After: return violations and warnings; unavailable baselines skip safely.
+    """
+    bound, error = ensure_bound(root)
+    if not bound:
+        return [
+            f"[fail-closed] ticket_prefix no resoluble para {root}: {error} "
+            f"(WOT-2026-587a)"
+        ], []
+
+    collab = root / ".agent" / "collaboration"
+    archive = collab / "_archive" / "backlog_done.md"
+    if not archive.exists():
+        return [], []
+
+    base_ref = _resolve_merge_base("origin/main", "HEAD", root)
+    base_archive = (
+        _git_show_ref(base_ref, ".agent/collaboration/_archive/backlog_done.md", root)
+        if base_ref
+        else None
+    )
+    base_backlog = (
+        _git_show_ref(base_ref, ".agent/collaboration/backlog.md", root)
+        if base_ref
+        else None
+    )
+    if base_ref is None:
+        return [], [
+            "[backlog-contract] SKIP absorciones (WOT-2026-587a): "
+            "no se pudo resolver merge-base(origin/main, HEAD)"
+        ]
+    missing = []
+    if base_backlog is None:
+        missing.append("backlog.md")
+    if base_archive is None:
+        missing.append("_archive/backlog_done.md")
+    if missing:
+        return [], [
+            "[backlog-contract] SKIP absorciones (WOT-2026-587a): "
+            f"falta(n) {', '.join(missing)} en la base"
+        ]
+
+    archive_text = archive.read_text(encoding="utf-8-sig")
+    backlog_path = collab / "backlog.md"
+    backlog_text = (
+        backlog_path.read_text(encoding="utf-8-sig") if backlog_path.exists() else ""
+    )
+
+    today_archive = _absorption_rows(archive_text)
+    base_archive_rows = _absorption_rows(base_archive)
+    base_backlog_rows = _absorption_rows(base_backlog, live_only=True)
+    today_live = _absorption_rows(backlog_text, live_only=True)
+    today_absorbed = {row.ticket for row in today_archive if row.state == "absorbed"}
+    base_absorbed = {row.ticket for row in base_archive_rows if row.state == "absorbed"}
+    new_ids = sorted(today_absorbed - base_absorbed)
+    print(
+        f"[backlog-contract] absorciones (WOT-2026-587a): "
+        f"base={base_ref[:12]} en_base={len(base_absorbed)} "
+        f"hoy={len(today_absorbed)} nuevas={len(new_ids)}"
+    )
+
+    archive_by_id: dict[str, list[_AbsorptionRow]] = {}
+    for row in today_archive:
+        archive_by_id.setdefault(row.ticket, []).append(row)
+    live_by_id: dict[str, list[_AbsorptionRow]] = {}
+    for row in today_live:
+        live_by_id.setdefault(row.ticket, []).append(row)
+
+    violations: list[str] = []
+    warnings: list[str] = []
+    for absorbed_id in new_ids:
+        absorbed_rows = [
+            row for row in archive_by_id[absorbed_id] if row.state == "absorbed"
+        ]
+        absorbent = None
+        for row in absorbed_rows:
+            for match in _require(_DEPENDS_ON_ID_RE).finditer(row.trace):
+                if match.group(0) != absorbed_id:
+                    absorbent = match.group(0)
+                    break
+            if absorbent is not None:
+                break
+
+        absorbent_rows = live_by_id.get(absorbent, []) if absorbent is not None else []
+        if absorbent is not None and not absorbent_rows:
+            absorbent_rows = [row for row in today_archive if row.ticket == absorbent]
+        if absorbent is None or not absorbent_rows:
+            if absorbent is None:
+                detail = "su Reactivation/Nota no nombra otra ficha"
+            else:
+                detail = (
+                    f"la ficha {absorbent} no tiene fila ni en la cola ni en el archivo"
+                )
+            violations.append(
+                f"[backlog-contract] ABSORPTION_LOST_TRACE: {absorbed_id}; {detail}; "
+                "escribir en Reactivation el id de la absorbente "
+                "(WOT-2026-587a)"
+            )
+            continue
+
+        absorbed_live = [row for row in base_backlog_rows if row.ticket == absorbed_id]
+        absorbed_source = absorbed_live or [
+            row for row in today_archive if row.ticket == absorbed_id
+        ]
+        absorbed_priority = next(
+            (
+                row.priority
+                for row in absorbed_source
+                if _absorption_priority(row.priority) is not None
+            ),
+            None,
+        )
+        absorbent_priority = next(
+            (
+                row.priority
+                for row in absorbent_rows
+                if _absorption_priority(row.priority) is not None
+            ),
+            None,
+        )
+        absorbed_rank = _absorption_priority(absorbed_priority)
+        absorbent_rank = _absorption_priority(absorbent_priority)
+        if absorbed_rank is None or absorbent_rank is None:
+            unreadable = []
+            if absorbed_rank is None:
+                unreadable.append(absorbed_id)
+            if absorbent_rank is None:
+                unreadable.append(absorbent)
+            warnings.append(
+                "[backlog-contract] WARN absorcion (WOT-2026-587a): "
+                f"{absorbed_id} y {absorbent}; prioridad ilegible en "
+                f"{' y '.join(unreadable)} (WOT-2026-587a)"
+            )
+        elif absorbent_rank < absorbed_rank:
+            violations.append(
+                f"[backlog-contract] ABSORPTION_PRIORITY_DEGRADES: {absorbed_id} "
+                f"absorbente {absorbent}; prioridades {absorbed_priority} -> "
+                f"{absorbent_priority}; subir la prioridad de la absorbente "
+                f"(WOT-2026-587a)"
+            )
+
+        if absorbed_live:
+            condition = absorbed_live[0].trace
+            if (
+                condition
+                and condition != "-"
+                and condition.casefold() not in _VAGUE_REACTIVATION
+            ):
+                needle = _absorption_normalize(condition)
+                if not any(
+                    needle in _absorption_normalize(row.text) for row in absorbent_rows
+                ):
+                    violations.append(
+                        f"[backlog-contract] ABSORPTION_REACTIVATION_LOST: {absorbed_id} "
+                        f"absorbente {absorbent}; condicion perdida: {condition}; "
+                        "copiarla en la fila de la absorbente "
+                        f"(WOT-2026-587a)"
+                    )
+    return violations, warnings
+
+
 def validate_archive_volume(root: Path) -> list[str]:
     """Return volume collapse WARNs (empty == clean or skip).
 
@@ -2711,6 +2938,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     # WOT-2026-090r: detect lost backlog rows between base revision and HEAD.
     lost_id_violations = validate_lost_ids(root)
     violations = violations + lost_id_violations
+    # WOT-2026-587a: absorptions preserve the absorbent priority and condition.
+    absorption_violations, absorption_warnings = validate_absorptions(root)
+    violations = violations + absorption_violations
+    for warning in absorption_warnings:
+        print(warning, file=sys.stderr)
 
     # WOT-2026-052a: the gate must not be silent about rows its own universe
     # excludes. Every Prioridad-led row whose Ticket cell fails the id pattern

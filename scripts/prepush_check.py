@@ -706,6 +706,7 @@ def run_backlog_contract_check(project_root: Path) -> CheckResult:
     try:
         from scripts.check_backlog_contract import (
             _partition_prioridad_rows,
+            validate_absorptions,
             validate_archive_landing_evidence,
             validate_archive_prose_preservation,
             validate_archive_row_arity,
@@ -721,6 +722,7 @@ def run_backlog_contract_check(project_root: Path) -> CheckResult:
     except ImportError:
         from check_backlog_contract import (  # type: ignore[no-redef]
             _partition_prioridad_rows,
+            validate_absorptions,
             validate_archive_landing_evidence,
             validate_archive_prose_preservation,
             validate_archive_row_arity,
@@ -759,6 +761,9 @@ def run_backlog_contract_check(project_root: Path) -> CheckResult:
         + validate_archive_prose_preservation(project_root)
         + validate_lost_ids(project_root)
     )
+    # WOT-2026-587a: closeout must enforce absorption preservation.
+    absorption_violations, absorption_warnings = validate_absorptions(project_root)
+    violations += absorption_violations
     if violations:
         detail = "\n".join(f"  - {v}" for v in violations)
         output = (
@@ -805,6 +810,8 @@ def run_backlog_contract_check(project_root: Path) -> CheckResult:
     output_parts = ["live queue contract holds", f"  {censo}"]
     if vol_lines:
         output_parts.append(vol_lines)
+    if absorption_warnings:
+        output_parts.extend(f"  {warning}" for warning in absorption_warnings)
     if dep_graph_lines:
         output_parts.append(dep_graph_lines)
     output = "\n".join(output_parts)
