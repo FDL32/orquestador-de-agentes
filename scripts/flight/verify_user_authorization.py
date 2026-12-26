@@ -2548,12 +2548,21 @@ def _range_commit_count(
     """Fetch, ancestro, conteo del rango y SHA esperado del remoto/rama.
 
     Before: runner de git y remoto/rama.
-    During: `git fetch --prune`, resuelve `<remote>/<branch>` y guarda su SHA
-        completo (base esperada para `--force-with-lease`), comprueba ancestro
-        y cuenta `remoto/rama..HEAD`.
+    During: intenta `git pack-refs --all --auto` sin bloquear el flujo si
+        falla, despues ejecuta `git fetch --prune`, resuelve
+        `<remote>/<branch>` y guarda su SHA completo (base esperada para
+        `--force-with-lease`), comprueba ancestro y cuenta `remoto/rama..HEAD`.
     After: (count, remote_sha, None) o (0, remote_sha, motivo). Un fallo de
-        infraestructura eleva InfraError `git-*`.
+        empaquetado solo deja un aviso; los demas fallos de infraestructura
+        elevan InfraError `git-*`.
     """
+    rc, _out, err = run(["pack-refs", "--all", "--auto"])
+    if rc != 0:
+        reason = " ".join(err.split())[:300]
+        print(
+            f"git pack-refs fallo (rc={rc}): {reason}; se sigue.",
+            file=sys.stderr,
+        )
     rc, _out, err = run(["fetch", "--prune", remote])
     if rc != 0:
         raise InfraError("git-fetch-failed", err.strip()[:300])

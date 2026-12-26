@@ -3379,6 +3379,7 @@ def _fake_cli_git_runner(context, reconciliation_state):
     static = {
         ("rev-parse", "--is-inside-work-tree"): (0, "true\n", ""),
         ("rev-parse", "HEAD"): (0, f"{context.full_sha}\n", ""),
+        ("pack-refs", "--all", "--auto"): (0, "", ""),
         ("fetch", "--prune", context.remote): (0, "", ""),
         ("rev-parse", "--verify", "origin/main^{commit}"): (
             0,
@@ -4857,3 +4858,106 @@ def test_pp_receipt_candidates_include_pipeline_close(tmp_path):
         / "pipeline_close"
         / f"receipt_actual_{'a' * 40}.json"
     )
+
+
+def test_582d_p01_loose_refs_end_up_packed(tmp_path) -> None:
+    """DoD p-01: las referencias sueltas se empaquetan sin cambiar sus valores."""
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    probe = subprocess.run(
+        ["git", "pack-refs", "--all", "--auto"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if probe.returncode == 129:
+        pytest.skip("git no acepta pack-refs --auto")
+    assert probe.returncode == 0, probe.stderr
+    commands = "".join(
+        f"create refs/sueltas/{index:03d} {head}\n" for index in range(200)
+    )
+    created = subprocess.run(
+        ["git", "update-ref", "--stdin"],
+        cwd=str(root),
+        input=commands.encode("ascii"),
+        capture_output=True,
+    )
+    assert created.returncode == 0, created.stderr.decode("utf-8", "replace")
+    loose = list((root / ".git" / "refs" / "sueltas").iterdir())
+    assert len(loose) == 200
+    before = _git(
+        root,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/sueltas",
+    ).stdout
+
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+
+    assert reason is None
+    assert context is not None
+    loose_after = root / ".git" / "refs" / "sueltas"
+    remaining = [path for path in loose_after.rglob("*") if path.is_file()]
+    assert len(remaining) == 0
+    after = _git(
+        root,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/sueltas",
+    ).stdout
+    assert before == after
+    assert len(after.splitlines()) == 200
+
+
+def test_582d_p02_failed_packing_stops_nothing(tmp_path, capsys) -> None:
+    """DoD p-02: un fallo de pack-refs solo avisa y conserva el contexto."""
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    expected, expected_reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert expected_reason is None
+    assert expected is not None
+    default_runner = vua._default_git_runner(root)
+
+    def failing_runner(args):
+        if tuple(args) == ("pack-refs", "--all", "--auto"):
+            return 1, "", "fatal: cerrojo\nocupado\n\nmas detalle\n"
+        return default_runner(args)
+
+    context, reason = vua.collect_push_context(
+        root, tested_commit_sha=head, git_runner=failing_runner
+    )
+    captured = capsys.readouterr()
+
+    assert context == expected
+    assert reason is None
+    assert captured.out == ""
+    stderr_lines = [line for line in captured.err.splitlines() if line]
+    assert len(stderr_lines) == 1
+    assert "pack-refs" in stderr_lines[0]
+    assert "rc=1" in stderr_lines[0]
+    assert "cerrojo ocupado" in stderr_lines[0]
+
+
+def test_582d_p03_packing_runs_right_before_fetch(tmp_path) -> None:
+    """DoD p-03: pack-refs se ejecuta justo antes de fetch --prune."""
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    default_runner = vua._default_git_runner(root)
+    calls = []
+
+    def recording_runner(args):
+        calls.append(list(args))
+        return default_runner(args)
+
+    context, reason = vua.collect_push_context(
+        root, tested_commit_sha=head, git_runner=recording_runner
+    )
+
+    assert context is not None
+    assert reason is None
+    pack = ["pack-refs", "--all", "--auto"]
+    fetch = ["fetch", "--prune", "origin"]
+    assert calls.count(pack) == 1
+    assert calls.count(fetch) == 1
+    assert calls[calls.index(pack) + 1] == fetch
