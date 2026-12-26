@@ -5,8 +5,8 @@ route_kind: entry
 ---
 # Prompt de alta de backlog con recibo
 <!-- PROMPT-SUMMARY
-what: Alta de un ticket nuevo como fila de backlog.md con recibo mecanico BACKLOG-ADMISSION-RECIBO, emitido por backlog_db_compare.py y contrastado por el guard check_backlog_admission.py.
-when: Tras decidir en el PASO 0 del protocolo de hallazgos que la senal merece una fila NUEVA, antes de commitear el alta.
+what: Alta de un ticket nuevo como fila de backlog.md con recibo mecanico BACKLOG-ADMISSION-RECIBO, emitido por backlog_db_compare.py y contrastado por el guard check_backlog_admission.py, y enmienda de una fila viva con backlog_admit_atomic.py --enmendar.
+when: Tras decidir en el PASO 0 del protocolo de hallazgos que la senal merece una fila NUEVA, antes de commitear el alta. Tambien para corregir una fila que ya esta viva.
 not: NO es el triaje pre-pipeline (prompts/backlog_triage.md), NO escala hallazgos del motor al buzon (prompts/escalate_to_motor.md) y NO cubre los otros dos flujos del PASO 0 (prompts/_shared/finding_triage_protocol.md).
 -->
 
@@ -47,9 +47,9 @@ iguales o anteriores al corte, y las filas sin fecha ISO, son legadas.
 Este prompt documenta el flujo de ALTA de un ticket nuevo al backlog del repo
 del alta, incluyendo el recibo que satisface el guard `check_backlog_admission.py`.
 
-**Alcance:** este prompt cubre UNICAMENTE el ALTA de backlog. Los otros dos
-flujos del PASO 0 del `finding_triage_protocol.md` (promocion de memoria y
-`preexisting_gate_unblock`) tienen sus propios caminos y NO estan aqui.
+**Alcance:** este prompt cubre el ALTA de backlog y la ENMIENDA de una fila viva.
+Los otros dos flujos del PASO 0 del `finding_triage_protocol.md` (promocion de
+memoria y `preexisting_gate_unblock`) tienen sus propios caminos y NO estan aqui.
 
 ## Flujo
 
@@ -93,6 +93,35 @@ se vuelve dificil de triar con un solo commit -- cada ampliacion obliga a
 releer el cuerpo completo para saber en que capa de DoD esta la fila.
 Medido 2026-10-15: filas con 2-3 capas de ampliacion de ~5000-6500
 caracteres cada una.
+
+### Enmendar una fila viva (WOT-2026-090y)
+
+Usa este flujo cuando la fila ya existe y hay que corregirla; no copies guiones de otra carpeta. Saca la huella de la linea viva sin su fin de linea y ejecuta:
+
+```bash
+python -c "import hashlib,sys; r=[l[:-1] if l[-1:]==b'\r' else l for l in open(sys.argv[1],'rb').read().split(b'\n') if l.split(b'|')[2:3]==[b' '+sys.argv[2].encode()+b' ']]; print(len(r), *[hashlib.sha256(x).hexdigest() for x in r])" \
+    .agent/collaboration/backlog.md WOT-2026-XXXXx
+python scripts/backlog_admit_atomic.py --enmendar --project-root . \
+    --ticket-id WOT-2026-XXXXx \
+    --row-file <fila-nueva>.md \
+    --ficha-file <carpeta>/FICHA_WOT-2026-XXXXx.md \
+    --fila-antes-sha256 <huella> \
+    --firma "<sesion>, <fecha>"
+git add .agent/collaboration/backlog.md .agent/collaboration/FICHA_WOT-2026-XXXXx.md \
+    .agent/collaboration/ticket_history/WOT-2026-XXXXx.md
+```
+
+- `--row-file` es una sola linea de ocho columnas con el id en la segunda y
+  sin barra escapada.
+- `--ficha-file` se llama `FICHA_<ID>.md`, menciona el id, es UTF-8 sin BOM y
+  se copia byte a byte.
+- `--fila-antes-sha256` es la huella de la linea viva sin su fin de linea; si
+  la fila cambio entre tanto, se rechaza.
+- `--firma` es una linea con quien y cuando.
+- La fila vieja queda en `ticket_history/<ID>.md`.
+- rc 1 significa rechazo o fallo, sin cambios en los tres ficheros; rc 2
+  significa argumentos mal puestos.
+- No hace commit ni toca `ticket_contracts.md`.
 
 ### DoD de mecanismo vs. DoD de medicion (medido 2026-10-15)
 

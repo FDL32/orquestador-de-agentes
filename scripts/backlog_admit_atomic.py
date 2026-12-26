@@ -65,6 +65,22 @@ def _resolve_input(project_root: Path, raw: str) -> Path:
     return path if path.is_absolute() else project_root / path
 
 
+def _reject_escaped_pipe(ticket_id: str, row: str) -> None:
+    """Reject escaped pipes because backlog cells are split literally.
+
+    Before: ``row`` is a candidate backlog row for ``ticket_id``.
+    During: the literal escaped-pipe sequence is checked without normalizing
+        the payload.
+    After: valid rows return; escaped pipes raise the admission error.
+    """
+    if r"\|" in row:
+        raise ValueError(
+            f"{ticket_id}: escaped pipe: readers split on the pipe as-is; "
+            "remove the pipe or write it in words. If a cell ends in a "
+            "backslash, add a space before the separator."
+        )
+
+
 def _table_body_span(lines: list[str]) -> tuple[int, int]:
     """Return the insertion span for the Vista rapida table body."""
     try:
@@ -131,12 +147,7 @@ def _validate_row_payload(ticket_id: str, row: str) -> None:
     """Validate the short backlog row payload."""
     if len(row.splitlines()) != 1 or not row.strip().startswith("|"):
         raise ValueError("row payload must contain exactly one markdown row")
-    if r"\|" in row:
-        raise ValueError(
-            f"{ticket_id}: escaped pipe: readers split on the pipe as-is; "
-            "remove the pipe or write it in words. If a cell ends in a "
-            "backslash, add a space before the separator."
-        )
+    _reject_escaped_pipe(ticket_id, row)
     for literal in (
         f"| {ticket_id} |",
         f"Contrato: ticket_contracts.md#{ticket_id}",
@@ -230,30 +241,240 @@ def admit(
         raise
 
 
+def _amended_row(ticket_id: str, row_file: Path) -> bytes:
+    """Read and validate the replacement backlog row."""
+    row = _read_utf8_lf(row_file)
+    if len(row.splitlines()) != 1:
+        raise ValueError("row payload must contain exactly one markdown row")
+    _reject_escaped_pipe(ticket_id, row)
+    row_stripped = row.strip()
+    cells = (
+        row_stripped.split("|")[1:-1]
+        if row_stripped.startswith("|") and row_stripped.endswith("|")
+        else []
+    )
+    if len(cells) != 8:
+        raise ValueError("row payload must have eight columns")
+    if cells[1].strip() != ticket_id:
+        raise ValueError("row payload has wrong ticket cell")
+    return row_stripped.encode()
+
+
+def _ficha_payload(ticket_id: str, ficha_file: Path) -> bytes:
+    """Read and validate the ficha payload without normalizing its bytes."""
+    if ficha_file.name != f"FICHA_{ticket_id}.md":
+        raise ValueError("ficha name must be FICHA_<ticket_id>.md")
+    ficha_bytes = ficha_file.read_bytes()
+    if ficha_bytes.startswith(b"\xef\xbb\xbf"):
+        raise ValueError("ficha must not contain a UTF-8 BOM")
+    if ticket_id not in ficha_bytes.decode("utf-8"):
+        raise ValueError(f"ficha does not mention {ticket_id}")
+    return ficha_bytes
+
+
+def _find_live_row(backlog: bytes, ticket_id: str) -> int:
+    """Find the only live row for ``ticket_id`` by byte-line index."""
+    text_lines = backlog.decode("utf-8").split("\n")
+    start, end = _table_body_span(text_lines)
+    live_indices = []
+    for index in range(start, end):
+        cells = [
+            cell.strip() for cell in text_lines[index].strip().strip("|").split("|")
+        ]
+        if len(cells) >= 2 and cells[1] == ticket_id:
+            live_indices.append(index)
+    if len(live_indices) != 1:
+        raise ValueError(
+            f"expected exactly one live row for {ticket_id}, found {len(live_indices)}"
+        )
+    return live_indices[0]
+
+
+def _replace_live_row(
+    backlog: bytes, ticket_id: str, new_line: bytes, expected_sha256: str
+) -> tuple[bytes, bytes]:
+    """Check the live-row fingerprint and return the replaced backlog."""
+    import hashlib
+
+    lines = backlog.split(b"\n")
+    live_index = _find_live_row(backlog, ticket_id)
+    live_line = lines[live_index]
+    if live_line.endswith(b"\r"):
+        live_line = live_line[:-1]
+    fingerprint = hashlib.sha256(live_line).hexdigest()
+    if fingerprint != expected_sha256.strip().lower():
+        raise ValueError(
+            "fingerprint mismatch; reread the live row and recalculate its fingerprint"
+        )
+    if new_line == live_line:
+        raise ValueError("new row is identical to the live row")
+    lines[live_index] = new_line + (
+        b"\r" if backlog.split(b"\n")[live_index].endswith(b"\r") else b""
+    )
+    return b"\n".join(lines), live_line
+
+
+def _amended_history(
+    old: bytes | None, ticket_id: str, live_line: bytes, signature: str
+) -> bytes:
+    """Build history bytes using the history file's dominant line ending."""
+    if old is None:
+        eol = b"\n"
+        result = f"# Historial de {ticket_id}".encode() + eol * 2
+    else:
+        eol = (
+            b"\r\n"
+            if old.count(b"\r\n") > old.count(b"\n") - old.count(b"\r\n")
+            else b"\n"
+        )
+        result = old
+        if not old.endswith(b"\n"):
+            result += eol
+        result += eol
+    return result + (
+        f"## Fila de backlog.md antes de la enmienda ({signature})".encode()
+        + eol * 2
+        + b"```"
+        + eol
+        + live_line
+        + eol
+        + b"```"
+        + eol
+    )
+
+
+def _write_amendment(
+    prepared: dict[Path, bytes],
+    original: dict[Path, bytes | None],
+    history_dir: Path,
+    history_dir_existed: bool,
+) -> None:
+    """Write amendment outputs and restore them after any write exception."""
+    try:
+        for path, data in prepared.items():
+            _write_bytes(path, data)
+    except BaseException:
+        for path, data in original.items():
+            _restore_bytes(path, data)
+        if not history_dir_existed:
+            with contextlib.suppress(OSError):
+                history_dir.rmdir()
+        raise
+
+
+def amend(
+    project_root: Path,
+    ticket_id: str,
+    row_file: Path,
+    ficha_file: Path,
+    expected_sha256: str,
+    signature: str,
+) -> None:
+    """Amend one live backlog row and preserve its previous bytes.
+
+    Before: the three destination paths and all amendment payloads are valid.
+    During: every candidate byte string is prepared before the first write;
+        writes are rolled back in destination order after any BaseException.
+    After: the live row, ficha, and ticket history reflect the amendment, or
+        all original files and directory presence are restored exactly.
+    """
+    project_root = project_root.resolve()
+    collab = project_root / ".agent" / "collaboration"
+    backlog_path = collab / "backlog.md"
+    ficha_dest = collab / f"FICHA_{ticket_id}.md"
+    history_path = collab / "ticket_history" / f"{ticket_id}.md"
+    history_dir = history_path.parent
+    history_dir_existed = history_dir.exists()
+    if not signature.strip() or signature.splitlines() != [signature]:
+        raise ValueError("signature must be one non-empty line")
+
+    new_line = _amended_row(ticket_id, row_file)
+    ficha_bytes = _ficha_payload(ticket_id, ficha_file)
+
+    backlog_bytes = backlog_path.read_bytes()
+    new_backlog, live_line = _replace_live_row(
+        backlog_bytes, ticket_id, new_line, expected_sha256
+    )
+
+    old_history = history_path.read_bytes() if history_path.exists() else None
+    new_history = _amended_history(old_history, ticket_id, live_line, signature)
+    original: dict[Path, bytes | None] = {
+        backlog_path: backlog_bytes,
+        ficha_dest: ficha_dest.read_bytes() if ficha_dest.exists() else None,
+        history_path: old_history,
+    }
+    prepared = {
+        backlog_path: new_backlog,
+        ficha_dest: ficha_bytes,
+        history_path: new_history,
+    }
+    _write_amendment(prepared, original, history_dir, history_dir_existed)
+
+
+def _check_mode_arguments(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Validate mutually exclusive admission and amendment arguments."""
+    alta = (
+        ("--contract-file", args.contract_file),
+        ("--history-file", args.history_file),
+    )
+    enmienda = (
+        ("--ficha-file", args.ficha_file),
+        ("--fila-antes-sha256", args.fila_antes_sha256),
+        ("--firma", args.firma),
+    )
+    required, prohibited = (enmienda, alta) if args.enmendar else (alta, enmienda)
+    for name, value in prohibited:
+        if value is not None:
+            if args.enmendar:
+                parser.error(f"argument {name} is not allowed with --enmendar")
+            parser.error(f"argument {name} requires --enmendar")
+    missing = [name for name, value in required if value is None]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse the atomic admission CLI and return a process-style status code."""
     parser = argparse.ArgumentParser(
-        description="Atomically admit extracted backlog prose"
+        description="Atomically admit or amend extracted backlog prose"
     )
     parser.add_argument("--project-root", required=True)
     parser.add_argument("--ticket-id", required=True)
     parser.add_argument("--row-file", required=True)
-    parser.add_argument("--contract-file", required=True)
-    parser.add_argument("--history-file", required=True)
+    parser.add_argument("--contract-file")
+    parser.add_argument("--history-file")
+    parser.add_argument("--enmendar", action="store_true")
+    parser.add_argument("--ficha-file")
+    parser.add_argument("--fila-antes-sha256")
+    parser.add_argument("--firma")
     args = parser.parse_args(argv)
+    _check_mode_arguments(parser, args)
     root = Path(args.project_root).resolve()
     try:
-        admit(
-            root,
-            args.ticket_id,
-            _resolve_input(root, args.row_file),
-            _resolve_input(root, args.contract_file),
-            _resolve_input(root, args.history_file),
-        )
+        if args.enmendar:
+            amend(
+                root,
+                args.ticket_id,
+                _resolve_input(root, args.row_file),
+                _resolve_input(root, args.ficha_file),
+                args.fila_antes_sha256,
+                args.firma,
+            )
+        else:
+            admit(
+                root,
+                args.ticket_id,
+                _resolve_input(root, args.row_file),
+                _resolve_input(root, args.contract_file),
+                _resolve_input(root, args.history_file),
+            )
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"[backlog-admit] ERROR: {exc}", file=sys.stderr)
         return 1
-    print(f"[backlog-admit] OK: admitted {args.ticket_id}")
+    action = "amended" if args.enmendar else "admitted"
+    print(f"[backlog-admit] OK: {action} {args.ticket_id}")
     return 0
 
 
