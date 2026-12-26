@@ -667,14 +667,6 @@ allowlist:
     match: "(collab / \"execution_log.md\").write_text(\"C:/Users/x local\\n\", encoding=\"utf-8\")"
     needle: user_profile_root
     reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
-  - file: "tests/unit/test_latido_rule_coverage.py"
-    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
-    needle: user_profile_root
-    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
-  - file: "tests/unit/test_latido_rule_coverage.py"
-    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
-    needle: workspace_motor
-    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
   - file: "tests/unit/test_native_post_tool_hook.py"
     match: "# Create a test file with ABSOLUTE path (simulates C:\\Users\\fdl\\...)"
     needle: user_profile_root
@@ -735,14 +727,6 @@ allowlist:
     reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
   - file: "tests/unit/test_quota_tick.py"
     match: "r\"C:\\Users\\fdl\\Proyectos_Python\\orquestador_de_agentes_workspace\\.agent\\runtime\\flight\\vuelo-20261026b\","
-    needle: workspace_motor
-    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
-  - file: "tests/unit/test_render_latido.py"
-    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
-    needle: user_profile_root
-    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
-  - file: "tests/unit/test_render_latido.py"
-    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
     needle: workspace_motor
     reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
   - file: "tests/unit/test_resolve_audit_ledger.py"
