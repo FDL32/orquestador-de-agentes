@@ -201,6 +201,262 @@ def test_activity_map_is_generated_and_part_of_freshness_contract(
     assert verify_views_fresh(canon_path=canon, output_dir=output) is False
 
 
+def _activity_line_nueva(
+    identifier: str = "A-01",
+    name: str = "derivar el latido",
+    state: str = "TIPIFICADA",
+    owner: str = "aqui",
+    program: str = "ninguno",
+    control: str = "ninguno",
+    debt: str = "ninguna",
+) -> str:
+    """Build a current activity marker without embedding its prefix in this source."""
+    return (
+        "<"
+        + "!-- ACTIVIDAD: "
+        + (
+            f"{identifier} | {name} | {state} | dueno={owner} | "
+            f"programa={program} | control={control} | deuda={debt} -->"
+        )
+    )
+
+
+def test_231y_p1_vieja_mapa_exacto(tmp_path: Path) -> None:
+    """Before: a legacy anchor is available; During: generate its map; After: the five-cell body is exact."""
+    canon, output, _ = _generate(tmp_path)
+    _write_activity_tree(tmp_path, _activity_line(), "procedimiento real tras el ancla")
+
+    generate_views_and_indices(canon_path=canon, output_dir=output)
+    content = (output / "ACTIVITY_MAP.md").read_text(encoding="utf-8")
+
+    assert content.split("\n\n", 1)[1] == (
+        "| id | nombre | dueno resuelto | estado | deuda |\n"
+        "|---|---|---|---|---|\n"
+        "| A-01 | derivar el latido | .agent/rules/common/activity.md:2 | "
+        "TIPIFICADA | ninguna |\n"
+    )
+    assert "TIPIFICADAS:" not in content
+    assert verify_views_fresh(canon_path=canon, output_dir=output) is True
+
+
+def test_231y_p2_nueva_indice_y_mapa(tmp_path: Path) -> None:
+    """Before: a current anchor and referenced tool exist; During: generate both projections; After: records and freshness are exact."""
+    canon, output, _ = _generate(tmp_path)
+    tool = tmp_path / "scripts" / "tool.py"
+    tool.parent.mkdir()
+    tool.write_text("run\nclave\n", encoding="utf-8", newline="\n")
+    _write_activity_tree(
+        tmp_path,
+        _activity_line_nueva(
+            program="scripts/tool.py run", control="scripts/tool.py#clave"
+        ),
+        "procedimiento real tras el ancla",
+    )
+
+    generate_views_and_indices(canon_path=canon, output_dir=output)
+    content = (output / "ACTIVITY_MAP.md").read_text(encoding="utf-8")
+    result = activity_anchor_index(tmp_path)
+
+    assert result == {
+        "A-01": {
+            "nombre": "derivar el latido",
+            "estado": "TIPIFICADA",
+            "dueno": ".agent/rules/common/activity.md:2",
+            "deuda": "ninguna",
+            "programa": "scripts/tool.py run",
+            "control": "scripts/tool.py#clave",
+            "fuente": ".agent/rules/common/activity.md:1",
+        }
+    }
+    assert "<!-- TIPIFICADAS: 1; con control: 1 -->" in content
+    assert (
+        "| A-01 | derivar el latido | .agent/rules/common/activity.md:2 | "
+        "TIPIFICADA | scripts/tool.py run | scripts/tool.py#clave | ninguna |"
+        in content
+    )
+    assert verify_views_fresh(canon_path=canon, output_dir=output) is True
+
+
+@pytest.mark.parametrize("order", [("vieja", "nueva"), ("nueva", "vieja")])
+@pytest.mark.parametrize("same_file", [True, False])
+def test_231y_p3_mezcla(
+    tmp_path: Path, order: tuple[str, str], same_file: bool
+) -> None:
+    """Before: two valid forms are arranged in either order; During: index them; After: the second form reports the grammar mix."""
+    old_line = _activity_line(identifier="A-01")
+    new_line = _activity_line_nueva(identifier="A-02")
+    lines = [old_line if form == "vieja" else new_line for form in order]
+    if same_file:
+        _write_activity_tree(tmp_path, *lines, "procedimiento real tras el ancla")
+        relative = ".agent/rules/common/activity.md"
+        line_number = 2
+    else:
+        _write_activity_tree(tmp_path, lines[0], "procedimiento real tras el ancla")
+        second = tmp_path / ".agent" / "rules" / "common" / "second.md"
+        second.write_text(
+            lines[1] + "\nprocedimiento real\n", encoding="utf-8", newline="\n"
+        )
+        relative = ".agent/rules/common/second.md"
+        line_number = 1
+
+    with pytest.raises(ValueError) as exc_info:
+        activity_anchor_index(tmp_path)
+
+    assert str(exc_info.value) == (
+        f"GRAMATICA at {relative}:{line_number}: mixed activity anchor forms"
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["new-owner", "new-program", "new-control", "old-owner"]
+)
+def test_231y_p4_cada_forma_con_sus_reglas(tmp_path: Path, case: str) -> None:
+    """Before: each isolated invalid field has supporting files; During: validate it; After: only its designated rule fails."""
+    owner = tmp_path / ".agent" / "rules" / "common" / "owner.md"
+    if case == "new-owner":
+        line = _activity_line_nueva(owner=".agent/rules/common/owner.md:1")
+        expected = "R3"
+    elif case == "new-program":
+        line = _activity_line_nueva(program="scripts/missing.py")
+        expected = "R7"
+    elif case == "new-control":
+        tool = tmp_path / "scripts" / "tool.py"
+        tool.parent.mkdir()
+        tool.write_text("clave real\n", encoding="utf-8", newline="\n")
+        line = _activity_line_nueva(control="scripts/tool.py#ausente")
+        expected = "R8"
+    else:
+        line = _activity_line(owner=".agent/rules/common/owner.md#texto")
+        expected = "R3"
+    _write_activity_tree(tmp_path, line, "procedimiento real tras el ancla")
+    owner.write_text("owner line\n", encoding="utf-8", newline="\n")
+
+    with pytest.raises(
+        ValueError, match=rf"^{expected} at \.agent/rules/common/activity\.md:1"
+    ):
+        activity_anchor_index(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            _activity_line(state="BROKEN"),
+            "R2 at .agent/rules/common/activity.md:1: invalid activity state",
+        ),
+        (
+            _activity_line_nueva(state="BROKEN"),
+            "R2 at .agent/rules/common/activity.md:1: A-01: invalid activity state",
+        ),
+    ],
+)
+def test_231y_p5_texto_de_los_errores(tmp_path: Path, line: str, expected: str) -> None:
+    """Before: the same invalid state uses each grammar; During: validate it; After: the exact legacy/current error text is stable."""
+    _write_activity_tree(tmp_path, line, "procedimiento real tras el ancla")
+
+    with pytest.raises(ValueError) as exc_info:
+        activity_anchor_index(tmp_path)
+
+    assert str(exc_info.value) == expected
+
+
+@pytest.mark.parametrize("line", [_activity_line(), _activity_line_nueva()])
+def test_231y_p6_mal_formada(tmp_path: Path, line: str) -> None:
+    """Before: a valid anchor is followed by malformed syntax; During: index the file; After: the malformed line reports GRAMATICA."""
+    malformed = "<" + "!-- ACTIVIDAD: malformed -->"
+    _write_activity_tree(tmp_path, line, malformed, "procedimiento real")
+
+    with pytest.raises(ValueError) as exc_info:
+        activity_anchor_index(tmp_path)
+
+    assert str(exc_info.value) == (
+        "GRAMATICA at .agent/rules/common/activity.md:2: malformed activity anchor"
+    )
+
+
+def test_231y_p7_r6(tmp_path: Path) -> None:
+    """Before: a current grammar is established in-universe and another anchor is outside it; During: index all scanned files; After: R6 identifies the outside anchor."""
+    _write_activity_tree(
+        tmp_path,
+        _activity_line_nueva(
+            identifier="A-01", state="NO_TIPIFICADA", owner="ninguno", debt="pendiente"
+        ),
+    )
+    outside = tmp_path / "fuera.md"
+    outside.write_text(
+        _activity_line_nueva(
+            identifier="A-02", state="NO_TIPIFICADA", owner="ninguno", debt="pendiente"
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    with pytest.raises(
+        ValueError, match=r"^R6 at fuera\.md:1: anchor outside universe"
+    ):
+        activity_anchor_index(tmp_path)
+
+
+@pytest.mark.parametrize("first_form", [("vieja", "nueva"), ("nueva", "vieja")])
+def test_231y_p8_nul(tmp_path: Path, first_form: tuple[str, str]) -> None:
+    """Before: one valid form and a NUL-bearing file with the other form exist; During: index the tree; After: the NUL file is ignored and only the first id remains."""
+    first, second = first_form
+    first_line = (
+        _activity_line(
+            identifier="A-01", state="NO_TIPIFICADA", owner="ninguno", debt="pendiente"
+        )
+        if first == "vieja"
+        else _activity_line_nueva(
+            identifier="A-01", state="NO_TIPIFICADA", owner="ninguno", debt="pendiente"
+        )
+    )
+    second_line = (
+        _activity_line(
+            identifier="A-02", state="NO_TIPIFICADA", owner="ninguno", debt="pendiente"
+        )
+        if second == "vieja"
+        else _activity_line_nueva(
+            identifier="A-02", state="NO_TIPIFICADA", owner="ninguno", debt="pendiente"
+        )
+    )
+    target = _write_activity_tree(tmp_path, first_line)
+    (target.parent / "binario.md").write_bytes(
+        b"\0\n" + second_line.encode("utf-8") + b"\n"
+    )
+
+    result = activity_anchor_index(tmp_path)
+
+    assert set(result) == {"A-01"}
+
+
+@pytest.mark.parametrize("leading", ["non-utf8", "invalid-old-state"])
+def test_231y_p9_mezcla_antes_que_otro_fallo(tmp_path: Path, leading: str) -> None:
+    """Before: an earlier file has an unrelated read or validation fault and activity.md mixes forms; During: select the grammar; After: the mix is reported first at its second line."""
+    target = _write_activity_tree(
+        tmp_path,
+        _activity_line(identifier="A-01"),
+        _activity_line_nueva(identifier="A-02"),
+        "procedimiento real tras el ancla",
+    )
+    earlier = target.parent / "aaa.md"
+    if leading == "non-utf8":
+        earlier.write_bytes(b"\xff")
+    else:
+        earlier.write_text(
+            _activity_line(identifier="A-00", state="BROKEN") + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    with pytest.raises(ValueError) as exc_info:
+        activity_anchor_index(tmp_path)
+
+    assert str(exc_info.value) == (
+        "GRAMATICA at .agent/rules/common/activity.md:2: mixed activity anchor forms"
+    )
+
+
 def _write_fixture_tree(root: Path) -> tuple[Path, Path]:
     """Create a small canonical index and its long-form sources.
 

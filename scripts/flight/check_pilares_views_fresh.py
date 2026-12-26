@@ -41,6 +41,10 @@ _ACTIVITY_UNIVERSE_PATTERNS = (
     "skills/**/SKILL.md",
     "docs/protocol/**/*.md",
 )
+_ACTIVITY_RE_NUEVA = re.compile(
+    r"^<!-- ACTIVIDAD: ([^|]+) \| ([^|]+) \| ([^|]+) \| "
+    r"dueno=([^|]+) \| programa=([^|]+) \| control=([^|]+) \| deuda=([^|]+) -->$"
+)
 
 
 def _posix_relative(path: Path, root: Path) -> str:
@@ -115,13 +119,191 @@ def _activity_universe(root: Path) -> tuple[str, list[str], list[str]]:
 
 
 def _activity_error(
-    rule: str, relative: str, line_number: int, detail: str
+    rule: str,
+    relative: str,
+    line_number: int,
+    detail: str,
+    identifier: str | None = None,
 ) -> ValueError:
     """Create a stable rule error naming the violated route and line."""
+    if identifier is not None and rule.startswith("R") and int(rule[1:]) >= 2:
+        detail = f"{identifier}: {detail}"
     return ValueError(f"{rule} at {relative}:{line_number}: {detail}")
 
 
-def activity_anchor_index(root: Path) -> dict[str, dict[str, str]]:  # noqa: C901
+def _resolve_activity_owner(
+    project_root: Path,
+    relative: str,
+    line_number: int,
+    lines: list[str],
+    owner_reference: str,
+    universe_set: set[str],
+    identifier: str,
+) -> str:
+    """Resolve a local or textual remote owner.
+
+    Before: ``owner_reference`` is the validated owner field of an activity.
+    During: resolve ``aqui`` locally or find exactly one remote line beginning
+    with the declared text.
+    After: return the calculated ``route:line`` owner or raise R3.
+    """
+    if owner_reference == "aqui":
+        if line_number + 1 > len(lines) or not lines[line_number].strip():
+            raise _activity_error(
+                "R3",
+                relative,
+                line_number,
+                "dueno=aqui requires a non-empty following line",
+                identifier,
+            )
+        return f"{relative}:{line_number + 1}"
+    if owner_reference == "ninguno":
+        return "ninguno"
+    if "#" not in owner_reference:
+        raise _activity_error(
+            "R3", relative, line_number, "remote owner must use route#text", identifier
+        )
+    if ":" in owner_reference.split("#", 1)[0]:
+        raise _activity_error(
+            "R3", relative, line_number, "remote owner must use route#text", identifier
+        )
+    owner_path, owner_text = owner_reference.split("#", 1)
+    if not owner_text or "-->" in owner_text:
+        raise _activity_error(
+            "R3", relative, line_number, "invalid remote owner text", identifier
+        )
+    if owner_path not in universe_set:
+        raise _activity_error(
+            "R3", relative, line_number, "remote owner is outside universe", identifier
+        )
+    try:
+        owner_lines = (
+            (project_root / owner_path).read_text(encoding="utf-8").splitlines()
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _activity_error(
+            "R3", relative, line_number, "remote owner cannot be read", identifier
+        ) from exc
+    matches = [
+        index
+        for index, text in enumerate(owner_lines, start=1)
+        if text.lstrip().startswith(owner_text)
+    ]
+    if len(matches) != 1:
+        raise _activity_error(
+            "R3",
+            relative,
+            line_number,
+            f"remote owner text starts {len(matches)} lines",
+            identifier,
+        )
+    return f"{owner_path}:{matches[0]}"
+
+
+def _validate_activity_program(
+    project_root: Path,
+    relative: str,
+    line_number: int,
+    program: str,
+    scanned_set: set[str],
+    identifier: str,
+) -> None:
+    """Validate program paths and optional subcommands against scanned files.
+
+    Before: ``program`` is the trimmed program field and ``scanned_set`` is the
+    complete repository file universe.
+    During: check each comma-separated path and whole-word subcommand.
+    After: return normally or raise an R7 activity error.
+    """
+    if program == "ninguno":
+        return
+    parts = [item.strip() for item in program.split(",")]
+    if any(not item or item == "ninguno" for item in parts):
+        raise _activity_error(
+            "R7", relative, line_number, "invalid programa list", identifier
+        )
+    for item in parts:
+        fields = item.split()
+        if len(fields) > 2:
+            raise _activity_error(
+                "R7",
+                relative,
+                line_number,
+                f"invalid programa item: {item}",
+                identifier,
+            )
+        program_path = fields[0]
+        if program_path not in scanned_set:
+            raise _activity_error(
+                "R7",
+                relative,
+                line_number,
+                f"program file is not versioned: {program_path}",
+                identifier,
+            )
+        try:
+            content = (project_root / program_path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise _activity_error(
+                "R7",
+                relative,
+                line_number,
+                f"program file cannot be read: {program_path}",
+                identifier,
+            ) from exc
+        if (
+            len(fields) == 2
+            and re.search(rf"(?<![\w-]){re.escape(fields[1])}(?![\w-])", content)
+            is None
+        ):
+            raise _activity_error(
+                "R7",
+                relative,
+                line_number,
+                f"program subcommand is absent: {fields[1]}",
+                identifier,
+            )
+
+
+def _validate_activity_control(
+    project_root: Path,
+    relative: str,
+    line_number: int,
+    control: str,
+    scanned_set: set[str],
+    identifier: str,
+) -> None:
+    """Validate a control route and its literal key.
+
+    Before: ``control`` is the trimmed control field and ``scanned_set`` is the
+    complete repository file universe.
+    During: verify the route, key shape, readability, and literal occurrence.
+    After: return normally or raise an R8 activity error.
+    """
+    if control == "ninguno":
+        return
+    if control.count("#") != 1:
+        raise _activity_error(
+            "R8", relative, line_number, "control must use route#key", identifier
+        )
+    control_path, key = control.split("#", 1)
+    if not control_path or not key or control_path not in scanned_set:
+        raise _activity_error(
+            "R8", relative, line_number, "invalid control route or key", identifier
+        )
+    try:
+        content = (project_root / control_path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _activity_error(
+            "R8", relative, line_number, "control file cannot be read", identifier
+        ) from exc
+    if key not in content:
+        raise _activity_error(
+            "R8", relative, line_number, f"control key is absent: {key}", identifier
+        )
+
+
+def _activity_index_vieja(root: Path) -> dict[str, dict[str, str]]:  # noqa: C901
     """Index and validate activity anchors in the declared document universe.
 
     Before: ``root`` contains the versioned canon and its procedural documents.
@@ -253,6 +435,194 @@ def activity_anchor_index(root: Path) -> dict[str, dict[str, str]]:  # noqa: C90
     return records
 
 
+def _activity_index_nueva(root: Path) -> dict[str, dict[str, str]]:  # noqa: C901
+    """Index and validate activity anchors in the declared document universe.
+
+    Before: ``root`` contains the versioned canon and its procedural documents.
+    During: enumerate the root, validate R1-R8 and resolve local owners to the
+    line immediately following each anchor.
+    After: return one stable record per ``A-NN`` or raise ``ValueError`` naming
+    the rule and ``route:line``. The companion ACTIVITY_MAP stores source-file
+    hashes; this function intentionally returns only the public index contract.
+    """
+    project_root = Path(root).resolve()
+    mode, universe, scanned = _activity_universe(project_root)
+    universe_set = set(universe)
+    scanned_set = set(scanned)
+    records: dict[str, dict[str, str]] = {}
+    for relative in scanned:
+        path = project_root / relative
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"cannot read {relative}: {exc}") from exc
+        if b"\0" in raw:
+            continue
+        try:
+            lines = raw.decode("utf-8").splitlines()
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"non-UTF-8 text in {relative}") from exc
+        in_universe = relative in universe_set
+        for line_number, line in enumerate(lines, start=1):
+            if not line.lstrip().startswith(_ACTIVITY_PREFIX):
+                continue
+            if not in_universe:
+                raise _activity_error(
+                    "R6", relative, line_number, "anchor outside universe"
+                )
+            match = _ACTIVITY_RE_NUEVA.fullmatch(line.strip())
+            if match is None:
+                raise _activity_error(
+                    "GRAMATICA", relative, line_number, "malformed activity anchor"
+                )
+            identifier, name, state, owner_reference, program, control, debt = (
+                match.groups()
+            )
+            identifier = identifier.strip()
+            name = name.strip()
+            state = state.strip()
+            owner_reference = owner_reference.strip()
+            program = program.strip()
+            control = control.strip()
+            debt = debt.strip()
+            if not re.fullmatch(r"A-\d{2}", identifier):
+                raise _activity_error(
+                    "R1", relative, line_number, "invalid activity id"
+                )
+            if identifier in records:
+                raise _activity_error(
+                    "R1", relative, line_number, "duplicate activity id", identifier
+                )
+            if state not in {"TIPIFICADA", "PARCIAL", "NO_TIPIFICADA"}:
+                raise _activity_error(
+                    "R2", relative, line_number, "invalid activity state", identifier
+                )
+            if debt not in {"pendiente", "ninguna"} and not re.fullmatch(
+                r"WOT-\d{4}-\d{3}[a-z]{1,2}", debt
+            ):
+                raise _activity_error(
+                    "R4", relative, line_number, "invalid deuda", identifier
+                )
+            owner = owner_reference
+            if state == "TIPIFICADA" and debt != "ninguna":
+                raise _activity_error(
+                    "R4",
+                    relative,
+                    line_number,
+                    "TIPIFICADA requires deuda=ninguna",
+                    identifier,
+                )
+            if state != "TIPIFICADA" and debt == "ninguna":
+                raise _activity_error(
+                    "R4",
+                    relative,
+                    line_number,
+                    "non-TIPIFICADA requires deuda!=ninguna",
+                    identifier,
+                )
+            if owner == "ninguno" and state != "NO_TIPIFICADA":
+                raise _activity_error(
+                    "R5",
+                    relative,
+                    line_number,
+                    "dueno=ninguno requires NO_TIPIFICADA",
+                    identifier,
+                )
+            if state == "NO_TIPIFICADA" and owner != "ninguno":
+                raise _activity_error(
+                    "R5",
+                    relative,
+                    line_number,
+                    "NO_TIPIFICADA requires dueno=ninguno",
+                    identifier,
+                )
+            _validate_activity_program(
+                project_root, relative, line_number, program, scanned_set, identifier
+            )
+            _validate_activity_control(
+                project_root, relative, line_number, control, scanned_set, identifier
+            )
+            resolved_owner = _resolve_activity_owner(
+                project_root,
+                relative,
+                line_number,
+                lines,
+                owner_reference,
+                universe_set,
+                identifier,
+            )
+            records[identifier] = {
+                "nombre": name.strip(),
+                "estado": state,
+                "dueno": resolved_owner,
+                "deuda": debt,
+                "programa": program,
+                "control": control,
+                "fuente": f"{relative}:{line_number}",
+            }
+    if mode not in {"git ls-files", "filesystem"}:
+        raise ValueError("unknown activity universe mode")
+    return records
+
+
+def _activity_form(root: Path) -> str:  # noqa: C901
+    """Determine which activity-anchor grammar is present.
+
+    Before: ``root`` contains zero or more activity anchors in its declared
+    universe.
+    During: inspect the same lines as the indices in universe order, skip NUL
+    files like they do, and reject a mixture of the legacy and current forms.
+    After: return ``"vieja"`` or ``"nueva"``; malformed lines are left to the
+    selected index so it can report the canonical grammar error.
+    """
+    project_root = Path(root).resolve()
+    _, universe, _ = _activity_universe(project_root)
+    form: str | None = None
+    for relative in universe:
+        path = project_root / relative
+        try:
+            raw = path.read_bytes()
+            if b"\0" in raw:
+                continue
+            lines = raw.decode("utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line_number, line in enumerate(lines, start=1):
+            if not line.lstrip().startswith(_ACTIVITY_PREFIX):
+                continue
+            current: str | None = None
+            if _ACTIVITY_RE.fullmatch(line.strip()):
+                current = "vieja"
+            elif _ACTIVITY_RE_NUEVA.fullmatch(line.strip()):
+                current = "nueva"
+            if current is None:
+                continue
+            if form is None:
+                form = current
+            elif current != form:
+                raise _activity_error(
+                    "GRAMATICA",
+                    relative,
+                    line_number,
+                    "mixed activity anchor forms",
+                )
+    return form or "vieja"
+
+
+def activity_anchor_index(root: Path) -> dict[str, dict[str, str]]:
+    """Index activity anchors while supporting both bridge grammars.
+
+    Before: ``root`` contains the activity-anchor documents to inspect.
+    During: choose one grammar and validate it; both forms coexist only until
+    the anchors are converted.
+    After: return the selected grammar's stable activity index or raise its
+    rule-specific ``ValueError``.
+    """
+    if _activity_form(root) == "nueva":
+        return _activity_index_nueva(root)
+    return _activity_index_vieja(root)
+
+
 def _activity_records_and_sources(
     root: Path,
 ) -> tuple[str, list[str], dict[str, dict[str, str]], dict[str, str]]:
@@ -269,7 +639,7 @@ def _activity_records_and_sources(
     return mode, universe, records, hashes
 
 
-def _render_activity_map(
+def _render_activity_map_vieja(
     mode: str,
     universe: list[str],
     records: dict[str, dict[str, str]],
@@ -300,6 +670,59 @@ def _render_activity_map(
         for identifier, record in sorted(records.items())
     )
     return "\n".join(lines) + "\n"
+
+
+def _render_activity_map_nueva(
+    mode: str,
+    universe: list[str],
+    records: dict[str, dict[str, str]],
+    source_hashes: dict[str, str],
+) -> str:
+    """Render the deterministic seven-cell activity projection."""
+    lines = [
+        "<!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->",
+        f"<!-- ACTIVITY_UNIVERSE: mode={mode}; files={len(universe)} -->",
+        "<!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->",
+    ]
+    lines.extend(
+        f"<!-- SOURCE_SHA256: {path} {digest} -->"
+        for path, digest in source_hashes.items()
+    )
+    lines.append(
+        "<!-- la etiqueta la declara el ancla; la semantica no se comprueba -->"
+    )
+    typed = [record for record in records.values() if record["estado"] == "TIPIFICADA"]
+    controlled = [record for record in typed if record["control"] != "ninguno"]
+    lines.extend(
+        [
+            f"<!-- TIPIFICADAS: {len(typed)}; con control: {len(controlled)} -->",
+            "",
+            "| id | nombre | dueno resuelto | estado | programa | control | deuda |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
+    lines.extend(
+        f"| {identifier} | {record['nombre']} | {record['dueno']} | {record['estado']} | {record['programa']} | {record['control']} | {record['deuda']} |"
+        for identifier, record in sorted(records.items())
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _render_activity_map(
+    mode: str,
+    universe: list[str],
+    records: dict[str, dict[str, str]],
+    source_hashes: dict[str, str],
+) -> str:
+    """Render the activity projection for the selected anchor grammar.
+
+    Before: ``records`` contains a validated activity index and source hashes.
+    During: select the legacy or current projection from the record shape.
+    After: return the deterministic Markdown map for that grammar.
+    """
+    if any("programa" in record for record in records.values()):
+        return _render_activity_map_nueva(mode, universe, records, source_hashes)
+    return _render_activity_map_vieja(mode, universe, records, source_hashes)
 
 
 def _defaults(
