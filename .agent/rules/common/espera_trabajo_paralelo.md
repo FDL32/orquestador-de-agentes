@@ -81,6 +81,15 @@ focales entre lotes. En paralelo solo va trabajo sin pytest. La implantacion con
 al terminar la suite. Las baterias amplias lanzadas por la coordinadora corren SOLO cuando no
 hay ningun IM en Builder o revision; toda corrida focal lleva `-- <ficheros de test>`.
 
+La tanda y la puerta no esperan un mensaje: se apuntan en la cola,
+`scripts/flight/cola_pytest.py`. El implantador entrega su guion y sus pasos con su color
+(`--pasos nombre=verde|rojo,...`); la coordinadora mira el guion y lo apunta con `apuntar
+--autoriza <CO-NNN> --hilo <su hilo>`, y eso autoriza a integrar ESE commit y nada mas.
+`correr --hasta <hora>`, lanzado con `scripts/flight/launch_suite_detached.py`, corre las
+entradas una tras otra; `estado` dice que corre, que espera y cuantos minutos se han perdido.
+Un relevo no la cancela: la entrante mira `estado` y puede `retirar`. Antes de un ensayo de la
+suite, `pausar`: la cola no ve el ensayo.
+
 <!-- ACTIVIDAD: A-12 | integrar un IM y verificar | PARCIAL | dueno=aqui | deuda=pendiente -->
 R4. Traer sigue esta cadena real: (1) rebasar con `git rebase <base>`. La orden
 `git rebase --ff-only` NO existe (medido 2026-11-14 y re-medido 2026-11-15, con git 2.53 y

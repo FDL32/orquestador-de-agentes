@@ -1040,7 +1040,7 @@ def test_i16_globals_are_restored(tmp_path, monkeypatch, kind):
 
 
 def test_i17_unresolved_common_dir_blocks(tmp_path, monkeypatch):
-    """i-17 una carpeta común no resuelta bloquea sin pedir turno."""
+    """i-17 prueba el cerrojo de cola y luego la puerta de turno."""
     w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
     calls = []
     _spy_run_candidates(monkeypatch, calls)
@@ -1056,6 +1056,16 @@ def test_i17_unresolved_common_dir_blocks(tmp_path, monkeypatch):
         lambda *a, **k: ensure_calls.append((a, k)),
     )
     head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 2
+    assert lines[0] == (
+        "NO VERIFICABLE cerrojo de la cola de pytest no comprobable: carpeta comun de Git no resuelta"
+    )
+    assert calls == []
+    assert ensure_calls == []
+    _assert_nothing_integrated(w, head)
+
+    monkeypatch.setattr(it, "_queue_refusal", lambda *a: None)
     rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
     assert rc == 2
     assert lines[0].startswith(

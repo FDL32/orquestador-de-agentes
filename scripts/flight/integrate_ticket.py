@@ -526,9 +526,16 @@ def _finish(  # noqa: C901
                 f"NO VERIFICABLE no se pudo listar la ventana {merge_base[:12]}..{tip[:12]}: "
                 f"{paths_output[:200]}"
             ]
+    if mode in {"integrate", "cherry-pick"}:
+        head_change = _head_moved(motor_root, base)
+        if head_change is not None:
+            return 2, [head_change]
     if mode == "integrate":
         rc, out = _git(motor_root, "merge", "--ff-only", tip)
         if rc != 0:
+            head_change = _head_moved(motor_root, base)
+            if head_change is not None:
+                return 2, [head_change]
             return 1, [f"FAIL git merge --ff-only {tip[:12]} rc={rc}: {out[:200]}"]
     elif mode == "cherry-pick":
         rc, out = _git(motor_root, "cherry-pick", f"{merge_base}..{tip}")
@@ -547,6 +554,27 @@ def _finish(  # noqa: C901
             f"FAIL tras el ff el HEAD ({head_after[:12]}) no es el tip {tip[:12]}"
         ]
     if mode == "cherry-pick":
+        count_rc, applied_count = _git(
+            motor_root, "rev-list", "--count", f"{base}..{head_after}"
+        )
+        expected_rc, expected_count = _git(
+            motor_root, "rev-list", "--count", f"{merge_base}..{tip}"
+        )
+        ancestor_rc = _git(motor_root, "merge-base", "--is-ancestor", base, head_after)[
+            0
+        ]
+        if (
+            ancestor_rc != 0
+            or count_rc != 0
+            or expected_rc != 0
+            or applied_count != expected_count
+        ):
+            return 2, [
+                "NO VERIFICABLE commits ajenos en M durante la integracion",
+                f"base={base[:12]} head_after={head_after[:12]} "
+                f"aplicados={applied_count or 'ilegible'} "
+                f"esperados={expected_count or 'ilegible'}",
+            ]
         mismatches, blobs = _compare_blobs(motor_root, head_after, tip, blob_paths)
         if mismatches:
             reset_rc, reset_out = _git(motor_root, "reset", "--hard", base)
@@ -860,6 +888,7 @@ def _ticket_window_focales_gate(  # noqa: C901
             # El finally anade avisos de retirada a esta misma lista devuelta.
             return result_rc, result_lines
         env = focal_gate_env(tmp_path)
+        env.pop("COLA_PYTEST_PASE", None)
         with contextlib.redirect_stdout(sys.stderr):
             result = derive_and_run_ticket_focales(
                 tmp_path,
@@ -941,6 +970,25 @@ def _motor_changed_during_gate(
     After: returns an exact ``NO VERIFICABLE`` reason when HEAD or cleanliness
         changed, otherwise ``None``.
     """
+    moved = _head_moved(motor_root, head)
+    if moved is not None:
+        return moved
+    bad = _preflight(project_root, motor_root, False)
+    if bad is not None:
+        return (
+            "NO VERIFICABLE el arbol del motor cambio durante la puerta de focales: "
+            f"{bad[1]}"
+        )
+    return None
+
+
+def _head_moved(motor_root: Path, head: str) -> str | None:
+    """Before: ``head`` es el HEAD evaluado del motor.
+
+    During: relee exclusivamente ``HEAD`` sin modificar el checkout.
+    After: devuelve los mismos textos de la barrera de focales si el HEAD es
+        ilegible o distinto, o ``None`` cuando sigue siendo el evaluado.
+    """
     rc, now = _git(motor_root, "rev-parse", "HEAD")
     if rc != 0 or not now:
         return (
@@ -952,13 +1000,21 @@ def _motor_changed_during_gate(
             "NO VERIFICABLE el HEAD del motor cambio durante la puerta de focales: "
             f"evaluado {head[:12]}, actual {now[:12]}"
         )
-    bad = _preflight(project_root, motor_root, False)
-    if bad is not None:
-        return (
-            "NO VERIFICABLE el arbol del motor cambio durante la puerta de focales: "
-            f"{bad[1]}"
-        )
     return None
+
+
+def _queue_refusal(motor_root: Path, ticket: str, commit: str) -> str | None:
+    """Before: la puerta resolvio ticket y commit candidatos.
+
+    During: consulta la cola desde una importacion local para evitar un ciclo de
+        importacion entre la puerta y su corredor.
+    After: devuelve el rechazo fail-closed o ``None`` si el pase es valido.
+    """
+    from scripts.flight.cola_pytest import rechazo_de_cola
+
+    return rechazo_de_cola(
+        motor_root, ticket, commit, os.environ.get("COLA_PYTEST_PASE")
+    )
 
 
 def _candidate_citations_gate(
@@ -1041,6 +1097,10 @@ def integrate(  # noqa: C901
     rc_h, head = _git(motor_root, "rev-parse", "HEAD")
     if rc != 0 or rc_h != 0:
         return 2, [f"NO VERIFICABLE el candidato {candidate!r} o HEAD no resuelven"]
+    if not attest:
+        refusal = _queue_refusal(motor_root, ticket, cand)
+        if refusal is not None:
+            return 2, [refusal]
     merge_base: str | None = None
     if cherry_pick:
         rc_mb, merge_base = _git(motor_root, "merge-base", head, cand)
@@ -1146,6 +1206,11 @@ def integrate(  # noqa: C901
         if motor_change is not None:
             return 2, _append_equivalence_lines(
                 [motor_change, *citation_lines], veredictos
+            )
+        queue_refusal = _queue_refusal(motor_root, ticket, cand)
+        if queue_refusal is not None:
+            return 2, _append_equivalence_lines(
+                [queue_refusal, *citation_lines], veredictos
             )
     else:
         from scripts.flight import candidate_citations

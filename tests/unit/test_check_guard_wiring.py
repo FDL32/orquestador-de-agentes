@@ -191,6 +191,10 @@ EXPECTED_WIRED_REAL = {
     # import warn_on_seed_divergence` -- verificado por grep contra el fichero real,
     # no es falso-WIRED.
     "check_gitleaks_seed_divergence",
+    # WOT-2026-440g: retirado de `wired_via` en guard_wiring_policy.yaml porque
+    # integrate_ticket.py importa cola_pytest.py, que importa registry_ops.py, y el
+    # AST de frontera ya lo alcanza.
+    "check_cell_conformance",
     "check_batch_run_accounting",  # WOT-2026-025k: cableado via import estatico en batch_destination_controller.py::_batch_run_orphan_gsr_tickets y prepush_check.py::run_batch_run_accounting_check (closeout, WARN)
     "check_claude_settings_portability",
     # WOT-2026-046f: cableado en pre-commit con stages: [commit-msg] MAS

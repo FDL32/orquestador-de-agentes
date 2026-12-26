@@ -39,6 +39,14 @@ Las pruebas focales se ejecutan con `scripts/run_pytest_safe.py --level unit -- 
 (nivel entero) NO es un focal; un comando focal nombra al menos un fichero o
 nodeid.
 
+La tanda de la entrega (pruebas nuevas, base, mutantes, focal) no se lanza a mano: se escribe
+como un guion que llama a `"$COLA_PYTEST_PYTHON" "$COLA_PYTEST_PROGRAMA" paso --entrada
+"$COLA_PYTEST_ENTRADA" --nombre <paso> -- <ficheros o ids>` en cada corrida, sin esperas entre
+pasos ni reintentos propios. Se entrega a la coordinadora con la lista de pasos y su color
+(`verde`, o `rojo` para la base y cada mutante), los minutos estimados y el plazo de espera;
+ella lo apunta en la cola. El guion restaura el árbol al acabar: si queda un fichero cambiado,
+la entrega no se integra. Detalle: `.agent/rules/common/espera_trabajo_paralelo.md`, R3.
+
 Antes de cada commit, exporta `UV_PROJECT_ENVIRONMENT` con la ruta absoluta de
 una carpeta de fuera del árbol, distinta para cada árbol: nunca una ruta
 relativa, el `.venv` del vuelo ni una carpeta común. Motivo: los hooks llaman a

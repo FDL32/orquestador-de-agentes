@@ -442,13 +442,10 @@ wired_via:
     scripts/flight/close_pipeline.py (_run_obligations_barrier).
     Probe: rg -n "validate_rows|measure_conditions" scripts/flight/flight_stall_check.py
     scripts/flight/close_pipeline.py
-  # WOT-2026-161l: el detector de latido invoca el comprobador por ruta
-  # importlib y el AST de frontera no alcanza este cableado dinamico.
-  check_cell_conformance: >-
-    scripts/flight/flight_stall_check.py (_live_im_tr en
-    check_hueco_puestos; carga dinamica por ruta). Probe: rg -n
-    "check_cell_conformance.py|live_ims" scripts/flight/flight_stall_check.py
-    -> debe encontrar la carga y el uso dentro del detector.
+  # check_cell_conformance: RETIRADO de wired_via (WOT-2026-440g, hallazgo
+  # mecanico de check-guard-wiring). integrate_ticket.py importa cola_pytest.py,
+  # que importa registry_ops.py: el AST de frontera ya alcanza el guard. Sigue
+  # cableado ademas en flight_stall_check.py (_live_im_tr, carga dinamica).
   # check_gitleaks_seed_divergence: RETIRADO de wired_via (WOT-2026-059f,
   # hallazgo mecanico de check-guard-wiring: "declared unwired/via, but it IS
   # wired"). El AST de 1-hop ya alcanza este cableado por su cuenta -- la

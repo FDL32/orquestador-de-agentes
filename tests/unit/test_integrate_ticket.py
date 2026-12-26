@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -3248,3 +3249,335 @@ def test_545_attest_and_check_family_skip_the_views(
     rc, lines = it.integrate(TICKET, w.tip, w.destino, w.motor, attest=True)
     assert rc == 0, lines
     assert len(verify_calls) == calls_after_integrate
+
+
+@contextlib.contextmanager
+def _440g_titular(
+    motor: Path,
+    pase: tuple[str, str, str, str] | None = None,
+    borrar: bool = False,
+):
+    """Before: motor es un repositorio aislado y pase puede ser valido.
+    During: un proceso real sostiene CerrojoCola y espera stdin.
+    After: el proceso termina y se espera antes de devolver.
+    """
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from scripts.flight.cola_pytest import CerrojoCola\n"
+        "with CerrojoCola(Path(sys.argv[1])) as lock:\n"
+        "    if len(sys.argv) > 2:\n"
+        "        token, entry, ticket, commit = sys.argv[2].split('|')\n"
+        "        lock.escribe_pase(token, entry, ticket, commit)\n"
+        "        if len(sys.argv) > 3:\n"
+        "            lock.borra_pase()\n"
+        "    print('LISTO', flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    command = [sys.executable, "-c", code, str(motor)]
+    if pase is not None:
+        command.append("|".join(pase))
+        if borrar:
+            command.append("borrar")
+    process = subprocess.Popen(
+        command,
+        cwd=_MOTOR_ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "LISTO"
+        yield process
+    finally:
+        if process.stdin is not None:
+            process.stdin.close()
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=10)
+
+
+@pytest.fixture(autouse=True)
+def _440g_clear_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: a prior case may leave queue variables in the process.
+    During: remove both variables before the integration case.
+    After: no pass crosses a test boundary.
+    """
+    monkeypatch.delenv("COLA_PYTEST_PASE", raising=False)
+    monkeypatch.delenv("COLA_PYTEST_FLIGHT_DIR", raising=False)
+
+
+def _440g_rejected(world: World, head: str, lines: list[str]) -> None:
+    """Before: integrate returned a queue refusal.
+    During: check the stable public evidence.
+    After: rc, first line, HEAD and receipts prove no integration occurred.
+    """
+    assert (
+        lines[0]
+        == "NO VERIFICABLE cola de pytest viva: apunta la entrega o pausa la cola"
+    )
+    assert _git(world.motor, "rev-parse", "HEAD") == head
+    assert not it.receipt_path(world.destino, world.tip).exists()
+
+
+@pytest.mark.parametrize(
+    "case", ["sin-pase", "pase-falso", "otro-ticket", "otro-commit"]
+)
+def test_440g_q18_live_queue_blocks_manual_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Before: a real queue holder publishes no usable authorization for this call.
+    During: call integrate through its public API for each refusal form.
+    After: rc 2, exact first line, unchanged HEAD and no receipt are observed.
+    """
+    world_root = tmp_path / case
+    world_root.mkdir()
+    world = _world(world_root)
+    authorization = "auth-440g"
+    payload = (authorization, "0001-WOT-2026-440g", TICKET, world.tip)
+    if case == "otro-ticket":
+        payload = (authorization, payload[1], "WOT-2026-440-other", payload[3])
+        monkeypatch.setenv("COLA_PYTEST_PASE", authorization)
+    elif case == "otro-commit":
+        payload = (authorization, payload[1], payload[2], "0" * 40)
+        monkeypatch.setenv("COLA_PYTEST_PASE", authorization)
+    elif case == "pase-falso":
+        monkeypatch.setenv("COLA_PYTEST_PASE", "token-falso")
+    head = _git(world.motor, "rev-parse", "HEAD")
+    with _440g_titular(world.motor, payload):
+        rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2
+    _440g_rejected(world, head, lines)
+
+
+def test_440g_q18_used_pass_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the holder writes and revokes the exact pass before integration.
+    During: use the revoked token through integrate.
+    After: the live queue is still fail-closed and no receipt is written.
+    """
+    world = _world(tmp_path)
+    authorization = "auth-used"
+    monkeypatch.setenv("COLA_PYTEST_PASE", authorization)
+    head = _git(world.motor, "rev-parse", "HEAD")
+    with _440g_titular(
+        world.motor,
+        (authorization, "0001-WOT-2026-440g", TICKET, world.tip),
+        borrar=True,
+    ):
+        rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2
+    _440g_rejected(world, head, lines)
+
+
+def test_440g_q18_queue_starting_during_the_focales_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: no queue exists at the first look.
+    During: focales starts a real holder before the second look.
+    After: the second queue check rejects before applying the candidate.
+    """
+    world = _world(tmp_path)
+    holder: Any = None
+
+    def gate(*_args: Any, **_kwargs: Any) -> tuple[int, list[str]]:
+        nonlocal holder
+        holder = _440g_titular(world.motor)
+        holder.__enter__()
+        return 0, ["OK 0 focales derivados"]
+
+    monkeypatch.setattr(it, "_ticket_window_focales_gate", gate)
+    head = _git(world.motor, "rev-parse", "HEAD")
+    try:
+        rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    finally:
+        if holder is not None:
+            holder.__exit__(None, None, None)
+    assert rc == 2
+    _440g_rejected(world, head, lines)
+
+
+def test_440g_q18_current_pass_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the live holder publishes the exact ticket and commit pass.
+    During: integrate uses the pass at both queue looks.
+    After: rc 0 advances HEAD and writes the receipt.
+    """
+    world = _world(tmp_path)
+    authorization = "auth-current"
+    monkeypatch.setenv("COLA_PYTEST_PASE", authorization)
+    with _440g_titular(
+        world.motor, (authorization, "0001-WOT-2026-440g", TICKET, world.tip)
+    ):
+        rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0, lines
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+    assert it.receipt_path(world.destino, world.tip).is_file()
+
+
+@pytest.mark.parametrize("stale_file", [False, True])
+def test_440g_q18_without_a_live_queue_nothing_changes(
+    tmp_path: Path, stale_file: bool
+) -> None:
+    """Before: the queue is absent or only an unlocked stale file exists.
+    During: integrate through the normal API.
+    After: both forms proceed and the stale file is not mistaken for a holder.
+    """
+    world_root = tmp_path / str(stale_file)
+    world_root.mkdir()
+    world = _world(world_root)
+    from scripts.flight import cola_pytest as cola
+
+    path = (
+        cola._runner_paths(world.motor).cross_worktree_lock.parent / "cola_pytest.lock"
+    )
+    if stale_file:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\0" + json.dumps({"pid": os.getpid(), "pase": "x"}).encode())
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0, lines
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+    if stale_file:
+        assert path.is_file()
+    else:
+        assert not path.exists()
+
+
+def test_440g_q18_attest_does_not_look(tmp_path: Path) -> None:
+    """Before: a live queue exists and the candidate is already integrated.
+    During: attest the integrated tip.
+    After: attest succeeds without consulting the queue.
+    """
+    world = _world(tmp_path)
+    _git(world.motor, "merge", "--ff-only", "candidate")
+    with _440g_titular(world.motor):
+        rc, lines = it.integrate(
+            TICKET, world.tip, world.destino, world.motor, attest=True
+        )
+    assert rc == 0, lines
+
+
+def test_440g_q18_unreadable_lock_is_rc2(tmp_path: Path) -> None:
+    """Before: the shared lock path is a directory, not a lock file.
+    During: integrate asks the queue guard to inspect it.
+    After: the guard returns rc 2 and leaves HEAD unchanged.
+    """
+    world = _world(tmp_path)
+    from scripts.flight import cola_pytest as cola
+
+    path = (
+        cola._runner_paths(world.motor).cross_worktree_lock.parent / "cola_pytest.lock"
+    )
+    path.mkdir(parents=True, exist_ok=True)
+    head = _git(world.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2
+    assert lines[0].startswith("NO VERIFICABLE")
+    assert _git(world.motor, "rev-parse", "HEAD") == head
+    assert not list((world.destino / it.RECEIPTS_REL).glob("*.json"))
+
+
+def test_440g_q18_focales_do_not_inherit_the_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the live holder has a valid pass for the ticket.
+    During: replace focal execution and inspect only its supplied environment.
+    After: the focal environment has no queue pass and integration succeeds.
+    """
+    world = _world(tmp_path)
+    authorization = "auth-focal"
+    monkeypatch.setenv("COLA_PYTEST_PASE", authorization)
+    seen: list[bool] = []
+
+    def fake_focales(*_args: Any, **kwargs: Any) -> dict[str, str]:
+        seen.append("COLA_PYTEST_PASE" in kwargs["env"])
+        return {"status": "empty"}
+
+    monkeypatch.setattr(it, "derive_and_run_ticket_focales", fake_focales)
+    with _440g_titular(
+        world.motor, (authorization, "0001-WOT-2026-440g", TICKET, world.tip)
+    ):
+        rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0, lines
+    assert seen == [False]
+
+
+@pytest.mark.parametrize("cherry", [False, True])
+def test_440g_q22_commit_after_the_second_look(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cherry: bool
+) -> None:
+    """Before: the gate starts with a stable clean HEAD.
+    During: commit an unrelated file immediately after the second look.
+    After: integration refuses before applying the candidate and writes no receipt.
+    """
+    world = _non_ff_world(tmp_path) if cherry else _world(tmp_path)
+    original = it._motor_changed_during_gate
+    foreign_heads: list[str] = []
+
+    def wrapped(*args: Any, **kwargs: Any) -> str | None:
+        result = original(*args, **kwargs)
+        foreign_heads.append(_commit(world.motor, "ajeno.txt", "ajeno\n", "unrelated"))
+        return result
+
+    monkeypatch.setattr(it, "_motor_changed_during_gate", wrapped)
+    rc, lines = it.integrate(
+        TICKET, "candidate", world.destino, world.motor, cherry_pick=cherry
+    )
+    assert rc == 2
+    assert lines[0].startswith("NO VERIFICABLE el HEAD del motor cambio")
+    assert foreign_heads
+    assert _git(world.motor, "rev-parse", "HEAD") == foreign_heads[0]
+    assert not list((world.destino / it.RECEIPTS_REL).glob("*.json"))
+
+
+@pytest.mark.parametrize("cherry", [False, True])
+def test_440g_q22_commit_between_reread_and_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cherry: bool
+) -> None:
+    """Before: the second look is clean.
+    During: an unrelated commit lands just before merge or cherry-pick.
+    After: ff reports HEAD movement and cherry-pick reports foreign commits.
+    """
+    world = _non_ff_world(tmp_path) if cherry else _world(tmp_path)
+    original = it._git
+    inserted = False
+    foreign_heads: list[str] = []
+
+    def wrapped(repo: Path, *args: str) -> tuple[int, str]:
+        nonlocal inserted
+        operation = args[0] if args else ""
+        if (
+            not inserted
+            and repo.resolve() == world.motor.resolve()
+            and operation in {"merge" if not cherry else "cherry-pick"}
+        ):
+            inserted = True
+            foreign_heads.append(
+                _commit(world.motor, "ajeno.txt", "ajeno\n", "unrelated")
+            )
+        return original(repo, *args)
+
+    monkeypatch.setattr(it, "_git", wrapped)
+    rc, lines = it.integrate(
+        TICKET, "candidate", world.destino, world.motor, cherry_pick=cherry
+    )
+    assert rc == 2
+    if cherry:
+        assert lines[0] == "NO VERIFICABLE commits ajenos en M durante la integracion"
+        assert (world.motor / "ajeno.txt").is_file()
+    else:
+        assert lines[0].startswith("NO VERIFICABLE el HEAD del motor cambio")
+    assert foreign_heads
+    current = _git(world.motor, "rev-parse", "HEAD")
+    if cherry:
+        assert (
+            _git(world.motor, "merge-base", "--is-ancestor", foreign_heads[0], current)
+            == ""
+        )
+    else:
+        assert current == foreign_heads[0]
+    assert not list((world.destino / it.RECEIPTS_REL).glob("*.json"))
