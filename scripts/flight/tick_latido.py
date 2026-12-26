@@ -1365,3 +1365,7 @@ def main(
     After: devuelve el rc del tick.
     """
     return _main_engine(argv, ejecuta=ejecuta, ahora=ahora)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1804,3 +1804,60 @@ def test_599b_b05x2_latido_entero_de_otro_motor(tmp_path, monkeypatch, role) -> 
     assert world.tick(role) == 2
     assert "BLOQUE DISTINTO" in world.output
     assert world.views == []
+
+
+def _ejecuta_tick_como_proceso(
+    tmp_path: Path, *args: str
+) -> subprocess.CompletedProcess:
+    """Before: args describe an isolated CLI invocation. During: run the script from tmp_path. After: return decoded process output."""
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "flight" / "tick_latido.py"), *args],
+        capture_output=True,
+        timeout=60,
+        cwd=tmp_path,
+    )
+    result.stdout = result.stdout.decode(errors="replace")
+    result.stderr = result.stderr.decode(errors="replace")
+    return result
+
+
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_599b_b15_proceso_programar(tmp_path, monkeypatch, role) -> None:
+    """Before: Mundo has a canonical coordinadora heartbeat. During: invoke --programar as a process. After: output and operations remain canonical."""
+    world = Mundo(tmp_path, monkeypatch)
+    before = sorted(path.name for path in world.ops.iterdir())
+    code, cadence = ("CO-901", 15) if role == "coordinadora" else ("CO-900", 30)
+    result = _ejecuta_tick_como_proceso(
+        tmp_path,
+        "--latido",
+        str(world.latidos[role]),
+        "--rol",
+        role,
+        "--programar",
+    )
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == [
+        f"titulo: Latido {code}",
+        "texto: " + world.task_text(role),
+        f'intervalo: {{"type":"interval","everyMs":{cadence * 60000}}}',
+    ]
+    assert result.stderr == ""
+    assert sorted(path.name for path in world.ops.iterdir()) == before
+
+
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_599b_b15_proceso_latido_inexistente(tmp_path, monkeypatch, role) -> None:
+    """Before: the requested heartbeat path is absent. During: invoke the process. After: the CLI reports the contract error."""
+    Mundo(tmp_path, monkeypatch)
+    result = _ejecuta_tick_como_proceso(
+        tmp_path, "--latido", str(tmp_path / "no_existe.md"), "--rol", role
+    )
+    assert result.returncode == 2
+    assert "TICK_LATIDO_ROTO" in result.stdout
+
+
+def test_599b_b15_proceso_sin_argumentos(tmp_path) -> None:
+    """Before: no CLI arguments are supplied. During: invoke the process. After: argparse returns its own error code."""
+    result = _ejecuta_tick_como_proceso(tmp_path)
+    assert result.returncode == 2
+    assert "--latido" in result.stderr
