@@ -421,6 +421,50 @@ def _write_state(path: Path, state: dict) -> None:
         raise
 
 
+def _relevo_outside_package(flight_dir: Path, ops_dir: Path) -> tuple[str, bool] | None:
+    """Measure whether the current relevo has a package-step identity.
+
+    Before: ``ops_dir`` may contain the package step journal and ``flight_dir``
+        may contain the rotation journal and change ledger.
+    During: only when ``relevo_pasos.jsonl`` exists, read the current journal
+        and the matching ``actor_identity`` change record.
+    After: return ``(relevo_id, True)`` when the identity is absent or blank,
+        ``(relevo_id, False)`` when it has a value, or ``None`` when the package
+        step ledger does not exist; malformed required files raise ``ValueError``.
+    """
+    if not (ops_dir / "relevo_pasos.jsonl").exists():
+        return None
+    journal_path = flight_dir / "relevo_journal.json"
+    try:
+        journal = _load_json(journal_path)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"relevo_journal.json ilegible: {journal_path}") from exc
+    relevo_id = journal.get("relevo_id")
+    if not isinstance(relevo_id, str) or not relevo_id.strip():
+        raise ValueError("relevo_journal.json sin relevo_id")
+    changes_path = flight_dir / "roster_changes.jsonl"
+    try:
+        lines = changes_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"registro de cambios ilegible: {changes_path}") from exc
+    matching = None
+    for line_number, raw in enumerate(lines, start=1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"registro de cambios ilegible en linea {line_number}"
+            ) from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"registro de cambios ilegible en linea {line_number}")
+        if row.get("change") == "actor_identity" and row.get("relevo_id") == relevo_id:
+            matching = row
+    paso_id = matching.get("paso_id") if matching is not None else None
+    return relevo_id, not (isinstance(paso_id, str) and paso_id.strip())
+
+
 def _created_after(
     sessions: list[dict],
     active: datetime,
@@ -765,6 +809,22 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             reasons.append("sin IM/TR creados tras el ACTIVO con reporta_a")
         outgoing = _outgoing_code(registry, session, roster)
         urgent_items = []
+        relevo_fuera = _relevo_outside_package(flight_dir, ops_dir)
+        relevo_fuera_id = None
+        if relevo_fuera is not None:
+            relevo_fuera_id, missing_paso_id = relevo_fuera
+            relevo_fuera_key = f"{key}-relevo-fuera-de-guion"
+            if (
+                missing_paso_id
+                and state.get("relevo_fuera_de_guion") != relevo_fuera_id
+            ):
+                urgent_items.append(
+                    (
+                        relevo_fuera_key,
+                        "relevo-fuera-de-guion: "
+                        f"relevo_id={relevo_fuera_id}; falta paso_id",
+                    )
+                )
         if latido_result is not None:
             suffix, detail = latido_result
             urgent_items.append((f"{key}-{suffix}", f"{suffix}: {detail}"))
@@ -887,6 +947,7 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             f"{key}-latido-sin-paridad",
             f"{key}-latido-sin-fichero",
             f"{key}-latido-paridad-ilegible",
+            f"{key}-relevo-fuera-de-guion",
         }
         owned_keys = {
             item_key
@@ -939,6 +1000,12 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
                     f"ERROR: {alert_key}; {message}; comando: {command}",
                     tuple(reasons),
                 )
+            if (
+                alert_key == f"{key}-relevo-fuera-de-guion"
+                and rc == 0
+                and not alert_dry_run
+            ):
+                state["relevo_fuera_de_guion"] = relevo_fuera_id
             active_keys.add(alert_key)
         state["active"] = sorted(active_keys)
         _write_state(state_path, state)

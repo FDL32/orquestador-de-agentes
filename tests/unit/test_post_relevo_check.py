@@ -189,6 +189,139 @@ def _fixture(tmp_path: Path, *, deadline="2026-11-16T17:07:00+00:00"):
     return flight, ops, tmp_path / "backlog.md", registry
 
 
+def _healthy_relevo(flight: Path, registry: dict) -> None:
+    """Add two post-ACK IMs so the fixture has no unrelated post-relevo alert."""
+    registry["sessions"].extend(
+        [
+            {
+                "code": "IM-NEW-1",
+                "role": "implantacion",
+                "started": "2026-11-16T17:08:00+00:00",
+                "status": "ACTIVA",
+                "reporta_a": "CO-IN",
+            },
+            {
+                "code": "IM-NEW-2",
+                "role": "implantacion",
+                "started": "2026-11-16T17:08:30+00:00",
+                "status": "ACTIVA",
+                "reporta_a": "CO-IN",
+            },
+        ]
+    )
+    _write_json(flight / "session_registry.json", registry)
+
+
+def _mark_relevo_without_package_step(flight: Path, ops: Path, paso_id: object) -> str:
+    """Create the minimum real journals for a missing or present package step."""
+    relevo_id = "CO-OLD->CO-IN:relevo-232v"
+    _write_json(flight / "relevo_journal.json", {"relevo_id": relevo_id})
+    _write_jsonl(
+        flight / "roster_changes.jsonl",
+        [{"change": "actor_identity", "relevo_id": relevo_id, "paso_id": paso_id}],
+    )
+    (ops / "relevo_pasos.jsonl").write_text("{}\n", encoding="utf-8")
+    return relevo_id
+
+
+@pytest.mark.parametrize("paso_id", [None, "", "   "])
+def test_232v_v15b_empty_paso_id_emits_urgent_key(
+    paso_id, tmp_path, monkeypatch
+) -> None:
+    """Null and blank actor-step identities are urgent and name the relevo."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    relevo_id = _mark_relevo_without_package_step(flight, ops, paso_id)
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    expected_key = "post-relevo-CO-IN-relevo-fuera-de-guion"
+    matching = [call for call in calls if call[0][0] == expected_key]
+    assert result.rc == 1
+    assert len(matching) == 1
+    assert matching[0][1]["level"] == "URGENTE"
+    assert relevo_id in matching[0][0][1]
+
+
+def test_232v_v15d_present_paso_id_is_silent(tmp_path, monkeypatch) -> None:
+    """A non-blank actor-step identity produces no outside-package alert."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    _mark_relevo_without_package_step(flight, ops, "fase-A")
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append(args) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 0
+    assert not any(
+        call[0] == "post-relevo-CO-IN-relevo-fuera-de-guion" for call in calls
+    )
+
+
+def test_232v_v15e_without_package_steps_does_not_read_bad_journal(
+    tmp_path, monkeypatch
+) -> None:
+    """Without package-step evidence, an unreadable journal stays out of scope."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    (flight / "relevo_journal.json").write_bytes(b"not-json")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 0
+
+
+def test_232v_v15j_bad_journal_with_package_steps_is_rc2(tmp_path) -> None:
+    """Package-step evidence makes an unreadable relevo journal measurable failure."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    (ops / "relevo_pasos.jsonl").write_text("{}\n", encoding="utf-8")
+    (flight / "relevo_journal.json").write_bytes(b"not-json")
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 2
+    assert "relevo_journal.json" in result.message
+
+
+def test_232v_v15g_rc10_retries_then_persists_relevo_id(tmp_path, monkeypatch) -> None:
+    """Limited alert delivery does not consume the relevo; rc 0 does."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    relevo_id = _mark_relevo_without_package_step(flight, ops, None)
+    outcomes = iter((10, 0))
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_alert",
+        lambda *args, **kwargs: calls.append(args) or next(outcomes),
+    )
+
+    first = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    state_after_first = json.loads((ops / "post_relevo_state.json").read_text())
+    second = module.evaluate(flight, ops, backlog, now="2026-11-16T17:21:00+00:00")
+    state_after_second = json.loads((ops / "post_relevo_state.json").read_text())
+
+    key = "post-relevo-CO-IN-relevo-fuera-de-guion"
+    assert first.rc == second.rc == 1
+    assert [call[0] for call in calls].count(key) == 2
+    assert state_after_first.get("relevo_fuera_de_guion") is None
+    assert state_after_second["relevo_fuera_de_guion"] == relevo_id
+
+
 def _materialize_template_latido(tmp_path: Path, output: Path) -> None:
     """Materialize one real coordinator heartbeat from the canonical template."""
     roster = tmp_path / "render-roster.json"
@@ -875,6 +1008,219 @@ def test_alert_key_is_stable_and_public_backoff_handles_repetition(
     clean = module.evaluate(flight, ops, backlog, now="2026-11-16T17:22:00+00:00")
     assert clean.rc == 0
     assert json.loads((ops / "post_relevo_state.json").read_text())["active"] == []
+
+
+def _real_alert_loader(module, monkeypatch):
+    """Keep post-relevo alerting real while silencing only desktop PowerShell."""
+    real_load = module._load_sibling
+    alerts = real_load("comms_alert.py")
+    monkeypatch.setattr(alerts, "notify", lambda *args, **kwargs: 0)
+
+    def load(name):
+        return alerts if name == "comms_alert.py" else real_load(name)
+
+    monkeypatch.setattr(module, "_load_sibling", load)
+    return alerts
+
+
+_MISSING = object()
+
+
+def _write_actor_identity(flight: Path, relevo_id: str, *, paso_id=_MISSING) -> None:
+    """Write one actor identity row with an optional literal field omission."""
+    row = {"change": "actor_identity", "relevo_id": relevo_id}
+    if paso_id is not _MISSING:
+        row["paso_id"] = paso_id
+    (flight / "roster_changes.jsonl").write_text(
+        json.dumps(row) + "\n", encoding="utf-8"
+    )
+
+
+def test_232v_v15a_missing_paso_id_uses_real_event(tmp_path, monkeypatch) -> None:
+    """A legacy identity row without the field reaches the real alert event."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    relevo_id = _mark_relevo_without_package_step(flight, ops, None)
+    _write_actor_identity(flight, relevo_id)
+    alerts = _real_alert_loader(module, monkeypatch)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    key = "post-relevo-CO-IN-relevo-fuera-de-guion"
+    ledger = [
+        json.loads(line)
+        for line in (ops / "comms_ledger.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert result.rc == 1
+    assert any(
+        row.get("a") == key and row.get("resultado") == "ALERT" for row in ledger
+    )
+    assert alerts.load_state()["event:" + key]["owner"] == "post_relevo"
+
+
+def test_232v_v15c_only_other_relevo_identity_still_alerts(
+    tmp_path, monkeypatch
+) -> None:
+    """An actor identity from another relevo does not satisfy the current one."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    relevo_id = _mark_relevo_without_package_step(flight, ops, None)
+    _write_actor_identity(flight, "otro-relevo", paso_id="fase-A")
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append(args) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    key = "post-relevo-CO-IN-relevo-fuera-de-guion"
+    assert result.rc == 1
+    assert any(call[0] == key and relevo_id in call[1] for call in calls)
+
+
+def test_232v_v15d_present_paso_id_is_not_active(tmp_path, monkeypatch) -> None:
+    """A valid package step is silent and leaves no owned urgent key active."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    _mark_relevo_without_package_step(flight, ops, "fase-A")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    state_path = ops / "post_relevo_state.json"
+    state = (
+        json.loads(state_path.read_text()) if state_path.exists() else {"active": []}
+    )
+    assert result.rc == 0
+    assert "post-relevo-CO-IN-relevo-fuera-de-guion" not in state["active"]
+
+
+def test_232v_v15f_real_ledger_resolves_and_preserves_relevo(
+    tmp_path, monkeypatch
+) -> None:
+    """The real event and resolution ledger complete the second tick."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    relevo_id = _mark_relevo_without_package_step(flight, ops, None)
+    alerts = _real_alert_loader(module, monkeypatch)
+
+    first = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    _write_actor_identity(flight, relevo_id, paso_id="fase-A")
+    second = module.evaluate(flight, ops, backlog, now="2026-11-16T17:21:00+00:00")
+
+    key = "post-relevo-CO-IN-relevo-fuera-de-guion"
+    state = json.loads((ops / "post_relevo_state.json").read_text())
+    ledger = [
+        json.loads(line)
+        for line in (ops / "comms_ledger.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert first.rc == 1
+    assert second.rc == 0
+    assert key not in state["active"]
+    assert state["relevo_fuera_de_guion"] == relevo_id
+    assert any(
+        row.get("a") == key and row.get("resultado") == "RESOLVED" for row in ledger
+    )
+    assert alerts.load_state().get("event:" + key) is None
+
+
+def test_232v_v15h_dry_run_does_not_store_relevo_id(tmp_path, monkeypatch) -> None:
+    """Dry-run may report the key but never consumes its relevo identifier."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    relevo_id = _mark_relevo_without_package_step(flight, ops, None)
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", alert_dry_run=True
+    )
+
+    state = json.loads((ops / "post_relevo_state.json").read_text())
+    assert result.rc == 1
+    assert state.get("relevo_fuera_de_guion") != relevo_id
+
+
+def test_232v_v15i_new_relevo_without_identity_alerts_again(
+    tmp_path, monkeypatch
+) -> None:
+    """A different journal relevo is not suppressed by the previous saved id."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    old_id = _mark_relevo_without_package_step(flight, ops, None)
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append(args) or 0
+    )
+    module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    new_id = "CO-OTHER->CO-IN:relevo-232v-2"
+    _write_json(flight / "relevo_journal.json", {"relevo_id": new_id})
+    _write_actor_identity(flight, "otro-relevo", paso_id="fase-A")
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:21:00+00:00")
+
+    key = "post-relevo-CO-IN-relevo-fuera-de-guion"
+    assert old_id != new_id
+    assert result.rc == 1
+    assert sum(call[0] == key for call in calls) == 2
+
+
+def test_232v_v15j_absent_journal_is_named_rc2(tmp_path) -> None:
+    """Package-step evidence with no relevo journal is a named rc-2 error."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _healthy_relevo(flight, registry)
+    (ops / "relevo_pasos.jsonl").write_text("{}\n", encoding="utf-8")
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 2
+    assert "relevo_journal.json" in result.message
+
+
+def test_232v_v17b_norma_has_exact_relevo_flow(tmp_path) -> None:
+    """The normative section contains A-03 once and the exact ordered flow."""
+    path = (
+        Path(__file__).resolve().parents[2]
+        / ".agent/rules/common/arranque_coordinadora_agnostica.md"
+    )
+    lines = path.read_text(encoding="utf-8").splitlines()
+    title = "## Monitorizacion de contexto y planificacion del relevo"
+    index = lines.index(title)
+    section = "\n".join(lines[index : index + 10])
+    flow = [
+        "dia",
+        "preparar",
+        "ensayar",
+        "espera",
+        "fase A",
+        "mensaje A",
+        "ack",
+        "fase B",
+        "latidos",
+        "mensaje B",
+    ]
+    positions = [section.index(f"`{step}`") for step in flow]
+    assert lines[index - 1].startswith("<!-- ACTIVIDAD: A-03")
+    assert sum("ACTIVIDAD: A-03" in line for line in lines) == 1
+    assert positions == sorted(positions)
+    assert "scripts/flight/rotate_coordinator_real.py" not in section
+    assert "render_latido.py --from-template" not in section
+    assert "--parity --latido-file" not in section
+    control = "scripts/flight/post_relevo_check.py#relevo-fuera-de-guion"
+    a03 = next(line for line in lines if "ACTIVIDAD: A-03" in line)
+    a04 = next(line for line in lines if "ACTIVIDAD: A-04" in line)
+    assert "dueno=aqui" in a03
+    assert f"control={control}" in a03
+    assert f"control={control}" in a04
+    assert "control=ninguno" not in a03 + a04
 
 
 def test_m07_p24_se_anade_con_otra_razon_y_separa_dos_co(tmp_path, monkeypatch):

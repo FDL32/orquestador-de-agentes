@@ -1,35 +1,35 @@
 <!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->
 <!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=193 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
-<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md 7ee28b16bd2ef9915197ca52627bdb5664d58af5c83048fa71c7d0134ee29b68 -->
+<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md cbc63d1404030fa3e3d12d91f53229188c3cdabc0939b6762368f38243fdd3dc -->
 <!-- SOURCE_SHA256: .agent/rules/common/t3_lanzamiento_hilos_vuelo.md e9c187b7062ca545d5ca1dfd036f5f8a565ae8c4daadaf0028d037919fbb9c9b -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
-<!-- TIPIFICADAS: 21; con control: 11 -->
+<!-- TIPIFICADAS: 21; con control: 13 -->
 
 | id | nombre | dueno resuelto | estado | programa | control | deuda |
 |---|---|---|---|---|---|---|
 | A-01 | derivar el latido | .agent/rules/common/arranque_coordinadora_agnostica.md:21 | TIPIFICADA | scripts/flight/render_latido.py | scripts/flight/flight_stall_check.py#tick-fuera-de-guion | ninguna |
 | A-02 | programar y deshabilitar el latido | .agent/rules/common/arranque_coordinadora_agnostica.md:58 | TIPIFICADA | scripts/flight/tick_latido.py --programar | scripts/flight/tick_latido.py#scheduled_tasks | ninguna |
-| A-03 | paquete de relevo ARRANQUE + HANDOFF | prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md:1 | TIPIFICADA | scripts/flight/gen_brief_roles.py arranque,scripts/flight/render_latido.py --handoff | ninguno | ninguna |
-| A-04 | fases A/B, ACK y roster | docs/protocol/flight_supervision.md:93 | TIPIFICADA | scripts/flight/rotate_coordinator_real.py | ninguno | ninguna |
-| A-05 | traspaso R6 | .agent/rules/common/arranque_coordinadora_agnostica.md:171 | TIPIFICADA | scripts/flight/registry_ops.py traspaso | scripts/flight/guiones_propios.py#guion-propio | ninguna |
+| A-03 | paquete de relevo ARRANQUE + HANDOFF | .agent/rules/common/arranque_coordinadora_agnostica.md:93 | TIPIFICADA | scripts/flight/gen_brief_roles.py arranque,scripts/flight/render_latido.py --handoff | scripts/flight/post_relevo_check.py#relevo-fuera-de-guion | ninguna |
+| A-04 | fases A/B, ACK y roster | docs/protocol/flight_supervision.md:93 | TIPIFICADA | scripts/flight/rotate_coordinator_real.py | scripts/flight/post_relevo_check.py#relevo-fuera-de-guion | ninguna |
+| A-05 | traspaso R6 | .agent/rules/common/arranque_coordinadora_agnostica.md:178 | TIPIFICADA | scripts/flight/registry_ops.py traspaso | scripts/flight/guiones_propios.py#guion-propio | ninguna |
 | A-06 | asiento, alta y nota en registry | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:26 | TIPIFICADA | scripts/flight/registry_ops.py alta,scripts/flight/registry_ops.py asiento,scripts/flight/registry_ops.py nota | scripts/flight/guiones_propios.py#guion-propio | ninguna |
 | A-07 | settle P24 | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:107 | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-08 | lanzar un IM | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-09 | lanzar un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-10 | brief IM desde el borrador de un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:51 | TIPIFICADA | scripts/flight/gen_brief_roles.py brief-im | ninguno | ninguna |
-| A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | .agent/rules/common/arranque_coordinadora_agnostica.md:199 | TIPIFICADA | scripts/flight/integrate_ticket.py --check-family | ninguno | ninguna |
-| A-12 | integrar un IM y verificar | .agent/rules/common/arranque_coordinadora_agnostica.md:208 | TIPIFICADA | scripts/flight/integrate_ticket.py | scripts/closeout_steps/gates.py#integration_receipts | ninguna |
+| A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | .agent/rules/common/arranque_coordinadora_agnostica.md:206 | TIPIFICADA | scripts/flight/integrate_ticket.py --check-family | ninguno | ninguna |
+| A-12 | integrar un IM y verificar | .agent/rules/common/arranque_coordinadora_agnostica.md:215 | TIPIFICADA | scripts/flight/integrate_ticket.py | scripts/closeout_steps/gates.py#integration_receipts | ninguna |
 | A-13 | alta de backlog con recibo | prompts/backlog_admit.md:54 | TIPIFICADA | scripts/backlog_admit_atomic.py | scripts/check_backlog_admission.py#BACKLOG-ADMISSION-RECIBO | ninguna |
 | A-14 | archivar fila y enmendar ficha | .agent/rules/common/session_artifacts.md:32 | PARCIAL | ninguno | scripts/flight/guiones_propios.py#guion-propio | WOT-2026-090z |
 | A-15 | bucle de lentes P34 | docs/protocol/sistema_agnostico_celdas_y_lentes.md:89 | TIPIFICADA | scripts/flight/record_t3_lens.py record,scripts/ensemble_dispatch.py emit-nonce | scripts/flight/integrate_ticket.py#check_family | ninguna |
 | A-16 | cupo y cambio de cuenta D5 | docs/protocol/ciclo_cuentas_madre_hija.md:86 | PARCIAL | scripts/flight/quota_tick.py | ninguno | pendiente |
-| A-17 | vigilancia de hilos huerfanos | .agent/rules/common/arranque_coordinadora_agnostica.md:226 | PARCIAL | scripts/flight/flight_stall_check.py | ninguno | pendiente |
+| A-17 | vigilancia de hilos huerfanos | .agent/rules/common/arranque_coordinadora_agnostica.md:233 | PARCIAL | scripts/flight/flight_stall_check.py | ninguno | pendiente |
 | A-18 | medir el contexto y avisar del relevo | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:36 | TIPIFICADA | scripts/flight/ctx_tick.py | scripts/flight/flight_stall_check.py#tick-fuera-de-guion | ninguna |
 | A-19 | aviso GO residual, sin puerta | .agent/rules/common/avisos_parada_vuelo.md:224 | TIPIFICADA | scripts/flight/comms_alert.py --event | ninguno | ninguna |
 | A-20 | mensajeria entre sesiones | docs/protocol/flight_supervision.md:371 | TIPIFICADA | scripts/flight/send_with_ledger.py | ninguno | ninguna |
 | A-21 | push, suite y congelacion | .agent/rules/common/flight_push_policy.md:69 | PARCIAL | scripts/flight/close_pipeline.py --cierre-vuelo | scripts/check_push_authority.py#verify_user_authorization | pendiente |
 | A-22 | retirada de disco P7 | docs/protocol/rotacion_disco_vuelo.md:72 | TIPIFICADA | scripts/flight/retire_worktree.py,scripts/flight/p7_retire.py | scripts/flight/guiones_propios.py#guion-propio | ninguna |
 | A-23 | tick_trace, stall y post_relevo | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:53 | TIPIFICADA | scripts/flight/flight_stall_check.py,scripts/flight/tick_trace.py,scripts/flight/post_relevo_check.py | scripts/flight/flight_stall_check.py#tick-fuera-de-guion | ninguna |
-| A-24 | asentar IM, TR o VP terminada | .agent/rules/common/arranque_coordinadora_agnostica.md:119 | TIPIFICADA | ninguno | ninguno | ninguna |
-| A-25 | poner en pausa y reanudar una IM o un TR | .agent/rules/common/arranque_coordinadora_agnostica.md:241 | TIPIFICADA | scripts/flight/registry_ops.py asiento | scripts/flight/flight_stall_check.py#im-sin-asentar-pausada | ninguna |
+| A-24 | asentar IM, TR o VP terminada | .agent/rules/common/arranque_coordinadora_agnostica.md:126 | TIPIFICADA | ninguno | ninguno | ninguna |
+| A-25 | poner en pausa y reanudar una IM o un TR | .agent/rules/common/arranque_coordinadora_agnostica.md:248 | TIPIFICADA | scripts/flight/registry_ops.py asiento | scripts/flight/flight_stall_check.py#im-sin-asentar-pausada | ninguna |

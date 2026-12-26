@@ -89,17 +89,24 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
   Gemini o Claude), cubriendo laboratorios distintos. Prohibido operar con una sola familia.
 - Ningun ticket puede considerarse apto para admision o integracion sin 2 lentes conformes.
 
+<!-- ACTIVIDAD: A-03 | paquete de relevo ARRANQUE + HANDOFF | TIPIFICADA | dueno=aqui | programa=scripts/flight/gen_brief_roles.py arranque,scripts/flight/render_latido.py --handoff | control=scripts/flight/post_relevo_check.py#relevo-fuera-de-guion | deuda=ninguna -->
 ## Monitorizacion de contexto y planificacion del relevo
 
 - Monitorear el consumo de contexto del hilo propio en cada ciclo de latido.
 - Planificar el relevo con antelacion antes de alcanzar saturacion de ventana.
-- Ejecutar la rotacion mediante `scripts/flight/rotate_coordinator_real.py`.
+- El relevo lo hace la supervisora con `scripts/flight/paquete_relevo.py`. Los pasos,
+  en este orden, son: `dia` (solo si ha cambiado el dia UTC), `preparar`, `ensayar`,
+  `espera`, `fase A`, `mensaje A`, `ack`, `fase B`, `latidos`, `mensaje B`.
+  `volver` se usa si no llega el ACK en plazo. `estado` dice cual toca.
+- Las opciones se consultan en `--help`; la cola de pytest se pausa antes de `fase A`
+  y se reanuda tras `fase B`.
+- Rotar por otra via sale en el tick de la entrante como `relevo-fuera-de-guion`.
+  El HANDOFF BORRADOR lo sigue escribiendo la saliente.
 - Consultar `docs/protocol/flight_supervision.md` para el protocolo formal.
 - Mantener la directriz de backend vigente establecida para el vuelo.
 
 <!-- ANCLAS_REMOTAS_TRANSITORIAS: las mueve el lote P4 que libere cada dueno. -->
-<!-- ACTIVIDAD: A-03 | paquete de relevo ARRANQUE + HANDOFF | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md#<!-- Marcadores declarados: | programa=scripts/flight/gen_brief_roles.py arranque,scripts/flight/render_latido.py --handoff | control=ninguno | deuda=ninguna -->
-<!-- ACTIVIDAD: A-04 | fases A/B, ACK y roster | TIPIFICADA | dueno=docs/protocol/flight_supervision.md#El rotador versionado es `scripts/flight/rotate_coordinator_real.py`; sus datos de | programa=scripts/flight/rotate_coordinator_real.py | control=ninguno | deuda=ninguna -->
+<!-- ACTIVIDAD: A-04 | fases A/B, ACK y roster | TIPIFICADA | dueno=docs/protocol/flight_supervision.md#El rotador versionado es `scripts/flight/rotate_coordinator_real.py`; sus datos de | programa=scripts/flight/rotate_coordinator_real.py | control=scripts/flight/post_relevo_check.py#relevo-fuera-de-guion | deuda=ninguna -->
 <!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md### Alta y asiento de IM y TR | programa=scripts/flight/registry_ops.py alta,scripts/flight/registry_ops.py asiento,scripts/flight/registry_ops.py nota | control=scripts/flight/guiones_propios.py#guion-propio | deuda=ninguna -->
 <!-- ACTIVIDAD: A-07 | settle P24 | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md#Asiento de coordinadoras relevadas (paso manual aprobado por el usuario, | programa=ninguno | control=ninguno | deuda=ninguna -->
 <!-- ACTIVIDAD: A-08 | lanzar un IM | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md### Procedimiento | programa=ninguno | control=ninguno | deuda=ninguna -->

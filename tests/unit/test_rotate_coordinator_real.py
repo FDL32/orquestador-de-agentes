@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -3890,3 +3891,105 @@ def _run_586b_b(
         "B",
         *extras,
     )
+
+
+@pytest.mark.parametrize(
+    ("environment_value", "expected"),
+    [("paso-7", "paso-7"), (None, None), ("   ", None)],
+)
+def test_232v_v16_paso_id_comes_from_environment(
+    environment_value, expected, tmp_path, monkeypatch
+) -> None:
+    """Record the package step value, including both empty-value boundaries.
+
+    Before: phase A has a hermetic 586c world and the package-step variable is
+        either populated, absent, or whitespace-only.
+    During: run the real phase-A entry point and decode its actor-identity row.
+    After: only ``paso_id`` varies, with the expected string or JSON null.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    if environment_value is None:
+        monkeypatch.delenv("RELEVO_PASO_ID", raising=False)
+    else:
+        monkeypatch.setenv("RELEVO_PASO_ID", environment_value)
+
+    _run_a_586c(module, fl, backups)
+
+    records = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    actor_record = next(row for row in records if row["change"] == "actor_identity")
+    assert actor_record["paso_id"] == expected
+
+
+def _strip_v16_hours(value):
+    """Normalize only clock-bearing fields for the v16 world comparison."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_v16_hours(item)
+            for key, item in value.items()
+            if key not in {"ts", "started", "phase_a_ts", "ack_deadline"}
+        }
+    if isinstance(value, list):
+        return [_strip_v16_hours(item) for item in value]
+    if isinstance(value, str):
+        return re.sub(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?[+-]\d{2}:\d{2}",
+            "<time>",
+            value,
+        )
+    return value
+
+
+def test_232v_v16_all_other_actor_fields_and_worlds_match(
+    tmp_path, monkeypatch
+) -> None:
+    """All three environment variants preserve the current actor record and world.
+
+    Before: three independent 586c worlds start from identical fixtures.
+    During: run phase A with a value, an absent variable, and whitespace.
+    After: only ``paso_id`` varies; actor keys and normalized roster/registry match.
+    """
+    expected_keys = {
+        "ts",
+        "by",
+        "change",
+        "detail",
+        "reason",
+        "relevo_id",
+        "actor_thread",
+        "actor_code",
+        "paso_id",
+    }
+    worlds = []
+    for index, value in enumerate(("fase-A", None, "   ")):
+        world = tmp_path / f"world-{index}"
+        world.mkdir()
+        module, fl, backups = _world_586c(world)
+        if value is None:
+            monkeypatch.delenv("RELEVO_PASO_ID", raising=False)
+        else:
+            monkeypatch.setenv("RELEVO_PASO_ID", value)
+        _run_a_586c(module, fl, backups)
+        record = next(
+            json.loads(line)
+            for line in (fl / "roster_changes.jsonl").read_text().splitlines()
+            if line and json.loads(line).get("change") == "actor_identity"
+        )
+        assert set(record) == expected_keys
+        assert record["paso_id"] == (
+            value.strip() if isinstance(value, str) and value.strip() else None
+        )
+        worlds.append(
+            (
+                _strip_v16_hours(json.loads((fl / "flight_roster.json").read_text())),
+                _strip_v16_hours(
+                    json.loads((fl / "session_registry.json").read_text())
+                ),
+            )
+        )
+    assert worlds[0] == worlds[1] == worlds[2], repr(worlds)

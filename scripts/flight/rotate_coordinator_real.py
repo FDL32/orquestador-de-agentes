@@ -126,7 +126,12 @@ def _validate_journal_actor(journal: dict, args, actor: str) -> None:
 def _append_actor_identity_record(
     path: Path, *, actor: str, actor_thread: str, relevo_id: str
 ) -> None:
-    """Append the structured A actor identity to roster_changes.jsonl."""
+    """Append the structured A actor identity to roster_changes.jsonl.
+
+    Before: the phase-A actor identity and its relevo identifier are available.
+    During: append the identity record, including the optional package-step id.
+    After: the record contains ``paso_id`` as a non-blank string or ``null``.
+    """
     payload = {
         "ts": now(),
         "by": actor,
@@ -136,6 +141,7 @@ def _append_actor_identity_record(
         "relevo_id": relevo_id,
         "actor_thread": actor_thread,
         "actor_code": actor,
+        "paso_id": os.environ.get("RELEVO_PASO_ID", "").strip() or None,
     }
     try:
         with Path(path).open("a", encoding="utf-8", newline="\n") as handle:

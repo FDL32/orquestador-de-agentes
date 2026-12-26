@@ -300,3 +300,21 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "un fichero por puesto que se reemplaza y las huellas de ficheros borrados se quitan"
+
+  - ruta_o_patron: "<ops_dir>/relevo_pasos.jsonl"
+    script_linea: "scripts/flight/paquete_relevo.py:280"
+    script_contiene: "with path.open(\"a\", encoding=\"utf-8\", newline=\"\\n\") as handle:"
+    dueno: "paquete_relevo.py (WOT-2026-232v)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "gana una linea por paso y no rota"
+
+  - ruta_o_patron: ".agent/runtime/flight/**/diseno/RECIBO_ACK_*.json"
+    script_linea: "scripts/flight/paquete_relevo.py:1040"
+    script_contiene: "os.replace(temporary, path)"
+    dueno: "paquete_relevo.py (WOT-2026-232v)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "se reemplaza y la copia anterior queda en relevo_copias"
