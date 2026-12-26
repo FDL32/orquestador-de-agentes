@@ -92,6 +92,23 @@ def _load_cell_checker():
     return _CELL_CHECKER
 
 
+def _default_store():
+    """Resuelve el almacen por defecto mediante el helper canonico.
+
+    Before: ``user_msgs.py`` existe junto a este modulo y no se ha importado.
+    During: carga el helper por ruta dentro de la funcion y consulta su ruta de base.
+    After: devuelve la ruta por defecto como texto o eleva ``MeasurementError``.
+    """
+    path = Path(__file__).resolve().with_name("user_msgs.py")
+    spec = importlib.util.spec_from_file_location("asiento_user_msgs", path)
+    if spec is None or spec.loader is None:
+        raise MeasurementError("user_msgs no cargable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return str(module._database_path(None))
+
+
 def _parse_json(raw, label):
     """Parsea un objeto JSON.
 
@@ -129,7 +146,7 @@ def _iso_seconds(value):
 def _store_lookup(store):
     """Abre el almacen con la regla canonica de asentamiento.
 
-    Before: ``store`` apunta a statev2.sqlite.
+    Before: ``store`` apunta al almacen de T3.
     During: delega en ``check_cell_conformance._store_lookup`` y empieza una transaccion.
     After: devuelve conexion, lookup de fila y lookup de asentamiento.
     """
@@ -1389,9 +1406,7 @@ def _arg_parser():
     parser.add_argument("--motor-root", required=True)
     parser.add_argument(
         "--store",
-        default=os.environ.get(
-            "T3_STATE_DB", str(Path.home() / ".t3" / "userdata" / "statev2.sqlite")
-        ),
+        default=_default_store(),
     )
     parser.add_argument("--receipts-dir", action="append")
     parser.add_argument("--puesto", choices=("coordinadora", "supervisora"))

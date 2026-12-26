@@ -237,6 +237,15 @@ productores:
       ticket: "T-e"
       criterio_salida: "pin write-once y recibo atomico por sesion de triaje (1 fichero por invocacion; el llamador decide la ruta); sin rotacion propia hasta entonces, sin alta de backlog"
 
+  - ruta_o_patron: ".agent/runtime/flight/**/diseno/custodia/**"
+    script_linea: "scripts/flight/asiento_sesiones.py:1135"
+    script_contiene: "temporary.rename(destination)"
+    dueno: "asiento_sesiones.py (WOT-2026-599a)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "una copia por sesion con cambios sin commit, creada con --custodia; sin rotacion propia hasta entonces, sin alta de backlog"
+
   - ruta_o_patron: ".agent/runtime/authorizations/*.json|.agent/runtime/authorizations/uso.jsonl|.agent/runtime/authorizations/uso.locks/**"
     script_linea: "scripts/flight/autorizacion_fuera_vuelo.py:760"
     script_contiene: "os.replace(temporary, path)"

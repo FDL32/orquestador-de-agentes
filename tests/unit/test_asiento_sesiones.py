@@ -930,3 +930,23 @@ def test_599a_a04_vp_con_padre_no_sale(mundo, tmp_path):
     rows, rc = mundo.revisa()
     assert rows == []
     assert rc == 0
+
+
+@pytest.mark.parametrize("caso", ["con-variable", "sin-variable"])
+def test_599a_store_por_defecto(caso, tmp_path, monkeypatch):
+    """El parser usa la ruta canonica del almacen de T3."""
+    if caso == "con-variable":
+        esperado = tmp_path / "custom.sqlite"
+        monkeypatch.setenv("T3_STATE_DB", str(esperado))
+    else:
+        monkeypatch.delenv("T3_STATE_DB", raising=False)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        esperado = tmp_path / ".t3" / "userdata" / "statev2.sqlite"
+    valor = (
+        _load()
+        ._arg_parser()
+        .parse_args(["--flight-dir", "x", "--motor-root", "y"])
+        .store
+    )
+    igual = Path(valor) == esperado
+    assert igual
