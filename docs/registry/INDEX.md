@@ -14,8 +14,8 @@
 | reference | 41 |
 | script-consumer | 5 |
 | shared | 3 |
-| skill | 49 |
-| **total** | **152** |
+| skill | 50 |
+| **total** | **153** |
 
 ## Entradas
 
@@ -150,6 +150,7 @@
 | skill | `skills/manager-resolve-escalation/SKILL.md` | active | agent | manager | model-invoked | /escalate, /resolve, escalation |
 | skill | `skills/manager-review-implementation/SKILL.md` | active | agent | manager | model-invoked | /approve, /review, code-review |
 | skill | `skills/manager-session-closeout/SKILL.md` | active | agent | manager | model-invoked | /close-session, /closeout, /session-closeout |
+| skill | `skills/memory-admit/SKILL.md` | active | agent | shared | model-invoked | /memory-admit, memory-admit |
 | skill | `skills/memory-consolidate/SKILL.md` | active | agent | shared | model-invoked | /consolidate, /dream-cycle, /memory |
 | skill | `skills/orchestrate-autonomous-ticket-batch/SKILL.md` | active | agent | orchestrator | model-invoked | /orchestrate-autonomous-ticket-batch, batch-autonomo-de-tickets, orchestrate-autonomous-ticket-batch |
 | skill | `skills/orchestrate-child-dispatch-multiticket-multibackend-unlimited/SKILL.md` | active | agent | orchestrator | model-invoked | /orchestrate-child-dispatch, dispatch-hijos-multibackend, orchestrate-child-dispatch-multibackend |
