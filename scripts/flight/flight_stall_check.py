@@ -6844,6 +6844,32 @@ def _check_telegram_poller_liveness(ca, a):
     return 2 if rc == 2 else 1
 
 
+def _check_tick_fuera_de_guion(ca, a, ops):
+    """Detecta un tick de stall ejecutado fuera del tick_latido canonico.
+
+    Before: ``ca`` esta configurado, ``a`` contiene el modo actual y ``ops`` es
+        el directorio de operaciones validado.
+    During: exige ``LATIDO_TICK_ID`` solo cuando existe el ledger de ticks;
+        registra una recaida como evento nuevo y resuelve avisos al volver al
+        camino canonico.
+    After: devuelve 0 en el camino canonico o sin ledger, 1 por aviso y 2 si
+        falla la publicacion del aviso.
+    """
+    path = Path(ops) / "latido_ticks.jsonl"
+    if not path.exists():
+        return 0
+    tick_id = os.environ.get("LATIDO_TICK_ID", "").strip()
+    key = "tick-fuera-de-guion"
+    if tick_id:
+        if f"event:{key}" in ca.load_state():
+            ca.resolve(key, a.dry_run)
+        return 0
+    text = "Ejecuta el tick con tick_latido.py; no invoques flight_stall_check.py directamente"
+    rc = ca.event(key, "URGENTE", None, text, False, a.dry_run, owner="stall")
+    print(f"URGENTE {key} rc_aviso={rc} {text}")
+    return 2 if rc == 2 else 1
+
+
 def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     """Un tick: carga el aviso, resuelve la configuracion, detecta, avisa y guarda el reloj.
 
@@ -6854,6 +6880,8 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     After: rc 0/1/2/3; ``--heartbeat-check`` no escribe ``ts_latido``; en la rama
         normal, ``--dry-run`` no escribe estado, ``ts_latido`` se escribe en cada
         ejecucion no-dry, tambien con ``--baseline``, y el tick real anota el disco.
+        El modo normal y ``--baseline`` comprueban ademas que el tick provenga de
+        ``tick_latido.py`` cuando ya existe su ledger.
     """
     global CFG
     try:
@@ -6914,6 +6942,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         print("resumen:", json.dumps(out, ensure_ascii=False))
         print("test-detector:", a.test_detector, "hallazgos=", len(found))
         return 0 if a.test_detector == "todos" else 1 if found else 0
+    tick_fuera_rc = _check_tick_fuera_de_guion(ca, a, ops) if not a.dry_run else 0
     if causes:
         found.insert(
             0,
@@ -6927,7 +6956,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     if not found and not active_events and not ca.clear_group(a.dry_run):
         print("STALL_CHECK_WARNING: no se pudo limpiar nuestro Group de avisos")
     rc = _notify_all(ca, found, a, out)
-    rc = max(rc, canal_rc, decisiones_rc, parada_rc, poller_rc)
+    rc = max(rc, canal_rc, decisiones_rc, parada_rc, poller_rc, tick_fuera_rc)
     if out.get("huerfano_ciego"):
         rc = 2
     asiento_rc = _asiento_tick()

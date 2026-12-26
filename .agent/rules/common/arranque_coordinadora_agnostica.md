@@ -54,6 +54,13 @@ Tras tomar posesion (Fase B), definir la primera accion y activar el latido:
   - `bindToCurrentThread`: `true` (el pulso retorna a este hilo de coordinacion).
 - El latido actua como red de seguridad periodica (P8/P9) y debe mantenerse activo.
 
+<!-- ACTIVIDAD: A-02 | programar y deshabilitar el latido | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+En un relevo, el latido de los DOS puestos lo genera la supervisora que lo ejecuta, con
+`render_latido.py --from-template` y el roster del momento. Cada sesion programa el suyo con
+lo que imprime `tick_latido.py --programar`. Ningun paso copia ni desplaza el latido, el guion
+de tick ni la tarea de la anterior. Si la plantilla no cubre algo, se escala: no se escribe un
+guion.
+
 ## Paso 3: Verificacion de repositorios y contrato de backlog (repos)
 
 Asegurar integridad de superficies antes de admitir o despachar tickets:
@@ -91,7 +98,6 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 - Mantener la directriz de backend vigente establecida para el vuelo.
 
 <!-- ANCLAS_REMOTAS_TRANSITORIAS: las mueve el lote P4 que libere cada dueno. -->
-<!-- ACTIVIDAD: A-02 | programar y deshabilitar el latido | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
 <!-- ACTIVIDAD: A-03 | paquete de relevo ARRANQUE + HANDOFF | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md:1 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-04 | fases A/B, ACK y roster | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:93 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | TIPIFICADA | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:26 | deuda=ninguna -->

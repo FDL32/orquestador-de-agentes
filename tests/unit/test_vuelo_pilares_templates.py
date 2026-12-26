@@ -474,8 +474,8 @@ def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> 
     assert "{{POWERSHELL}} {{MOTOR_ROOT}}/scripts/flight/notify_user.ps1" in text
     assert text.count("--role {{ROL_ROSTER}}") == 2
     assert text.count("ctx_tick.py") == 4
-    assert text.count("--role coordinadora") == 2
-    assert text.count("--role supervisora") == 2
+    assert text.count("--role coordinadora") == 1
+    assert text.count("--role supervisora") == 3
     coord_block = text[coord_open:coord_end]
     supervisor_block = text[supervisor_open:supervisor_end]
     quota_marker = "{{COMANDO_CUPO_OPCIONAL}}"
@@ -486,7 +486,8 @@ def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> 
     assert quota_bare not in supervisor_block
     assert coord_block.count("ctx_tick.py") == 2
     assert supervisor_block.count("ctx_tick.py") == 2
-    assert coord_block.count("--role coordinadora") == 2
+    assert coord_block.count("--role coordinadora") == 1
+    assert coord_block.count("--role supervisora") == 1
     assert supervisor_block.count("--role supervisora") == 2
     assert "--session-code {{ID_SUPERVISORA}}" in coord_block
     assert "--session-code {{ID_COORDINADORA}}" in supervisor_block
@@ -848,15 +849,15 @@ ARRANQUE_ADDENDUM_FIELDS = (
 
 
 def assert_arranque_canon_latido_protocol(text: str) -> None:
-    """Require the canonical predecessor and template-only creation flags.
+    """Require the canonical predecessor, relevo rule and template-only creation flags.
 
     Before: ``text`` is the complete ARRANQUE coordinator canon.
-    During: count the real renderer flags and require the explicit third-way
-    prohibition in the Step 2 protocol.
+    During: count both real renderer flags and require the explicit third-way
+        prohibition in the Step 2 and relevo protocol.
     After: return silently only when the protocol is mechanically pinned.
     """
-    if text.count("render_latido.py --from-template") != 1:
-        raise ValueError("canon must cite --from-template exactly once")
+    if text.count("render_latido.py --from-template") != 2:
+        raise ValueError("canon must cite --from-template exactly twice")
     if text.count("--parity --latido-file") != 1:
         raise ValueError("canon must cite parity validation exactly once")
     if text.count(THIRD_LATIDO_CREATION_PROHIBITION) != 1:
@@ -1765,3 +1766,19 @@ def test_latido_ordenes_ctx_tick_pasan_thread_id() -> None:
     mutated = text.replace(" --thread-id {{HILO_SUPERVISORA}}", "", 1)
     with pytest.raises(AssertionError):
         _assert_ctx_tick_thread_ids(mutated)
+
+
+def test_599b_template_roles_and_protocol() -> None:
+    """Before: se carga la plantilla y la norma actuales. During: comprueba roles y relevo. After: contrato presente."""
+    text = (TEMPLATES_DIR / "LATIDO_PLANTILLA.md").read_text(encoding="utf-8")
+    assert text.count("--role coordinadora") == 1
+    assert text.count("--role supervisora") == 3
+    assert "tick_latido.py" in text
+    assert "--session-code {{ID_SUPERVISORA}} --role supervisora" in text
+
+
+def test_599b_arranque_protocol_has_two_render_citations() -> None:
+    """Before: se carga el canon de arranque. During: cuenta el renderer en paso 2 y relevo. After: son dos."""
+    text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    assert text.count("render_latido.py --from-template") == 2
+    assert "ACTIVIDAD: A-02 | programar y deshabilitar el latido | TIPIFICADA" in text

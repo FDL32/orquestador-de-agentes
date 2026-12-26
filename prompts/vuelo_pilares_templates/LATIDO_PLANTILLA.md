@@ -47,8 +47,8 @@
 11. Tiempos muertos: aplica P9 (RATIFICADA, vinculante); huecos IM/TR: `hueco-puestos`.
     Cola sin trabajo: aplica P8 (RATIFICADA, vinculante).
 
-12. Ante avisos de parada, emite órdenes con rc literal y rutas mediante los
-    marcadores disponibles.
+12. Ejecuta el bloque de tick de tu rol con `tick_latido.py`, sin otro guion ni filtrar
+    su salida. Ante avisos de parada, emite órdenes con rc literal y rutas mediante los marcadores disponibles.
 
     <!-- LATIDO_TICK_BLOCK_VERSION: 2 -->
     ```text
@@ -60,7 +60,7 @@
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/tick_trace.py --ops-dir {{OPS_DIR}} --coordinator {{ID_PROPIO}} --roster-sha12 <roster-sha12> --guard-rc <guard-rc> --quota-rc <quota-rc> --quota-summary <quota-summary>
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert --ops-dir {{OPS_DIR}} --roster-path {{FLIGHT_DIR}}/flight_roster.json --latido-file coordinadora={{LATIDO_COORDINADORA}} --latido-file supervisora={{LATIDO_SUPERVISORA}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir> --session-code {{ID_PROPIO}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker> --thread-id {{HILO_PROPIO}}
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir-supervisora> --session-code {{ID_SUPERVISORA}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker-supervisora> --thread-id {{HILO_SUPERVISORA}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir-supervisora> --session-code {{ID_SUPERVISORA}} --role supervisora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker-supervisora> --thread-id {{HILO_SUPERVISORA}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}} --role {{ROL_ROSTER}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/post_relevo_check.py --flight-dir {{FLIGHT_DIR}} --ops-dir {{OPS_DIR}} --backlog {{BACKLOG}}
     ```

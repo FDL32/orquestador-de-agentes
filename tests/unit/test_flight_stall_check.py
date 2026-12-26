@@ -220,6 +220,7 @@ class Box:
             "NAN_OPENCODE_DB",
             "NAN_KILO_DB",
             "AGENT_PROJECT_ROOT",
+            "LATIDO_TICK_ID",
         ):
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv("NAN_OPENCODE_DB", "")
@@ -838,6 +839,103 @@ def test_fila116_ts_latido_en_cada_tick_no_dry_tambien_baseline_y_sin_ts_tarea(b
     box.tick("--baseline")
     assert box.stall_state()["ts_latido"] == box.clock.now
     assert not (box.ops / "task_state.json").exists()
+
+
+def test_599b_b08t_1_normal_sin_variable(box):
+    """Before: existe ledger sin identidad y no hay variable. During: se ejecuta un tick normal. After: hay un evento y un envio exactos."""
+    (box.ops / "latido_ticks.jsonl").write_text("{}\n", encoding="utf-8")
+    result = box.tick()
+    assert result.rc == 1
+    assert result.events == [("tick-fuera-de-guion", "URGENTE", "stall")]
+    assert len(result.sent) == 1
+    assert "tick_latido.py" in result.sent[0][1]
+
+
+def test_599b_b08t_2_baseline_sin_variable(box):
+    """Before: existe ledger sin identidad y no hay variable. During: se ejecuta baseline. After: hay evento y envio sin MARK."""
+    (box.ops / "latido_ticks.jsonl").write_text("{}\n", encoding="utf-8")
+    result = box.tick("--baseline")
+    assert result.events == [("tick-fuera-de-guion", "URGENTE", "stall")]
+    assert len(result.sent) == 1
+    assert "MARK:tick-fuera-de-guion" not in result.out
+
+
+def test_599b_b08t_3_variable_normal_y_baseline(box):
+    """Before: existe ledger e identidad de tick. During: se ejecutan normal y baseline. After: no hay evento fuera de guion."""
+    (box.ops / "latido_ticks.jsonl").write_text("{}\n", encoding="utf-8")
+    box.monkeypatch.setenv("LATIDO_TICK_ID", "CO-901-1")
+    normal = box.tick()
+    baseline = box.tick("--baseline")
+    assert normal.events == []
+    assert baseline.events == []
+
+
+def test_599b_b08t_4_sin_ledger_sin_variable(box):
+    """Before: no existe ledger ni identidad de tick. During: se ejecuta tick normal. After: no hay evento."""
+    result = box.tick()
+    assert result.events == []
+
+
+@pytest.mark.parametrize(
+    "mode,expected_rc,marker",
+    [
+        ("--dry-run", 0, "resumen:"),
+        ("--self-check", 0, "self-check:"),
+        ("--heartbeat-check", 0, "heartbeat-check:"),
+        ("--vigilance-check", 0, None),
+        ("--test-detector", 0, "resumen:"),
+        ("--p8-gaps", 0, None),
+    ],
+    ids=[
+        "dry-run",
+        "self-check",
+        "heartbeat-check",
+        "vigilance-check",
+        "test-detector",
+        "p8-gaps",
+    ],
+)
+def test_599b_b08t_5_modos_excluidos(box, mode, expected_rc, marker) -> None:
+    """Before: no hay variable y el estado de heartbeat es fresco. During: se ejecuta un modo valido. After: no hay evento y rc/salida son exactos."""
+    (box.ops / "latido_ticks.jsonl").write_text("{}\n", encoding="utf-8")
+    (box.ops / "stall_state.json").write_text(
+        json.dumps({"ts_latido": box.clock.now, "motor_sucio": 0}), encoding="utf-8"
+    )
+    if mode == "--vigilance-check":
+        assert not (box.ops / "watchdog_state.json").exists()
+        result = box.tick(mode)
+    elif mode == "--p8-gaps":
+        result = box.tick("--p8-gaps", "--t3-new-rows", "0")
+    else:
+        result = box.tick(mode)
+    assert result.rc == expected_rc
+    assert result.events == []
+    if mode == "--vigilance-check":
+        assert (
+            json.loads((box.ops / "watchdog_state.json").read_text(encoding="utf-8"))[
+                "detector_ticks"
+            ]
+            == 1
+        )
+    elif mode == "--p8-gaps":
+        assert result.out.startswith("p8-gaps: {")
+    else:
+        assert marker in result.out
+
+
+def test_599b_b08t_6_resuelve_y_recae(box) -> None:
+    """Before: alerta fuera de guion no resuelta. During: se resuelve con variable y se quita. After: avisa, resuelve y avisa."""
+    (box.ops / "latido_ticks.jsonl").write_text("{}\n", encoding="utf-8")
+    first = box.tick()
+    box.monkeypatch.setenv("LATIDO_TICK_ID", "CO-901-1")
+    second = box.tick()
+    assert "event:tick-fuera-de-guion" not in box.ca_state()
+    box.monkeypatch.delenv("LATIDO_TICK_ID", raising=False)
+    third = box.tick()
+    assert first.events == [("tick-fuera-de-guion", "URGENTE", "stall")]
+    assert second.events == []
+    assert third.events == [("tick-fuera-de-guion", "URGENTE", "stall")]
+    assert "event:tick-fuera-de-guion" in box.ca_state()
 
 
 def test_fila115_dry_run_no_escribe_estado_ni_ledger_ni_comms_alert(box):

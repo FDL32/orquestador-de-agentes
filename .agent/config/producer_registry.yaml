@@ -281,3 +281,13 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "politica de retencion y archivado para entradas, eventos, salidas y cerrojos de la cola; sin rotacion propia hasta entonces, sin alta de backlog"
+
+  - ruta_o_patron: "<ops_dir>/tick_<rol>_<codigo>_<fecha>.txt|<ops_dir>/latido_ticks.jsonl"
+    script_linea: "scripts/flight/tick_latido.py:1201"
+    script_contiene: "with output_path.open(\"wb\") as handle:"
+    dueno: "tick_latido.py (WOT-2026-599b)"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/tick_latido.py:857"
+      herramienta_contiene: "path.unlink()"
+      parametro: "los .txt se borran a los 7 dias por mtime; latido_ticks.jsonl conserva una linea por tick y no rota"
