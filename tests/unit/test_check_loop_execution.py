@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -5387,3 +5388,495 @@ def test_580c_c06_contract_audit_sin_objeto_sigue_acreditando() -> None:
         len(cle.structurally_valid_rounds([historical], emitted, commit_sha="abc")) == 1
     )
     assert cle.structurally_valid_rounds([ficha], emitted, commit_sha="abc") == []
+
+
+# WOT-2026-246h: fixture de Git sin mktree, para conservar rutas con barras.
+@pytest.fixture(scope="module")
+def _reloc_repo(tmp_path_factory):
+    """DoD r-01..r-10. Before: fabrica temporal. During: commits sin git config. After: helpers."""
+    root = tmp_path_factory.mktemp("wot-246h-reloc")
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    nl = chr(10)
+
+    def git(*args, input_bytes=None):
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                *args,
+            ],
+            input=input_bytes,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+
+    def commit(parent, files, subject):
+        (root / ".git" / "index").unlink(missing_ok=True)
+        for name, value in files.items():
+            mode, content = value if isinstance(value, tuple) else ("100644", value)
+            blob = git(
+                "hash-object", "-w", "--stdin", input_bytes=content.encode("ascii")
+            )
+            git(
+                "update-index", "--add", "--cacheinfo", f"{mode},{blob.decode()},{name}"
+            )
+        tree = git("write-tree").decode("ascii")
+        args = (
+            ["commit-tree", tree] + (["-p", parent] if parent else []) + ["-m", subject]
+        )
+        return git(*args).decode("ascii")
+
+    reg = ".agent/config/producer_registry.yaml"
+
+    def ent(name, line=10):
+        return (
+            f'  - ruta: "{name}"'
+            + nl
+            + f"    linea: {line}"
+            + nl
+            + "    clase: efimero"
+            + nl
+            + "    deuda:"
+            + nl
+            + '      ticket: "T-e"'
+            + nl
+            + '      salida: "igual"'
+            + nl
+            + nl
+        )
+
+    def registry(*entries):
+        return "productores:" + nl + "".join(entries)
+
+    def par(base_s, source_files, base_t, target_files):
+        sha_a = commit(None, base_s, "WOT-2026-901a: base")
+        sha_b = commit(sha_a, base_t, "WOT-2026-902b: otro")
+        return (
+            commit(sha_b, target_files, "WOT-2026-777a: cambio"),
+            commit(sha_a, source_files, "WOT-2026-777a: cambio"),
+        )
+
+    a, b, c, z = (ent(name) for name in ("a", "b", "c", "z"))
+    b2 = ent("b", 20)
+    target, source = par(
+        {reg: registry(a, b, c), "f": "1" + nl},
+        {reg: registry(a, b2, c), "f": "2" + nl},
+        {reg: registry(z, a, b, c), "f": "1" + nl},
+        {reg: registry(z, a, b2, c), "f": "2" + nl},
+    )
+    git("update-ref", "refs/heads/main", target)
+    git("symbolic-ref", "HEAD", "refs/heads/main")
+    return SimpleNamespace(
+        root=root,
+        reg=reg,
+        target=target,
+        source=source,
+        git=git,
+        par=par,
+        ent=ent,
+        registry=registry,
+    )
+
+
+def _246h_dest(tmp_path, sha, nonce="N-S"):
+    """DoD r-01. Before: sha fuente. During: dos lentes. After: destino listo."""
+    return _eq_dest(
+        tmp_path,
+        _eq_rows(sha, "BA03", "BA07", nonce=nonce),
+        [_eq_emit(sha, nonce=nonce)],
+    )
+
+
+def _246h_audit(repo, tmp_path, target, source, root=None):
+    """DoD r-01. Before: pareja. During: auditoria. After: veredicto."""
+    return _eq_audit(root or repo.root, _246h_dest(tmp_path, source), target)
+
+
+def _246h_pair(repo, sha):
+    """DoD r-10. Before: sha existe. During: resuelve padre. After: devuelve pareja."""
+    return repo.git("rev-parse", f"{sha}^").decode("ascii"), sha
+
+
+def _246h_rechazo(repo, tmp_path, target, source):
+    """DoD r-03..r-09. Before: firmas presentes. During: audita. After: rojo sin equivalentes."""
+    target_sig = cle._diff_signature(repo.root, *_246h_pair(repo, target))
+    source_sig = cle._diff_signature(repo.root, *_246h_pair(repo, source))
+    assert (
+        target_sig is not None and source_sig is not None and target_sig != source_sig
+    )
+    verdict = _246h_audit(repo, tmp_path, target, source)
+    assert verdict["ok"] is False
+    assert verdict["equivalentes"] == []
+
+
+def _246h_casos(repo):
+    """DoD r-03/r-04/r-05/r-08. Before: helpers. During: arboles. After: diccionario."""
+    r = repo.reg
+    a, b, _c, z = (repo.ent(name) for name in ("a", "b", "c", "z"))
+    b2 = repo.ent("b", 20)
+    nl = chr(10)
+    old = nl.join(("1", "2", "3", "4", "5", ""))
+    changed = nl.join(("1", "2", "3", "4", "X", ""))
+    return {
+        "r03_otro_fichero": (
+            {"s.py": old},
+            {"s.py": changed},
+            {"s.py": "0" + nl + old},
+            {"s.py": "0" + nl + changed},
+        ),
+        "r03_junto_al_registro": (
+            {"s.py": old, r: repo.registry(a, b)},
+            {"s.py": changed, r: repo.registry(a, b2)},
+            {"s.py": "0" + nl + old, r: repo.registry(z, a, b)},
+            {"s.py": "0" + nl + changed, r: repo.registry(z, a, b2)},
+        ),
+        "r04_otra_carpeta": (
+            {"x/" + r: repo.registry(a, b)},
+            {"x/" + r: repo.registry(a, b2)},
+            {"x/" + r: repo.registry(z, a, b)},
+            {"x/" + r: repo.registry(z, a, b2)},
+        ),
+        "r04_en_la_raiz": (
+            {"producer_registry.yaml": repo.registry(a, b)},
+            {"producer_registry.yaml": repo.registry(a, b2)},
+            {"producer_registry.yaml": repo.registry(z, a, b)},
+            {"producer_registry.yaml": repo.registry(z, a, b2)},
+        ),
+        "r05_otro_valor": (
+            {r: repo.registry(a, b)},
+            {r: repo.registry(a, b2)},
+            {r: repo.registry(z, a, b)},
+            {r: repo.registry(z, a, repo.ent("b", 21))},
+        ),
+        "r05_solo_espacios": (
+            {r: repo.registry(a, b)},
+            {r: repo.registry(a, b2)},
+            {r: repo.registry(z, a, b)},
+            {r: repo.registry(z, a, b2).replace("linea: 20", "linea:  20")},
+        ),
+        "r08_ruta_de_mas_en_t": (
+            {r: repo.registry(a, b), "f": "1" + nl},
+            {r: repo.registry(a, b2), "f": "1" + nl},
+            {r: repo.registry(z, a, b), "f": "1" + nl},
+            {r: repo.registry(z, a, b2), "f": "2" + nl},
+        ),
+        "r08_ruta_de_mas_en_s": (
+            {r: repo.registry(a, b), "f": "1" + nl},
+            {r: repo.registry(a, b2), "f": "2" + nl},
+            {r: repo.registry(z, a, b), "f": "1" + nl},
+            {r: repo.registry(z, a, b2), "f": "1" + nl},
+        ),
+        "r08_modo_solo_en_t": (
+            {r: repo.registry(a, b)},
+            {r: repo.registry(a, b2)},
+            {r: repo.registry(z, a, b)},
+            {r: ("100755", repo.registry(z, a, b2))},
+        ),
+        "r08_modo_en_los_dos": (
+            {r: repo.registry(a, b)},
+            {r: ("100755", repo.registry(a, b2))},
+            {r: repo.registry(z, a, b)},
+            {r: ("100755", repo.registry(z, a, b2))},
+        ),
+        "r08_nace": (
+            {"f": "1" + nl},
+            {"f": "1" + nl, r: repo.registry(a)},
+            {"f": "1" + nl, "g": "x" + nl},
+            {"f": "1" + nl, "g": "x" + nl, r: repo.registry(z, a)},
+        ),
+        "r08_desaparece": (
+            {"f": "1" + nl, r: repo.registry(a, b)},
+            {"f": "1" + nl},
+            {"f": "1" + nl, r: repo.registry(z, a, b)},
+            {"f": "1" + nl},
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "r03_otro_fichero",
+        "r03_junto_al_registro",
+        "r04_otra_carpeta",
+        "r04_en_la_raiz",
+        "r05_otro_valor",
+        "r05_solo_espacios",
+        "r08_ruta_de_mas_en_t",
+        "r08_ruta_de_mas_en_s",
+        "r08_modo_solo_en_t",
+        "r08_modo_en_los_dos",
+        "r08_nace",
+        "r08_desaparece",
+    ],
+)
+def test_246h_r03_r04_r05_r08_rechazos(_reloc_repo, tmp_path, case_id) -> None:
+    """DoD r-03/r-04/r-05/r-08. Before: caso. During: cuatro arboles. After: rechazo."""
+    base_s, source_files, base_t, target_files = _246h_casos(_reloc_repo)[case_id]
+    target, source = _reloc_repo.par(base_s, source_files, base_t, target_files)
+    _246h_rechazo(_reloc_repo, tmp_path, target, source)
+
+
+def test_246h_r01_ancla_movida_cuenta_las_dos_lentes(_reloc_repo, tmp_path) -> None:
+    """DoD r-01. Before: entrada anterior. During: dos lentes. After: lista completa."""
+    verdict = _246h_audit(_reloc_repo, tmp_path, _reloc_repo.target, _reloc_repo.source)
+    assert verdict["ok"] is True
+    assert verdict["equivalentes"] == [
+        {
+            "commit_sha": _reloc_repo.source,
+            "nonce": "N-S",
+            "backend_keys": ["BA03", "BA07"],
+            "difieren": [_reloc_repo.reg],
+        }
+    ]
+
+
+def test_246h_r02_entrada_nueva_al_final(_reloc_repo, tmp_path) -> None:
+    """DoD r-02. Before: entrada final. During: pareja. After: lista completa."""
+    a, b, z = (_reloc_repo.ent(name) for name in ("a", "b", "z"))
+    new = _reloc_repo.ent("nuevo")
+    target, source = _reloc_repo.par(
+        {_reloc_repo.reg: _reloc_repo.registry(a, b)},
+        {_reloc_repo.reg: _reloc_repo.registry(a, b, new)},
+        {_reloc_repo.reg: _reloc_repo.registry(z, a, b)},
+        {_reloc_repo.reg: _reloc_repo.registry(z, a, b, new)},
+    )
+    verdict = _246h_audit(_reloc_repo, tmp_path, target, source)
+    assert verdict["ok"] is True
+    assert verdict["equivalentes"] == [
+        {
+            "commit_sha": source,
+            "nonce": "N-S",
+            "backend_keys": ["BA03", "BA07"],
+            "difieren": [_reloc_repo.reg],
+        }
+    ]
+
+
+def test_246h_r04_lista_y_ruta_completa(_reloc_repo) -> None:
+    """DoD r-04(a/b). Before: igual nombre. During: conjunto. After: ruta completa."""
+    assert frozenset({".agent/config/producer_registry.yaml"}) == cle.RELOCATABLE_PATHS
+    assert "producer_registry.yaml" not in cle.RELOCATABLE_PATHS
+    assert _246h_casos(_reloc_repo)["r04_otra_carpeta"]
+
+
+def test_246h_r06_mismo_texto_otra_entrada_rechaza(_reloc_repo, tmp_path) -> None:
+    """DoD r-06. Before: b y c. During: hunks iguales. After: rechazo."""
+    a, b, c, z = (_reloc_repo.ent(name) for name in ("a", "b", "c", "z"))
+    target, source = _reloc_repo.par(
+        {_reloc_repo.reg: _reloc_repo.registry(a, b, c)},
+        {_reloc_repo.reg: _reloc_repo.registry(a, _reloc_repo.ent("b", 20), c)},
+        {_reloc_repo.reg: _reloc_repo.registry(z, a, b, c)},
+        {_reloc_repo.reg: _reloc_repo.registry(z, a, b, _reloc_repo.ent("c", 20))},
+    )
+    pt, ps = _246h_pair(_reloc_repo, target)[0], _246h_pair(_reloc_repo, source)[0]
+    th, sh = (
+        cle._path_hunks(_reloc_repo.root, pt, target, _reloc_repo.reg),
+        cle._path_hunks(_reloc_repo.root, ps, source, _reloc_repo.reg),
+    )
+    assert th is not None and th == sh
+    _246h_rechazo(_reloc_repo, tmp_path, target, source)
+
+
+def test_246h_r07_cambio_parcial_rechaza(_reloc_repo, tmp_path) -> None:
+    """DoD r-07. Before: otro ticket mueve a. During: fusion sola. After: rechazo."""
+    a, b, c = (_reloc_repo.ent(name) for name in ("a", "b", "c"))
+    base_s = {_reloc_repo.reg: _reloc_repo.registry(a, b, c)}
+    source_files = {
+        _reloc_repo.reg: _reloc_repo.registry(
+            _reloc_repo.ent("a", 11), b, _reloc_repo.ent("c", 20)
+        )
+    }
+    base_t = {_reloc_repo.reg: _reloc_repo.registry(_reloc_repo.ent("a", 11), b, c)}
+    target, source = _reloc_repo.par(base_s, source_files, base_t, source_files)
+    pt, ps = _246h_pair(_reloc_repo, target)[0], _246h_pair(_reloc_repo, source)[0]
+    bt = cle._git_bytes(_reloc_repo.root, ["show", f"{pt}:{_reloc_repo.reg}"])
+    bs = cle._git_bytes(_reloc_repo.root, ["show", f"{ps}:{_reloc_repo.reg}"])
+    ss = cle._git_bytes(_reloc_repo.root, ["show", f"{source}:{_reloc_repo.reg}"])
+    tt = cle._git_bytes(_reloc_repo.root, ["show", f"{target}:{_reloc_repo.reg}"])
+    assert cle._merge_blobs(_reloc_repo.root, bt, bs, ss) == tt
+    _246h_rechazo(_reloc_repo, tmp_path, target, source)
+
+
+@pytest.mark.parametrize("failure", ["merge", "cat"])
+def test_246h_r09_a_b_fallo_git_rechaza_y_limpia(
+    _reloc_repo, tmp_path, monkeypatch, failure
+) -> None:
+    """DoD r-09(a/b). Before: falla Git. During: audita. After: rojo y limpieza."""
+    folder = tmp_path / "empty"
+    folder.mkdir()
+    real_git, seen = cle._git_bytes, []
+
+    def broken(root, args, stdin=None):
+        if (failure == "merge" and args[:1] == ["merge-file"]) or (
+            failure == "cat" and args[:2] == ["cat-file", "blob"]
+        ):
+            seen.append(args)
+            return None
+        return real_git(root, args, stdin)
+
+    monkeypatch.setattr(cle, "_git_bytes", broken)
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    _246h_rechazo(_reloc_repo, tmp_path, _reloc_repo.target, _reloc_repo.source)
+    assert seen and list(folder.iterdir()) == []
+
+
+def test_246h_r09_c_conflicto_real_rechaza_y_limpia(
+    _reloc_repo, tmp_path, monkeypatch
+) -> None:
+    """DoD r-09(c). Before: cambio pegado. During: hunk y conflicto. After: rechazo y limpieza."""
+    a = _reloc_repo.ent("a")
+    target, source = _reloc_repo.par(
+        {_reloc_repo.reg: _reloc_repo.registry(a, _reloc_repo.ent("b"))},
+        {_reloc_repo.reg: _reloc_repo.registry(a, _reloc_repo.ent("b", 20))},
+        {_reloc_repo.reg: _reloc_repo.registry(a, _reloc_repo.ent("B"))},
+        {_reloc_repo.reg: _reloc_repo.registry(a, _reloc_repo.ent("B", 20))},
+    )
+    pt, ps = _246h_pair(_reloc_repo, target)[0], _246h_pair(_reloc_repo, source)[0]
+    th, sh = (
+        cle._path_hunks(_reloc_repo.root, pt, target, _reloc_repo.reg),
+        cle._path_hunks(_reloc_repo.root, ps, source, _reloc_repo.reg),
+    )
+    assert th is not None and th == sh
+    assert (
+        cle._merge_blobs(
+            _reloc_repo.root,
+            cle._git_bytes(_reloc_repo.root, ["show", f"{pt}:{_reloc_repo.reg}"]),
+            cle._git_bytes(_reloc_repo.root, ["show", f"{ps}:{_reloc_repo.reg}"]),
+            cle._git_bytes(_reloc_repo.root, ["show", f"{target}:{_reloc_repo.reg}"]),
+        )
+        is None
+    )
+    folder = tmp_path / "empty"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    _246h_rechazo(_reloc_repo, tmp_path, target, source)
+    assert list(folder.iterdir()) == []
+
+
+def test_246h_r10_worktree_enlazado_audita_en_verde(_reloc_repo, tmp_path) -> None:
+    """DoD r-10. Before: worktree. During: auditoria y estado. After: verde con ruta."""
+    worktree = tmp_path / "linked"
+    _reloc_repo.git("worktree", "add", "--detach", str(worktree), _reloc_repo.target)
+    try:
+        assert (worktree / ".git").is_file()
+        before = _reloc_repo.git("-C", str(worktree), "status", "--porcelain")
+        verdict = _246h_audit(
+            _reloc_repo, tmp_path, _reloc_repo.target, _reloc_repo.source, root=worktree
+        )
+        after = _reloc_repo.git("-C", str(worktree), "status", "--porcelain")
+        assert before == after and verdict["ok"] is True
+        assert verdict["equivalentes"][0]["difieren"] == [_reloc_repo.reg]
+    finally:
+        _reloc_repo.git("worktree", "remove", "--force", str(worktree))
+
+
+def test_246h_r11_a_cli_imprime_equivalencia_recolocada(
+    _reloc_repo, tmp_path, monkeypatch, capsys
+) -> None:
+    """DoD r-11(a). Before: dos nonces. During: main y recibo. After: linea nueva una vez."""
+    monkeypatch.setattr(cle, "MOTOR_ROOT", _reloc_repo.root)
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_reloc_repo.source, "BA03", "BA07", nonce="N-1")
+        + _eq_rows(_reloc_repo.source, "BA03", "BA07", nonce="N-2"),
+        [
+            _eq_emit(_reloc_repo.source, nonce="N-1"),
+            _eq_emit(_reloc_repo.source, nonce="N-2"),
+        ],
+    )
+    assert (
+        cle.main(
+            [
+                "--project-root",
+                str(dest),
+                "--commit-sha",
+                _reloc_repo.target,
+                "--deliverable-type",
+                "documentation",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    line = f"EQUIVALENCIA-RECOLOCADA {_reloc_repo.target} <- {_reloc_repo.source}: difiere {_reloc_repo.reg}"
+    assert out.count(line) == 1
+    assert (
+        out.count(f"EQUIVALENCIA {_reloc_repo.target} <- {_reloc_repo.source}: BA03")
+        == 1
+    )
+    assert (
+        out.count(f"EQUIVALENCIA {_reloc_repo.target} <- {_reloc_repo.source}: BA07")
+        == 1
+    )
+    receipt = next(
+        json.loads(x)["loop_exec_receipt"]
+        for x in out.splitlines()
+        if "loop_exec_receipt" in x
+    )
+    assert len(receipt["equivalentes"]) == 2
+    assert all(
+        item.get("difieren") == [_reloc_repo.reg] for item in receipt["equivalentes"]
+    )
+
+
+def test_246h_r11_b_identico_sin_difieren(_eq_repo, tmp_path) -> None:
+    """DoD r-11(b). Before: raw identico. During: audita. After: sin difieren."""
+    verdict = _eq_audit(
+        _eq_repo.root,
+        _eq_dest(
+            tmp_path,
+            _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+            [_eq_emit(_eq_repo.sha["S"])],
+        ),
+        _eq_repo.sha["T"],
+    )
+    assert verdict["ok"] is True
+    assert all("difieren" not in item for item in verdict["equivalentes"])
+    assert "EQUIVALENCIA-RECOLOCADA" not in "".join(
+        cle.equivalence_lines(_eq_repo.sha["T"], verdict["equivalentes"])
+    )
+
+
+def test_246h_r11_c_equivalence_lines_lista_completa() -> None:
+    """DoD r-11(c). Before: dos nonces. During: listas con y sin ruta. After: listas completas."""
+    route = ".agent/config/producer_registry.yaml"
+    entries = [
+        {
+            "commit_sha": "S",
+            "nonce": "N-1",
+            "backend_keys": ["BA03", "BA07"],
+            "difieren": [route],
+        },
+        {
+            "commit_sha": "S",
+            "nonce": "N-2",
+            "backend_keys": ["BA03", "BA07"],
+            "difieren": [route],
+        },
+    ]
+    assert cle.equivalence_lines("T", entries) == [
+        "EQUIVALENCIA T <- S: BA03",
+        "EQUIVALENCIA T <- S: BA07",
+        "EQUIVALENCIA-RECOLOCADA T <- S: difiere " + route,
+    ]
+    without = [{key: value for key, value in entries[0].items() if key != "difieren"}]
+    assert cle.equivalence_lines("T", without) == [
+        "EQUIVALENCIA T <- S: BA03",
+        "EQUIVALENCIA T <- S: BA07",
+    ]
+
+
+def test_246h_r11_d_relectura_fallida_no_cambia_veredicto(
+    _reloc_repo, tmp_path, monkeypatch
+) -> None:
+    """DoD r-11(d). Before: relectura falla. During: devuelve []. After: verde sin clave."""
+    monkeypatch.setattr(cle, "relocated_paths", lambda *args, **kwargs: [])
+    verdict = _246h_audit(_reloc_repo, tmp_path, _reloc_repo.target, _reloc_repo.source)
+    assert verdict["ok"] is True
+    assert all("difieren" not in item for item in verdict["equivalentes"])

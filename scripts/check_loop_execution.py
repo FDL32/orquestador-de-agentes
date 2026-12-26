@@ -90,6 +90,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -1237,6 +1238,11 @@ def counted_lens_records(
     return result
 
 
+# WOT-2026-246h (decision del usuario 74fcf4ab, 2026-12-26): unicos ficheros que
+# pueden diferir entre un commit y su recolocacion. Ampliarla es otra decision suya.
+RELOCATABLE_PATHS = frozenset({".agent/config/producer_registry.yaml"})
+
+
 def _git_bytes(root: Path, args: list[str], stdin: bytes | None = None) -> bytes | None:
     """Ejecuta Git sin identidad de repositorio y devuelve stdout en bytes.
 
@@ -1385,6 +1391,113 @@ def _diff_signature(root: Path, parent: str, sha: str) -> bytes | None:
     return raw if raw else None
 
 
+def _raw_entries(signature: bytes) -> dict[bytes, tuple[bytes, ...]] | None:
+    """Indexa una firma raw por ruta.
+
+    Before: ``signature`` es la salida raw completa de Git.
+    During: valida el separador, los cinco campos y las rutas sin duplicados.
+    After: devuelve ``ruta -> (modo, modo, blob, blob, estado)`` o ``None``.
+    """
+    entries: dict[bytes, tuple[bytes, ...]] = {}
+    for line in signature.splitlines():
+        meta, separator, path = line.partition(b"\t")
+        fields = tuple(meta.lstrip(b":").split(b" "))
+        if not separator or len(fields) != 5 or path in entries:
+            return None
+        entries[path] = fields
+    return entries
+
+
+def _path_hunks(root: Path, parent: str, sha: str, path: str) -> bytes | None:
+    """Devuelve el texto del cambio de una ruta sin sus numeros de linea.
+
+    Before: ``parent`` y ``sha`` identifican una pareja padre/commit valida.
+    During: pide a Git un diff de una sola ruta con contexto cero.
+    After: devuelve bytes estables del parche o ``None`` si Git no responde.
+    """
+    raw = _git_bytes(
+        root,
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "-p",
+            "-U0",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            parent,
+            sha,
+            "--",
+            f":(top,literal){path}",
+        ],
+    )
+    start = raw.find(b"\n@@ ") if raw else -1
+    if start < 0:
+        return None
+    return re.sub(rb"(?m)^@@ [^@]* @@.*$", b"@@", raw[start + 1 :])
+
+
+def _merge_blobs(root: Path, ours: bytes, base: bytes, theirs: bytes) -> bytes | None:
+    """Fusiona tres contenidos en una carpeta temporal.
+
+    Before: ``ours``, ``base`` y ``theirs`` son blobs leidos de Git.
+    During: ejecuta ``git merge-file -p`` sobre temporales fuera del repositorio.
+    After: devuelve el resultado solo con rc cero; conflicto o fallo devuelve ``None``.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="loop-reloc-") as folder:
+            files = [Path(folder) / name for name in ("ours", "base", "theirs")]
+            for path, content in zip(files, (ours, base, theirs), strict=True):
+                path.write_bytes(content)
+            return _git_bytes(root, ["merge-file", "-p", *map(str, files)])
+    except OSError:
+        return None
+
+
+def _relocated_paths(
+    root: Path, target: tuple[str, str], source: tuple[str, str]
+) -> list[str] | None:
+    """Compara dos commits (padre, sha) que solo cambian de sitio.
+
+    Before: las dos parejas son commits de un solo padre en ``root``.
+    During: exige las mismas rutas; una entrada raw distinta solo se admite en
+        ``RELOCATABLE_PATHS``, modificada sin cambio de modo, con el mismo texto
+        de cambio y si fusionar el cambio de S sobre la base de T da T.
+    After: devuelve las rutas que difieren (vacia si la firma es identica) o
+        ``None`` si no son el mismo cambio o Git no lo puede decir.
+    """
+    signatures = [_diff_signature(root, *pair) for pair in (target, source)]
+    if None in signatures:
+        return None
+    if signatures[0] == signatures[1]:
+        return []
+    ours, theirs = (_raw_entries(signature) for signature in signatures)
+    if ours is None or theirs is None or set(ours) != set(theirs):
+        return None
+    differing: list[str] = []
+    for raw_path in sorted(ours):
+        mine, other = ours[raw_path], theirs[raw_path]
+        if mine == other:
+            continue
+        path = raw_path.decode("utf-8", errors="replace")
+        if path not in RELOCATABLE_PATHS:
+            return None
+        if mine[4] != b"M" or other[4] != b"M" or len({*mine[:2], *other[:2]}) != 1:
+            return None
+        hunks = _path_hunks(root, *target, path)
+        if hunks is None or hunks != _path_hunks(root, *source, path):
+            return None
+        blobs = [
+            _git_bytes(root, ["cat-file", "blob", field.decode("ascii")])
+            for field in (mine[2], other[2], other[3], mine[3])
+        ]
+        if None in blobs or _merge_blobs(root, *blobs[:3]) != blobs[3]:
+            return None
+        differing.append(path)
+    return differing
+
+
 def _commit_ticket(subject: str) -> str | None:
     """Extrae el ID del ticket que inicia exactamente un asunto de commit.
 
@@ -1413,13 +1526,13 @@ def _commit_is_equivalent(
     commits: dict[str, tuple[list[str], str]],
     sha: str,
     ticket_id: str,
-    target_diff: bytes,
+    target: tuple[str, str],
 ) -> bool:
     """Comprueba la historia local y el diff de un candidato equivalente.
 
-    Before: ``commits`` proviene de una lectura batch y ``target_diff`` es la
-        firma raw de T.
-    During: valida ticket, padre, ancestros y firma del candidato S.
+    Before: ``commits`` proviene de una lectura batch y ``target`` es la pareja
+        (padre, sha) de T.
+    During: valida ticket, padre, ancestros y equivalencia raw o recolocada de S.
     After: devuelve ``True`` solo si todas las condiciones son satisfechas.
     """
     parents, subject = commits.get(sha, ([], ""))
@@ -1432,7 +1545,7 @@ def _commit_is_equivalent(
         return False
     if any(_subject_mentions_ticket(item, ticket_id) for item in parent_subjects):
         return False
-    return _diff_signature(root, parents[0], sha) == target_diff
+    return _relocated_paths(root, target, (parents[0], sha)) is not None
 
 
 def equivalent_commits(
@@ -1443,7 +1556,7 @@ def equivalent_commits(
     Before: ``commit_sha`` y candidatos son referencias potenciales; las raices
         se prueban en orden y pueden ser el motor y el destino.
     During: resuelve objetos con una sola lectura batch por raiz, valida ticket,
-        padres, historia no repetida y la firma raw del diff.
+        padres, historia no repetida y equivalencia raw o recolocada.
     After: devuelve candidatos equivalentes ordenados; ante cualquier duda,
         repositorio shallow o fallo de Git devuelve una lista vacia.
     """
@@ -1493,8 +1606,29 @@ def equivalent_commits(
         return [
             candidate
             for candidate in eligible_candidates
-            if _commit_is_equivalent(root, commits, candidate, ticket_id, target_diff)
+            if _commit_is_equivalent(
+                root, commits, candidate, ticket_id, (parents[0], commit_sha)
+            )
         ]
+    return []
+
+
+def relocated_paths(
+    git_roots: tuple[Path, ...] | list[Path], commit_sha: str, source_sha: str
+) -> list[str]:
+    """Nombra las rutas que difieren entre T y un S ya aceptado.
+
+    Before: ``git_roots`` puede contener motor y destino, y ambos SHA deben ser commits.
+    During: relee las parejas padre/commit y vuelve a comprobar sus rutas diferenciadas.
+    After: devuelve las rutas relocatables o una lista vacia si no puede verificarlas.
+    """
+    for root in git_roots:
+        commits = _read_commits(root, [commit_sha, source_sha])
+        if len(commits) == 2 and all(len(item[0]) == 1 for item in commits.values()):
+            target, source = (
+                (commits[sha][0][0], sha) for sha in (commit_sha, source_sha)
+            )
+            return _relocated_paths(root, target, source) or []
     return []
 
 
@@ -3073,6 +3207,12 @@ def audit(
                     require_destino_lens=require_destino_lens,
                 )
         verdict["equivalentes"] = _equivalence_records(verdict, nonce_sources)
+        for record in verdict["equivalentes"]:
+            differing = relocated_paths(
+                (git_root or MOTOR_ROOT, project_root), sha, record["commit_sha"]
+            )
+            if differing:
+                record["difieren"] = differing
         verdicts.append(verdict)
     return verdicts
 
@@ -3136,7 +3276,7 @@ def equivalence_lines(commit_sha: str, equivalentes: list[dict]) -> list[str]:
     """Formatea las equivalencias de un veredicto sin duplicar claves.
 
     Before: ``equivalentes`` contiene entradas derivadas de la auditoria.
-    During: valida tipos, ordena claves y elimina lineas repetidas.
+    During: valida tipos, ordena claves, emite recolocaciones y elimina duplicados.
     After: devuelve lineas estables sin efectos laterales.
     """
     lines: list[str] = []
@@ -3150,6 +3290,11 @@ def equivalence_lines(commit_sha: str, equivalentes: list[dict]) -> list[str]:
             if not isinstance(backend_key, str):
                 continue
             line = f"EQUIVALENCIA {commit_sha} <- {source}: {backend_key}"
+            if line not in seen:
+                seen.add(line)
+                lines.append(line)
+        for path in entry.get("difieren") or []:
+            line = f"EQUIVALENCIA-RECOLOCADA {commit_sha} <- {source}: difiere {path}"
             if line not in seen:
                 seen.add(line)
                 lines.append(line)
