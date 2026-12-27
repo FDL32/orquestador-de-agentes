@@ -1,7 +1,7 @@
 # 2026-12-27 - WOT-2026-115c: lo que cambia para quien usa el motor desde un destino
 
 ### Changed
-- WOT-2026-081b: `validate_contract_formation.py` exige también a un contrato cerrado sus diez campos, y con `plan_graph` que exista el `Plan-Link` de los vivos. Si falla: completa cada campo con `**Campo:** N/A (motivo)` y corrige el `Plan-Link`. Para contratos cerrados antes de actualizar, ejecuta una vez `--heredar-terminales <ticket_contracts.md>`.
+- WOT-2026-081b: `validate_contract_formation.py` exige también a un contrato cerrado sus diez campos, salvo a uno corto (`ticket_id`, `Premise`, `DoD` y `Depende de`, sin etiquetas de los otros), al que solo se le piden los suyos (WOT-2026-081g), y con `plan_graph` que exista el `Plan-Link` de los vivos. Si falla: completa cada campo con `**Campo:** N/A (motivo)` y corrige el `Plan-Link`. Para contratos cerrados antes de actualizar, ejecuta una vez `--heredar-terminales <ticket_contracts.md>`.
 - WOT-2026-054h: `check_backlog_contract.py` ya no tiene filas exentas: pide `deliverable_type` a toda fila viva (code, mixed, documentation, research o analysis). Si falla: añádelo a la fila que nombra.
 - WOT-2026-068r: `check_deliverables_exist.py`, lanzado desde fuera del motor sin raíz, sale rc 2 (antes rc 0 sin mirar nada). Pasa `--project-root <destino>` o define `AGENT_PROJECT_ROOT`.
 - WOT-2026-426a: el gancho de admisión del backlog, si el checkout no trae su guard, usa el del motor enlazado y sin él sale rc 2. Si lo instalaste, reinstálalo desde el destino con `python <motor>/scripts/check_push_authority.py --install-commit-admission-hook`; ante rc 2, crea o corrige `.agent/config/motor_destination_link.json` para que `motor_root` apunte al motor.
