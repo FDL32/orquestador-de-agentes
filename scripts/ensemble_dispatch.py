@@ -952,6 +952,7 @@ MODEL_FAMILY_MAP: dict[tuple[str, str | None], str] = {
     # WOT-2026-088q: Hydrogen por antigravity (BA271). Sin esta entrada
     # check-family y la admision TR no pueden resolver su familia.
     ("antigravity", "gemini-4-hydrogen-medium"): "gemini",
+    ("antigravity", "gemini-4-carbon"): "gemini",
     ("cohere_api", "command-a-plus-05-2026"): "command",
     ("cohere_api", "north-mini-code-1-0"): "northcode",
     # mistral_api BA150-BA169: IDs con fecha, nunca alias `-latest` (el
