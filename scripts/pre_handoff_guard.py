@@ -1238,18 +1238,19 @@ def assert_ticket_commit_visible(
     n: int = 20,
     run_fn=subprocess.run,
 ) -> tuple[bool, dict]:
-    """Require a repo_motor commit that names the ticket (WOT-2026-010i).
+    """Require a visible recent or unpublished commit that names the ticket (WOT-2026-010i).
 
     A ``code``/``mixed`` review packet without a visible productive commit of
     the ticket reached Manager in WOT-2026-010e. This barrier blocks handoff
-    unless one of the last ``n`` repo_motor commit messages contains the
-    ticket_id. Documentation/research/analysis tickets are exempt: they may
-    close on documental artifacts without a code commit.
+    unless one of the last ``n`` repo_motor commit messages or the
+    ``origin/main..HEAD`` range contains the ticket_id. Documentation/research/
+    analysis tickets are exempt: they may close on documental artifacts without
+    a code commit.
 
     Before: motor_root is the delivery repo (must be git); ticket_id is the
         active ticket; deliverable_type drives whether the barrier applies.
-    During: runs ``git log -n --format=%H%x00%s`` in motor_root and scans
-        subjects for ticket_id.
+    During: imports the shared evidence helper from this motor and scans commit
+        subjects for ticket_id, preserving the helper's fail-closed git status.
     After: returns (ok, diag). On block, diag carries reason, remediation and
         the ticket_id. Fail-closed: a git failure for a code/mixed ticket blocks.
     """
@@ -1259,6 +1260,11 @@ def assert_ticket_commit_visible(
             "reason": "deliverable_type_exempt",
             "deliverable_type": deliverable_type,
         }
+
+    root = Path(__file__).resolve().parent.parent
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from bus.evidence import recent_and_unpublished_commits
 
     base_diag = {
         "commit_visible_required": True,
@@ -1271,53 +1277,43 @@ def assert_ticket_commit_visible(
         ),
     }
 
-    try:
-        result = run_fn(
-            ["git", "log", f"-{n}", "--format=%H%x00%s"],
-            capture_output=True,
-            text=True,
-            cwd=motor_root,
-            timeout=30,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+    window = recent_and_unpublished_commits(motor_root, n=n, timeout=30, run_fn=run_fn)
+    if window.error_reason:
         return False, {
             **base_diag,
-            "reason": "git_log_failed",
+            "reason": window.error_reason,
             "commit_visible_error": (
-                f"Could not read repo_motor git log ({exc}); blocking "
-                "code/mixed handoff (fail-closed)."
+                f"{window.error} in {motor_root}; blocking code/mixed handoff "
+                "(fail-closed)."
             ),
         }
 
-    if result.returncode != 0:
-        return False, {
-            **base_diag,
-            "reason": "git_log_nonzero",
-            "commit_visible_error": (
-                f"git log returned {result.returncode} in {motor_root}; "
-                "blocking code/mixed handoff (fail-closed)."
-            ),
-        }
-
-    for line in result.stdout.split("\n"):
-        if not line.strip():
-            continue
-        # Subject is everything after the NUL separator.
-        subject = line.split("\0", 1)[-1]
+    for _sha, subject, _line in window.commits:
         if ticket_id in subject:
-            return True, {
+            diag = {
                 "commit_visible_required": True,
                 "reason": "commit_visible",
                 "ticket_id": ticket_id,
             }
+            if window.has_origin_main is False:
+                diag["origin_main_missing"] = True
+            return True, diag
 
+    if window.has_origin_main:
+        error = (
+            f"No commit in the last {n} repo_motor commits or in origin/main..HEAD "
+            f"names {ticket_id}: a code/mixed packet must carry a visible productive commit."
+        )
+    else:
+        error = (
+            f"No commit in the last {n} repo_motor commits names {ticket_id} "
+            "(origin/main not found: unpublished range not checked): a code/mixed "
+            "packet must carry a visible productive commit."
+        )
     return False, {
         **base_diag,
         "reason": "no_visible_commit",
-        "commit_visible_error": (
-            f"No commit in the last {n} repo_motor commits names {ticket_id}: "
-            "a code/mixed packet must carry a visible productive commit."
-        ),
+        "commit_visible_error": error,
     }
 
 

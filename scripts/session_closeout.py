@@ -694,10 +694,12 @@ def _step_write_decision_records(  # noqa: C901
         or the returned WARN identifies every ticket whose absence was not
         safely proven. A clean run returns ``None``.
 
-    Limit: ``assert_ticket_commit_visible`` in ``pre_handoff_guard`` scans only
-        subjects of the last 20 commits in the delivery repo for code/mixed
-        tickets. If a repo_destino commit touches the FLT without citing the id,
-        this step writes no record and a later handoff can report
+    Limit: ``assert_ticket_commit_visible`` in ``pre_handoff_guard`` scans
+        subjects of the last 20 commits and ``origin/main..HEAD`` in the
+        delivery repo for code/mixed tickets. Without ``origin/main``, the last
+        20 are measured and the unpublished range is explicitly unavailable;
+        any git failure blocks. If a repo_destino commit touches the FLT without
+        citing the id, this step writes no record and a later handoff can report
         ``no_visible_commit``. The FLT is deliberately not expanded to hide
         that limitation.
     """

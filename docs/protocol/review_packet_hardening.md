@@ -1,4 +1,4 @@
-# Review Packet Hardening — WOT-2026-010i
+# Review Packet Hardening - WOT-2026-010i
 
 > Origen: la review de `WOT-2026-010e` detecto tres fallos que el tooling solo
 > encontro tarde. Este ticket los convierte en barreras mecanicas con
@@ -12,7 +12,7 @@ Las rutas declaradas en `## Forbidden Surfaces` del `work_plan.md` ya no son
 solo prosa de auditoria: un diff que toque una de ellas bloquea el handoff.
 
 - **Parser:** `.agent/scope_gate.py::parse_forbidden_surfaces(content, *, project_root)`,
-  que reutiliza `_extract_section_paths` — las mismas heuristicas de token de
+  que reutiliza `_extract_section_paths` - las mismas heuristicas de token de
   ruta que gobiernan Files Likely Touched. Una entrada conceptual como
   `cache pytest` o `xdist/sharding` no resuelve a una ruta concreta y por tanto
   no genera falsos positivos.
@@ -28,12 +28,18 @@ Un packet `code` o `mixed` sin un commit del repo_motor que nombre el ticket no
 puede pasar a review.
 
 - **Funcion:** `scripts/pre_handoff_guard.py::assert_ticket_commit_visible`.
-- **Regla:** escanea los ultimos N (20) mensajes de commit del repo_motor en
-  busca del `ticket_id`. Si no aparece -> bloquea con remediacion accionable.
+- **Regla:** escanea los ultimos N (20) mensajes de commit del repo_motor y,
+  cuando existe, `origin/main..HEAD`, en busca del `ticket_id`. Sin
+  `origin/main` valen los 20 y el diagnostico lo dice. Si no aparece -> bloquea
+  con remediacion accionable. Un fallo de git bloquea.
 - **Excepcion documental:** `documentation`, `research` y `analysis` estan
   exentos (pueden cerrar sobre artefactos documentales sin commit de codigo).
 - **Fail-closed:** un fallo de git para un ticket code/mixed bloquea, nunca
   pasa en silencio.
+
+`bus.evidence.resolve_evidence` aplica la misma medicion a ambas raices y suma
+los ficheros de los commits que nombran el ticket a los de `git log -10` de la
+raiz correspondiente.
 
 ### 3. Test semantico de `_resolve_destino`
 

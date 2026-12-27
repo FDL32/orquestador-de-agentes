@@ -24,7 +24,12 @@ from bus.evidence import (
 )
 from bus.review_bridge import ReviewBridge, ReviewDecision
 
-from tests.test_pre_handoff_guard import init_git_repo
+from tests.test_pre_handoff_guard import (
+    first_commit,
+    history_repo,
+    init_git_repo,
+    set_origin_main,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1069,3 +1074,215 @@ class TestEvidenceHermeticity020r:
         """
         assert _own_git_root("") is None
         assert motor_uncommitted_productive("") == []
+
+
+class TestWOT2026099aCommitWindows:
+    """WOT-2026-099a DoD: evidence follows both commit windows and roots."""
+
+    ticket = "WOT-2026-099a"
+
+    def test_099a_c02_position_25_finds_ticket_and_file(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-02: resolve_evidence sees an unpublished position 25."""
+        commits = [(self.ticket, {"ticket.py": b"ticket\n"})]
+        commits += [(f"other-{i}", {f"other-{i}.txt": b"other\n"}) for i in range(24)]
+        repo = tmp_path / "repo"
+        shas = history_repo(repo, commits)
+        set_origin_main(repo, first_commit(repo))
+        position = subprocess.run(
+            ["git", "-C", str(repo), "rev-list", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\n")
+        assert position.index(shas[0]) + 1 == 25
+        evidence = resolve_evidence(repo, repo, self.ticket)
+        assert evidence["has_ticket_commit"] is True
+        assert "ticket.py" in evidence["all_files"]
+
+    def test_099a_c03_ticket_files_are_added_beyond_recent_files(
+        self, tmp_path: Path
+    ) -> None:
+        """WOT-2026-099a DoD c-03: ticket files come from its own commit."""
+        commits = [
+            ("old-unrelated", {"old-only.py": b"old\n"}),
+            (self.ticket, {"ticket.py": b"ticket\n"}),
+        ]
+        commits += [(f"other-{i}", {f"other-{i}.txt": b"other\n"}) for i in range(14)]
+        repo = tmp_path / "repo"
+        history_repo(repo, commits)
+        assert "ticket.py" not in resolve_evidence(repo, repo)["all_files"]
+        evidence = resolve_evidence(repo, repo, self.ticket)
+        assert "ticket.py" in evidence["all_files"]
+        assert "old-only.py" not in evidence["all_files"]
+
+    def test_099a_c04_published(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-04: published distant commits do not count."""
+        commits = [(self.ticket, {"ticket.py": b"ticket\n"})]
+        commits += [(f"other-{i}", {f"other-{i}.txt": b"other\n"}) for i in range(24)]
+        published = tmp_path / "published"
+        shas = history_repo(published, commits)
+        set_origin_main(published, shas[-1])
+        evidence = resolve_evidence(published, published, self.ticket)
+        assert evidence["has_ticket_commit"] is False
+        assert evidence["all_files"] == []
+
+    def test_099a_c05_absent(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-05: an absent ticket has no evidence files."""
+        absent = tmp_path / "absent"
+        history_repo(absent, [("other", {"other.py": b"x\n"})])
+        set_origin_main(absent, first_commit(absent))
+        evidence = resolve_evidence(absent, absent, self.ticket)
+        assert evidence["has_ticket_commit"] is False
+        assert evidence["all_files"] == []
+
+    def test_099a_c06_missing_origin_inside(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-06: a recent ticket passes without origin/main."""
+        inside = tmp_path / "inside"
+        history_repo(inside, [(self.ticket, {"ticket.py": b"x\n"})])
+        evidence = resolve_evidence(inside, inside, self.ticket)
+        assert evidence["has_ticket_commit"] is True
+        assert "ticket.py" in evidence["all_files"]
+
+    def test_099a_c06_missing_origin_outside(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-06: an old ticket fails without origin/main."""
+        outside = tmp_path / "outside"
+        commits = [(self.ticket, {"ticket.py": b"ticket\n"})]
+        commits += [(f"other-{i}", {f"other-{i}.txt": b"other\n"}) for i in range(24)]
+        history_repo(outside, commits)
+        evidence = resolve_evidence(outside, outside, self.ticket)
+        assert evidence["has_ticket_commit"] is False
+        assert evidence["all_files"] == []
+
+    @pytest.mark.parametrize("ticket_root", ["motor", "destination"])
+    def test_099a_c03_ticket_files_stay_with_their_root(
+        self, tmp_path: Path, ticket_root: str
+    ) -> None:
+        """WOT-2026-099a DoD c-03: ticket files stay with their owning root."""
+        motor = tmp_path / "motor"
+        destination = tmp_path / "destination"
+        unrelated = [("old-unrelated", {"old.py": b"old\n"})]
+        unrelated += [(f"other-{i}", {f"other-{i}.txt": b"other\n"}) for i in range(14)]
+        ticket_history = [
+            unrelated[0],
+            (self.ticket, {"ticket.py": b"ticket\n"}),
+            *unrelated[1:],
+        ]
+        other_history = [("other-root", {"other-root.py": b"other\n"})]
+        if ticket_root == "motor":
+            history_repo(motor, ticket_history)
+            history_repo(destination, other_history)
+        else:
+            history_repo(motor, other_history)
+            history_repo(destination, ticket_history)
+        ticket_repo = motor if ticket_root == "motor" else destination
+        ticket_sha = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ticket_repo),
+                "log",
+                "--format=%H",
+                "--grep",
+                self.ticket,
+                "-1",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        positions = subprocess.run(
+            ["git", "-C", str(ticket_repo), "rev-list", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\n")
+        assert positions.index(ticket_sha) + 1 == 15
+        evidence = resolve_evidence(motor, destination, self.ticket)
+        assert "ticket.py" in (
+            evidence["motor_files"]
+            if ticket_root == "motor"
+            else evidence["destination_files"]
+        )
+        assert "ticket.py" not in (
+            evidence["destination_files"]
+            if ticket_root == "motor"
+            else evidence["motor_files"]
+        )
+
+    @pytest.mark.parametrize("failed_root", ["motor", "destination"])
+    def test_099a_c07_git_failure_warns_and_other_root_can_succeed(
+        self, tmp_path: Path, failed_root: str, capsys, monkeypatch
+    ) -> None:
+        """WOT-2026-099a DoD c-07: one failed root warns while the other can prove."""
+        motor = tmp_path / "motor"
+        destination = tmp_path / "destination"
+        failed = motor if failed_root == "motor" else destination
+        good = destination if failed_root == "motor" else motor
+        history_repo(failed, [("unrelated", {"unrelated.py": b"x\n"})])
+        history_repo(good, [(self.ticket, {"ticket.py": b"x\n"})])
+        real_run = subprocess.run
+
+        def run_fn(args, **kwargs):
+            if "rev-parse" in args and str(kwargs.get("cwd")) == str(
+                tmp_path / failed_root
+            ):
+                return subprocess.CompletedProcess(args, 128, "", "rev failed")
+            return real_run(args, **kwargs)
+
+        monkeypatch.setattr("bus.evidence.subprocess.run", run_fn)
+        evidence = resolve_evidence(motor, destination, self.ticket)
+        assert evidence["has_ticket_commit"] is True
+        error = capsys.readouterr().err
+        assert "AVISO evidence:" in error
+        assert str(tmp_path / failed_root) in error
+
+    def test_099a_c07_git_failure_on_only_root_is_not_absence(
+        self, tmp_path: Path, capsys, monkeypatch
+    ) -> None:
+        """WOT-2026-099a DoD c-07: a sole failed root has no ticket evidence."""
+        repo = tmp_path / "repo"
+        history_repo(repo, [(self.ticket, {"ticket.py": b"x\n"})])
+        real_run = subprocess.run
+
+        def run_fn(args, **kwargs):
+            if "rev-parse" in args:
+                return subprocess.CompletedProcess(args, 128, "", "rev failed")
+            return real_run(args, **kwargs)
+
+        monkeypatch.setattr("bus.evidence.subprocess.run", run_fn)
+        evidence = resolve_evidence(repo, repo, self.ticket)
+        assert evidence["has_ticket_commit"] is False
+        error = capsys.readouterr().err
+        assert "AVISO evidence:" in error
+        assert str(repo) in error
+
+    def test_099a_c07_helper_merges_windows_without_repeats(
+        self, tmp_path: Path
+    ) -> None:
+        """WOT-2026-099a DoD: helper returns exact newest-first unique SHAs."""
+        from bus.evidence import recent_and_unpublished_commits
+
+        repo = tmp_path / "repo"
+        shas = history_repo(
+            repo, [(f"commit-{i}", {f"f{i}.txt": b"x\n"}) for i in range(25)]
+        )
+        set_origin_main(repo, shas[4])
+        window = recent_and_unpublished_commits(repo)
+        recent = subprocess.run(
+            ["git", "-C", str(repo), "log", "--format=%H", "-20"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\n")
+        unpublished = subprocess.run(
+            ["git", "-C", str(repo), "log", "--format=%H", "origin/main..HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\n")
+        expected = []
+        for sha in recent + unpublished:
+            if sha and sha not in expected:
+                expected.append(sha)
+        assert [sha for sha, _subject, _line in window.commits] == expected
+        assert len({sha for sha, _subject, _line in window.commits}) == len(expected)

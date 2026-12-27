@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -130,6 +131,66 @@ def write_green_last_run(repo_path: Path, ticket_id: str | None = None) -> None:
             }
         ),
         encoding="utf-8",
+    )
+
+
+def history_repo(
+    path: Path, commits: list[tuple[str | bytes, dict[str, bytes]]]
+) -> list[str]:
+    """Build a fast-import history for WOT-2026-099a mechanism tests."""
+    path.mkdir(parents=True, exist_ok=True)
+    payload = bytearray(b"commit refs/heads/main\nmark :1\n")
+    payload += b"author Test User <test@example.com> 1700000000 +0000\n"
+    payload += b"committer Test User <test@example.com> 1700000000 +0000\n"
+    payload += b"data 8\ninitial\n"
+    payload += b"M 100644 inline README.md\ndata 3\nini\n"
+    mark = 1
+    for subject, files in commits:
+        mark += 1
+        subject_bytes = (
+            subject if isinstance(subject, bytes) else subject.encode("utf-8")
+        )
+        payload += f"commit refs/heads/main\nmark :{mark}\n".encode()
+        payload += b"author Test User <test@example.com> 1700000000 +0000\n"
+        payload += b"committer Test User <test@example.com> 1700000000 +0000\n"
+        message = subject_bytes + b"\n"
+        payload += f"data {len(message)}\n".encode() + message
+        payload += f"from :{mark - 1}\n".encode()
+        for name, content in files.items():
+            path_bytes = name.encode("utf-8")
+            payload += b"M 100644 inline " + path_bytes + b"\ndata "
+            payload += str(len(content)).encode() + b"\n" + content + b"\n"
+    subprocess.run(["git", "-C", str(path), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(
+        ["git", "-C", str(path), "fast-import", "--quiet"],
+        input=bytes(payload),
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(path), "reset", "-q", "--hard"], check=True)
+    result = subprocess.run(
+        ["git", "-C", str(path), "rev-list", "--reverse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [line for line in result.stdout.split("\n") if line][1:]
+
+
+def first_commit(repo: Path) -> str:
+    """Return the initial commit for WOT-2026-099a origin setup."""
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-list", "--max-parents=0", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def set_origin_main(repo: Path, sha: str) -> None:
+    """Point origin/main at a known commit for WOT-2026-099a tests."""
+    subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", sha],
+        check=True,
     )
 
 
@@ -376,7 +437,7 @@ class TestPreHandoffGuard:
                 "ticket_id": "WP-2026-167",
                 "remediation": "Commit the productive change in repo_motor with WP-2026-167 in the message before handoff, e.g. git commit -m 'WP-2026-167: <change>'. If the delivery legitimately has no code commit, the ticket type should not be code/mixed.",
                 "reason": "no_visible_commit",
-                "commit_visible_error": "No commit in the last 20 repo_motor commits names WP-2026-167: a code/mixed packet must carry a visible productive commit.",
+                "commit_visible_error": "No commit in the last 20 repo_motor commits names WP-2026-167 (origin/main not found: unpublished range not checked): a code/mixed packet must carry a visible productive commit.",
             },
             "pending_stash": [],
             "delivery_authority": "repo_motor",
@@ -3614,3 +3675,251 @@ class TestCheckpointResolvesDeliveryAuthorityWOT2026098a:
         result = self._guard(destino, None)
 
         assert result["missing_checkpoint"] is False
+
+
+class TestWOT2026099aCommitWindows:
+    """WOT-2026-099a DoD: visible commit windows are measured fail-closed."""
+
+    ticket = "WOT-2026-099a"
+
+    @staticmethod
+    def _guard(repo: Path, ticket: str = "WOT-2026-099a", **kwargs):
+        sys.path.insert(0, str(SCRIPT_PATH.parent))
+        import pre_handoff_guard
+
+        return pre_handoff_guard.assert_ticket_commit_visible(
+            ticket_id=ticket, deliverable_type="code", motor_root=repo, **kwargs
+        )
+
+    def _position_25(self, tmp_path: Path) -> tuple[Path, list[str]]:
+        commits = [(self.ticket, {"ticket.py": b"ticket\n"})]
+        commits += [(f"other-{i}", {f"other-{i}.txt": b"other\n"}) for i in range(24)]
+        repo = tmp_path / "repo"
+        shas = history_repo(repo, commits)
+        return repo, shas
+
+    def test_099a_c01_ticket_at_25_unpublished_passes(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-01: position 25 is found in origin/main..HEAD."""
+        repo, shas = self._position_25(tmp_path)
+        set_origin_main(repo, first_commit(repo))
+        position = (
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-list", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            .stdout.split("\n")
+            .index(shas[0])
+            + 1
+        )
+        assert position == 25
+        assert self._guard(repo) == (
+            True,
+            {
+                "commit_visible_required": True,
+                "reason": "commit_visible",
+                "ticket_id": self.ticket,
+            },
+        )
+
+    def test_099a_c04_published_ancestor_outside_window_blocks(
+        self, tmp_path: Path
+    ) -> None:
+        """WOT-2026-099a DoD c-04: a published distant ancestor is rejected."""
+        repo, shas = self._position_25(tmp_path)
+        set_origin_main(repo, shas[-1])
+        ok, diag = self._guard(repo)
+        assert ok is False
+        assert diag["reason"] == "no_visible_commit"
+        assert diag["commit_visible_error"] == (
+            "No commit in the last 20 repo_motor commits or in origin/main..HEAD names "
+            "WOT-2026-099a: a code/mixed packet must carry a visible productive commit."
+        )
+
+    def test_099a_c05_absent_ticket_blocks(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-05: an absent ticket is rejected."""
+        repo, _ = self._position_25(tmp_path)
+        set_origin_main(
+            repo,
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip(),
+        )
+        ok, diag = self._guard(repo, "WOT-2026-999z")
+        assert ok is False
+        assert diag["reason"] == "no_visible_commit"
+
+    def test_099a_c06_missing_origin_inside_window_passes(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-06: no origin/main is explicit on success."""
+        repo = tmp_path / "repo"
+        history_repo(repo, [(self.ticket, {"ticket.py": b"ticket\n"})])
+        ok, diag = self._guard(repo)
+        assert ok is True
+        assert diag["origin_main_missing"] is True
+
+    def test_099a_c06_missing_origin_outside_window_blocks(
+        self, tmp_path: Path
+    ) -> None:
+        """WOT-2026-099a DoD c-06: no origin/main still uses only 20 commits."""
+        repo, _ = self._position_25(tmp_path)
+        ok, diag = self._guard(repo)
+        assert ok is False
+        assert diag["commit_visible_error"] == (
+            "No commit in the last 20 repo_motor commits names WOT-2026-099a "
+            "(origin/main not found: unpublished range not checked): a code/mixed "
+            "packet must carry a visible productive commit."
+        )
+
+    @pytest.mark.parametrize("failure", ["rev_parse", "range_log", "timeout"])
+    def test_099a_c07_git_failures_block_and_are_requested(
+        self, tmp_path: Path, failure: str
+    ) -> None:
+        """WOT-2026-099a DoD c-07: each git failure is observed and blocks."""
+        repo = tmp_path / "repo"
+        history_repo(
+            repo,
+            [
+                (self.ticket, {"ticket.py": b"ticket\n"}),
+                ("other", {"other.txt": b"x\n"}),
+            ],
+        )
+        calls: list[list[str]] = []
+
+        def run_fn(args, **kwargs):
+            calls.append(args)
+            if failure == "rev_parse" and args[1:3] == ["rev-parse", "--verify"]:
+                return subprocess.CompletedProcess(args, 128, "", "bad rev-parse")
+            if failure in {"range_log", "timeout"} and "origin/main..HEAD" in args:
+                if failure == "timeout":
+                    raise subprocess.TimeoutExpired(args, 30)
+                return subprocess.CompletedProcess(args, 128, "", "bad range")
+            return subprocess.run(args, **kwargs)
+
+        set_origin_main(
+            repo,
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip(),
+        )
+        ok, diag = self._guard(repo, run_fn=run_fn)
+        assert ok is False
+        assert (
+            diag["reason"]
+            == {
+                "rev_parse": "git_rev_parse_nonzero",
+                "range_log": "git_log_nonzero",
+                "timeout": "git_log_failed",
+            }[failure]
+        )
+        failing_order = (
+            ["rev-parse", "--verify"]
+            if failure == "rev_parse"
+            else [
+                "log",
+                "--oneline",
+                "--no-abbrev-commit",
+                "--no-decorate",
+                "--no-color",
+                "origin/main..HEAD",
+            ]
+        )
+        assert any(all(part in call for part in failing_order) for call in calls)
+        expected_error = (
+            "git rev-parse" if failure == "rev_parse" else "git log origin/main..HEAD"
+        )
+        assert expected_error in diag["commit_visible_error"]
+
+    def test_099a_c08_cli_from_other_folder(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-08: CLI finds the helper from another folder."""
+        repo, _shas = self._position_25(tmp_path)
+        set_origin_main(repo, first_commit(repo))
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--project-root",
+                str(repo),
+                "--ticket-id",
+                self.ticket,
+                "--json",
+                "--defer-suite-check",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        data = json.loads(result.stdout)
+        assert data["commit_visible"]["reason"] == "commit_visible"
+
+    def test_099a_c08_import_with_only_scripts_in_path(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-08: scripts-only sys.path import succeeds."""
+        repo, _shas = self._position_25(tmp_path)
+        set_origin_main(repo, first_commit(repo))
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        code = (
+            "import sys; sys.path.insert(0, r'" + str(SCRIPT_PATH.parent) + "'); "
+            "import pre_handoff_guard; print(pre_handoff_guard.assert_ticket_commit_visible("
+            f"ticket_id='{self.ticket}', deliverable_type='code', motor_root=__import__('pathlib').Path(r'{repo}'))[1]['reason'])"
+        )
+        isolated = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert isolated.returncode == 0
+        assert isolated.stdout.strip() == "commit_visible"
+
+    def test_099a_c01_subjects_in_other_encodings(self, tmp_path: Path) -> None:
+        """WOT-2026-099a DoD c-01: replacement subjects outside 20 do not break lookup."""
+        repo = tmp_path / "encoding"
+        commits = [(self.ticket, {"ticket.py": b"ticket\n"})]
+        commits += [
+            ("I\u00cd-no-ticket", {"accent.txt": b"x"}),
+            (b"\xcd-no-ticket", {"byte.txt": b"x"}),
+        ]
+        commits += [(f"other-{i}", {f"other-{i}.txt": b"x"}) for i in range(22)]
+        history_repo(repo, commits)
+        set_origin_main(repo, first_commit(repo))
+        log_shas = subprocess.run(
+            ["git", "-C", str(repo), "rev-list", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\n")
+        ticket_sha = subprocess.run(
+            ["git", "-C", str(repo), "log", "--format=%H", "--grep", self.ticket, "-1"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert log_shas.index(ticket_sha) + 1 == 25
+        ok, diag = self._guard(repo, self.ticket)
+        assert ok is True
+        assert diag["reason"] == "commit_visible"
+
+    def test_099a_c05_branch_named_as_ticket_does_not_count(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """WOT-2026-099a DoD c-05: branch decoration cannot satisfy subject matching."""
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "log.decorate")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "short")
+        decorated = tmp_path / "decorated"
+        history_repo(decorated, [("unrelated", {"a.txt": b"x"})])
+        subprocess.run(["git", "-C", str(decorated), "branch", self.ticket], check=True)
+        ok, diag = self._guard(decorated, self.ticket)
+        assert ok is False
+        assert diag["reason"] == "no_visible_commit"
