@@ -2081,3 +2081,171 @@ class TestInheritedTerminals081f:
         capsys.readouterr()
         assert rc != 0
         assert list(tmp_path.glob("*.heredados.json")) == []
+
+
+def _contrato_corto_081g(
+    *, status: str = "completed", traza: str = "Evidence: commit:abc1234"
+) -> str:
+    """Before: recibe estado y traza. During: monta un contrato corto. After: devuelve texto LF."""
+    return (
+        "# Ticket Contracts\n\n"
+        "## T-081G-001\n\n"
+        f"**status:** {status}\n"
+        f"{traza}\n"
+        "**ticket_id:** WOT-2026-999x\n"
+        "- **Premise:** p\n"
+        "- **DoD:** d\n"
+        "- **Depende de:** -\n"
+    )
+
+
+_LONG_FIELDS_081G = [
+    "Objective-Link",
+    "Plan-Link",
+    "Premise Re-check",
+    "Context Baseline",
+    "Forbidden Surfaces",
+    "STOP conditions",
+    "CONTRACT_GAP",
+    "Builder clarification",
+]
+
+
+@pytest.mark.parametrize(
+    "caso, contenido, esperado",
+    [
+        pytest.param("c01_evidence", _contrato_corto_081g(), [], id="c01_evidence"),
+        pytest.param(
+            "c01_closed",
+            _contrato_corto_081g(traza="closed: 2026-12-27"),
+            [],
+            id="c01_closed",
+        ),
+        pytest.param(
+            "c02_sin_traza",
+            _contrato_corto_081g(traza=""),
+            ["closure_trace"],
+            id="c02_sin_traza",
+        ),
+        pytest.param(
+            "c03_ticket_id",
+            _contrato_corto_081g().replace("**ticket_id:** WOT-2026-999x\n", ""),
+            _LONG_FIELDS_081G,
+            id="c03_ticket_id",
+        ),
+        pytest.param(
+            "c03_premise",
+            _contrato_corto_081g().replace("- **Premise:** p\n", ""),
+            [*_LONG_FIELDS_081G[:2], "Premise", *_LONG_FIELDS_081G[2:]],
+            id="c03_premise",
+        ),
+        pytest.param(
+            "c03_dod",
+            _contrato_corto_081g().replace("- **DoD:** d\n", ""),
+            [*_LONG_FIELDS_081G[:5], "DoD", *_LONG_FIELDS_081G[5:]],
+            id="c03_dod",
+        ),
+        pytest.param(
+            "c03_depende",
+            _contrato_corto_081g().replace("- **Depende de:** -\n", ""),
+            _LONG_FIELDS_081G,
+            id="c03_depende",
+        ),
+        pytest.param(
+            "c04_vacio",
+            _contrato_corto_081g()
+            .replace("**ticket_id:** WOT-2026-999x\n", "")
+            .replace("- **Premise:** p\n", "")
+            .replace("- **DoD:** d\n", "")
+            .replace("- **Depende de:** -\n", ""),
+            [
+                "Objective-Link",
+                "Plan-Link",
+                "Premise",
+                "Premise Re-check",
+                "Context Baseline",
+                "Forbidden Surfaces",
+                "DoD",
+                "STOP conditions",
+                "CONTRACT_GAP",
+                "Builder clarification",
+            ],
+            id="c04_vacio",
+        ),
+        pytest.param(
+            "c05_congelado",
+            _contrato_corto_081g(status="frozen", traza=""),
+            [*_LONG_FIELDS_081G, "memory_matrix"],
+            id="c05_congelado",
+        ),
+        pytest.param(
+            "c06_na_vacio",
+            _contrato_corto_081g().replace("- **Premise:** p", "- **Premise:** N/A ()"),
+            ["Premise"],
+            id="c06_na_vacio",
+        ),
+        pytest.param(
+            "c07_crecido",
+            _contrato_corto_081g()
+            + "\n".join(
+                f"- **{field}:** x"
+                for field in [
+                    "Objective-Link",
+                    "Plan-Link",
+                    "Premise Re-check",
+                    "Context Baseline",
+                    "Forbidden Surfaces",
+                    "STOP conditions",
+                    "Builder clarification",
+                ]
+            )
+            + "\n",
+            ["CONTRACT_GAP"],
+            id="c07_crecido",
+        ),
+        pytest.param(
+            "c07_stop_na",
+            _contrato_corto_081g() + "- **STOP conditions:** N/A ()\n",
+            _LONG_FIELDS_081G,
+            id="c07_stop_na",
+        ),
+        pytest.param(
+            "c07_prosa",
+            _contrato_corto_081g().replace(
+                "- **Premise:** p",
+                "- **Premise:** el Plan-Link y la CONTRACT_GAP no hacen falta",
+            ),
+            [],
+            id="c07_prosa",
+        ),
+        pytest.param(
+            "c07_plantilla",
+            _contrato_corto_081g()
+            + "- **Premise Re-check (read-only):** x\n"
+            + "- **Context Baseline Evidence:** x\n"
+            + "- **CONTRACT_GAP behavior:** x\n"
+            + "- **Builder clarification budget:** x\n",
+            ["Objective-Link", "Plan-Link", "Forbidden Surfaces", "STOP conditions"],
+            id="c07_plantilla",
+        ),
+        pytest.param(
+            "c07_parecida",
+            _contrato_corto_081g()
+            + "  Plan-Link y CONTRACT_GAP no hacen falta\n"
+            + "  Plan-Linkado: otra palabra\n"
+            + "  **CONTRACT_GAPS:** otra palabra\n",
+            [],
+            id="c07_parecida",
+        ),
+    ],
+)
+def test_081g_contrato_corto(
+    tmp_path: Path, caso: str, contenido: str, esperado: list[str]
+) -> None:
+    """Before: recibe un caso corto. During: valida el contrato temporal. After: compara campos ordenados."""
+    contrato = tmp_path / "ticket_contracts.md"
+    contrato.write_text(contenido, encoding="utf-8", newline="\n")
+    resultado = VResult()
+    validate_ticket_contracts(str(contrato), resultado)
+    campos = [error.field_ for error in resultado.errors]
+    assert campos == esperado, f"{caso}: {campos}"

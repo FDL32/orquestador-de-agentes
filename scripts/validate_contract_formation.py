@@ -77,6 +77,11 @@ TICKET_REQUIRED = [
 # historical checklist does not include ``ticket_id`` or ``Depende de``.
 DRAFT_REQUIRED = ("ticket_id", "Premise", "DoD", "Depende de")
 
+# WOT-2026-081g: los campos que un contrato corto nunca llevo; cerrado, no se le piden.
+LONG_ONLY_FIELDS = tuple(
+    fld for fld in TICKET_REQUIRED if fld != "status" and fld not in DRAFT_REQUIRED
+)
+
 # Estados de un contrato VIVO (en formacion): exigen TODO el checklist TICKET_REQUIRED.
 STATUS_LIVE = {"draft", "review", "frozen", "invalidated"}
 
@@ -95,7 +100,8 @@ def _draft_missing_fields(block: str) -> list[str]:
 
 # Estados TERMINALES: derivados de la UNICA autoridad (bus/state_machine.py). Un
 # contrato terminal conserva la traza de cierre y debe declarar los campos
-# ausentes mediante N/A trazable; no se exime del checklist de campos.
+# ausentes mediante N/A trazable; no se exime del checklist de campos, salvo el
+# contrato corto de 090a, al que solo se le piden los suyos (WOT-2026-081g).
 # terminal_state_strings() da COMPLETED/SUPERSEDED/BLOCKED_FINAL (+legacy CLOSED);
 # se normaliza a minusculas y se aceptan las variantes con guion que el vocabulario
 # de contrato uso historicamente (blocked-final == BLOCKED_FINAL).
@@ -323,12 +329,24 @@ def _na_declaration(block: str, fld: str) -> str | None:
     return "ok" if found else None
 
 
+def _is_short_contract(block: str) -> bool:
+    """Before: recibe un bloque. During: busca los cuatro campos de 090a y reconoce al inicio de linea el comienzo de las etiquetas largas, tambien con algo detras, como en la plantilla. After: True solo si estan los cuatro y ninguna de las otras."""
+    return not _draft_missing_fields(block) and not any(
+        re.search(
+            rf"(?im)^[ \t]*(?:[-*][ \t]+)?(?:\*\*{re.escape(fld)}\b|{re.escape(fld)}[ \t]*[:(])",
+            block,
+        )
+        for fld in LONG_ONLY_FIELDS
+    )
+
+
 def _missing_terminal_fields(block: str) -> list[str]:
-    """Before: recibe un contrato terminal. During: comprueba diez campos. After: lista los ausentes."""
+    """Before: recibe un contrato terminal. During: comprueba sus diez campos, o solo los que comparte con 090a si es corto. After: lista los ausentes."""
     bl = block.lower()
+    short = _is_short_contract(block)
     missing: list[str] = []
     for fld in TICKET_REQUIRED:
-        if fld == "status":
+        if fld == "status" or (short and fld in LONG_ONLY_FIELDS):
             continue
         declaration = _na_declaration(block, fld)
         if declaration == "empty" or (declaration is None and fld.lower() not in bl):
@@ -503,7 +521,7 @@ def _chk_ticket(  # noqa: C901
     st = _block_status(block)
 
     # Un contrato TERMINAL conserva la traza de cierre y exige los diez campos
-    # restantes, presentes o declarados como N/A con motivo.
+    # restantes (el corto, solo los suyos), presentes o declarados como N/A con motivo.
     if st in STATUS_TERMINAL:
         if "closed:" not in bl and "evidence:" not in bl:
             res.add(
