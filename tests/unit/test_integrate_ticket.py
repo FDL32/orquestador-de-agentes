@@ -4448,3 +4448,475 @@ def test_201e_i10_attest_no_mira_identidades(tmp_path: Path, monkeypatch) -> Non
     assert lines[0].startswith("OK attest")
     assert it.receipt_path(w.destino, w.tip).is_file()
     assert calls == []
+
+
+_570_GUARD = ("scripts/check_example.py", "scripts/prepush_check.py")
+
+
+def _570_commit(repo: Path, ficheros: tuple[str, ...], mensaje: str) -> str:
+    """Before: `repo` es un repositorio git y `ficheros` son rutas nuevas.
+    During: escribe las rutas, las anade juntas y crea un unico commit.
+    After: devuelve el SHA del commit creado con el mensaje recibido.
+    """
+    for fichero in ficheros:
+        path = repo / fichero
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"contenido 570 {mensaje}\n", encoding="utf-8")
+    _git(repo, "add", "--", *ficheros)
+    _git(repo, "commit", "-q", "-m", mensaje)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _570_world(
+    tmp_path: Path,
+    cherry: bool,
+    ficheros: tuple[str, ...],
+    mensaje: str,
+    ajeno: bool = False,
+) -> World:
+    """Before: se necesita una ventana sintetica de integracion 570.
+    During: prepara `_world`, opcionalmente adelanta el motor y crea el commit del ticket.
+    After: devuelve un mundo cuyo tip es el commit nuevo y cuya evidencia esta actualizada.
+    """
+    w = _world(tmp_path)
+    if ajeno:
+        _570_commit(w.motor, _570_GUARD, "cambio ajeno sin marca")
+        motor_head = _git(w.motor, "rev-parse", "HEAD")
+        _git(w.cand, "reset", "-q", "--hard", motor_head)
+    tip = _570_commit(w.cand, ficheros, mensaje)
+    _545_set_tip(w, tip)
+    if cherry:
+        _570_commit(w.motor, ("flight.txt",), "avanza el vuelo")
+    return w
+
+
+def _570_recibos(w: World) -> list[Path]:
+    """Before: `w` contiene el destino de una integracion sintetica.
+    During: enumera los recibos JSON bajo la ruta contractual del destino.
+    After: devuelve la lista ordenada de recibos encontrados.
+    """
+    return sorted((w.destino / it.RECEIPTS_REL).glob("*.json"))
+
+
+def _570_parado(
+    caso: str,
+    w: World,
+    head: str,
+    rc: int,
+    lines: list[str],
+    esperado: int,
+    primera: str,
+) -> None:
+    """Before: una integracion 570 ha terminado sin mutar el motor.
+    During: verifica rc, contrato inicial, HEAD intacto y ausencia de recibos.
+    After: todas las invariantes fail-closed quedan comprobadas con mensajes del caso.
+    """
+    assert rc == esperado, f"{caso} rc={rc} lines={lines!r}"
+    assert lines[0].startswith(primera), f"{caso} primera={lines[0]!r}"
+    actual_head = _git(w.motor, "rev-parse", "HEAD")
+    assert actual_head == head, f"{caso} head={actual_head} esperado={head}"
+    recibos = _570_recibos(w)
+    assert not recibos, f"{caso} recibos={recibos!r}"
+
+
+def _570_integrado(caso: str, w: World, head: str, rc: int, lines: list[str]) -> None:
+    """Before: una integracion 570 debe haber superado todos los gates.
+    During: comprueba avance del motor y que el recibo apunta al HEAD integrado.
+    After: queda validado el unico recibo producido por la operacion.
+    """
+    assert rc == 0, f"{caso} rc={rc} lines={lines!r}"
+    nuevo = _git(w.motor, "rev-parse", "HEAD")
+    assert nuevo != head, f"{caso} head={nuevo} previo={head}"
+    if _git(w.motor, "merge-base", head, w.tip) == head:
+        assert nuevo == w.tip, f"{caso} head={nuevo} esperado={w.tip}"
+    recibos = _570_recibos(w)
+    esperado = [it.receipt_path(w.destino, nuevo)]
+    assert recibos == esperado, f"{caso} recibos={recibos!r} esperado={esperado!r}"
+
+
+def _570_capture_runner(original: Any, seen: list[list[str]]) -> Any:
+    """Before: `original` es el runner real y `seen` esta vacia.
+    During: devuelve un wrapper que copia los argv de cada ejecucion.
+    After: el wrapper delega sin alterar el resultado del runner original.
+    """
+    return lambda *args, **kwargs: (
+        (seen.append(list(args[0])) if "--range" in args[0] else None)
+        or original(*args, **kwargs)
+    )
+
+
+def _570_variant_runner(original: Any, variant: str) -> Any:
+    """Before: `variant` describe el fallo sintetico del verificador.
+    During: crea un runner que solo altera la orden que contiene `--range`.
+    After: devuelve resultados reproducibles para cada camino fail-closed.
+    """
+
+    def _570_runner(*args: Any, **kwargs: Any) -> Any:
+        """Before: recibe una orden del subprocess capturado.
+        During: altera solo el resultado de la orden del gate solicitada.
+        After: devuelve el resultado sintetico o delega en el runner original.
+        """
+        argv = list(args[0])
+        if "--range" not in argv:
+            return original(*args, **kwargs)
+        if variant == "oserror":
+            raise OSError("no arranca")
+        if variant == "traceback":
+            return subprocess.CompletedProcess(
+                argv, 1, "", "Traceback (most recent call last):\nboom"
+            )
+        if variant == "operativo":
+            return subprocess.CompletedProcess(
+                argv, 1, "FAIL: git rev-list 'x': fatal", ""
+            )
+        return subprocess.CompletedProcess(argv, 2, f"FAIL: {'a' * 40}: algo", "")
+
+    return _570_runner
+
+
+@pytest.mark.parametrize("cherry_pick", [False, True], ids=["ff", "cp"])
+def test_570_d01_sin_marca_se_para(tmp_path: Path, cherry_pick: bool) -> None:
+    """Before: la ventana toca guard y gate sin marca de desbloqueo.
+    During: intenta integrar en avance directo o cherry-pick.
+    After: la integracion queda bloqueada por el finding no clasificado.
+    """
+    caso = f"d-01 {'cp' if cherry_pick else 'ff'}:"
+    w = _570_world(tmp_path, cherry_pick, _570_GUARD, f"{TICKET}: retoque")
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=cherry_pick
+    )
+    _570_parado(
+        caso, w, head, rc, lines, 1, f"FAIL unblock-trace {TICKET}: 1 finding(s) en "
+    )
+    hallazgo = f"FAIL: {w.tip}: unclassified corrected non-declarative candidate"
+    assert hallazgo in lines, f"{caso} hallazgo={hallazgo!r} lines={lines!r}"
+
+
+def test_570_c01_antes_que_la_familia(tmp_path: Path, monkeypatch) -> None:
+    """Before: la traza debe evaluarse antes del gate de familia.
+    During: sustituye `check_family` por un doble que registra si fue llamado.
+    After: el finding bloquea y la familia no llega a ejecutarse.
+    """
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        it,
+        "check_family",
+        lambda *args: calls.append(args) or (2, ["NO VERIFICABLE familia"]),
+    )
+    w = _570_world(tmp_path, False, _570_GUARD, f"{TICKET}: retoque")
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    _570_parado("c-01:", w, head, rc, lines, 1, "FAIL unblock-trace")
+    assert calls == [], f"c-01: llamadas={calls!r}"
+
+
+@pytest.mark.parametrize("cherry_pick", [False, True], ids=["ff", "cp"])
+def test_570_d02_con_marca_entra(tmp_path: Path, cherry_pick: bool) -> None:
+    """Before: la ventana guard tiene la marca no preexistente.
+    During: ejecuta la integracion 570 en ff o cherry-pick.
+    After: el commit marcado se integra y escribe un recibo.
+    """
+    caso = f"d-02 {'cp' if cherry_pick else 'ff'}:"
+    w = _570_world(
+        tmp_path,
+        cherry_pick,
+        _570_GUARD,
+        f"{TICKET}: retoque\n\nNOT_PREEXISTING_UNBLOCK: {TICKET}",
+    )
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=cherry_pick
+    )
+    _570_integrado(caso, w, head, rc, lines)
+    nuevo = _git(w.motor, "rev-parse", "HEAD")
+    assert it.receipt_path(w.destino, nuevo).is_file(), f"{caso} recibo={nuevo}"
+
+
+@pytest.mark.parametrize(
+    ("cherry_pick", "marcada"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["sin_ff", "sin_cp", "con_ff", "con_cp"],
+)
+def test_570_d03_asunto_declarativo(
+    tmp_path: Path, cherry_pick: bool, marcada: bool
+) -> None:
+    """Before: el asunto declarativo requiere una marca de traza.
+    During: prueba las variantes ff y cherry-pick con y sin marca.
+    After: solo las variantes marcadas llegan a integrar.
+    """
+    sufijo = f"\n\nPREEXISTING_GATE_UNBLOCK: {TICKET}" if marcada else ""
+    mensaje = f"hotfix: {TICKET}: retoque{sufijo}"
+    caso = f"d-03 {'con' if marcada else 'sin'}_{'cp' if cherry_pick else 'ff'}:"
+    w = _570_world(tmp_path, cherry_pick, ("scripts/check_example.py",), mensaje)
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=cherry_pick
+    )
+    if marcada:
+        _570_integrado(caso, w, head, rc, lines)
+    else:
+        _570_parado(
+            caso,
+            w,
+            head,
+            rc,
+            lines,
+            1,
+            f"FAIL unblock-trace {TICKET}: 1 finding(s) en ",
+        )
+        hallazgo = f"FAIL: {w.tip}: declarative unblock without trace"
+        assert hallazgo in lines, f"{caso} hallazgo={hallazgo!r} lines={lines!r}"
+
+
+def test_570_c03_rc0_sin_lineas(tmp_path: Path) -> None:
+    """Before: la ventana limpia no contiene candidatos de desbloqueo.
+    During: llama directamente al gate con la ventana de integracion.
+    After: el gate devuelve exactamente rc cero y ninguna linea.
+    """
+    w = _570_world(tmp_path, False, ("src/c.py",), f"{TICKET}: limpio")
+    head = _git(w.motor, "rev-parse", "HEAD")
+    resultado = it.check_unblock_trace_gate(TICKET, w.motor, f"{head}..{w.tip}")
+    assert resultado == (0, []), f"c-03: resultado={resultado!r}"
+
+
+@pytest.mark.parametrize("cherry_pick", [False, True], ids=["ff", "cp"])
+def test_570_d04_ventana_motor_y_script(
+    tmp_path: Path, monkeypatch, cherry_pick: bool
+) -> None:
+    """Before: la integracion tiene una ventana ff o cherry-pick calculable.
+    During: captura el subprocess del gate y compara su CLI completo.
+    After: el script y el motor usados son los correctos y la integracion termina.
+    """
+    w = _570_world(tmp_path, cherry_pick, ("src/c.py",), f"{TICKET}: limpio")
+    head = _git(w.motor, "rev-parse", "HEAD")
+    merge_base = _git(w.motor, "merge-base", head, "candidate") if cherry_pick else head
+    rango = f"{merge_base}..{w.tip}"
+    seen: list[list[str]] = []
+    original = it.subprocess.run
+    monkeypatch.setattr(it.subprocess, "run", _570_capture_runner(original, seen))
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=cherry_pick
+    )
+    from scripts import check_unblock_trace
+
+    esperado = [
+        sys.executable,
+        str(Path(check_unblock_trace.__file__).resolve()),
+        "--motor-root",
+        str(w.motor),
+        "--range",
+        rango,
+    ]
+    caso = f"d-04 {'cp' if cherry_pick else 'ff'}:"
+    assert seen == [esperado], f"{caso} argv={seen!r} esperado={esperado!r}"
+    _570_integrado(caso, w, head, rc, lines)
+
+
+@pytest.mark.parametrize(
+    "modo", ["attest", "check_family"], ids=["attest", "check_family"]
+)
+def test_570_d05_modos_que_no_miran(tmp_path: Path, monkeypatch, modo: str) -> None:
+    """Before: los modos attest y check-family no deben mirar la traza.
+    During: sustituye el gate por un doble y ejecuta el modo seleccionado.
+    After: no hay llamadas al gate y ambos modos terminan con rc cero.
+    """
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        it,
+        "check_unblock_trace_gate",
+        lambda *args: calls.append(args) or (0, []),
+        raising=False,
+    )
+    w = _570_world(tmp_path, False, _570_GUARD, f"{TICKET}: retoque")
+    if modo == "attest":
+        _git(w.motor, "merge", "-q", "--ff-only", "candidate")
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor, attest=True)
+    else:
+        monkeypatch.setattr(
+            it, "check_family", lambda *args: (0, ["OK familia de prueba"])
+        )
+        rc = it.main(
+            [
+                "--ticket",
+                TICKET,
+                "--candidate",
+                "candidate",
+                "--project-root",
+                str(w.destino),
+                "--motor-root",
+                str(w.motor),
+                "--check-family",
+            ]
+        )
+        lines = []
+    assert calls == [], f"d-05 {modo}: llamadas={calls!r}"
+    assert rc == 0, f"d-05 {modo}: rc={rc} lines={lines!r}"
+    if modo == "attest":
+        recibos = _570_recibos(w)
+        assert len(recibos) == 1, f"d-05 attest: recibos={recibos!r}"
+
+
+@pytest.mark.parametrize("cherry_pick", [False, True], ids=["ff", "cp"])
+def test_570_d05b_lo_de_fuera_no_para(
+    tmp_path: Path, monkeypatch, cherry_pick: bool
+) -> None:
+    """Before: un commit ajeno sin marca queda fuera de la ventana del ticket.
+    During: integra un commit limpio y registra la llamada real al gate.
+    After: el commit ajeno no bloquea y la ventana observada es la esperada.
+    """
+    w = _570_world(
+        tmp_path, cherry_pick, ("src/c.py",), f"{TICKET}: limpio", ajeno=True
+    )
+    head = _git(w.motor, "rev-parse", "HEAD")
+    merge_base = _git(w.motor, "merge-base", head, "candidate") if cherry_pick else head
+    rango = f"{merge_base}..{w.tip}"
+    calls: list[tuple[Any, ...]] = []
+    caso = f"d-05b {'cp' if cherry_pick else 'ff'}:"
+    real = getattr(it, "check_unblock_trace_gate", None)
+    monkeypatch.setattr(
+        it,
+        "check_unblock_trace_gate",
+        lambda *args: calls.append(args) or real(*args),
+        raising=False,
+    )
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=cherry_pick
+    )
+    _570_integrado(caso, w, head, rc, lines)
+    assert calls == [(TICKET, w.motor, rango)], f"{caso} llamadas={calls!r}"
+
+
+def test_570_d06_mensaje_que_se_copia(tmp_path: Path) -> None:
+    """Before: el mundo fallido vive bajo una ruta con espacio.
+    During: ejecuta el wrapper y copia la orden reproducible con `shlex`.
+    After: el contrato self-service reproduce el mismo finding y conserva el HEAD.
+    """
+    import shlex
+
+    root = tmp_path / "con espacio"
+    root.mkdir()
+    w = _570_world(root, False, _570_GUARD, f"{TICKET}: retoque")
+    head = _git(w.motor, "rev-parse", "HEAD")
+    result = _run(w)
+    lines = result.stdout.splitlines()
+    rango = f"{head}..{w.tip}"
+    hallazgo = f"FAIL: {w.tip}: unclassified corrected non-declarative candidate"
+    assert result.returncode == 1, (
+        f"d-06: rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    assert lines[0] == f"FAIL unblock-trace {TICKET}: 1 finding(s) en {rango}", (
+        f"d-06: primera={lines[0]!r}"
+    )
+    assert hallazgo in lines[1:], f"d-06: hallazgo={hallazgo!r} lines={lines!r}"
+    reproducir = [line for line in lines if line.startswith("reproducir: ")]
+    assert len(reproducir) == 1, f"d-06: reproducir={reproducir!r}"
+    command = reproducir[0].removeprefix("reproducir: ")
+    rerun = subprocess.run(
+        shlex.split(command), cwd=w.motor, capture_output=True, text=True
+    )
+    assert rerun.returncode == 1, (
+        f"d-06: ejecucion rc={rerun.returncode} salida={rerun.stdout!r}"
+    )
+    assert hallazgo in rerun.stdout, (
+        f"d-06: ejecucion salida={rerun.stdout!r} hallazgo={hallazgo!r}"
+    )
+    from scripts import check_unblock_trace
+
+    orden = f'"{Path(sys.executable).as_posix()}" "{Path(check_unblock_trace.__file__).resolve().as_posix()}" --motor-root "{w.motor.resolve().as_posix()}" --range {rango}'
+    assert command == orden, f"d-06: orden={command!r} esperado={orden!r}"
+    index = lines.index(reproducir[0])
+    assert lines[index + 1] == '(en PowerShell antepon "& " al comando)', (
+        f"d-06: powershell={lines[index + 1]!r}"
+    )
+    revalidar = [line for line in lines if line.startswith("revalidar: ")]
+    assert (
+        len(revalidar) == 1
+        and f" PREEXISTING_GATE_UNBLOCK: {TICKET} " in revalidar[0]
+        and f" NOT_PREEXISTING_UNBLOCK: {TICKET} " in revalidar[0]
+        and "integrate_ticket" in revalidar[0]
+    ), f"d-06: revalidar={revalidar!r}"
+    actual_head = _git(w.motor, "rev-parse", "HEAD")
+    assert actual_head == head, f"d-06: head={actual_head} esperado={head}"
+    recibos = _570_recibos(w)
+    assert not recibos, f"d-06: recibos={recibos!r}"
+
+
+def test_570_d06b_tras_enmendar_se_reintegra(tmp_path: Path) -> None:
+    """Before: la primera integracion falla y emite una orden reproducible.
+    During: enmienda el commit con la marca y vuelve a integrar con ventana nueva.
+    After: la orden vieja sigue fallando y la segunda integracion escribe recibo.
+    """
+    import shlex
+
+    w = _570_world(tmp_path, False, _570_GUARD, f"{TICKET}: retoque")
+    head = _git(w.motor, "rev-parse", "HEAD")
+    primera_rc, primera_lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert primera_rc == 1, f"d-06b: primera rc={primera_rc} lines={primera_lines!r}"
+    reproducir = [line for line in primera_lines if line.startswith("reproducir: ")]
+    assert len(reproducir) == 1, f"d-06b: reproducir={reproducir!r}"
+    vieja = reproducir[0].removeprefix("reproducir: ")
+    _git(
+        w.cand,
+        "commit",
+        "-q",
+        "--amend",
+        "-m",
+        f"{TICKET}: retoque\n\nNOT_PREEXISTING_UNBLOCK: {TICKET}",
+    )
+    nuevo_tip = _git(w.cand, "rev-parse", "HEAD")
+    _545_set_tip(w, nuevo_tip)
+    vieja_result = subprocess.run(
+        shlex.split(vieja), cwd=w.motor, capture_output=True, text=True
+    )
+    assert vieja_result.returncode == 1, (
+        f"d-06b: vieja rc={vieja_result.returncode} salida={vieja_result.stdout!r}"
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    _570_integrado("d-06b:", w, head, rc, lines)
+
+
+@pytest.mark.parametrize(
+    "modo",
+    ["import", "oserror", "traceback", "operativo", "rc2"],
+    ids=["import", "oserror", "traceback", "operativo", "rc2"],
+)
+def test_570_d07_no_verificable(tmp_path: Path, monkeypatch, modo: str) -> None:
+    """Before: el verificador puede no ser importable, ejecutable o fiable.
+    During: inyecta cada fallo de carga o resultado del subprocess.
+    After: la integracion devuelve NO VERIFICABLE y deja intactos motor y recibos.
+    """
+    w = _570_world(tmp_path, False, _570_GUARD, f"{TICKET}: retoque")
+    head = _git(w.motor, "rev-parse", "HEAD")
+    if modo == "import":
+        import scripts
+
+        monkeypatch.setitem(sys.modules, "scripts.check_unblock_trace", None)
+        monkeypatch.setitem(sys.modules, "check_unblock_trace", None)
+        monkeypatch.delattr(scripts, "check_unblock_trace", raising=False)
+    else:
+        monkeypatch.setattr(
+            it.subprocess, "run", _570_variant_runner(it.subprocess.run, modo)
+        )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    _570_parado(
+        f"d-07 {modo}:",
+        w,
+        head,
+        rc,
+        lines,
+        2,
+        f"NO VERIFICABLE unblock-trace {TICKET}: ",
+    )
+    if modo == "traceback":
+        assert any("Traceback (most recent call last):" in line for line in lines), (
+            f"d-07 traceback: rc_crudo={lines!r}"
+        )
+    if modo == "operativo":
+        assert any("FAIL: git rev-list 'x': fatal" in line for line in lines), (
+            f"d-07 operativo: rc_crudo={lines!r}"
+        )
+    if modo == "rc2":
+        assert any("FAIL: " + "a" * 40 + ": algo" in line for line in lines), (
+            f"d-07 rc2: solo_hallazgos={lines!r}"
+        )

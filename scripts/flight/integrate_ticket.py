@@ -1247,6 +1247,72 @@ def _identity_refusal(
     return None
 
 
+def check_unblock_trace_gate(
+    ticket: str, motor_root: Path, revision_range: str
+) -> tuple[int, list[str]]:
+    """Audita la traza de desbloqueo de la ventana que se va a integrar.
+
+    Before: `revision_range` es la ventana ya calculada por `integrate` y no se
+        recalcula.
+    During: localiza el script desde `check_unblock_trace.__file__`, es decir,
+        desde el checkout del wrapper y no desde `motor_root`, que puede no
+        tenerlo; el respaldo `import check_unblock_trace` se conserva porque
+        tambien es lo que ve `check_guard_wiring` como cableado.
+    After: rc 0 no devuelve lineas; rc 1 solo es un hallazgo si existe una
+        linea `FAIL: <sha40>: `; todo lo demas (import, ejecucion, traceback,
+        error operativo u otro rc) devuelve rc 2.
+    """
+    import re  # aqui y no arriba: producer_registry.yaml cita la linea 115
+
+    prefix = f"NO VERIFICABLE unblock-trace {ticket}: "
+    try:
+        try:
+            from scripts import check_unblock_trace
+        except ImportError:
+            import check_unblock_trace  # type: ignore[no-redef]
+        script = Path(check_unblock_trace.__file__).resolve()
+        result = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                str(script),
+                "--motor-root",
+                str(motor_root),
+                "--range",
+                revision_range,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except Exception as exc:
+        return 2, [f"{prefix}{exc!r}"]
+    if result.returncode == 0:
+        return 0, []
+    output = [
+        line
+        for line in (result.stdout + "\n" + result.stderr).splitlines()
+        if line.strip()
+    ]
+    findings = [line for line in output if re.match(r"FAIL: [0-9a-f]{40}: ", line)]
+    if result.returncode != 1 or not findings:
+        return 2, [f"{prefix}el verificador salio con rc {result.returncode}", *output]
+    return 1, [
+        f"FAIL unblock-trace {ticket}: {len(findings)} finding(s) en {revision_range}",
+        *output,
+        f'reproducir: "{Path(sys.executable).as_posix()}" "{script.as_posix()}" '
+        f'--motor-root "{Path(motor_root).resolve().as_posix()}" '
+        f"--range {revision_range}",
+        '(en PowerShell antepon "& " al comando)',
+        "revalidar: corregir el mensaje del commit con "
+        f"PREEXISTING_GATE_UNBLOCK: {ticket} (desbloqueo declarativo) o "
+        f"NOT_PREEXISTING_UNBLOCK: {ticket} (candidato no declarativo del propio "
+        "ticket); al enmendar cambia el SHA: acreditar el bucle para el tip nuevo y "
+        "volver a ejecutar integrate_ticket, que recalcula la ventana",
+    ]
+
+
 def integrate(  # noqa: C901
     ticket: str,
     candidate: str,
@@ -1264,7 +1330,8 @@ def integrate(  # noqa: C901
     During: preflight -> identidad local y de la ventana -> linea de objetivo
         (ventana `HEAD..candidato`, la ventana `merge-base..candidato` en
         cherry-pick, o la historia del candidato en `--attest`) -> tip == candidato
-        -> audit -> citas -> vistas -> focales -> aplicacion.
+        -> audit -> traza de desbloqueo -> citas -> vistas -> focales -> aplicacion.
+        `--attest` no mira la traza de desbloqueo.
         En `--attest`, las citas solo anaden avisos y no bloquean; ``soltadas``
         son ficheros que la tanda no corrio y que tienen que ir enteros en la
         primera parte de la puerta.
@@ -1336,6 +1403,9 @@ def integrate(  # noqa: C901
         )
     family_lines: list[str] = []
     if not attest:
+        unblock_rc, unblock_lines = check_unblock_trace_gate(ticket, motor_root, since)
+        if unblock_rc != 0:
+            return unblock_rc, _append_equivalence_lines(unblock_lines, veredictos)
         family_rc, family_lines = check_family(
             ticket,
             tip,

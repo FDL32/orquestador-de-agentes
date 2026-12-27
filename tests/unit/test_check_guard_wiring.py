@@ -2367,3 +2367,58 @@ def test_049l_salida_ascii(tmp_path, monkeypatch, capsys):
     )
     assert rc == 0 and "AVISO" in output
     assert all(ord(char) < 128 for char in output)
+
+
+def test_570_d08_arista_en_el_repo() -> None:
+    """Before: el repositorio real contiene los dos invocadores del guard.
+    During: consulta las aristas que descubre `check_guard_wiring`.
+    After: conserva tanto integrate_ticket como prepush_check en el cableado.
+    """
+    aristas = cgw.wiring_edges(_ROOT).get("check_unblock_trace", [])
+    esperado = {"scripts/flight/integrate_ticket.py", "scripts/prepush_check.py"}
+    assert esperado.issubset(set(aristas)), (
+        f"d-08 repo: aristas={aristas!r} esperado={esperado!r}"
+    )
+
+
+def test_570_d08_arista_en_arbol_temporal(tmp_path: Path) -> None:
+    """Before: dos arboles temporales comparten una raiz declarada y el wrapper.
+    During: sustituye todas las apariciones del identificador en una copia mutada.
+    After: el arbol intacto conserva la arista y el mutado la pierde.
+    """
+    import ast
+
+    source = (_ROOT / "scripts" / "flight" / "integrate_ticket.py").read_text(
+        encoding="utf-8"
+    )
+    intacta = tmp_path / "intacta"
+    mutada = tmp_path / "mutada"
+    for root, replacement in (
+        (intacta, "check_unblock_trace"),
+        (mutada, "other_unblock_guard"),
+    ):
+        root.mkdir()
+        _motor(
+            root,
+            {
+                "scripts/session_closeout.py": "from scripts.flight.integrate_ticket import verify_receipts\n",
+                "scripts/flight/integrate_ticket.py": source.replace(
+                    "check_unblock_trace", replacement
+                ),
+            },
+        )
+        ast.parse(
+            (root / "scripts" / "flight" / "integrate_ticket.py").read_text(
+                encoding="utf-8"
+            )
+        )
+    edges_intacta = cgw.wiring_edges(intacta, _EMPTY_POLICY).get(
+        "check_unblock_trace", []
+    )
+    edges_mutada = cgw.wiring_edges(mutada, _EMPTY_POLICY).get(
+        "check_unblock_trace", []
+    )
+    assert "scripts/flight/integrate_ticket.py" in edges_intacta, (
+        f"d-08 arbol: intacta={edges_intacta!r}"
+    )
+    assert not edges_mutada, f"d-08 arbol: mutada={edges_mutada!r}"
