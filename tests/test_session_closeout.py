@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import scripts.session_closeout as session_closeout
 from bus.event_bus import SESSION_CLOSE_RECORDED, EventBus
 from scripts.closeout_steps.archival import (
@@ -2640,3 +2642,633 @@ class TestWOT161nProposal:
             result = session_closeout._step_archive_arranques(project, False)
         assert result.status == "PASS"
         assert result.detail == "nada que proponer"
+
+
+_060o_BODY = (
+    b"# Work Plan\n\n## Metadata\n- **ID:** WOT-2026-901a\n"
+    b"- **Estado:** COMPLETED\n\ntexto\n"
+)
+_060o_MARK_PREFIX = b"- **Anotado por el cierre:**"
+
+
+def _060o_plan(root: Path, data: bytes) -> Path:
+    """Create the WOT-2026-060o plan fixture with exact bytes."""
+    path = root / ".agent" / "collaboration" / "work_plan.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _060o_marks(path: Path) -> list[bytes]:
+    """Return certification-mark lines from a byte-for-byte plan fixture."""
+    return [
+        line
+        for line in path.read_bytes().splitlines()
+        if line.startswith(_060o_MARK_PREFIX)
+    ]
+
+
+def _060o_sha(data: bytes) -> str:
+    """Calculate the fixture digest independently from production code."""
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def _060o_tree(root: Path) -> dict[str, bytes]:
+    """Snapshot every fixture file below a temporary project root."""
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def _060o_step(
+    root: Path, steps: tuple[StepResult, ...] = (), dry_run: bool = False
+) -> StepResult:
+    """Run only the certification step against a supplied report state."""
+    report = CloseoutReport(steps=list(steps))
+    return session_closeout._step_mark_work_plan_certified(root, report, dry_run)
+
+
+def test_060o_c01_archived_plan_is_marked_and_no_longer_stale(tmp_path: Path) -> None:
+    """DoD c-01 Before archive exists; During mark; After fallback is not stale."""
+    _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    result = _060o_step(tmp_path)
+    assert CloseoutReport().overall_status != "FAIL"
+    assert result.status == "PASS"
+    assert len(_060o_marks(tmp_path / ".agent/collaboration/work_plan.md")) == 1
+    assert _resolve_tickets(tmp_path, None) == ([], "no tickets found")
+
+
+def test_060o_c02_unmarked_archived_plan_is_stale(tmp_path: Path) -> None:
+    """DoD c-02 Before archive exists; During resolve; After stale marker appears."""
+    _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    tickets, source = _resolve_tickets(tmp_path, None)
+    assert tickets == []
+    assert STALE_WORK_PLAN_MARKER in source
+
+
+def test_060o_c03_terminal_event_marks_plan(tmp_path: Path) -> None:
+    """DoD c-03 Before terminal event exists; During mark; After one marker is present."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_events_file(
+        tmp_path,
+        [
+            _make_event(
+                "STATE_CHANGED",
+                "WOT-2026-901a",
+                "2026-12-27T10:00:00+00:00",
+                1,
+                payload={"from_state": "READY_TO_CLOSE", "to_state": "COMPLETED"},
+            )
+        ],
+    )
+    result = _060o_step(tmp_path)
+    assert CloseoutReport().overall_status != "FAIL"
+    assert result.status == "PASS"
+    assert len(_060o_marks(plan)) == 1
+
+
+def test_060o_c05_live_plan_is_skipped_without_writing(tmp_path: Path) -> None:
+    """DoD c-05 Before nonterminal event exists; During skip; After bytes are unchanged."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_events_file(
+        tmp_path,
+        [
+            _make_event(
+                "STATE_CHANGED",
+                "WOT-2026-901a",
+                "2026-12-27T10:00:00+00:00",
+                1,
+                payload={"from_state": "IN_PROGRESS", "to_state": "IN_PROGRESS"},
+            )
+        ],
+    )
+    before = _060o_tree(tmp_path)
+    result = _060o_step(tmp_path)
+    assert result.status == "SKIP"
+    assert "WOT-2026-901a" in result.detail
+    assert _060o_tree(tmp_path) == before
+    assert plan.read_bytes() == _060o_BODY
+
+
+def test_060o_c06a_missing_plan_is_skipped_without_creating_one(tmp_path: Path) -> None:
+    """DoD c-06 Before archive exists; During no-plan skip; After plan is absent."""
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = _060o_tree(tmp_path)
+    result = _060o_step(tmp_path)
+    assert result.status == "SKIP"
+    assert not (tmp_path / ".agent/collaboration/work_plan.md").exists()
+    assert _060o_tree(tmp_path) == before
+
+
+def test_060o_c06b_plan_without_id_is_skipped_without_writing(tmp_path: Path) -> None:
+    """DoD c-06 Before archive and no-ID plan exist; During skip; After bytes persist."""
+    plan = _060o_plan(tmp_path, b"# Work Plan\n- **Estado:** COMPLETED\n")
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = _060o_tree(tmp_path)
+    result = _060o_step(tmp_path)
+    assert result.status == "SKIP"
+    assert _060o_tree(tmp_path) == before
+    assert plan.read_bytes() == b"# Work Plan\n- **Estado:** COMPLETED\n"
+
+
+def test_060o_c08_current_manual_mark_makes_active_ticket_none(tmp_path: Path) -> None:
+    """DoD c-08 Before a hand-written current mark exists; During read; After active is none."""
+    body = _060o_BODY
+    marker = (
+        b"- **Anotado por el cierre:** WOT-2026-901a sha256="
+        + _060o_sha(body).encode()
+        + b" (2026-12-27)\n"
+    )
+    _060o_plan(tmp_path, body + marker)
+    assert session_closeout._read_plan_ticket_id(tmp_path) == "WOT-2026-901a"
+    assert session_closeout._resolve_active_ticket(tmp_path) is None
+
+
+def test_060o_c09_wrong_id_and_edits_invalidate_mark(tmp_path: Path) -> None:
+    """DoD c-09 Before three marked variants exist; During resolve; After each returns the plan ID."""
+    body = _060o_BODY
+    correct_sha = _060o_sha(body)
+    wrong_id = (
+        f"- **Anotado por el cierre:** WOT-2026-902b sha256={correct_sha} "
+        "(2026-12-27)\n"
+    ).encode()
+    _060o_plan(tmp_path, body + wrong_id)
+    assert session_closeout._resolve_active_ticket(tmp_path) == "WOT-2026-901a"
+
+    changed_id = (
+        body.replace(b"WOT-2026-901a", b"WOT-2026-902b")
+        + (
+            f"- **Anotado por el cierre:** WOT-2026-901a sha256={correct_sha} "
+            "(2026-12-27)\n"
+        ).encode()
+    )
+    _060o_plan(tmp_path, changed_id)
+    assert session_closeout._resolve_active_ticket(tmp_path) == "WOT-2026-902b"
+
+    changed_state = (
+        body.replace(b"COMPLETED", b"APPROVED")
+        + (
+            f"- **Anotado por el cierre:** WOT-2026-901a sha256={correct_sha} "
+            "(2026-12-27)\n"
+        ).encode()
+    )
+    _060o_plan(tmp_path, changed_state)
+    assert session_closeout._resolve_active_ticket(tmp_path) == "WOT-2026-901a"
+
+
+def test_060o_c10a_replace_failure_warns_and_cleans_temp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DoD c-10 Before archived plan exists; During replace fails; After bytes and temp set persist."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = _060o_tree(tmp_path)
+    called: list[tuple[Path, Path]] = []
+
+    def fail_replace(source: Path, destination: Path) -> None:
+        called.append((source, destination))
+        raise OSError("boom")
+
+    monkeypatch.setattr(session_closeout.os, "replace", fail_replace)
+    result = _060o_step(tmp_path)
+    assert result.status == "WARN"
+    assert "boom" in result.detail
+    assert called and called[0][1] == plan
+    assert _060o_tree(tmp_path) == before
+    assert not list(plan.parent.glob(f".{plan.name}.*.tmp"))
+
+
+def test_060o_c10b_invalid_utf8_warns_and_reader_raises(tmp_path: Path) -> None:
+    """DoD c-10 Before invalid UTF-8 plan exists; During read; After WARN and UnicodeDecodeError are observed."""
+    plan = _060o_plan(tmp_path, b"- **ID:** WOT-2026-901a\n\xff")
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = _060o_tree(tmp_path)
+    result = _060o_step(tmp_path)
+    assert result.status == "WARN"
+    assert _060o_tree(tmp_path) == before
+    with pytest.raises(UnicodeDecodeError):
+        session_closeout._read_plan_ticket_id(tmp_path)
+    assert plan.read_bytes() == before[".agent/collaboration/work_plan.md"]
+
+
+def test_060o_c10c_marker_in_prefix_warns_without_writing(tmp_path: Path) -> None:
+    """DoD c-10c Before the only ID shares a marker line; During insertion; After WARN and unchanged tree."""
+    plan = _060o_plan(
+        tmp_path,
+        b"# Work Plan\n\n- **Anotado por el cierre:** **ID:** WOT-2026-901a\n",
+    )
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = _060o_tree(tmp_path)
+    result = _060o_step(tmp_path)
+    assert result.status == "WARN"
+    assert "WOT-2026-901a" in result.detail
+    assert _060o_tree(tmp_path) == before
+    assert plan.read_bytes() == before[".agent/collaboration/work_plan.md"]
+
+
+def test_060o_c10d_invalid_utf8_archived_backlog_warns_without_writing(
+    tmp_path: Path,
+) -> None:
+    """DoD c-10d Before archive is invalid UTF-8; During evidence read; After WARN and unchanged tree."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    archive = tmp_path / ".agent" / "collaboration" / "_archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "backlog_done.md").write_bytes(b"# Backlog\n\xff")
+    before = _060o_tree(tmp_path)
+    result = _060o_step(tmp_path)
+    assert result.status == "WARN"
+    assert "codec" in result.detail or "UTF-8" in result.detail
+    assert _060o_tree(tmp_path) == before
+    assert plan.read_bytes() == _060o_BODY
+
+
+def test_060o_c11_fail_dry_run_and_nonblocking_fail_obey_policy(tmp_path: Path) -> None:
+    """DoD c-11 Before archived plan exists; During three report modes; After only nonblocking WARN marks."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = _060o_tree(tmp_path)
+    blocking = _060o_step(tmp_path, (StepResult("gate", "FAIL", blocking=True),))
+    assert blocking.status == "SKIP"
+    assert _060o_tree(tmp_path) == before
+
+    dry_run = _060o_step(tmp_path, dry_run=True)
+    assert dry_run.status == "SKIP"
+    assert _060o_tree(tmp_path) == before
+
+    report_steps = (StepResult("informational", "FAIL", blocking=False),)
+    report = CloseoutReport(steps=list(report_steps))
+    assert report.overall_status != "FAIL"
+    marked = session_closeout._step_mark_work_plan_certified(tmp_path, report, False)
+    assert marked.status == "PASS"
+    assert len(_060o_marks(plan)) == 1
+
+
+def test_060o_c01b_mark_format_inserts_one_line_without_changing_metadata(
+    tmp_path: Path,
+) -> None:
+    """DoD c-01 format Before archived plan exists; During mark; After exact insertion and metadata remain once."""
+    import re
+
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    report = CloseoutReport()
+    assert report.overall_status != "FAIL"
+    result = session_closeout._step_mark_work_plan_certified(tmp_path, report, False)
+    assert result.status == "PASS"
+    marked = plan.read_bytes()
+    line1 = b"- **ID:** WOT-2026-901a\n"
+    prefix, suffix = _060o_BODY.split(line1, 1)
+    marker = re.search(
+        rb"- \*\*Anotado por el cierre:\*\* WOT-2026-901a sha256="
+        + _060o_sha(_060o_BODY).encode()
+        + rb" \(\d{4}-\d{2}-\d{2}\)\n",
+        marked,
+    )
+    assert marker is not None
+    assert marked[: marker.start()] == prefix + line1
+    assert marked[marker.end() :] == suffix
+    assert len(_060o_marks(plan)) == 1
+    assert marked.count(b"**ID:**") == 1
+    assert marked.count(b"Estado:") == 1
+
+
+def _060o_close(root: Path, monkeypatch, **kwargs) -> tuple[int, CloseoutReport]:
+    """Run the real closeout while retaining its pre-report step snapshot."""
+    import runtime.motor_link
+
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(root.parent))
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    motor_root = root / "empty-motor"
+    motor_root.mkdir()
+    captured: list[CloseoutReport] = []
+    original_generate_report = session_closeout._generate_report
+
+    def capture_report(report: CloseoutReport, project_root: Path) -> Path:
+        captured.append(
+            CloseoutReport(
+                session_start=report.session_start,
+                session_end=report.session_end,
+                tickets=list(report.tickets),
+                steps=list(report.steps),
+                dry_run=report.dry_run,
+                skip_slow=report.skip_slow,
+            )
+        )
+        return original_generate_report(report, project_root)
+
+    with (
+        patch("scripts.session_closeout._run_script", side_effect=_success_runner),
+        patch.object(runtime.motor_link, "resolve_motor_root", return_value=motor_root),
+        patch("scripts.session_closeout._generate_report", side_effect=capture_report),
+    ):
+        rc = run_closeout(root, skip_slow=True, **kwargs)
+    assert captured
+    return rc, captured[0]
+
+
+def test_060o_c04_plan_id_wins_over_explicit_ticket(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DoD c-04 Before another explicit ID exists; During close; After plan ID marks."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    rc, report = _060o_close(tmp_path, monkeypatch, explicit_tickets=["WOT-2026-902b"])
+    assert report.overall_status != "FAIL"
+    assert rc == 0
+    assert len(_060o_marks(plan)) == 1
+    assert b"WOT-2026-901a" in _060o_marks(plan)[0]
+    assert b"WOT-2026-902b" not in _060o_marks(plan)[0]
+
+
+def test_060o_c07_unmarked_stale_plan_fails_closeout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DoD c-07 Before stale plan exists; During close; After resolve fails and bytes persist."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = plan.read_bytes()
+    rc, report = _060o_close(tmp_path, monkeypatch)
+    resolve = next(step for step in report.steps if step.name == "resolve_tickets")
+    mark = next(
+        step for step in report.steps if step.name == "mark_work_plan_certified"
+    )
+    assert rc == 1
+    assert report.overall_status == "FAIL"
+    assert resolve.status == "FAIL"
+    assert mark.status == "SKIP"
+    assert plan.read_bytes() == before
+
+
+def test_060o_c11b_dry_run_skips_mark_and_preserves_plan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DoD c-11 Before archived plan exists; During dry-run; After mark skips and bytes persist."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before = plan.read_bytes()
+    rc, report = _060o_close(
+        tmp_path,
+        monkeypatch,
+        dry_run=True,
+        explicit_tickets=["WOT-2026-902b"],
+    )
+    mark = next(
+        step for step in report.steps if step.name == "mark_work_plan_certified"
+    )
+    assert rc == 0
+    assert report.overall_status != "FAIL"
+    assert mark.status == "SKIP"
+    assert plan.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "variant", ["split_id", "line_separators"], ids=["split", "separators"]
+)
+def test_060o_c12e_id_line_and_non_line_separators(
+    tmp_path: Path, variant: str
+) -> None:
+    """DoD c-12e Before unusual plan lines exist; During mark; After one real mark is inserted."""
+    if variant == "split_id":
+        body = b"# Work Plan\n\n- **ID:**\n  WOT-2026-901a\n- **Estado:** COMPLETED\n"
+    else:
+        body = (
+            b"# Work Plan\n\n- **ID:** WOT-2026-901a\n"
+            b"- **Estado:** COMPLETED\ntexto\x0c\xe2\x80\xa8- **Anotado por el cierre:** nota\n"
+        )
+    plan = _060o_plan(tmp_path, body)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    result = _060o_step(tmp_path)
+    assert result.status == "PASS"
+    assert len(_060o_marks(plan)) == 1
+    marked = plan.read_bytes()
+    if variant == "split_id":
+        assert b"- **ID:**\n  WOT-2026-901a\n- **Anotado" in marked
+    else:
+        assert b"texto\x0c\xe2\x80\xa8- **Anotado por el cierre:** nota" in marked
+    assert session_closeout._resolve_active_ticket(tmp_path) is None
+
+
+def test_060o_c12a_crlf_is_preserved_and_second_pass_is_noop(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DoD c-12a Before CRLF plan exists; During two marks; After bytes and line endings are stable."""
+    body = _060o_BODY.replace(b"\n", b"\r\n")
+    plan = _060o_plan(tmp_path, body)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    first = _060o_step(tmp_path)
+    assert first.status == "PASS"
+    marked = plan.read_bytes()
+    assert len(_060o_marks(plan)) == 1
+    assert marked.count(b"\n") == marked.count(b"\r\n")
+    assert marked.replace(_060o_marks(plan)[0] + b"\r\n", b"") == body
+    with patch.object(
+        session_closeout.os, "replace", wraps=session_closeout.os.replace
+    ) as replace:
+        second = _060o_step(tmp_path)
+    assert second.status == "PASS"
+    assert plan.read_bytes() == marked
+    replace.assert_not_called()
+    assert session_closeout._resolve_active_ticket(tmp_path) is None
+
+
+def test_060o_c12b_crlf_replaces_one_stale_mark(tmp_path: Path) -> None:
+    """DoD c-12b Before CRLF plan has a stale mark; During mark; After one current mark remains."""
+    body = _060o_BODY.replace(b"\n", b"\r\n")
+    old = (
+        b"- **Anotado por el cierre:** WOT-2026-901a sha256="
+        + b"0" * 12
+        + b" (2026-12-27)\r\n"
+    )
+    plan = _060o_plan(tmp_path, body + old)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    result = _060o_step(tmp_path)
+    assert result.status == "PASS"
+    assert len(_060o_marks(plan)) == 1
+    assert _060o_sha(_060o_BODY) in plan.read_bytes().decode("utf-8")
+    assert b"0" * 12 not in plan.read_bytes()
+    marked = plan.read_bytes()
+    assert marked.count(b"\n") == marked.count(b"\r\n")
+    assert marked.replace(_060o_marks(plan)[0] + b"\r\n", b"", 1) == _060o_BODY.replace(
+        b"\n", b"\r\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"# Work Plan\n\n- **ID:** WOT-2026-901a\ntexto",
+        b"# Work Plan\n\n- **ID:** WOT-2026-901a",
+        b"# Work Plan\r\n\r\n- **ID:** WOT-2026-901a",
+        b"# Work Plan\n\n- **ID:** WOT-2026-901a\n"
+        b"- **Anotado por el cierre:** WOT-2026-901a sha256="
+        b"000000000000 (2026-12-27)",
+    ],
+    ids=["texto_final", "id_ultima", "id_ultima_crlf", "id_ultima_marca_vieja"],
+)
+def test_060o_c12c_no_final_newline_is_preserved(body: bytes, tmp_path: Path) -> None:
+    """DoD c-12c Before an EOF-without-newline plan exists; During mark; After EOF and body are preserved."""
+    clean = body
+    if body.endswith(
+        b"- **Anotado por el cierre:** WOT-2026-901a sha256=000000000000 (2026-12-27)"
+    ):
+        clean = b"# Work Plan\n\n- **ID:** WOT-2026-901a"
+    plan = _060o_plan(tmp_path, body)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    result = _060o_step(tmp_path)
+    assert result.status == "PASS"
+    marked = plan.read_bytes()
+    assert len(_060o_marks(plan)) == 1
+    assert not marked.endswith(b"\n")
+    marker = _060o_marks(plan)[0]
+    recovered = marked.replace(marker + b"\r\n", b"", 1)
+    recovered = recovered.replace(marker + b"\n", b"", 1)
+    recovered = recovered.replace(b"\r\n" + marker, b"", 1)
+    recovered = recovered.replace(b"\n" + marker, b"", 1)
+    recovered = recovered.replace(b"\r" + marker, b"", 1)
+    recovered = recovered.replace(marker, b"", 1)
+    assert recovered == clean
+    if body == b"# Work Plan\r\n\r\n- **ID:** WOT-2026-901a":
+        assert b"\n" not in marked.replace(b"\r\n", b"")
+    assert session_closeout._resolve_active_ticket(tmp_path) is None
+    before_second = plan.read_bytes()
+    second = _060o_step(tmp_path)
+    assert second.status == "PASS"
+    assert plan.read_bytes() == before_second
+
+
+def test_060o_c12d_first_plan_id_receives_the_mark(tmp_path: Path) -> None:
+    """DoD c-12d Before two IDs exist; During mark; After the first ID is certified."""
+    body = (
+        b"# Work Plan\n\n- **ID:** WOT-2026-901a\n"
+        b"- **Estado:** COMPLETED\n\n## Next\n"
+        b"- **ID:** WOT-2026-902b\n"
+    )
+    plan = _060o_plan(tmp_path, body)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    result = _060o_step(tmp_path)
+    assert result.status == "PASS"
+    assert len(_060o_marks(plan)) == 1
+    line1 = b"- **ID:** WOT-2026-901a\n"
+    linea = _060o_marks(plan)[0]
+    assert re.fullmatch(
+        rb"- \*\*Anotado por el cierre:\*\* WOT-2026-901a sha256="
+        + _060o_sha(body).encode()
+        + rb" \(\d{4}-\d{2}-\d{2}\)",
+        linea,
+    )
+    assert plan.read_bytes() == body.replace(line1, line1 + linea + b"\n", 1)
+    assert session_closeout._resolve_active_ticket(tmp_path) is None
+
+
+def test_060o_c13_mark_does_not_change_other_readers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DoD c-13 Before archived plan exists; During readers before and after mark; After all values match."""
+    import scripts.get_launcher_state as launcher_state
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / ".agent"))
+    import state_validation
+
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    before_text = plan.read_text(encoding="utf-8")
+    before = (
+        launcher_state.derive_launcher_state(tmp_path)["ticket_id"],
+        launcher_state.derive_launcher_state(tmp_path)["state"],
+        next(line for line in before_text.splitlines() if "**ID:**" in line),
+        state_validation.get_status(before_text, "**Estado:**"),
+    )
+    result = _060o_step(tmp_path)
+    assert result.status == "PASS"
+    after_text = plan.read_text(encoding="utf-8")
+    after = (
+        launcher_state.derive_launcher_state(tmp_path)["ticket_id"],
+        launcher_state.derive_launcher_state(tmp_path)["state"],
+        next(line for line in after_text.splitlines() if "**ID:**" in line),
+        state_validation.get_status(after_text, "**Estado:**"),
+    )
+    assert before == after
+    assert before[0] == "WOT-2026-901a"
+    assert before[1] == "COMPLETED"
+    assert before[2] == "- **ID:** WOT-2026-901a"
+    assert before[3] == "COMPLETED"
+    assert len(_060o_marks(plan)) == 1
+
+
+def test_060o_c14_mark_is_in_report_after_git_clean(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DoD c-14 Before archived plan exists; During close; After report and step order include certification."""
+    plan = _060o_plan(tmp_path, _060o_BODY)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    rc, report = _060o_close(tmp_path, monkeypatch, explicit_tickets=["WOT-2026-902b"])
+    assert report.overall_status != "FAIL"
+    assert rc == 0
+    report_path = tmp_path / REPORT_REL
+    assert "| mark_work_plan_certified | PASS |" in report_path.read_text(
+        encoding="utf-8"
+    )
+    assert len(_060o_marks(plan)) == 1
+    names = [step.name for step in report.steps]
+    assert names.index("mark_work_plan_certified") == names.index("git_clean") + 1
+
+
+def test_060o_c15_review_rotation_keeps_active_entry_with_mark(
+    tmp_path: Path,
+) -> None:
+    """DoD c-15 Before equal queues differ only by plan mark; During rotation; After active entry and bytes match."""
+    plain = tmp_path / "plain"
+    marked = tmp_path / "marked"
+    active = "---\n\n## WOT-2026-901a\n**Plan ID:** WOT-2026-901a\n"
+    entries = [active] + [
+        f"## WOT-2026-{index:03d}x\n**Plan ID:** WOT-2026-{index:03d}x\n"
+        for index in range(1, session_closeout.KEEP_ENTRIES + 3)
+    ]
+    queue = "# Review Queue\n\n" + "\n---\n".join(entries)
+    for root in (plain, marked):
+        _060o_plan(root, _060o_BODY)
+        _write_archived_backlog(root, "WOT-2026-901a")
+        queue_path = root / session_closeout.REVIEW_QUEUE_REL
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        queue_path.write_text(queue, encoding="utf-8")
+    assert _060o_step(marked).status == "PASS"
+    plain_result = session_closeout._step_rotate_review_queue(plain, False)
+    marked_result = session_closeout._step_rotate_review_queue(marked, False)
+    plain_queue = (plain / session_closeout.REVIEW_QUEUE_REL).read_bytes()
+    marked_queue = (marked / session_closeout.REVIEW_QUEUE_REL).read_bytes()
+    assert plain_result.status == "PASS"
+    assert marked_result.status == "PASS"
+    assert b"**Plan ID:** WOT-2026-901a" in plain_queue
+    assert b"**Plan ID:** WOT-2026-901a" in marked_queue
+    assert b"**Plan ID:** WOT-2026-001x" not in plain_queue
+    assert plain_queue == marked_queue
+
+
+def test_060o_c16_current_mark_wins_and_old_mark_is_removed(tmp_path: Path) -> None:
+    """DoD c-16 Before stale then current marks exist; During read and rewrite; After one current mark remains."""
+    body = _060o_BODY
+    old = (
+        b"- **Anotado por el cierre:** WOT-2026-901a sha256="
+        + b"0" * 12
+        + b" (2026-12-27)\n"
+    )
+    current = (
+        b"- **Anotado por el cierre:** WOT-2026-901a sha256="
+        + _060o_sha(body).encode()
+        + b" (2026-12-27)\n"
+    )
+    plan = _060o_plan(tmp_path, body + old + current)
+    _write_archived_backlog(tmp_path, "WOT-2026-901a")
+    assert session_closeout._resolve_active_ticket(tmp_path) is None
+    result = _060o_step(tmp_path)
+    assert result.status == "PASS"
+    marks = _060o_marks(plan)
+    assert len(marks) == 1
+    assert _060o_sha(body).encode() in marks[0]
+    assert b"0" * 12 not in marks[0]

@@ -16,6 +16,7 @@ During (Proceso y Recursos):
       validate_ticket_prose (informativo), session_close_observations (por ticket),
       memory_consolidate (unless --skip-slow), archivadores, verificacion de portabilidad.
     - Genera `.agent/runtime/memory/session_close_report.md` con PASS/WARN/FAIL por paso.
+    - El paso `mark_work_plan_certified` anota los planes cuyo ticket ya cerro.
     - En `--dry-run` genera el preview en `.agent/runtime/tmp/` sin tocar el
       reporte durable.
 
@@ -29,9 +30,12 @@ After (Post-condiciones y Errores):
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import re
 import subprocess
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -182,6 +186,10 @@ DELIVERABLE_TYPE_RE = re.compile(r"deliverable_type:\s*([^\s|]+)")
 SCRIPTS_DIR = "scripts"
 
 TICKET_RE = re.compile(TICKET_ID_PATTERN)
+
+WORK_PLAN_MARKER_PREFIX = "- **Anotado por el cierre:**"
+WORK_PLAN_ID_RE = re.compile(r"-?\s*\*\*ID:\*\*\s*(" + TICKET_RE.pattern + r")")
+_WORK_PLAN_LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 
 TICKET_ID_FILENAME_RE = re.compile(r"(?i)(?:[A-Z]{2,3}|PLAN)[_-]\d{4}[_-]\d{3}[a-z]?")
 
@@ -847,6 +855,31 @@ def _resolve_active_ticket(project_root: Path) -> str | None:
             (legacy WP-/WT- still accepted).
     After: Returns ticket ID string or None.
     """
+    ticket_id = _read_plan_ticket_id(project_root)
+    if ticket_id is None:
+        return None
+    try:
+        content = (project_root / WORK_PLAN_REL).read_text(encoding="utf-8")
+    except OSError:
+        return ticket_id
+    body, marks = _work_plan_body_and_marks(content)
+    digest = _work_plan_sha(body)
+    if any(_work_plan_marker_matches(mark, ticket_id, digest) for mark in marks):
+        return None
+    return ticket_id
+
+
+def _read_plan_ticket_id(project_root: Path) -> str | None:
+    """Read the plan ID without interpreting certification marks.
+
+    Before: ``project_root`` points to a destination containing the optional
+        ``work_plan.md``.
+    During: Read the plan as UTF-8 and search the first canonical ``**ID:**``
+        line using the shared ticket-ID expression.
+    After: Return the ticket ID, or ``None`` when the plan is absent, unreadable
+        by operating-system error, or has no canonical ID. Decode errors pass
+        through so malformed UTF-8 remains observable.
+    """
     wp_path = project_root / WORK_PLAN_REL
     if not wp_path.exists():
         return None
@@ -854,10 +887,132 @@ def _resolve_active_ticket(project_root: Path) -> str | None:
         content = wp_path.read_text(encoding="utf-8")
     except OSError:
         return None
-    m = re.search(r"-?\s*\*\*ID:\*\*\s*(" + TICKET_ID_PATTERN + r")", content)
-    if m:
-        return m.group(1)
-    return None
+    match = WORK_PLAN_ID_RE.search(content)
+    return match.group(1) if match else None
+
+
+def _split_work_plan_lines(content: str) -> list[tuple[str, str]]:
+    """Split plan text while retaining each line's original line ending.
+
+    Before: ``content`` is decoded plan text.
+    During: Split on CRLF, CR, and LF without using ``str.splitlines``.
+    After: Return ``(line_without_ending, ending)`` pairs, including a final
+        empty pair when the text ends in a line ending.
+    """
+    lines: list[tuple[str, str]] = []
+    start = 0
+    for match in _WORK_PLAN_LINE_BREAK_RE.finditer(content):
+        lines.append((content[start : match.start()], match.group(0)))
+        start = match.end()
+    lines.append((content[start:], ""))
+    return lines
+
+
+def _work_plan_body_and_marks(content: str) -> tuple[str, list[str]]:
+    """Normalize plan lines for hashing and collect every certification mark.
+
+    Before: ``content`` is the complete decoded ``work_plan.md``.
+    During: Remove every line beginning with the marker prefix, normalize all
+        other line endings to LF, and retain marker contents without endings.
+    After: Return ``(body, marks)`` where the body preserves whether the source
+        had a final line ending and marks are returned in source order.
+    """
+    body_lines: list[str] = []
+    marks: list[str] = []
+    for line, _ending in _split_work_plan_lines(content):
+        if line.startswith(WORK_PLAN_MARKER_PREFIX):
+            marks.append(line)
+        else:
+            body_lines.append(line)
+    return "\n".join(body_lines), marks
+
+
+def _work_plan_sha(body: str) -> str:
+    """Calculate the 12-hex certification digest for normalized plan text.
+
+    Before: ``body`` is the plan text with certification lines removed and LF
+        separators already normalized.
+    During: Encode it as UTF-8 and hash it with SHA-256.
+    After: Return the first twelve lowercase hexadecimal characters.
+    """
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+
+
+def _work_plan_marker_matches(marker: str, ticket_id: str, digest: str) -> bool:
+    """Check the semantic ID and digest of a certification marker.
+
+    Before: ``marker`` is a marker-prefix line without its line ending.
+    During: Match the ticket and digest while accepting any text in parentheses.
+    After: Return ``True`` only for a well-formed marker for this plan state.
+    """
+    pattern = (
+        rf"{re.escape(WORK_PLAN_MARKER_PREFIX)}\s+{re.escape(ticket_id)}"
+        rf"\s+sha256={re.escape(digest)}\s+\([^)]*\)"
+    )
+    return re.fullmatch(pattern, marker) is not None
+
+
+def _insert_work_plan_marker(content: str, ticket_id: str, marker: str) -> bytes:
+    """Build marked plan bytes while preserving all original line endings.
+
+    Before: ``content`` is decoded plan text, ``ticket_id`` is its first ID,
+        and ``marker`` is the new certification line without an ending.
+    During: Remove all old marker lines and insert the new line after the line
+        where the matching ID ends, using the surrounding line ending.
+    After: Return UTF-8 bytes for the marked plan.
+    """
+    lines = _split_work_plan_lines(content)
+    kept: list[tuple[str, str]] = []
+    for line, ending in lines:
+        if line.startswith(WORK_PLAN_MARKER_PREFIX):
+            if not ending and kept:
+                previous_line, previous_ending = kept[-1]
+                if previous_ending:
+                    kept[-1] = (previous_line, "")
+            continue
+        kept.append((line, ending))
+
+    clean_content = "".join(line + ending for line, ending in kept)
+    id_match = WORK_PLAN_ID_RE.search(clean_content)
+    if id_match is None or id_match.group(1) != ticket_id:
+        raise ValueError(f"Could not locate ID line for {ticket_id}")
+
+    offset = 0
+    id_line_index = 0
+    for index, (line, ending) in enumerate(kept):
+        line_end = offset + len(line)
+        if id_match.end(1) <= line_end:
+            id_line_index = index
+            break
+        offset = line_end + len(ending)
+
+    id_line, id_ending = kept[id_line_index]
+    if id_ending:
+        kept.insert(id_line_index + 1, (marker, id_ending))
+    else:
+        line_ending = kept[id_line_index - 1][1] if id_line_index else "\n"
+        kept[id_line_index] = (id_line, line_ending)
+        kept.insert(id_line_index + 1, (marker, ""))
+    return "".join(line + ending for line, ending in kept).encode("utf-8")
+
+
+def _replace_work_plan_atomically(plan_path: Path, content: bytes) -> None:
+    """Replace a work plan through a same-directory temporary file.
+
+    Before: ``plan_path`` is the existing work plan and ``content`` is the
+        complete replacement byte payload.
+    During: Write a temporary sibling and replace the plan with ``os.replace``.
+    After: The replacement is installed, or the temporary file is removed and
+        the original write error is raised unchanged.
+    """
+    temporary_path = plan_path.with_name(f".{plan_path.name}.{os.getpid()}.tmp")
+    try:
+        temporary_path.write_bytes(content)
+        os.replace(temporary_path, plan_path)
+    except OSError:
+        with suppress(OSError):
+            temporary_path.unlink()
+        raise
 
 
 def _ticket_is_terminal(events: list[dict[str, Any]], ticket_id: str) -> bool:
@@ -1619,7 +1774,7 @@ def _step_rotate_review_queue(project_root: Path, dry_run: bool) -> StepResult:
         builder_lock_rel=BUILDER_LOCK_REL,
         keep_entries=KEEP_ENTRIES,
         lock_ttl_minutes=LOCK_TTL_MINUTES,
-        resolve_active_ticket_fn=_resolve_active_ticket,
+        resolve_active_ticket_fn=_read_plan_ticket_id,
         review_queue_archive_dir_rel=REVIEW_QUEUE_ARCHIVE_DIR_REL,
         review_queue_rel=REVIEW_QUEUE_REL,
         size_warn_threshold=SIZE_WARN_THRESHOLD,
@@ -1758,6 +1913,97 @@ def _step_git_clean(project_root: Path, dry_run: bool) -> StepResult:
         dry_run,
         subprocess_run=subprocess.run,
         step_result_cls=StepResult,
+    )
+
+
+def _step_mark_work_plan_certified(
+    project_root: Path, report: CloseoutReport, dry_run: bool
+) -> StepResult:
+    """Annotate a closed work plan without changing its ID or status.
+
+    Before: ``report`` contains all preceding closeout steps and ``project_root``
+        is the destination root.
+    During: Skip dry-runs, blocking failures, absent/live plans, and plans with
+        no ID; otherwise atomically replace the plan with one current marker.
+    After: Return PASS, SKIP, or non-blocking WARN. Failed reads and writes leave
+        the original plan intact and never return a blocking result.
+    """
+    if dry_run:
+        return StepResult(
+            name="mark_work_plan_certified", status="SKIP", detail="Skipped in dry-run"
+        )
+    if report.overall_status == "FAIL":
+        return StepResult(
+            name="mark_work_plan_certified",
+            status="SKIP",
+            detail="Skipped because the closeout already has a blocking FAIL",
+        )
+
+    plan_path = project_root / WORK_PLAN_REL
+    if not plan_path.exists():
+        return StepResult(
+            name="mark_work_plan_certified", status="SKIP", detail="No work_plan.md"
+        )
+    try:
+        content = plan_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return StepResult(
+            name="mark_work_plan_certified",
+            status="WARN",
+            detail=f"Could not read work_plan.md: {exc}",
+        )
+
+    match = WORK_PLAN_ID_RE.search(content)
+    if match is None:
+        return StepResult(
+            name="mark_work_plan_certified",
+            status="SKIP",
+            detail="work_plan.md has no ticket ID",
+        )
+    ticket_id = match.group(1)
+    try:
+        events = _read_events(project_root)
+        is_archived = _ticket_is_archived_in_backlog(project_root, ticket_id)
+        is_terminal = _ticket_is_terminal(events, ticket_id)
+    except (OSError, ValueError) as exc:
+        return StepResult(
+            name="mark_work_plan_certified",
+            status="WARN",
+            detail=f"Could not inspect close evidence for {ticket_id}: {exc}",
+        )
+    if not (is_archived or is_terminal):
+        return StepResult(
+            name="mark_work_plan_certified",
+            status="SKIP",
+            detail=f"work_plan.md remains live for {ticket_id}",
+        )
+
+    body, marks = _work_plan_body_and_marks(content)
+    digest = _work_plan_sha(body)
+    if len(marks) == 1 and _work_plan_marker_matches(marks[0], ticket_id, digest):
+        return StepResult(
+            name="mark_work_plan_certified",
+            status="PASS",
+            detail=f"work_plan.md already certified for {ticket_id}",
+        )
+
+    marker = (
+        f"{WORK_PLAN_MARKER_PREFIX} {ticket_id} sha256={digest} "
+        f"({datetime.now(timezone.utc).date().isoformat()})"
+    )
+    try:
+        updated = _insert_work_plan_marker(content, ticket_id, marker)
+        _replace_work_plan_atomically(plan_path, updated)
+    except (OSError, ValueError) as exc:
+        return StepResult(
+            name="mark_work_plan_certified",
+            status="WARN",
+            detail=f"Could not write work_plan.md: {exc}",
+        )
+    return StepResult(
+        name="mark_work_plan_certified",
+        status="PASS",
+        detail=f"Certified work_plan.md for {ticket_id}",
     )
 
 
@@ -3660,6 +3906,7 @@ def run_closeout(  # noqa: C901 - already complex, new step adds to it
             )
         )
     report.steps.append(_step_git_clean(project_root, dry_run))
+    report.steps.append(_step_mark_work_plan_certified(project_root, report, dry_run))
 
     # --- Generate report ---
     # Capture overall BEFORE emission: the signal must land strictly after the
