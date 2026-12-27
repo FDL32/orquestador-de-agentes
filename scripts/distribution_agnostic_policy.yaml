@@ -655,14 +655,6 @@ allowlist:
     match: "\"C:/Users/test/orquestador_de_agentes_dev\","
     needle: worktree_dev
     reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
-  - file: "tests/unit/test_hilo_failed_detector.py"
-    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/runtime/flight/vuelo-20261026b/session_registry.json\""
-    needle: user_profile_root
-    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
-  - file: "tests/unit/test_hilo_failed_detector.py"
-    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/runtime/flight/vuelo-20261026b/session_registry.json\""
-    needle: workspace_motor
-    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
   - file: "tests/unit/test_install_agent_system.py"
     match: "(collab / \"execution_log.md\").write_text(\"C:/Users/x local\\n\", encoding=\"utf-8\")"
     needle: user_profile_root

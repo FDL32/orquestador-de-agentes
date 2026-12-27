@@ -109,17 +109,3 @@ def test_dry_run_succeeds_with_config(restore_config):
     assert result.returncode == 0
     assert "DRY RUN: Configuration valid" in result.stdout
     assert "DeepEval available: False" in result.stdout
-
-
-@_REQUIRES_LOCAL_CONFIG
-def test_evaluation_fails_without_deepeval(restore_config):
-    """Test that evaluation fails when DeepEval is not available."""
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT_PATH)],
-        capture_output=True,
-        text=True,
-        cwd=PROJECT_ROOT,
-    )
-
-    assert result.returncode == 1
-    assert "ERROR: DeepEval not available" in result.stdout

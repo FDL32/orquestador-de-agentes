@@ -110,16 +110,6 @@ def test_sha256_copy_verification(tmp_path: Path) -> None:
     )
 
 
-# --- Test 2: Module exists (Phase 3 VERDE - module was ROJO in Phase 2) ---
-
-
-def test_module_exists() -> None:
-    """Test 2: guard module now exists (Phase 3 VERDE)."""
-    import scripts.check_roster_matches_acting_thread
-
-    assert hasattr(scripts.check_roster_matches_acting_thread, "main")
-
-
 # --- Test 1: N/A without roster path and without FLIGHT_ROSTER_PATH env var ---
 
 
@@ -1286,21 +1276,6 @@ def test_15_unmapped_role(tmp_path: Path) -> None:
     assert rc == 0, f"Expected PASS (exit 0) for unmapped role, got {rc}: {stdout}"
 
 
-# --- Test 16: Unknown fields in active_roles ---
-
-
-def test_16_unknown_fields_in_active_roles() -> None:
-    """Test 16: unknown fields (nota_gap) should not cause rejection."""
-    _rc, _stdout, _stderr = _run_guard(
-        roster_path=str(PRE_OR7 / "flight_roster.json"),
-        acting_thread="mcp:51b55dcc-41d7-48d0-8e84-74f73a9e1b47",
-        registry_path=str(PRE_OR7 / "session_registry.json"),
-        changes_log=str(PRE_OR7 / "roster_changes.jsonl"),
-    )
-    # pre_or7 has nota_gap, but the guard should not reject for unknown fields
-    # This test just verifies the guard runs without error on the real fixture format
-
-
 # --- Test 17: No-hardcodeo ---
 
 
@@ -1370,16 +1345,6 @@ def test_18_authority_blocks_do_not_affect_result(tmp_path: Path) -> None:
 
     assert rc_base == rc_with_auth, (
         f"Authority blocks should not affect result: base={rc_base}, with_auth={rc_with_auth}"
-    )
-
-
-# --- Test 19: Cableado test for step_roster_matches_acting_thread ---
-
-
-def test_19_cableado_step_function(tmp_path: Path) -> None:
-    """Test 19: step_roster_matches_acting_thread cableado test (delegated to test_closeout_step_roster_matches_acting_thread.py)."""
-    pytest.skip(
-        "See test_closeout_step_roster_matches_acting_thread.py for full cableado tests"
     )
 
 

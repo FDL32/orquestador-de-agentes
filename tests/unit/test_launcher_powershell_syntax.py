@@ -41,14 +41,6 @@ def _resolve_powershell() -> str | None:
     _resolve_powershell() is None,
     reason="PowerShell required to parse the launcher (powershell.exe on Windows, pwsh elsewhere)",
 )
-def test_launcher_file_exists() -> None:
-    assert LAUNCHER.is_file(), f"launcher not found at {LAUNCHER}"
-
-
-@pytest.mark.skipif(
-    _resolve_powershell() is None,
-    reason="PowerShell required to parse the launcher (powershell.exe on Windows, pwsh elsewhere)",
-)
 def test_launcher_powershell_parses_cleanly() -> None:
     """Run PowerShell's parser over the launcher; fail on any syntax error.
 

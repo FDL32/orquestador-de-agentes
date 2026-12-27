@@ -64,11 +64,6 @@ def launcher_source() -> str:
     return LAUNCHER.read_text(encoding="utf-8")
 
 
-def test_launcher_file_exists() -> None:
-    """Sanity check: the launcher script must exist."""
-    assert LAUNCHER.is_file(), f"launcher not found at {LAUNCHER}"
-
-
 def test_opencode_command_has_title_flag(launcher_source: str) -> None:
     """The opencode run command must inject --title for session identification.
 

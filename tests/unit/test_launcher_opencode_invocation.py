@@ -33,10 +33,6 @@ def opencode_branch() -> str:
     return source[start:end]
 
 
-def test_launcher_file_exists() -> None:
-    assert LAUNCHER.is_file(), f"launcher not found at {LAUNCHER}"
-
-
 def test_opencode_branch_single_quotes_prompt(opencode_branch: str) -> None:
     """The composed prompt must be wrapped via ConvertTo-SingleQuotedLiteral
     before being injected into the -Command payload. Without this, the

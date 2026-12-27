@@ -181,19 +181,6 @@ def test_detector_lee_prefijos_y_terminales_de_las_fixtures(tmp_path):
     assert "hilo-failed-" not in result.stdout
 
 
-def test_registry_real_usa_code_key_when_available():
-    path = Path(
-        "C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/runtime/flight/vuelo-20261026b/session_registry.json"
-    )
-    if not path.is_file():
-        pytest.skip("real flight registry is not available")
-    document = json.loads(path.read_text(encoding="utf-8"))
-    sessions = document["sessions"]
-    assert sessions
-    assert all("code" in session for session in sessions)
-    assert all("session_code" not in session for session in sessions)
-
-
 def test_detector_accepts_punctuation_after_active_prefix(tmp_path):
     flight_dir, store, ops_dir = _flight(
         tmp_path,

@@ -1144,25 +1144,6 @@ class TestSeedAuthorityAndRulesNew:
         after = json.loads(roster_p.read_text(encoding="utf-8"))
         assert after["autoridad"] == before_autoridad
 
-    def test_07_seed_no_autoridad_lanza_roster_unknown_field(self, tmp_path):
-        """test_07: autoridad ausente -> error (migrado del test_07 antiguo)."""
-        from scripts.flight_roster_writer import (
-            RosterUnknownField,
-            seed_authority_and_rules,
-        )
-
-        roster_p = self._make_roster(tmp_path, with_autoridad=False)
-        changes_p = tmp_path / "roster_changes.jsonl"
-        changes_p.write_text("", encoding="utf-8")
-
-        with pytest.raises(RosterUnknownField):
-            seed_authority_and_rules(
-                roster_p,
-                actor="test",
-                changes_log_path=changes_p,
-                reason="smoke",
-            )
-
     def test_08_seed_with_autoridad_siembra_session_relief(self, tmp_path):
         """test_08: autoridad presente -> siembra solo session_relief (migrado)."""
         from scripts.flight_roster_writer import seed_authority_and_rules

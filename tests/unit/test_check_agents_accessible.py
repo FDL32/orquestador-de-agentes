@@ -320,11 +320,6 @@ def test_cli_against_real_motor_config_smoke():
     assert rc in (0, 1)
 
 
-def test_collect_accessibility_is_importable_standalone():
-    """Sanity: the function the preflight imports exists with the exact name."""
-    assert callable(caa.collect_accessibility)
-
-
 # --------------------------------------------------------------------------- #
 # WOT-2026-026h: EXECUTING contract-test for the batch prompt's Paso 0 gate.
 # Drives collect_accessibility() directly (never a string assertion on the

@@ -16,7 +16,7 @@ DoD under test:
 The invariant is cwd-vs-ROOT divergence, so fixtures use plain `git init` in
 tmp_path (no `git worktree add`), per the ticket's own method note. The
 mojibake literal below is deliberate fixture data, same exception class as
-tests/test_encoding_edge_cases.py (the guard's scope never covers tests/).
+tests/test_completion_checker.py (the guard's scope never covers tests/).
 """
 
 import subprocess

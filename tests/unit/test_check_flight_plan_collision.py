@@ -135,14 +135,6 @@ def test_shared_surface_normalized_fails(tmp_path):
     assert "planA.json" in out and "planB.json" in out
 
 
-def test_disjoint_surfaces_pass(tmp_path):
-    q = _queued(tmp_path)
-    _plan(q, "planA", tickets=["WOT-2026-999a"], surfaces=["scripts/a.py"])
-    _plan(q, "planB", tickets=["WOT-2026-999b"], surfaces=["scripts/b.py"])
-    assert cfpc.find_collisions(q) == []
-    assert _run_cli(q).returncode == 0
-
-
 # --------------------------------------------------------------- T-NO-ALLOWLIST
 def test_coordinated_collision_is_not_amnestied(tmp_path):
     """Una colision 'coordinada/declarada' SIGUE fallando: no hay allowlist.

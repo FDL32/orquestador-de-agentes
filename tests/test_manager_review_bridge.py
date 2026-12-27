@@ -2485,13 +2485,6 @@ class TestBridgeHandshakeWithoutSnapshots:
 class TestSupervisorNonTerminalStates:
     """Tests for supervisor NON_TERMINAL_STATES constant (WP-2026-102)."""
 
-    def test_non_terminal_states_constant_exists(self):
-        """Test NON_TERMINAL_STATES constant is defined."""
-        from bus.supervisor import NON_TERMINAL_STATES
-
-        assert NON_TERMINAL_STATES is not None
-        assert isinstance(NON_TERMINAL_STATES, frozenset)
-
     def test_is_state_terminal_method(self, tmp_path):
         """Test _is_state_terminal correctly identifies terminal vs non-terminal states."""
         from bus.state_machine import IRREVERSIBLE_TERMINAL_STATES, TicketState

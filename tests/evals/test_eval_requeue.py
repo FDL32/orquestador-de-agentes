@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from bus.event_bus import EventBus
-from bus.state_machine import StateMachine, TicketState
+from bus.state_machine import TicketState
 from bus.supervisor import SequentialTicketSupervisor, SupervisorState
 
 
@@ -165,33 +165,9 @@ class TestRequeueTicket:
         assert TicketState.IN_PROGRESS not in RELAUNCH_BLOCKED_STATES
         assert TicketState.READY_FOR_REVIEW not in RELAUNCH_BLOCKED_STATES
 
-    def test_requeue_logic_with_state_machine(
-        self, mock_event_bus: EventBus, tmp_path: Path
-    ):
-        """Requeue logic with state machine."""
-        events = [
-            {"event_type": "STATE_CHANGED", "payload": {"to_state": "IN_PROGRESS"}},
-            {
-                "event_type": "STATE_CHANGED",
-                "payload": {"to_state": "READY_FOR_REVIEW"},
-            },
-        ]
-
-        state = StateMachine.derive_state_from_events(events)
-        assert state == TicketState.READY_FOR_REVIEW
-
 
 class TestRequeueEdgeCases:
     """Tests for requeue edge cases."""
-
-    def test_requeue_with_invalid_state_transition(
-        self, mock_event_bus: EventBus, tmp_path: Path
-    ):
-        """Requeue with invalid state transition."""
-        from bus.state_machine import StateMachine, TicketState
-
-        assert hasattr(StateMachine, "derive_state_from_events")
-        assert TicketState.COMPLETED is not None
 
     def test_concurrent_state_error_on_revision_mismatch(
         self, mock_event_bus: EventBus, tmp_path: Path

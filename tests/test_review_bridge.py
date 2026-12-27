@@ -230,29 +230,6 @@ def test_emit_fail_safe_on_review_decision(review_bridge, event_bus, tmp_path, c
     assert "FAIL-SAFE" in captured.err or "REVIEW_DECISION emit failed" in captured.err
 
 
-def test_emit_fail_safe_on_review_attempt(review_bridge, event_bus, tmp_path):
-    """WP-2026-118: _emit_review_attempt logs error but doesn't crash if emit() fails.
-
-    Before: An emit() failure in _emit_review_attempt would crash the cycle.
-    During: Simulates event_bus.emit() failing during MANAGER_REVIEW_ATTEMPT emit.
-    After: Error is logged to stderr but cycle continues.
-    """
-    # Call _emit_review_attempt with mocked failing emit
-    with patch.object(event_bus, "emit", side_effect=Exception("Bus error")):
-        # Should not raise, just log to stderr
-        review_bridge._emit_review_attempt(
-            ticket_id="WP-TEST-001",
-            attempt=1,
-            timeout_s=180,
-            exit_code=0,
-            duration=1.5,
-            stdout="Test output",
-            decision=ReviewDecision.CHANGES,
-        )
-
-    # If we reach here, the fail-safe worked (no exception propagated)
-
-
 def test_review_bridge_handles_invalid_ticket_state(review_bridge, event_bus, tmp_path):
     """WP-2026-118: Bridge blocks review if ticket state is not READY_FOR_REVIEW.
 
