@@ -1306,3 +1306,47 @@ def test_226l_a07_consulta_urgente_con_el_cerrojo_libre(
         data["identity_cache"].get("OTRA")
         == _226L_INITIAL_STATE["identity_cache"]["OTRA"]
     ), f"a-07 identidad OTRA={data['identity_cache'].get('OTRA')}"
+
+
+def test_226m_hito_con_identidad_guarda_el_limite_del_relevo(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: s1 mide 600000 por identidad y OTRA ya tiene su limite guardado.
+    During: dos ticks en franjas distintas, los dos en HITO.
+    After: el limite de s1 queda guardado, conserva la generacion de la primera
+        lectura, y lo de OTRA no cambia.
+    """
+    roster, registry, database, claude_home = _identity_setup(tmp_path)
+    transcript = next((claude_home / "projects").rglob("*.jsonl"))
+    text = transcript.read_text(encoding="utf-8")
+    assert text.count('"input_tokens": 1000,') == 1
+    transcript.write_text(
+        text.replace('"input_tokens": 1000,', '"input_tokens": 600000,'),
+        encoding="utf-8",
+    )
+    state = tmp_path / "ops" / "ctx_tick_state.json"
+    state.write_text(json.dumps(_226L_INITIAL_STATE), encoding="utf-8")
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    args = _identity_args(roster, registry, tmp_path, database, claude_home)
+    args = args[: args.index("--marker")]
+    entries = []
+    for now in ("2026-12-10T12:01:00", "2026-12-10T12:20:00"):
+        rc = ctx_tick.main([*args, "--now", now])
+        output = capsys.readouterr().out
+        assert rc == 0
+        assert "estado=HITO" in output, output
+        assert "fuente=identidad" in output, output
+        data = json.loads(state.read_text(encoding="utf-8"))
+        for part in ("sessions", "identity_cache"):
+            assert data[part]["OTRA"] == _226L_INITIAL_STATE[part]["OTRA"], part
+        entries.append(data["sessions"]["s1"])
+    first, second = entries
+    assert first["pico"] == 600_000
+    assert first["entrega_confirmada"] is True
+    assert first["limite_persistido"]["motivo"] == "umbral_hito"
+    assert first["limite_persistido"]["generacion"]
+    assert (
+        second["limite_persistido"]["generacion"]
+        == first["limite_persistido"]["generacion"]
+    )
+    assert second["limite_persistido"]["ts"] != first["limite_persistido"]["ts"]
