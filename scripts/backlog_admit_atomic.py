@@ -59,6 +59,39 @@ def _restore_bytes(path: Path, original: bytes | None) -> None:
     path.write_bytes(original)
 
 
+def _line_eol(data: bytes) -> bytes:
+    """Return the dominant line ending, defaulting to LF.
+
+    Before: ``data`` is the byte content of a text destination.
+    During: CRLF and bare-LF counts are compared without normalizing data.
+    After: the dominant ending is returned, or LF when no ending is present.
+    """
+    crlf = data.count(b"\r\n")
+    bare_lf = data.count(b"\n") - crlf
+    return b"\r\n" if crlf > bare_lf else b"\n"
+
+
+def _reject_mixed_line_endings(path: Path, data: bytes) -> None:
+    """Reject a destination containing CRLF and bare LF together.
+
+    Before: ``data`` is the byte content read from ``path``.
+    During: CRLF bytes are excluded before checking for bare LF bytes.
+    After: clean line endings return; mixed endings raise ``ValueError``.
+    """
+    if b"\r\n" in data and b"\n" in data.replace(b"\r\n", b""):
+        raise ValueError(f"mixed line endings: {path}")
+
+
+def _mentions_ticket(text: str, ticket_id: str) -> bool:
+    """Return whether ``text`` mentions the ticket as a standalone id.
+
+    Before: ``text`` and ``ticket_id`` are decoded ticket content.
+    During: word and hyphen boundaries are enforced around the escaped id.
+    After: the boolean indicates an exact standalone mention.
+    """
+    return re.search(rf"(?<![\w-]){re.escape(ticket_id)}(?![\w-])", text) is not None
+
+
 def _resolve_input(project_root: Path, raw: str) -> Path:
     """Resolve a payload path relative to the project root when needed."""
     path = Path(raw)
@@ -315,7 +348,11 @@ def _replace_live_row(
 
 
 def _amended_history(
-    old: bytes | None, ticket_id: str, live_line: bytes, signature: str
+    old: bytes | None,
+    ticket_id: str,
+    live_line: bytes,
+    signature: str,
+    title: str | None = None,
 ) -> bytes:
     """Build history bytes using the history file's dominant line ending."""
     if old is None:
@@ -331,16 +368,418 @@ def _amended_history(
         if not old.endswith(b"\n"):
             result += eol
         result += eol
+    heading = title or f"## Fila de backlog.md antes de la enmienda ({signature})"
     return result + (
-        f"## Fila de backlog.md antes de la enmienda ({signature})".encode()
-        + eol * 2
-        + b"```"
-        + eol
-        + live_line
-        + eol
-        + b"```"
-        + eol
+        heading.encode() + eol * 2 + b"```" + eol + live_line + eol + b"```" + eol
     )
+
+
+def _archive_history_has_row(old: bytes | None, live_line: bytes) -> bool:
+    """Detect an existing archive block containing the exact live row.
+
+    Before: ``old`` is the current history or ``None`` and ``live_line`` has no
+        line ending.
+    During: only blocks headed as archive records are inspected after LF
+        normalization; amendment blocks are ignored.
+    After: ``True`` means the exact row is already archived.
+    """
+    if old is None:
+        return False
+    text = old.decode("utf-8").replace("\r\n", "\n")
+    row = live_line.decode("utf-8")
+    marker = "## Fila de backlog.md antes de archivar ("
+    for start in (match.start() for match in re.finditer(re.escape(marker), text)):
+        end = text.find("\n## ", start + len(marker))
+        block = text[start:] if end < 0 else text[start:end]
+        if f"\n{row}\n" in block:
+            return True
+    return False
+
+
+def _archive_dependency_cell(cell: str, ticket_id: str) -> str:
+    """Remove one exact dependency while preserving remaining separators.
+
+    Before: ``cell`` is the dependency cell of a valid live row.
+    During: exact elements and their adjacent separators are removed.
+    After: remaining text keeps its order, or becomes ``-`` when empty.
+    """
+    parts = re.split(r"([,;])", cell)
+    remove = [
+        index for index in range(0, len(parts), 2) if parts[index].strip() == ticket_id
+    ]
+    if not remove:
+        return cell
+    for index in reversed(remove):
+        if index == 0:
+            del parts[index : min(index + 2, len(parts))]
+        else:
+            del parts[index - 1 : index + 1]
+    remaining = "".join(parts).strip()
+    if not remaining:
+        remaining = "-"
+    leading = cell[: len(cell) - len(cell.lstrip())]
+    trailing = cell[len(cell.rstrip()) :]
+    return leading + remaining + trailing
+
+
+def _archive_git_commit(repo: Path, ticket_id: str, sha: str) -> None:
+    """Validate that ``sha`` is an integrated commit for ``ticket_id``.
+
+    Before: the repository path, ticket id, and candidate sha are supplied.
+    During: git verifies identity, ancestry, subject, and Ticket trailers.
+    After: a matching integrated commit returns; otherwise ``ValueError`` is raised.
+    """
+    import os
+    import subprocess
+
+    if re.fullmatch(r"[0-9a-fA-F]{40}", sha) is None:
+        raise ValueError("--sha must be exactly 40 hexadecimal characters")
+    expected = sha.lower()
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+
+    def run(*arguments: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(  # noqa: S603
+            ["git", "-C", str(repo), *arguments],  # noqa: S607
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+
+    verified = run("rev-parse", "--verify", "--quiet", f"{expected}^{{commit}}")
+    actual = verified.stdout.decode("utf-8", errors="replace").strip().lower()
+    if verified.returncode != 0 or actual != expected:
+        raise ValueError("sha is not a commit of --repo-entrega")
+    if run("merge-base", "--is-ancestor", expected, "HEAD").returncode != 0:
+        raise ValueError("sha is not reachable from the delivery repository HEAD")
+    subject = run("-c", "log.showSignature=false", "log", "-1", "--format=%s", expected)
+    subject_text = subject.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+    trailers = run(
+        "-c",
+        "log.showSignature=false",
+        "log",
+        "-1",
+        "--format=%(trailers:key=Ticket,valueonly)",
+        expected,
+    )
+    trailer_lines = trailers.stdout.decode("utf-8", errors="replace").splitlines()
+    if not (
+        subject_text.startswith(f"{ticket_id}:")
+        or any(line.strip() == ticket_id for line in trailer_lines)
+    ):
+        raise ValueError("commit belongs to another ticket")
+
+
+def _archive_row_line(
+    cells: list[bytes], completed: bool, final_value: str, text: str | None
+) -> bytes:
+    """Build the archived row while changing only its allowed cells.
+
+    Before: ``cells`` are the validated pending row cells and terminal data is validated.
+    During: status, optional title, and final cells are replaced in memory.
+    After: one UTF-8 row with all other cells byte-preserved is returned.
+    """
+
+    def replace_cell(cell: bytes, value: str) -> bytes:
+        leading = cell[: len(cell) - len(cell.lstrip())]
+        trailing = cell[len(cell.rstrip()) :]
+        return leading + value.encode("utf-8") + trailing
+
+    cells[4] = replace_cell(cells[4], "completed" if completed else "superseded")
+    if text is not None:
+        title = cells[2].decode("utf-8")
+        leading = title[: len(title) - len(title.lstrip())]
+        trailing = title[len(title.rstrip()) :]
+        title_value = f"[{text}] {title.strip()}"
+        cells[2] = (leading + title_value + trailing).encode("utf-8")
+    cells[7] = replace_cell(cells[7], final_value)
+    return b"|" + b"|".join(cells) + b"|"
+
+
+def _archive_terminal_value(
+    completed: bool,
+    sha: str | None,
+    repo_entrega: Path | None,
+    texto_file: Path | None,
+    message_id: str | None,
+    ticket_id: str,
+) -> tuple[str, str | None]:
+    """Validate the selected terminal mode and return its final cell data.
+
+    Before: exactly one archive final and its payload paths are selected.
+    During: commit or replacement-text rules are checked without destination writes.
+    After: the final cell value and optional substitution title are returned.
+    """
+    if completed:
+        _archive_git_commit(repo_entrega, ticket_id, sha)
+        return f"commit:{sha.lower()}", None
+    replacement_text = _read_utf8_lf(texto_file)
+    if (
+        len(replacement_text.splitlines()) != 1
+        or not replacement_text.strip()
+        or "|" in replacement_text
+    ):
+        raise ValueError("--texto-file must contain one non-empty line without a pipe")
+    if (
+        re.fullmatch(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+            message_id,
+        )
+        is None
+    ):
+        raise ValueError("--message-id must be a UUID with hyphens")
+    return f"external:usuario-{message_id}", replacement_text.strip()
+
+
+def _archive_row_cells(line: bytes) -> list[bytes] | None:
+    """Return exactly eight cells from a complete markdown table row.
+
+    Before: ``line`` is a backlog row without its line ending.
+    During: leading and trailing table delimiters and the cell count are checked.
+    After: eight raw cells return; malformed rows return ``None``.
+    """
+    if not line.startswith(b"|") or not line.endswith(b"|"):
+        return None
+    cells = line.split(b"|")[1:-1]
+    return cells if len(cells) == 8 else None
+
+
+def _archive_dependency_updates(
+    lines: list[bytes], start: int, end: int, live_index: int, ticket_id: str
+) -> tuple[list[bytes], list[str]]:
+    """Prepare dependency removals and collect all unsafe prose mentions.
+
+    Before: table lines and the live-row index are still unchanged.
+    During: exact dependency ids are removed while unsafe mentions accumulate.
+    After: changed lines and ids return, or every unsafe row is rejected.
+    """
+    changed: list[str] = []
+    offenders: list[str] = []
+    mutable = list(lines)
+    for index in range(start, end):
+        raw_line = mutable[index].removesuffix(b"\r")
+        if index == live_index or not raw_line.startswith(b"|"):
+            continue
+        cells = _archive_row_cells(raw_line)
+        if cells is None:
+            if _mentions_ticket(raw_line.decode("utf-8"), ticket_id):
+                offenders.append(f"line {index + 1} (malformed row)")
+            continue
+        dependency = cells[5].decode("utf-8")
+        elements = re.split(r"[,;]", dependency)
+        if any(
+            _mentions_ticket(element, ticket_id) and element.strip() != ticket_id
+            for element in elements
+        ):
+            offenders.append(cells[1].strip().decode("utf-8"))
+            continue
+        if any(element.strip() == ticket_id for element in elements):
+            cells[5] = _archive_dependency_cell(dependency, ticket_id).encode("utf-8")
+            mutable[index] = (
+                b"|"
+                + b"|".join(cells)
+                + b"|"
+                + (b"\r" if lines[index].endswith(b"\r") else b"")
+            )
+            changed.append(cells[1].strip().decode("utf-8"))
+    if offenders:
+        raise ValueError(
+            f"rows mentioning {ticket_id} with other text must be amended first "
+            "with --enmendar: " + ", ".join(offenders)
+        )
+    return mutable, changed
+
+
+def _archive_prepared(
+    project_root: Path,
+    ticket_id: str,
+    expected_sha256: str,
+    signature: str,
+    completed: bool,
+    sha: str | None,
+    repo_entrega: Path | None,
+    texto_file: Path | None,
+    message_id: str | None,
+) -> tuple[dict[Path, bytes], dict[Path, bytes | None], list[str], Path, bool]:
+    """Validate and prepare all archive outputs without writing.
+
+    Before: destination bytes and archive arguments are available.
+    During: rows, dependencies, git/text evidence, and history are assembled in memory.
+    After: prepared outputs, originals, changed ids, and directory state are returned.
+    """
+    import hashlib
+
+    root = project_root.resolve()
+    collab = root / ".agent" / "collaboration"
+    backlog_path = collab / "backlog.md"
+    done_path = collab / "_archive" / "backlog_done.md"
+    history_path = collab / "ticket_history" / f"{ticket_id}.md"
+    if not signature.strip() or signature.splitlines() != [signature]:
+        raise ValueError("signature must be one non-empty line")
+    backlog = backlog_path.read_bytes()
+    done = done_path.read_bytes()
+    _reject_mixed_line_endings(backlog_path, backlog)
+    _reject_mixed_line_endings(done_path, done)
+    live_index = _find_live_row(backlog, ticket_id)
+    backlog_lines = backlog.split(b"\n")
+    live_line = backlog_lines[live_index].removesuffix(b"\r")
+    if hashlib.sha256(live_line).hexdigest() != expected_sha256.strip().lower():
+        raise ValueError(
+            "fingerprint mismatch; reread the live row and recalculate its fingerprint"
+        )
+    archived_cells = _archive_row_cells(live_line)
+    if archived_cells is None:
+        raise ValueError(f"live row for {ticket_id} must have eight columns")
+    if archived_cells[4].strip() != b"pending":
+        raise ValueError(f"live row for {ticket_id} is not pending")
+    for line in done.splitlines():
+        if not line.startswith(b"|"):
+            continue
+        cells = line.split(b"|")[1:-1]
+        if len(cells) >= 2 and ticket_id in {
+            cells[0].strip().decode("utf-8"),
+            cells[1].strip().decode("utf-8"),
+        }:
+            raise ValueError(f"ticket already archived: {ticket_id}")
+    final_value, replacement_text = _archive_terminal_value(
+        completed, sha, repo_entrega, texto_file, message_id, ticket_id
+    )
+    old_history = history_path.read_bytes() if history_path.exists() else None
+    if _archive_history_has_row(old_history, live_line):
+        raise ValueError(f"archive history already contains the live row: {ticket_id}")
+
+    start, end = _table_body_span(backlog.decode("utf-8").split("\n"))
+    mutable, changed = _archive_dependency_updates(
+        backlog_lines, start, end, live_index, ticket_id
+    )
+
+    archived = _archive_row_line(
+        archived_cells, completed, final_value, replacement_text
+    )
+    if live_index == len(mutable) - 1 and not backlog.endswith((b"\n", b"\r")):
+        mutable[live_index - 1] += b"\n"
+    mutable.pop(live_index)
+    new_backlog = b"\n".join(mutable)
+    done_eol = _line_eol(done)
+    new_done = (
+        done
+        + (b"" if done.endswith((b"\n", b"\r")) else done_eol)
+        + archived
+        + done_eol
+    )
+    new_history = _amended_history(
+        old_history,
+        ticket_id,
+        live_line,
+        signature,
+        title=f"## Fila de backlog.md antes de archivar ({signature})",
+    )
+    originals: dict[Path, bytes | None] = {
+        done_path: done,
+        history_path: old_history,
+        backlog_path: backlog,
+    }
+    prepared = {
+        done_path: new_done,
+        history_path: new_history,
+        backlog_path: new_backlog,
+    }
+    return (
+        prepared,
+        originals,
+        changed,
+        history_path.parent,
+        history_path.parent.exists(),
+    )
+
+
+def _write_archive(
+    prepared: dict[Path, bytes],
+    original: dict[Path, bytes | None],
+    history_dir: Path,
+    history_dir_existed: bool,
+) -> None:
+    """Write archive outputs, verify bytes, and restore on every failure.
+
+    Before: all three candidate byte strings and originals are prepared.
+    During: outputs are written in contract order, reread, and rolled back.
+    After: matching bytes remain, or the original error reports restoration state.
+    """
+    try:
+        for path in prepared:
+            _write_bytes(path, prepared[path])
+        for path, expected in prepared.items():
+            if path.read_bytes() != expected:
+                raise ValueError(f"post-write bytes differ: {path}")
+    except BaseException as exc:
+        detail = _restore_archive(original, history_dir, history_dir_existed)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            print(f"[backlog-admit] ERROR: {exc}; {detail}", file=sys.stderr)
+            raise
+        if isinstance(exc, Exception):
+            raise ValueError(f"{exc}; {detail}") from exc
+        raise
+
+
+def _restore_archive(
+    original: dict[Path, bytes | None], history_dir: Path, history_dir_existed: bool
+) -> str:
+    """Restore every archive destination and report byte-exact verification.
+
+    Before: original bytes and directory-presence state are captured.
+    During: every file is restored and then reread independently.
+    After: a same-bytes or restore-incomplete diagnostic is returned.
+    """
+    for path, data in original.items():
+        with contextlib.suppress(BaseException):
+            _restore_bytes(path, data)
+    if not history_dir_existed:
+        with contextlib.suppress(OSError):
+            history_dir.rmdir()
+    differing: list[str] = []
+    for path, expected in original.items():
+        try:
+            actual = path.read_bytes() if path.exists() else None
+        except OSError:
+            actual = object()
+        if actual != expected:
+            differing.append(str(path))
+    if differing:
+        return "restore incomplete: " + ", ".join(differing)
+    return "same bytes as before"
+
+
+def archive(
+    project_root: Path,
+    ticket_id: str,
+    expected_sha256: str,
+    signature: str,
+    completed: bool,
+    sha: str | None = None,
+    repo_entrega: Path | None = None,
+    texto_file: Path | None = None,
+    message_id: str | None = None,
+) -> list[str]:
+    """Archive one pending row and update exact dependencies atomically.
+
+    Before: archive arguments identify one valid terminal operation.
+    During: all outputs are prepared in memory and committed through one seam.
+    After: changed dependency ids return, or no destination is written.
+    """
+    prepared, original, changed, history_dir, history_dir_existed = _archive_prepared(
+        project_root,
+        ticket_id,
+        expected_sha256,
+        signature,
+        completed,
+        sha,
+        repo_entrega,
+        texto_file,
+        message_id,
+    )
+    _write_archive(prepared, original, history_dir, history_dir_existed)
+    return changed
 
 
 def _write_amendment(
@@ -411,10 +850,87 @@ def amend(
     _write_amendment(prepared, original, history_dir, history_dir_existed)
 
 
+def _check_archive_final_arguments(args: argparse.Namespace) -> None:
+    """Validate the selected archive final and its payload arguments.
+
+    Before: parsed archive arguments are available on ``args``.
+    During: required and prohibited final-specific values are compared.
+    After: valid combinations return; invalid combinations raise ``ValueError``.
+    """
+    if args.completada == args.sustituida:
+        raise ValueError("exactly one of --completada or --sustituida is required")
+    if args.completada:
+        required = (("--sha", args.sha), ("--repo-entrega", args.repo_entrega))
+        prohibited = (
+            ("--texto-file", args.texto_file),
+            ("--message-id", args.message_id),
+        )
+    else:
+        required = (
+            ("--texto-file", args.texto_file),
+            ("--message-id", args.message_id),
+        )
+        prohibited = (("--sha", args.sha), ("--repo-entrega", args.repo_entrega))
+    for name, value in required:
+        if value is None:
+            raise ValueError(
+                f"argument {name} is required with the selected archive final"
+            )
+    for name, value in prohibited:
+        if value is not None:
+            raise ValueError(
+                f"argument {name} is not allowed with the selected archive final"
+            )
+
+
+def _check_archive_arguments(args: argparse.Namespace) -> None:
+    """Validate the archive-only command shape and terminal payload.
+
+    Before: parsed arguments request archive mode.
+    During: legacy inputs, common values, and final-specific inputs are checked.
+    After: archive mode is valid or a descriptive ``ValueError`` is raised.
+    """
+    if args.enmendar:
+        raise ValueError("argument --enmendar is not allowed with --archivar")
+    for name, value in (
+        ("--row-file", args.row_file),
+        ("--contract-file", args.contract_file),
+        ("--history-file", args.history_file),
+        ("--ficha-file", args.ficha_file),
+    ):
+        if value is not None:
+            raise ValueError(f"argument {name} is not allowed with --archivar")
+    for name, value in (
+        ("--fila-antes-sha256", args.fila_antes_sha256),
+        ("--firma", args.firma),
+    ):
+        if value is None:
+            raise ValueError(f"argument {name} is required with --archivar")
+    _check_archive_final_arguments(args)
+
+
 def _check_mode_arguments(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
-    """Validate mutually exclusive admission and amendment arguments."""
+    """Validate mutually exclusive admission, amendment, and archive arguments."""
+    archive_args = (
+        ("--archivar", args.archivar),
+        ("--completada", args.completada),
+        ("--sustituida", args.sustituida),
+        ("--sha", args.sha),
+        ("--repo-entrega", args.repo_entrega),
+        ("--texto-file", args.texto_file),
+        ("--message-id", args.message_id),
+    )
+    if args.archivar:
+        _check_archive_arguments(args)
+        return
+
+    for name, value in archive_args[1:]:
+        if value is not None and value is not False:
+            parser.error(f"argument {name} requires --archivar")
+    if args.row_file is None:
+        parser.error("the following arguments are required: --row-file")
     alta = (
         ("--contract-file", args.contract_file),
         ("--history-file", args.history_file),
@@ -438,22 +954,49 @@ def _check_mode_arguments(
 def main(argv: list[str] | None = None) -> int:
     """Parse the atomic admission CLI and return a process-style status code."""
     parser = argparse.ArgumentParser(
-        description="Atomically admit or amend extracted backlog prose"
+        description="Atomically admit, amend or archive backlog rows"
     )
     parser.add_argument("--project-root", required=True)
     parser.add_argument("--ticket-id", required=True)
-    parser.add_argument("--row-file", required=True)
+    parser.add_argument("--row-file")
     parser.add_argument("--contract-file")
     parser.add_argument("--history-file")
     parser.add_argument("--enmendar", action="store_true")
     parser.add_argument("--ficha-file")
     parser.add_argument("--fila-antes-sha256")
     parser.add_argument("--firma")
+    parser.add_argument("--archivar", action="store_true")
+    parser.add_argument("--completada", action="store_true")
+    parser.add_argument("--sustituida", action="store_true")
+    parser.add_argument("--sha")
+    parser.add_argument("--repo-entrega")
+    parser.add_argument("--texto-file")
+    parser.add_argument("--message-id")
     args = parser.parse_args(argv)
-    _check_mode_arguments(parser, args)
+    try:
+        _check_mode_arguments(parser, args)
+    except ValueError as exc:
+        print(f"[backlog-admit] ERROR: {exc}", file=sys.stderr)
+        return 1
     root = Path(args.project_root).resolve()
     try:
-        if args.enmendar:
+        if args.archivar:
+            changed = archive(
+                root,
+                args.ticket_id,
+                args.fila_antes_sha256,
+                args.firma,
+                args.completada,
+                args.sha,
+                _resolve_input(root, args.repo_entrega)
+                if args.repo_entrega is not None
+                else None,
+                _resolve_input(root, args.texto_file)
+                if args.texto_file is not None
+                else None,
+                args.message_id,
+            )
+        elif args.enmendar:
             amend(
                 root,
                 args.ticket_id,
@@ -473,6 +1016,13 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"[backlog-admit] ERROR: {exc}", file=sys.stderr)
         return 1
+    if args.archivar:
+        print(f"[backlog-admit] OK: archived {args.ticket_id}")
+        print(
+            "[backlog-admit] dependencies updated: "
+            + (", ".join(changed) if changed else "none")
+        )
+        return 0
     action = "amended" if args.enmendar else "admitted"
     print(f"[backlog-admit] OK: {action} {args.ticket_id}")
     return 0

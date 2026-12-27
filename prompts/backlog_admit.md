@@ -5,8 +5,8 @@ route_kind: entry
 ---
 # Prompt de alta de backlog con recibo
 <!-- PROMPT-SUMMARY
-what: Alta de un ticket nuevo como fila de backlog.md con recibo mecanico BACKLOG-ADMISSION-RECIBO, emitido por backlog_db_compare.py y contrastado por el guard check_backlog_admission.py, y enmienda de una fila viva con backlog_admit_atomic.py --enmendar.
-when: Tras decidir en el PASO 0 del protocolo de hallazgos que la senal merece una fila NUEVA, antes de commitear el alta. Tambien para corregir una fila que ya esta viva.
+what: Alta de un ticket nuevo como fila de backlog.md con recibo mecanico BACKLOG-ADMISSION-RECIBO, emitido por backlog_db_compare.py y contrastado por el guard check_backlog_admission.py, enmienda de una fila viva con backlog_admit_atomic.py --enmendar, o archivo/cierre con --archivar.
+when: Tras decidir en el PASO 0 del protocolo de hallazgos que la senal merece una fila NUEVA, antes de commitear el alta. Tambien para corregir, archivar o cerrar una fila que ya esta viva.
 not: NO es el triaje pre-pipeline (prompts/backlog_triage.md), NO escala hallazgos del motor al buzon (prompts/escalate_to_motor.md) y NO cubre los otros dos flujos del PASO 0 (prompts/_shared/finding_triage_protocol.md).
 -->
 
@@ -47,7 +47,7 @@ iguales o anteriores al corte, y las filas sin fecha ISO, son legadas.
 Este prompt documenta el flujo de ALTA de un ticket nuevo al backlog del repo
 del alta, incluyendo el recibo que satisface el guard `check_backlog_admission.py`.
 
-**Alcance:** este prompt cubre el ALTA de backlog y la ENMIENDA de una fila viva.
+**Alcance:** este prompt cubre el ALTA de backlog, la ENMIENDA y el ARCHIVO de una fila viva.
 Los otros dos flujos del PASO 0 del `finding_triage_protocol.md` (promocion de
 memoria y `preexisting_gate_unblock`) tienen sus propios caminos y NO estan aqui.
 
@@ -122,6 +122,37 @@ git add .agent/collaboration/backlog.md .agent/collaboration/FICHA_WOT-2026-XXXX
 - rc 1 significa rechazo o fallo, sin cambios en los tres ficheros; rc 2
   significa argumentos mal puestos.
 - No hace commit ni toca `ticket_contracts.md`.
+
+### Archivar o cerrar una fila viva (WOT-2026-090z)
+
+Usa `--archivar` para retirar una fila `pending` ya completada o sustituida. Saca
+la huella con la orden de la seccion anterior y ejecuta una de estas dos formas:
+
+```bash
+python scripts/backlog_admit_atomic.py --archivar --completada --project-root . \
+    --ticket-id WOT-2026-XXXXx --fila-antes-sha256 <huella> --firma "<sesion>, <fecha>" \
+    --sha <40-hex> --repo-entrega <repo>
+python scripts/backlog_admit_atomic.py --archivar --sustituida --project-root . \
+    --ticket-id WOT-2026-XXXXx --fila-antes-sha256 <huella> --firma "<sesion>, <fecha>" \
+    --texto-file <texto>.md --message-id <uuid>
+git add .agent/collaboration/backlog.md .agent/collaboration/_archive/backlog_done.md \
+    .agent/collaboration/ticket_history/WOT-2026-XXXXx.md
+```
+
+- `--completada` exige `--sha` de 40 hex, alcanzable desde `HEAD` de
+  `--repo-entrega`, con asunto `<ID>:` o trailer `Ticket: <ID>`.
+- `--sustituida` exige `--texto-file`, una linea sin `|`, y `--message-id`.
+- `--fila-antes-sha256` es la huella de la linea viva sin su fin de linea.
+- `--firma` es una linea con quien y cuando.
+- Rechaza huellas, filas, finales de linea, argumentos, dependencias o
+  historiales invalidos.
+- Una fila que cite el id con otro texto se enmienda antes con `--enmendar`; la
+  orden quita el id exacto de las celdas `Depende de` y nombra las filas
+  cambiadas en la salida.
+- Las rutas relativas parten de `--project-root`.
+- rc 1 es rechazo, tambien por argumentos mal puestos en este modo; si la
+  restauracion falla, el mensaje nombra el fichero que difiere.
+- No hace commit, no comprueba `origin/main` ni que el `message-id` sea real.
 
 ### DoD de mecanismo vs. DoD de medicion (medido 2026-10-15)
 

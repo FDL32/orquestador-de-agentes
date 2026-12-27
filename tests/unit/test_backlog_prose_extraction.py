@@ -9,6 +9,9 @@ After: no test mutates the real destination or requires network access.
 from __future__ import annotations
 
 import hashlib
+import os
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -960,3 +963,1376 @@ def test_090y_producer_registry_still_cites_the_write() -> None:
         .splitlines()[int(matches[0]["script_linea"].rsplit(":", 1)[1]) - 1]
     )
     assert matches[0]["script_contiene"] in line
+
+
+_ARCH_ID = "WOT-2026-590"
+_ARCH_B = "WOT-2026-590a"
+_ARCH_C = "WOT-2026-590c"
+_ARCH_UUID = "123e4567-e89b-12d3-a456-426614174000"
+_ARCH_SIGN = "CO-000, 2026-12-27"
+_ARCH_ROW = (
+    "| Media | WOT-2026-590 | Titulo viejo | motor | pending | - | 2099-01-01 | - |"
+)
+_ARCH_DONE = (
+    "# Historico\n\n"
+    "| Ticket | Estado | Nota |\n"
+    "|--------|--------|------|\n"
+    "| WOT-2026-901a | completed | antiguo |\n\n"
+    "## Cierres\n\n"
+    "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+    "|-----------|--------|--------|-------|--------|------------|--------|--------------|\n"
+    "| Media | WOT-2026-901b | Cerrado | motor | completed | - | 2099-01-01 | - |\n"
+)
+
+
+def _arch_setup(
+    root: Path,
+    *,
+    eol: bytes = b"\n",
+    done_eol: bytes = b"\n",
+    live: tuple[str, ...] = (_ARCH_ROW,),
+    others: tuple[str, ...] = (),
+    done: str = _ARCH_DONE,
+    history: bytes | None = None,
+) -> dict[str, Path]:
+    """Create the isolated archive destinations.
+
+    Before: ``root`` is an empty temporary directory and all rows are valid.
+    During: backlog, archive, optional history, and a text input are written.
+    After: returned paths identify every destination used by the archive CLI.
+    """
+    collab = root / ".agent" / "collaboration"
+    backlog = collab / "backlog.md"
+    done_path = collab / "_archive" / "backlog_done.md"
+    history_path = collab / "ticket_history" / f"{_ARCH_ID}.md"
+    backlog.parent.mkdir(parents=True)
+    done_path.parent.mkdir(parents=True)
+    rows = (
+        "| Media | WOT-2026-901c | Antes | motor | pending | - | 2099-01-01 | - |",
+        *live,
+        *others,
+    )
+    backlog_body = HEADER + "\n".join(rows) + "\n\n## Otra seccion\ncola\n"
+    backlog.write_bytes(backlog_body.replace("\n", eol.decode()).encode())
+    done_path.write_bytes(done.replace("\n", done_eol.decode()).encode())
+    if history is not None:
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        history_path.write_bytes(history)
+    entrada = root / "entrada"
+    entrada.mkdir()
+    text_file = entrada / "texto.md"
+    text_file.write_bytes(b"Sustituida por WOT-2026-901b\n")
+    return {
+        "backlog": backlog,
+        "done": done_path,
+        "history": history_path,
+        "text": text_file,
+    }
+
+
+def _arch_repo(root: Path) -> dict[str, str]:
+    """Build a temporary delivery repository with ticket-shaped commits.
+
+    Before: ``root`` is an isolated temporary directory with no repository.
+    During: empty commits are made with explicit per-process identities only.
+    After: commit names map to their full reachable SHA-1 values.
+    """
+    repo = root / "entrega"
+    repo.mkdir()
+    clean_env = {
+        key: value
+        for key, value in __import__("os").environ.items()
+        if not key.startswith("GIT_")
+    }
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            capture_output=True,
+            env=clean_env,
+        )
+        return result.stdout.decode().strip()
+
+    run("init", "-q")
+    common = (
+        "-c",
+        "user.name=Archive Test",
+        "-c",
+        "user.email=archive@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+    )
+
+    def commit(message: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *common, "commit", "--allow-empty", "-m", message],
+            check=True,
+            capture_output=True,
+            env=clean_env,
+        ).stdout.decode(errors="replace") and run("rev-parse", "HEAD")
+
+    return {
+        "asunto": commit(f"{_ARCH_ID}: hecho"),
+        "trailer": commit("Otra cosa\n\nTicket: WOT-2026-590"),
+        "b": commit(f"{_ARCH_B}: hecho"),
+        "sin": commit("Sin ticket"),
+        "cuerpo": commit("Nota\n\nTicket: WOT-2026-590\n\nProsa posterior"),
+        "head": run("rev-parse", "HEAD"),
+    }
+
+
+def _arch_sha(row: str = _ARCH_ROW) -> str:
+    """Return the fingerprint expected by the archive precondition.
+
+    Before: ``row`` is the literal live row without a line ending.
+    During: its UTF-8 bytes are hashed with SHA-256.
+    After: the hexadecimal digest can be passed as ``--fila-antes-sha256``.
+    """
+    return hashlib.sha256(row.encode()).hexdigest()
+
+
+def _arch_done_args(root: Path, sha: str, **cambios: object) -> list[str]:
+    """Build completed archive CLI arguments with controlled overrides.
+
+    Before: archive fixtures and a valid commit exist under ``root``.
+    During: the common completed-mode arguments are assembled without I/O.
+    After: the returned list is ready for ``baa.main``.
+    """
+    args = [
+        "--archivar",
+        "--completada",
+        "--project-root",
+        str(root),
+        "--ticket-id",
+        _ARCH_ID,
+        "--fila-antes-sha256",
+        str(cambios.get("huella", _arch_sha())),
+        "--firma",
+        str(cambios.get("firma", _ARCH_SIGN)),
+        "--sha",
+        sha,
+        "--repo-entrega",
+        str(Path(root) / "entrega"),
+    ]
+    args.extend(cambios.get("extra", []))
+    return args
+
+
+def _arch_super_args(root: Path, **cambios: object) -> list[str]:
+    """Build substituted archive CLI arguments and its replacement text.
+
+    Before: ``root`` has an archive fixture and the fixed UUID is available.
+    During: the text input and substituted-mode arguments are assembled.
+    After: the returned list is ready for ``baa.main``.
+    """
+    paths = cambios.get("paths")
+    text_path = (
+        paths["text"] if isinstance(paths, dict) else root / "entrada" / "texto.md"
+    )
+    args = [
+        "--archivar",
+        "--sustituida",
+        "--project-root",
+        str(root),
+        "--ticket-id",
+        _ARCH_ID,
+        "--fila-antes-sha256",
+        str(cambios.get("huella", _arch_sha())),
+        "--firma",
+        str(cambios.get("firma", _ARCH_SIGN)),
+        "--texto-file",
+        str(text_path),
+        "--message-id",
+        _ARCH_UUID,
+    ]
+    args.extend(cambios.get("extra", []))
+    return args
+
+
+def _arch_snapshot(root: Path, paths: dict[str, Path]) -> tuple[bytes | None, ...]:
+    """Capture archive files and ticket-history directory presence.
+
+    Before: ``paths`` identifies the three archive destinations.
+    During: each file is read if present and the history directory is checked.
+    After: the tuple is suitable for byte-exact rollback assertions.
+    """
+    return (
+        *(
+            path.read_bytes() if path.exists() else None
+            for path in (paths["backlog"], paths["done"], paths["history"])
+        ),
+        paths["history"].parent.exists(),
+    )
+
+
+def _arch_block(row: str, eol: bytes, firma: str = _ARCH_SIGN) -> bytes:
+    """Return the expected archive history block.
+
+    Before: ``row`` is the exact live row and ``eol`` is the history ending.
+    During: the archive heading and fenced literal row are composed.
+    After: bytes match the block that archive must append.
+    """
+    return (
+        f"## Fila de backlog.md antes de archivar ({firma})".encode()
+        + eol * 2
+        + b"```"
+        + eol
+        + row.encode()
+        + eol
+        + b"```"
+        + eol
+    )
+
+
+def _arch_completed_row(row: str, sha: str) -> str:
+    """Replace only status and terminal provenance cells in a live row.
+
+    Before: ``row`` has eight pipe-delimited cells.
+    During: status and final cell are replaced in a parsed cell list.
+    After: all other cell bytes and their spacing are preserved.
+    """
+    cells = row.split("|")
+    cells[5] = " completed "
+    cells[8] = f" commit:{sha} "
+    return "|".join(cells)
+
+
+def _arch_substituted_row(row: str) -> str:
+    """Replace the substituted row's title, state, and provenance cells.
+
+    Before: ``row`` is the unchanged eight-column live row.
+    During: the title gets the fixed replacement notice and terminal marker.
+    After: a literal expected archived row is returned.
+    """
+    cells = row.split("|")
+    cells[3] = " [Sustituida por WOT-2026-901b] Titulo viejo "
+    cells[5] = " superseded "
+    cells[8] = f" external:usuario-{_ARCH_UUID} "
+    return "|".join(cells)
+
+
+def _arch_dependency_row(ticket_id: str, depends: str, title: str = "Otro") -> str:
+    """Create a dependency-focused eight-column live row.
+
+    Before: ``ticket_id`` and ``depends`` are plain table values.
+    During: a standard pending row is formatted with the requested dependency.
+    After: the row can be inserted into an archive fixture.
+    """
+    return f"| Media | {ticket_id} | {title} | motor | pending | {depends} | 2099-01-01 | - |"
+
+
+def _arch_ids(*contents: bytes) -> set[str]:
+    """Extract ticket cells from markdown table rows.
+
+    Before: ``contents`` are the pre- or post-operation backlog and archive bytes.
+    During: table rows are split without interpreting prose mentions as ids.
+    After: the set represents the ticket-cell population for conservation checks.
+    """
+    result: set[str] = set()
+    for content in contents:
+        for line in content.decode().splitlines():
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) >= 2:
+                result.add(cells[1])
+    return result
+
+
+def test_090z_a01_completed_moves_the_row(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-01 completed moves the live row and updates dependencies."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    before_backlog = paths["backlog"].read_bytes()
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    expected_backlog = before_backlog.replace((_ARCH_ROW + "\n").encode(), b"", 1)
+    expected_done = (
+        _ARCH_DONE.encode()
+        + (_arch_completed_row(_ARCH_ROW, repo["asunto"]) + "\n").encode()
+    )
+    assert paths["backlog"].read_bytes() == expected_backlog
+    assert paths["done"].read_bytes() == expected_done
+    assert paths[
+        "history"
+    ].read_bytes() == b"# Historial de WOT-2026-590\n\n" + _arch_block(_ARCH_ROW, b"\n")
+    output = capsys.readouterr().out
+    assert "archived WOT-2026-590" in output
+    assert "dependencies updated: none" in output
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_090z_a01_last_line_keeps_the_previous_newline(
+    tmp_path: Path, eol: bytes
+) -> None:
+    """a-01 last-line removal preserves the prior line ending."""
+    paths = _arch_setup(tmp_path, eol=eol)
+    previous = (
+        "| Media | WOT-2026-901c | Antes | motor | pending | - | 2099-01-01 | - |"
+    )
+    paths["backlog"].write_bytes(
+        (HEADER + previous + "\n" + _ARCH_ROW).replace("\n", eol.decode()).encode()
+    )
+    repo = _arch_repo(tmp_path)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    expected_backlog = (HEADER + previous + "\n").replace("\n", eol.decode()).encode()
+    assert paths["backlog"].read_bytes() == expected_backlog
+    assert (
+        paths["done"].read_bytes()
+        == _ARCH_DONE.encode()
+        + (_arch_completed_row(_ARCH_ROW, repo["asunto"]) + "\n").encode()
+    )
+
+
+def test_090z_a02_superseded_moves_the_row_with_its_text(tmp_path: Path) -> None:
+    """a-02 superseded moves the row with the replacement text."""
+    paths = _arch_setup(tmp_path)
+    assert baa.main(_arch_super_args(tmp_path)) == 0
+    assert (
+        paths["done"].read_bytes()
+        == _ARCH_DONE.encode() + (_arch_substituted_row(_ARCH_ROW) + "\n").encode()
+    )
+
+
+@pytest.mark.parametrize(
+    "final", ["completada", "sustituida"], ids=["completada", "sustituida"]
+)
+def test_090z_a03_row_is_not_lost(tmp_path: Path, final: str) -> None:
+    """a-03 preserves the row id in archive and history exactly once."""
+    paths = _arch_setup(tmp_path)
+    before_ids = _arch_ids(paths["backlog"].read_bytes(), paths["done"].read_bytes())
+    if final == "completada":
+        repo = _arch_repo(tmp_path)
+        assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    else:
+        assert baa.main(_arch_super_args(tmp_path)) == 0
+    after_backlog = paths["backlog"].read_bytes()
+    after_done = paths["done"].read_bytes()
+    assert _arch_ids(after_backlog, after_done) == before_ids
+    assert _ARCH_ROW.encode() not in after_backlog
+    assert (
+        after_done
+        == _ARCH_DONE.encode()
+        + (
+            (
+                _arch_completed_row(_ARCH_ROW, repo["asunto"])
+                if final == "completada"
+                else _arch_substituted_row(_ARCH_ROW)
+            )
+            + "\n"
+        ).encode()
+    )
+    assert paths["history"].read_bytes() == (
+        b"# Historial de WOT-2026-590\n\n" + _arch_block(_ARCH_ROW, b"\n")
+    )
+
+
+def test_090z_a04_only_that_dependency_is_removed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-04 removes only exact dependency elements and reports changed rows."""
+    live = (
+        _arch_dependency_row("WOT-2026-902a", f"{_ARCH_ID}, {_ARCH_B}"),
+        _arch_dependency_row("WOT-2026-902b", f"{_ARCH_B}; {_ARCH_ID}"),
+        _arch_dependency_row("WOT-2026-902c", f"{_ARCH_B}; {_ARCH_ID}, {_ARCH_C}"),
+        _arch_dependency_row("WOT-2026-902d", _ARCH_ID),
+        _arch_dependency_row("WOT-2026-902e", _ARCH_B),
+    )
+    paths = _arch_setup(tmp_path, live=(_ARCH_ROW,), others=live)
+    before = paths["backlog"].read_bytes()
+    repo = _arch_repo(tmp_path)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    expected = before.replace((_ARCH_ROW + "\n").encode(), b"")
+    replacements = (
+        (live[0], _arch_dependency_row("WOT-2026-902a", _ARCH_B)),
+        (live[1], _arch_dependency_row("WOT-2026-902b", _ARCH_B)),
+        (
+            live[2],
+            _arch_dependency_row("WOT-2026-902c", f"{_ARCH_B}, {_ARCH_C}"),
+        ),
+        (live[3], _arch_dependency_row("WOT-2026-902d", "-")),
+    )
+    for old, new in replacements:
+        expected = expected.replace((old + "\n").encode(), (new + "\n").encode())
+    assert paths["backlog"].read_bytes() == expected
+    output = capsys.readouterr().out.splitlines()
+    assert output[-1] == (
+        "[backlog-admit] dependencies updated: WOT-2026-902a, "
+        "WOT-2026-902b, WOT-2026-902c, WOT-2026-902d"
+    )
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_090z_a04_other_columns_are_untouched(tmp_path: Path, eol: bytes) -> None:
+    """a-04 other columns remain byte-identical while one dependency cell changes."""
+    cited = _arch_dependency_row(
+        "WOT-2026-902a", "-", f"Cita a {_ARCH_ID}, y a {_ARCH_B}"
+    )
+    changed = _arch_dependency_row(
+        "WOT-2026-902b",
+        f"{_ARCH_ID}, {_ARCH_B}; {_ARCH_C}",
+        f"Cita a {_ARCH_ID}, y a {_ARCH_B}",
+    )
+    paths = _arch_setup(tmp_path, eol=eol, others=(cited, changed))
+    before = paths["backlog"].read_bytes()
+    repo = _arch_repo(tmp_path)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    after = paths["backlog"].read_bytes()
+    expected = before.replace(_ARCH_ROW.encode() + eol, b"").replace(
+        changed.encode(),
+        changed.replace(
+            f"| {_ARCH_ID}, {_ARCH_B}; {_ARCH_C} |", f"| {_ARCH_B}; {_ARCH_C} |"
+        ).encode(),
+    )
+    assert after == expected
+
+
+def test_090z_a04b_citation_with_other_text_stops(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-04b rejects prose citations and preserves all three destinations."""
+    rows = (
+        _arch_dependency_row("WOT-2026-902a", f"serializar con {_ARCH_ID}"),
+        _arch_dependency_row("WOT-2026-902b", f"{_ARCH_ID} (nota)"),
+        _arch_dependency_row("WOT-2026-902c", _ARCH_ID),
+    )
+    paths = _arch_setup(tmp_path, others=rows)
+    repo = _arch_repo(tmp_path)
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    error = capsys.readouterr().err
+    assert "902a" in error and "902b" in error
+    assert "902c" not in error
+    assert "--enmendar" in error
+
+
+def test_090z_a04b_longer_id_with_text_is_not_a_citation(tmp_path: Path) -> None:
+    """a-04b longer ticket ids are not citations of the shorter id."""
+    row = _arch_dependency_row("WOT-2026-902a", f"serializar con {_ARCH_B}")
+    paths = _arch_setup(tmp_path, others=(row,))
+    repo = _arch_repo(tmp_path)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    assert row.encode() in paths["backlog"].read_bytes()
+
+
+def test_090z_a04b_quote_line_is_not_a_row(tmp_path: Path) -> None:
+    """a-04b ignores a quoted prose line even when it contains the ticket id."""
+    quote = "> Nota: serializar con WOT-2026-590"
+    dependent = _arch_dependency_row("WOT-2026-902a", _ARCH_ID)
+    paths = _arch_setup(tmp_path, others=(quote, dependent))
+    before = paths["backlog"].read_bytes()
+    repo = _arch_repo(tmp_path)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    expected = before.replace((_ARCH_ROW + "\n").encode(), b"").replace(
+        dependent.encode(), _arch_dependency_row("WOT-2026-902a", "-").encode()
+    )
+    assert paths["backlog"].read_bytes() == expected
+
+
+def test_090z_a04b_same_citations_as_the_validator() -> None:
+    """a-04b shares exact citation boundaries with the backlog validator."""
+    previous = getattr(cbc, "_BOUND_ALTERNATION", None)
+    cbc.bind_ticket_prefix("WOT|WP|WT")
+    values: set[bool] = set()
+    try:
+        texts = [
+            _ARCH_ID,
+            f"({_ARCH_ID})",
+            f"[{_ARCH_ID}]",
+            f"x-{_ARCH_ID}",
+            _ARCH_B,
+            f"{_ARCH_ID}-b",
+            f"_{_ARCH_ID}",
+            f"{_ARCH_ID}.",
+        ]
+        for text in texts:
+            assert baa._mentions_ticket(text, _ARCH_ID) == (
+                _ARCH_ID in cbc._DEPENDS_ON_ID_RE.findall(text)
+            )
+            values.add(baa._mentions_ticket(text, _ARCH_ID))
+    finally:
+        if previous:
+            cbc.bind_ticket_prefix(previous)
+        else:
+            cbc.unbind_ticket_patterns()
+    assert values == {True, False}
+
+
+def test_090z_a05_changed_row_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-05 rejects a stale live-row fingerprint without writes."""
+    paths = _arch_setup(
+        tmp_path, live=(_ARCH_ROW.replace("Titulo viejo", "Titulo nuevo"),)
+    )
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_super_args(tmp_path)) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert "fingerprint mismatch" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("live", [(), (_ARCH_ROW, _ARCH_ROW)], ids=["cero", "dos"])
+def test_090z_a06_zero_or_two_rows_are_rejected(
+    tmp_path: Path, live: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-06 rejects zero or duplicate live rows without writes."""
+    paths = _arch_setup(tmp_path, live=live)
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_super_args(tmp_path)) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert f"found {len(live)}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "done_variant",
+    ["primera_celda", "segunda_celda"],
+    ids=["primera_celda", "segunda_celda"],
+)
+def test_090z_a07_already_archived_is_rejected(
+    tmp_path: Path, done_variant: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-07 rejects an exact id already present in either archive table."""
+    done = (
+        _ARCH_DONE.replace("WOT-2026-901a", _ARCH_ID)
+        if done_variant == "primera_celda"
+        else _ARCH_DONE.replace("WOT-2026-901b", _ARCH_ID)
+    )
+    paths = _arch_setup(tmp_path, done=done)
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_super_args(tmp_path)) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert "already archived" in capsys.readouterr().err
+
+
+def test_090z_a07_mention_in_an_archived_title_is_not_archived(tmp_path: Path) -> None:
+    """a-07 ignores an id mentioned only in an archived title."""
+    done = _ARCH_DONE.replace("Cerrado", f"Cerrado {_ARCH_ID}")
+    _arch_setup(tmp_path, done=done)
+    assert baa.main(_arch_super_args(tmp_path)) == 0
+
+
+def test_090z_a07_not_pending_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-07 rejects a live row whose state is not pending."""
+    blocked = _ARCH_ROW.replace("pending", "blocked")
+    paths = _arch_setup(tmp_path, live=(blocked,))
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_super_args(tmp_path, huella=_arch_sha(blocked))) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert "pending" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("history_eol", "firma"),
+    [(b"\n", _ARCH_SIGN), (b"\r\n", "OTRA, 2026-12-27")],
+    ids=["lf", "crlf_otra_firma"],
+)
+def test_090z_a07_history_with_the_block_is_rejected(
+    tmp_path: Path,
+    history_eol: bytes,
+    firma: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """a-07 rejects an existing archive block for the same literal row."""
+    block = _arch_block(_ARCH_ROW, history_eol, firma)
+    paths = _arch_setup(
+        tmp_path, history=b"# Historial de WOT-2026-590" + history_eol * 2 + block
+    )
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_super_args(tmp_path)) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert "history" in capsys.readouterr().err.lower()
+
+
+def test_090z_a07_amendment_block_with_the_same_row_is_accepted(tmp_path: Path) -> None:
+    """a-07 accepts an amendment block containing the same literal row."""
+    amendment = (
+        b"## Fila de backlog.md antes de la enmienda (OTRA, 2026-12-27)\n\n```\n"
+        + _ARCH_ROW.encode()
+        + b"\n```\n"
+    )
+    paths = _arch_setup(
+        tmp_path, history=b"# Historial de WOT-2026-590\n\n" + amendment
+    )
+    before = paths["history"].read_bytes()
+    assert baa.main(_arch_super_args(tmp_path)) == 0
+    assert paths["history"].read_bytes() == before + b"\n" + _arch_block(
+        _ARCH_ROW, b"\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["otro_ticket", "inexistente", "sin_ticket", "en_el_cuerpo", "corto"],
+    ids=["otro_ticket", "inexistente", "sin_ticket", "en_el_cuerpo", "corto"],
+)
+def test_090z_a08_wrong_commit_is_rejected(
+    tmp_path: Path, kind: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-08 rejects commits whose subject, trailer, or reachability is invalid."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    if kind == "otro_ticket":
+        _arch_setup(tmp_path / "control")
+        valid_repo = _arch_repo(tmp_path / "control")
+        assert (
+            baa.main(_arch_done_args(tmp_path / "control", valid_repo["asunto"])) == 0
+        )
+    sha = {
+        "otro_ticket": repo["b"],
+        "inexistente": "0" * 40,
+        "sin_ticket": repo["sin"],
+        "en_el_cuerpo": repo["cuerpo"],
+        "corto": repo["asunto"][:12],
+    }[kind]
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_done_args(tmp_path, sha)) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    error = capsys.readouterr().err
+    needle = {
+        "otro_ticket": "another ticket",
+        "inexistente": "not a commit",
+        "sin_ticket": "another ticket",
+        "en_el_cuerpo": "another ticket",
+        "corto": "40 hex",
+    }[kind]
+    assert needle in error
+
+
+def _arch_drop(args: list[str], option: str) -> list[str]:
+    """Remove one option and its value from a prepared archive command."""
+    result = list(args)
+    index = result.index(option)
+    width = 1 if option in {"--completada", "--sustituida"} else 2
+    del result[index : index + width]
+    return result
+
+
+def _arch_invalid_args(
+    case: str,
+    args: list[str],
+    text: Path,
+    tmp_path: Path,
+    paths: dict[str, Path],
+    repo: dict[str, str],
+) -> list[str]:
+    """Apply exactly one invalid-input mutation to a valid archive command."""
+
+    def replace_value(value: str) -> list[str]:
+        result = list(args)
+        result[result.index(_ARCH_UUID)] = value
+        return result
+
+    def replace_signature(value: str) -> list[str]:
+        result = list(args)
+        result[result.index(_ARCH_SIGN)] = value
+        return result
+
+    def write_text(content: bytes) -> list[str]:
+        text.write_bytes(content)
+        return args
+
+    def append_option(option: str, value: str | None = None) -> list[str]:
+        return args + [option] + ([] if value is None else [value])
+
+    def done_without(option: str) -> list[str]:
+        return _arch_drop(_arch_done_args(tmp_path, repo["asunto"]), option)
+
+    handlers = {
+        "uuid_malo": lambda: replace_value("not-a-uuid"),
+        "uuid_sin_guiones": lambda: replace_value(_ARCH_UUID.replace("-", "")),
+        "texto_dos_lineas": lambda: write_text(b"una\ndos\n"),
+        "texto_vacio": lambda: write_text(b"\n"),
+        "texto_con_barra": lambda: write_text(b"una | dos\n"),
+        "dos_finales": lambda: append_option("--completada"),
+        "ninguno": lambda: _arch_drop(args, "--sustituida"),
+        "con_enmendar": lambda: append_option("--enmendar"),
+        "con_row_file": lambda: append_option("--row-file", str(tmp_path / "row.md")),
+        "con_contract_file": lambda: append_option(
+            "--contract-file", str(tmp_path / "contract.md")
+        ),
+        "con_history_file": lambda: append_option(
+            "--history-file", str(tmp_path / "history.md")
+        ),
+        "con_ficha_file": lambda: append_option(
+            "--ficha-file", str(tmp_path / "ficha.md")
+        ),
+        "sha_en_sustituida": lambda: append_option("--sha", "0" * 40),
+        "texto_en_completada": lambda: _arch_done_args(
+            tmp_path,
+            repo["asunto"],
+            extra=["--texto-file", str(text)],
+        ),
+        "falta_sha": lambda: done_without("--sha"),
+        "falta_repo": lambda: done_without("--repo-entrega"),
+        "falta_message_id": lambda: _arch_drop(args, "--message-id"),
+        "falta_huella": lambda: _arch_drop(args, "--fila-antes-sha256"),
+        "falta_firma": lambda: _arch_drop(args, "--firma"),
+        "firma_vacia": lambda: replace_signature(""),
+        "firma_dos_lineas": lambda: replace_signature("una\ndos"),
+    }
+    return handlers[case]()
+
+
+def test_090z_a09_unreachable_commit_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-09 rejects an otherwise valid commit until HEAD reaches it."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    repo_path = tmp_path / "entrega"
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Archive Test",
+            "GIT_AUTHOR_EMAIL": "archive@example.invalid",
+            "GIT_COMMITTER_NAME": "Archive Test",
+            "GIT_COMMITTER_EMAIL": "archive@example.invalid",
+        }
+    )
+    tree = (
+        subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", f"{repo['head']}^{{tree}}"],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        .stdout.strip()
+        .decode()
+    )
+    isolated = (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_path),
+                "commit-tree",
+                tree,
+                "-m",
+                f"{_ARCH_ID}: aislado",
+            ],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    args = _arch_done_args(tmp_path, isolated)
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(args) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert "not reachable" in capsys.readouterr().err
+    subprocess.run(
+        ["git", "-C", str(repo_path), "update-ref", "HEAD", isolated],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    assert baa.main(args) == 0
+    assert f"commit:{isolated}".encode() in paths["done"].read_bytes()
+
+
+@pytest.mark.parametrize("kind", ["asunto", "trailer"], ids=["asunto", "trailer"])
+def test_090z_a10_subject_or_trailer_is_enough(tmp_path: Path, kind: str) -> None:
+    """a-10 accepts either the ticket subject or its exact trailer."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    assert baa.main(_arch_done_args(tmp_path, repo[kind])) == 0
+    expected = (
+        _ARCH_DONE.encode()
+        + _arch_completed_row(_ARCH_ROW, repo[kind]).encode()
+        + b"\n"
+    )
+    assert paths["done"].read_bytes() == expected
+
+
+def test_090z_a10_non_utf8_locale_subject_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """a-10 accepts a ticket subject containing a locale-only byte."""
+    paths = _arch_setup(tmp_path)
+    _arch_repo(tmp_path)
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Archive Test",
+            "GIT_AUTHOR_EMAIL": "archive@example.invalid",
+            "GIT_COMMITTER_NAME": "Archive Test",
+            "GIT_COMMITTER_EMAIL": "archive@example.invalid",
+        }
+    )
+    message = tmp_path / "mensaje"
+    message.write_bytes("WOT-2026-590: \u00cdndice\n".encode())
+    commit = (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path / "entrega"),
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-F",
+                str(message),
+            ],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    subprocess.run(
+        ["git", "-C", str(tmp_path / "entrega"), "update-ref", "HEAD", commit],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    real_run = subprocess.run
+
+    def locale_run(*args: object, **kwargs: object) -> object:
+        if (
+            kwargs.get("text") or kwargs.get("universal_newlines")
+        ) and "encoding" not in kwargs:
+            kwargs["encoding"] = "cp1252"
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", locale_run)
+    assert baa.main(_arch_done_args(tmp_path, commit)) == 0
+    expected = (
+        _ARCH_DONE.encode() + _arch_completed_row(_ARCH_ROW, commit).encode() + b"\n"
+    )
+    assert paths["done"].read_bytes() == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "needle"),
+    [
+        ("uuid_malo", "--message-id"),
+        ("uuid_sin_guiones", "--message-id"),
+        ("texto_dos_lineas", "--texto-file"),
+        ("texto_vacio", "--texto-file"),
+        ("texto_con_barra", "--texto-file"),
+        ("dos_finales", "exactly one"),
+        ("ninguno", "exactly one"),
+        ("con_enmendar", "--enmendar"),
+        ("con_row_file", "--row-file"),
+        ("con_contract_file", "--contract-file"),
+        ("con_history_file", "--history-file"),
+        ("con_ficha_file", "--ficha-file"),
+        ("sha_en_sustituida", "--sha"),
+        ("texto_en_completada", "--texto-file"),
+        ("falta_sha", "--sha"),
+        ("falta_repo", "--repo-entrega"),
+        ("falta_message_id", "--message-id"),
+        ("falta_huella", "--fila-antes-sha256"),
+        ("falta_firma", "--firma"),
+        ("firma_vacia", "signature"),
+        ("firma_dos_lineas", "signature"),
+    ],
+    ids=lambda value: value,
+)
+def test_090z_a11_invalid_input_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str, needle: str
+) -> None:
+    """a-11 rejects one malformed archive argument without writing."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    text = paths["text"]
+    text.write_bytes(b"Sustituida por WOT-2026-901b\n")
+    args = _arch_super_args(tmp_path)
+    args = _arch_invalid_args(case, args, text, tmp_path, paths, repo)
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(args) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert needle in capsys.readouterr().err
+
+
+def test_090z_a11_seven_columns_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a-11 rejects a live row with seven columns and a matching fingerprint."""
+    bad = _ARCH_ROW.replace(" | - |", " |", 1)
+    paths = _arch_setup(tmp_path, live=(bad,))
+    repo = _arch_repo(tmp_path)
+    before = _arch_snapshot(tmp_path, paths)
+    assert (
+        baa.main(_arch_done_args(tmp_path, repo["asunto"], huella=_arch_sha(bad))) == 1
+    )
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert "eight columns" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "row_kind", ["viva", "dependiente"], ids=["viva", "dependiente"]
+)
+def test_090z_a11_row_without_final_pipe_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], row_kind: str
+) -> None:
+    """a-11 rejects rows with prose after the last pipe."""
+    if row_kind == "viva":
+        row = _ARCH_ROW + " nota"
+        needle = "eight columns"
+        paths = _arch_setup(tmp_path, live=(row,))
+        args = _arch_super_args(tmp_path, huella=_arch_sha(row))
+    else:
+        row = _arch_dependency_row("WOT-2026-902a", _ARCH_ID) + " nota"
+        needle = "--enmendar"
+        paths = _arch_setup(tmp_path, others=(row,))
+        args = _arch_super_args(tmp_path)
+    _arch_repo(tmp_path)
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(args) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert needle in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("target", "eol", "bad"),
+    [
+        ("backlog", b"\n", b"\r\n"),
+        ("backlog", b"\r\n", b"\n"),
+        ("done", b"\n", b"\r\n"),
+        ("done", b"\r\n", b"\n"),
+    ],
+    ids=["backlog_un_crlf", "backlog_un_lf", "done_un_crlf", "done_un_lf"],
+)
+def test_090z_a11_mixed_line_endings_are_rejected(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    eol: bytes,
+    bad: bytes,
+) -> None:
+    """a-11 rejects mixed line endings in either archive destination."""
+    paths = _arch_setup(tmp_path, eol=eol, done_eol=eol)
+    content = paths[target].read_bytes()
+    source = b"\r\n" if eol == b"\r\n" else b"\n"
+    paths[target].write_bytes(content.replace(source, bad, 1))
+    repo = _arch_repo(tmp_path)
+    before = _arch_snapshot(tmp_path, paths)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert str(paths[target]) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "--completada",
+        "--sustituida",
+        "--sha",
+        "--repo-entrega",
+        "--texto-file",
+        "--message-id",
+    ],
+    ids=["completada", "sustituida", "sha", "repo-entrega", "texto-file", "message-id"],
+)
+def test_090z_a11_archive_arguments_need_the_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], argument: str
+) -> None:
+    """a-11 requires --archivar before every archive-only argument."""
+    root = _project(tmp_path)
+    payloads = _payloads(root, "WOT-2026-905c")
+    values = {
+        "--completada": [],
+        "--sustituida": [],
+        "--sha": ["0" * 40],
+        "--repo-entrega": [str(tmp_path / "repo")],
+        "--texto-file": [str(tmp_path / "texto")],
+        "--message-id": [_ARCH_UUID],
+    }
+    args = ["--project-root", str(root), "--ticket-id", "WOT-2026-905c"]
+    args.extend(
+        [
+            "--row-file",
+            str(payloads[0]),
+            "--contract-file",
+            str(payloads[1]),
+            "--history-file",
+            str(payloads[2]),
+        ]
+    )
+    args.extend([argument, *values[argument]])
+    with pytest.raises(SystemExit) as exc:
+        baa.main(args)
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert argument in error and "--archivar" in error
+
+
+@pytest.mark.parametrize("mode", ["alta", "enmienda"], ids=["alta", "enmienda"])
+def test_090z_a11_row_file_is_still_required(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    """a-11 keeps --row-file mandatory for admission and amendment."""
+    if mode == "alta":
+        root = _project(tmp_path)
+        payloads = _payloads(root, "WOT-2026-905d")
+        args = [
+            "--project-root",
+            str(root),
+            "--ticket-id",
+            "WOT-2026-905d",
+            "--contract-file",
+            str(payloads[1]),
+            "--history-file",
+            str(payloads[2]),
+        ]
+        destination_paths = _destinations(root, "WOT-2026-905d")
+        before = tuple(
+            path.read_bytes() if path.exists() else None for path in destination_paths
+        )
+    else:
+        paths = _amend_setup(tmp_path)
+        args = [
+            "--enmendar",
+            "--project-root",
+            str(tmp_path),
+            "--ticket-id",
+            _AMEND_ID,
+            "--ficha-file",
+            str(paths["ficha_in"]),
+            "--fila-antes-sha256",
+            hashlib.sha256(_AMEND_OLD.encode()).hexdigest(),
+            "--firma",
+            _AMEND_SIGNATURE,
+        ]
+        before = _amend_snapshot(tmp_path, paths)
+    with pytest.raises(SystemExit) as exc:
+        baa.main(args)
+    assert exc.value.code == 2
+    assert "--row-file" in capsys.readouterr().err
+    if mode == "alta":
+        assert (
+            tuple(
+                path.read_bytes() if path.exists() else None
+                for path in destination_paths
+            )
+            == before
+        )
+    else:
+        assert _amend_snapshot(tmp_path, paths) == before
+
+
+@pytest.mark.parametrize("failure_at", [1, 2, 3], ids=["1", "2", "3"])
+@pytest.mark.parametrize(
+    "history_state",
+    ["sin_historial", "con_historial"],
+    ids=["sin_historial", "con_historial"],
+)
+def test_090z_a12_failed_write_restores_everything(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure_at: int,
+    history_state: str,
+) -> None:
+    """a-12 restores all bytes and history-directory presence after a write error."""
+    history = b"# H\nuno\n" if history_state == "con_historial" else None
+    paths = _arch_setup(tmp_path, history=history)
+    repo = _arch_repo(tmp_path)
+    before = _arch_snapshot(tmp_path, paths)
+    real = baa._write_bytes
+    calls: list[Path] = []
+
+    def failing(path: Path, data: bytes) -> None:
+        calls.append(path)
+        if len(calls) == failure_at:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"1234567")
+            raise OSError("injected write failure")
+        real(path, data)
+
+    monkeypatch.setattr(baa, "_write_bytes", failing)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert len({*calls[:failure_at]}) == failure_at
+    assert "same bytes as before" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure_at", [1, 2, 3], ids=["1", "2", "3"])
+def test_090z_a12_silent_bad_write_is_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: int
+) -> None:
+    """a-12 detects a successful write that stores different bytes."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    before = _arch_snapshot(tmp_path, paths)
+    real = baa._write_bytes
+    count = 0
+
+    def silent_bad(path: Path, data: bytes) -> None:
+        nonlocal count
+        count += 1
+        if count == failure_at:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"bad bytes")
+            return
+        real(path, data)
+
+    monkeypatch.setattr(baa, "_write_bytes", silent_bad)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 1
+    assert _arch_snapshot(tmp_path, paths) == before
+
+
+def test_090z_a12_interruption_restores_everything(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """a-12 propagates KeyboardInterrupt after restoring all archive files."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    before = _arch_snapshot(tmp_path, paths)
+    real = baa._write_bytes
+    count = 0
+    calls: list[Path] = []
+
+    def interrupt(path: Path, data: bytes) -> None:
+        nonlocal count
+        calls.append(path)
+        count += 1
+        if count == 3:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"1234567")
+            raise KeyboardInterrupt
+        real(path, data)
+
+    monkeypatch.setattr(baa, "_write_bytes", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        baa.main(_arch_done_args(tmp_path, repo["asunto"]))
+    assert _arch_snapshot(tmp_path, paths) == before
+    assert len(calls) == 3
+    assert len(set(calls)) == 3
+    assert "same bytes as before" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("restore_mode", ["callada", "lanza"], ids=["callada", "lanza"])
+def test_090z_a13_failed_restore_is_told(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    restore_mode: str,
+) -> None:
+    """a-13 names only the archive file whose restoration failed."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    real_write = baa._write_bytes
+    writes = 0
+
+    def failing_write(path: Path, data: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 3:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"1234567")
+            raise OSError("injected write failure")
+        real_write(path, data)
+
+    real_restore = baa._restore_bytes
+
+    def failing_restore(path: Path, original: bytes | None) -> None:
+        if path == paths["done"]:
+            if restore_mode == "lanza":
+                raise OSError("restore failed")
+            return
+        real_restore(path, original)
+
+    monkeypatch.setattr(baa, "_write_bytes", failing_write)
+    monkeypatch.setattr(baa, "_restore_bytes", failing_restore)
+    before_backlog = paths["backlog"].read_bytes()
+    before_history = (
+        paths["history"].read_bytes() if paths["history"].exists() else None
+    )
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 1
+    error = capsys.readouterr().err
+    assert paths["backlog"].read_bytes() == before_backlog
+    assert (
+        paths["history"].read_bytes() if paths["history"].exists() else None
+    ) == before_history
+    assert "restore incomplete:" in error and str(paths["done"]) in error
+    assert "same bytes as before" not in error
+    assert str(paths["backlog"]) not in error
+    assert str(paths["history"]) not in error
+
+
+def test_090z_a13_restore_error_with_good_bytes_is_not_alarmed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """a-13 does not alarm when a restore error leaves the correct bytes."""
+    paths = _arch_setup(tmp_path)
+    repo = _arch_repo(tmp_path)
+    real_write = baa._write_bytes
+    writes = 0
+
+    def failing_write(path: Path, data: bytes) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 3:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"1234567")
+            raise OSError("injected write failure")
+        real_write(path, data)
+
+    real_restore = baa._restore_bytes
+
+    def good_restore(path: Path, original: bytes | None) -> None:
+        real_restore(path, original)
+        if path == paths["done"]:
+            raise OSError("restore reported late")
+
+    before_backlog = paths["backlog"].read_bytes()
+    before_history = (
+        paths["history"].read_bytes() if paths["history"].exists() else None
+    )
+    monkeypatch.setattr(baa, "_write_bytes", failing_write)
+    monkeypatch.setattr(baa, "_restore_bytes", good_restore)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 1
+    error = capsys.readouterr().err
+    assert paths["backlog"].read_bytes() == before_backlog
+    assert (
+        paths["history"].read_bytes() if paths["history"].exists() else None
+    ) == before_history
+    assert "same bytes as before" in error
+    assert "restore incomplete:" not in error
+
+
+@pytest.mark.parametrize(
+    "history_kind",
+    ["historial_lf", "historial_crlf", "historial_ausente"],
+    ids=["historial_lf", "historial_crlf", "historial_ausente"],
+)
+def test_090z_a14_each_file_keeps_its_line_ending(
+    tmp_path: Path, history_kind: str
+) -> None:
+    """a-14 preserves the independent line ending of each archive file."""
+    history = {
+        "historial_lf": b"# H\nuno\n",
+        "historial_crlf": b"# H\r\nuno\r\n",
+        "historial_ausente": None,
+    }[history_kind]
+    paths = _arch_setup(tmp_path, eol=b"\n", done_eol=b"\r\n", history=history)
+    repo = _arch_repo(tmp_path)
+    before_done = paths["done"].read_bytes()
+    before_history = (
+        paths["history"].read_bytes() if paths["history"].exists() else None
+    )
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    assert b"\r" not in paths["backlog"].read_bytes()
+    archived = _arch_completed_row(_ARCH_ROW, repo["asunto"]).encode()
+    assert paths["done"].read_bytes() == before_done + archived + b"\r\n"
+    history_eol = b"\n" if history_kind != "historial_crlf" else b"\r\n"
+    expected_history = (
+        b"# Historial de WOT-2026-590\n\n" + _arch_block(_ARCH_ROW, b"\n")
+        if before_history is None
+        else before_history + history_eol + _arch_block(_ARCH_ROW, history_eol)
+    )
+    assert paths["history"].read_bytes() == expected_history
+
+
+def test_090z_a14_done_without_final_newline(tmp_path: Path) -> None:
+    """a-14 inserts the archive ending before a final unterminated row."""
+    paths = _arch_setup(tmp_path, done_eol=b"\r\n")
+    before_done = paths["done"].read_bytes().rstrip(b"\r\n")
+    paths["done"].write_bytes(before_done)
+    repo = _arch_repo(tmp_path)
+    assert baa.main(_arch_done_args(tmp_path, repo["asunto"])) == 0
+    archived = _arch_completed_row(_ARCH_ROW, repo["asunto"]).encode()
+    assert paths["done"].read_bytes() == before_done + b"\r\n" + archived + b"\r\n"
+
+
+def test_090z_a17_prompt_documents_the_mode() -> None:
+    """a-17 documents both archive commands and all three git additions."""
+    root = Path(baa.__file__).resolve().parents[1]
+    lines = (
+        (root / "prompts" / "backlog_admit.md").read_text(encoding="utf-8").splitlines()
+    )
+    start = next(index for index, line in enumerate(lines) if "(WOT-2026-090z)" in line)
+    end = next(
+        (
+            index
+            for index in range(start + 1, len(lines))
+            if lines[index].startswith("## ")
+        ),
+        len(lines),
+    )
+    section = lines[start:end]
+    commands: list[str] = []
+    in_bash = False
+    current = ""
+    for line in section:
+        if line.strip() == "```bash":
+            in_bash = True
+            continue
+        if in_bash and line.strip() == "```":
+            in_bash = False
+            continue
+        if in_bash:
+            if not current:
+                current = line.strip()
+            else:
+                current += " " + line.strip()
+            if not current.endswith("\\"):
+                commands.append(current.replace("\\", ""))
+                current = ""
+    archive_commands = [
+        shlex.split(command)
+        for command in commands
+        if "backlog_admit_atomic.py" in command
+    ]
+    assert len(archive_commands) == 2
+    expected = [
+        {
+            token
+            for token in _arch_done_args(Path("."), "0" * 40)
+            if token.startswith("--")
+        },
+        {token for token in _arch_super_args(Path(".")) if token.startswith("--")},
+    ]
+    assert [
+        {token for token in command if token.startswith("--")}
+        for command in archive_commands
+    ] == expected
+    git_add = next(command for command in commands if command.startswith("git add "))
+    assert {
+        ".agent/collaboration/backlog.md",
+        ".agent/collaboration/_archive/backlog_done.md",
+        ".agent/collaboration/ticket_history/WOT-2026-XXXXx.md",
+    } <= set(shlex.split(git_add)[2:])
+
+
+def test_090z_a17_activity_map_anchor_still_holds() -> None:
+    """a-17 keeps the text cited by A-13 at the start of one prompt line only."""
+    root = Path(baa.__file__).resolve().parents[1]
+    activity = (
+        (root / "prompts" / "vuelo_pilares_views" / "ACTIVITY_MAP.md")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    row = next(line for line in activity if line.startswith("| A-13 |"))
+    route, _, cited = row.split("|")[3].strip().partition("#")
+    assert route == "prompts/backlog_admit.md"
+    prompt_lines = (root / route).read_text(encoding="utf-8").splitlines()
+    starts = [line for line in prompt_lines if line.lstrip().startswith(cited)]
+    assert len(starts) == 1, (cited, starts)
+
+
+def test_090z_a17_router_is_up_to_date() -> None:
+    """a-17 confirms the generated skill router has no stale index."""
+    from scripts.discover_skills import check_router_stale
+
+    root = Path(baa.__file__).resolve().parents[1]
+    assert check_router_stale(root) == (False, "")
