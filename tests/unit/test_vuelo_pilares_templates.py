@@ -1782,3 +1782,93 @@ def test_599b_arranque_protocol_has_two_render_citations() -> None:
     text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
     assert text.count("render_latido.py --from-template") == 2
     assert "ACTIVIDAD: A-02 | programar y deshabilitar el latido | TIPIFICADA" in text
+
+
+BRIEF_IM_PRUEBAS_PARAGRAPH = """Si el ticket lleva pruebas, el encargo de pruebas al Builder trae una lista cerrada: cada caso
+con el nombre exacto de su prueba, la situación de partida, el valor esperado y su rotura, que
+es el cambio en el código que lo pone rojo. Una rotura puede valer para varios casos; el caso
+que no la tenga lleva escrito el motivo. Con la lista van tres guiones de la IM, que el Builder
+ejecuta y no edita: el primero cuenta pruebas y casos por nombre; el segundo los llama sin
+pytest, en carpetas temporales; el tercero aplica cada rotura en una copia, da rc 0 solo si
+cada caso cae con la suya y nombra aparte los que no tienen rotura. Si el encargo prohíbe
+pytest, dice que esos tres guiones sí se ejecutan. No vale el caso que no comprueba un
+resultado del código: `assert True`, `callable(...)`, un `is not None` a secas o comparar un
+valor que escribe la propia prueba. El Builder acaba cuando los tres dan rc 0 y pega la última
+línea de cada uno; si no lo consigue, para y dice qué falta. La IM los repite sobre la entrega
+antes de leerla. Que todas las roturas se detecten no basta: tiene que caer cada caso. Nada de
+esto sustituye a la tanda con pytest de la entrega. Rige además
+`prompts/builder_invocation_contract.md`, sección 2."""
+
+
+def assert_brief_im_pruebas_paragraph(text: str) -> None:
+    """WOT-2026-232x x-01/x-02: validate the closed test paragraph and placement.
+
+    Before: receive candidate IM template text.
+    During: collapse whitespace, count the literal paragraph, and locate its anchors.
+    After: return only when it occurs once and remains between the anchors.
+    """
+    normalized = " ".join(text.split())
+    paragraph = " ".join(BRIEF_IM_PRUEBAS_PARAGRAPH.split())
+    assert normalized.count(paragraph) == 1
+    start = normalized.index("Las pruebas focales se ejecutan")
+    position = normalized.index(paragraph)
+    end = normalized.index("La tanda de la entrega")
+    assert start < position < end
+
+
+def test_232x_x01_parrafo_una_vez_y_en_su_sitio() -> None:
+    """WOT-2026-232x x-01: validate the paragraph in the real template.
+
+    Before: load the real IM template.
+    During: validate the paragraph's count and placement.
+    After: finish only when the real template passes the paragraph helper.
+    """
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    assert_brief_im_pruebas_paragraph(text)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["sin_parrafo", "frase_quitada", "movido_tras_la_tanda"]
+)
+def test_232x_x02_texto_alterado_se_ve(mutation: str) -> None:
+    """WOT-2026-232x x-02: verify each altered paragraph is detected.
+
+    Before: load the real template and construct the selected in-memory mutation.
+    During: verify the real text passes and the altered text fails the helper.
+    After: finish only when the selected mutation raises AssertionError.
+    """
+    real = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    if mutation == "sin_parrafo":
+        altered = mutate_once(real, BRIEF_IM_PRUEBAS_PARAGRAPH, "")
+    elif mutation == "frase_quitada":
+        altered = mutate_once(real, "tiene que caer cada caso", "")
+    else:
+        altered = mutate_once(real, BRIEF_IM_PRUEBAS_PARAGRAPH, "")
+        altered = mutate_once(
+            altered,
+            "Antes de cada commit",
+            BRIEF_IM_PRUEBAS_PARAGRAPH + "\n\nAntes de cada commit",
+        )
+        assert (
+            " ".join(altered.split()).count(
+                " ".join(BRIEF_IM_PRUEBAS_PARAGRAPH.split())
+            )
+            == 1
+        )
+    assert altered != real
+    assert_brief_im_pruebas_paragraph(real)
+    with pytest.raises(AssertionError):
+        assert_brief_im_pruebas_paragraph(altered)
+
+
+def test_232x_x03_brief_rendido_conserva_el_parrafo() -> None:
+    """WOT-2026-232x x-03: verify rendering preserves the paragraph.
+
+    Before: load the template and its sample rendering values.
+    During: render the brief and validate markers and paragraph placement.
+    After: finish only when the rendered brief has no markers and passes the helper.
+    """
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    rendered = render_brief_tr_plantilla(text, BRIEF_IM_SAMPLE_VALUES)
+    assert "{{" not in rendered and "}}" not in rendered
+    assert_brief_im_pruebas_paragraph(rendered)

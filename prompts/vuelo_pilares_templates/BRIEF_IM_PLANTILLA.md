@@ -39,6 +39,21 @@ Las pruebas focales se ejecutan con `scripts/run_pytest_safe.py --level unit -- 
 (nivel entero) NO es un focal; un comando focal nombra al menos un fichero o
 nodeid.
 
+Si el ticket lleva pruebas, el encargo de pruebas al Builder trae una lista cerrada: cada caso
+con el nombre exacto de su prueba, la situación de partida, el valor esperado y su rotura, que
+es el cambio en el código que lo pone rojo. Una rotura puede valer para varios casos; el caso
+que no la tenga lleva escrito el motivo. Con la lista van tres guiones de la IM, que el Builder
+ejecuta y no edita: el primero cuenta pruebas y casos por nombre; el segundo los llama sin
+pytest, en carpetas temporales; el tercero aplica cada rotura en una copia, da rc 0 solo si
+cada caso cae con la suya y nombra aparte los que no tienen rotura. Si el encargo prohíbe
+pytest, dice que esos tres guiones sí se ejecutan. No vale el caso que no comprueba un
+resultado del código: `assert True`, `callable(...)`, un `is not None` a secas o comparar un
+valor que escribe la propia prueba. El Builder acaba cuando los tres dan rc 0 y pega la última
+línea de cada uno; si no lo consigue, para y dice qué falta. La IM los repite sobre la entrega
+antes de leerla. Que todas las roturas se detecten no basta: tiene que caer cada caso. Nada de
+esto sustituye a la tanda con pytest de la entrega. Rige además
+`prompts/builder_invocation_contract.md`, sección 2.
+
 La tanda de la entrega (pruebas nuevas, base, mutantes, focal) no se lanza a mano: se escribe
 como un guion que llama a `"$COLA_PYTEST_PYTHON" "$COLA_PYTEST_PROGRAMA" paso --entrada
 "$COLA_PYTEST_ENTRADA" --nombre <paso> -- <ficheros o ids>` en cada corrida, sin esperas entre
