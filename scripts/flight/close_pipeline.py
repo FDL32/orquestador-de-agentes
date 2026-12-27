@@ -1308,7 +1308,8 @@ def _push_pending_template(
 
     Before: P no puede dar verde porque el remoto aun no es el HEAD.
     During: rellena raices, SHA, remoto y rama, dejando tres huecos literales.
-    After: devuelve la plantilla de frase, push y sus opciones de entorno.
+    After: devuelve la plantilla de frase, con `--cierre` en la linea 1,
+        push y sus opciones de entorno.
     """
 
     script = context.motor_root / "scripts" / "flight" / "verify_user_authorization.py"
@@ -1320,7 +1321,7 @@ def _push_pending_template(
     )
     return "\n".join(
         (
-            f"1) {command} {common} --print-phrase",
+            f'1) {command} {common} --print-phrase --cierre "{context.state_path}"',
             "tras la frase del usuario",
             f"2) {command} {common} --tested-commit-sha {target.sha}",
         )
@@ -1427,19 +1428,22 @@ def _resume_command(context: PhaseContext) -> str:
     )
 
 
-def _run_push_verification(
+def _run_push_verification(  # noqa: C901
     context: PhaseContext, state: dict[str, Any]
 ) -> dict[str, Any]:
     """Comprueba P para motor y destino sin ejecutar ningun push.
 
     Before: ``context`` apunta a las mismas raices y estado que el cierre.
-    During: carga autoridad, evalua ambos objetivos y agrega sus veredictos.
-    After: devuelve P GREEN solo cuando ambos repos son GREEN, con plantillas
-        de ayuda cuando falta publicar y una linea de resume al final.
+    During: carga autoridad, evalua ambos objetivos y, si hay algun push
+        pendiente, comprueba la hoja de memoria antes de formar plantillas.
+    After: devuelve P GREEN solo cuando ambos repos son GREEN; sin hoja valida
+        escribe `hoja-memoria:` y la ruta en vez de plantillas, conservando el
+        mismo veredicto, reason y una linea de resume al final.
     """
 
     entries: dict[str, dict[str, Any]] = {}
-    pending: list[str] = []
+    pending: list[_PushVerificationTarget] = []
+    pending_output = None
     try:
         authority, store = _load_push_authority(context.motor_root)
     except ImportError:
@@ -1479,7 +1483,25 @@ def _run_push_verification(
                 )
                 wants_template = False
             if wants_template:
-                pending.append(_push_pending_template(context, target))
+                pending.append(target)
+        if pending:
+            checker = getattr(authority, "check_memory_sheet", None)
+            if not callable(checker):
+                memory = None
+                memory_reason = "memory-sheet-check-missing"
+                memory_path = context.state_path.parent / "HOJA_MEMORIA.md"
+            else:
+                memory = checker(context.state_path, context.pipeline_id)
+                memory_reason = memory.reason
+                memory_path = memory.path
+            if memory is None or not memory.ok:
+                pending_output = (
+                    f"hoja-memoria: {memory_reason}\nhoja esperada: {memory_path}"
+                )
+            else:
+                pending_output = "\n".join(
+                    _push_pending_template(context, target) for target in pending
+                )
     green = all(_is_green(entry) for entry in entries.values())
     first_non_green = next(
         (entry for entry in entries.values() if not _is_green(entry)), None
@@ -1492,8 +1514,8 @@ def _run_push_verification(
         else "NO_VERIFICABLE"
     )
     output = "\n".join(entry["output"] for entry in entries.values())
-    if pending:
-        output = "\n".join(part for part in (output, *pending) if part)
+    if pending_output:
+        output = "\n".join(part for part in (output, pending_output) if part)
     if not green:
         output = "\n".join(
             part for part in (output, f"resume: {_resume_command(context)}") if part
@@ -2098,6 +2120,41 @@ def status_pipeline(project_root: str | Path, pipeline_id: str) -> PipelineResul
     return PipelineResult(0, path, state)
 
 
+def _memory_sheet_warning(result: PipelineResult, args: Any) -> str | None:
+    """Construye el aviso temprano si P no esta verde y la hoja no vale.
+
+    Before: `result` procede de `run` o `resume` y conserva su state path.
+    During: carga el autorizador diferido y valida la hoja sin cambiar el rc;
+        el aviso se presenta antes del detalle BLOCKED.
+    After: devuelve una linea de aviso o None cuando P esta verde o el cierre
+        termino correctamente.
+    """
+    if result.rc == 0:
+        return None
+    phases = result.state.get("phases")
+    phase_p = phases.get("P") if isinstance(phases, dict) else None
+    if isinstance(phase_p, dict) and _is_green(phase_p):
+        return None
+    expected_path = result.state_path.parent / "HOJA_MEMORIA.md"
+    try:
+        authority, _store = _load_push_authority(Path(args.motor_root).resolve())
+    except ImportError:
+        reason = "memory-sheet-check-missing"
+        path = expected_path
+    else:
+        checker = getattr(authority, "check_memory_sheet", None)
+        if not callable(checker):
+            reason = "memory-sheet-check-missing"
+            path = expected_path
+        else:
+            checked = checker(result.state_path, args.pipeline_id)
+            if checked.ok:
+                return None
+            reason = checked.reason
+            path = checked.path
+    return f"AVISO hoja-memoria: {reason} ({path})"
+
+
 def propose_rotation(base: str | Path, *, now: float | None = None) -> dict[str, Any]:
     """Before: ``base`` contains destination-owned pipeline directories.
     During: calculate count, byte and TTL excess without deleting anything.
@@ -2193,7 +2250,8 @@ def _preflight_run(motor: Path) -> None:
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Before: argv follows the documented run/resume/status interface.
     During: preflight the motor for ``run``, dispatch one command, surface L2
-        sweep warnings, and convert named failures into non-zero rc.
+        sweep warnings, and emit the hoja-memoria warning before BLOCKED
+        without changing the operation rc.
     After: print JSON for status or a concise named result for other commands.
     """
 
@@ -2228,6 +2286,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         for line in output.splitlines():
             if line.startswith("AVISO"):
                 print(line, file=sys.stderr)
+    warning = _memory_sheet_warning(result, args)
+    if warning:
+        print(warning, file=sys.stderr)
     if result.rc == 0:
         print(f"{args.command.upper()} GREEN {result.state_path}")
     else:

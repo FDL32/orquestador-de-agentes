@@ -3142,6 +3142,9 @@ def test_pp_prints_collect_push_context_phrase_for_each_repo(tmp_path, capsys):
     _, motor, _unused_motor, state_path, state, _motor_sha = _real_state_fixture(
         tmp_path, repo="motor"
     )
+    (state_path.parent / "HOJA_MEMORIA.md").write_bytes(
+        f"pipeline: {state['pipeline_id']}\nlecciones: 1\ntexto\n".encode()
+    )
     destino = tmp_path / "destino"
     _write_last_run(destino, state["sha_by_repo"]["destino"])
     auth = check_presuite._load_script(
@@ -6184,3 +6187,125 @@ _F17_CASES_422B = (
 def test_422b_f17_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
     """F17 blocks required corrupt evidence and ignores unneeded later files."""
     _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize("repo", ["motor", "destino"], ids=["motor", "destino"])
+def test_582e_v10_pp_phrase_requires_memory_sheet(tmp_path, capsys, repo) -> None:
+    """Before: v-10 has a pending PP push for motor or destino.
+    During: run PP without a sheet and then with the valid sheet bytes.
+    After: only the second run prints the phrase; rc, verdict and receipt match.
+    """
+    _, root, motor, state_path, state, sha = _real_state_fixture(tmp_path, repo=repo)
+    old_sha = state["sha_by_repo"][repo]
+    (root / f"pending-{repo}.txt").write_text("pending\n", encoding="utf-8")
+    _git(root, "add", f"pending-{repo}.txt")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        f"pending {repo}",
+    )
+    sha = _git(root, "rev-parse", "HEAD")
+    state["sha_by_repo"][repo] = sha
+    ps_entry = state.pop(f"ps.{repo}.{old_sha}")
+    ps_entry["sha"] = sha
+    state[f"ps.{repo}.{sha}"] = ps_entry
+    if repo == "motor":
+        state["phases"]["S"]["tested_sha"] = sha
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_last_run(root, sha)
+    _publish_valid_ps_sidecar(state_path, state, repo, sha)
+    auth = check_presuite._load_script(
+        motor,
+        "scripts/flight/verify_user_authorization.py",
+        "phrase_582e_expected",
+    )
+    phrase_context, phrase_reason = auth.collect_push_context(
+        root, tested_commit_sha=sha
+    )
+    assert phrase_reason is None
+    expected_phrase = phrase_context.expected.phrase
+    first_rc = check_presuite.run_pp(repo, root, motor, sha, state_path)
+    first_output = capsys.readouterr()
+    receipt_path = (
+        root / ".agent" / "runtime" / "pipeline_close" / f"receipt_{repo}_{sha}.json"
+    )
+    first_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    sheet_path = state_path.parent / "HOJA_MEMORIA.md"
+    sheet_path.write_bytes(
+        f"pipeline: {state['pipeline_id']}\nlecciones: 1\ntexto\n".encode()
+    )
+    second_rc = check_presuite.run_pp(repo, root, motor, sha, state_path)
+    second_output = capsys.readouterr()
+    second_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert first_rc == second_rc
+    assert first_receipt == second_receipt
+    assert first_receipt["verdict"] == "PASS"
+    assert "PUSH " not in first_output.out
+    assert "PUSH " not in first_output.err
+    assert "hoja-memoria:" in first_output.out
+    assert str(sheet_path) in first_output.out
+    assert second_receipt["verdict"] == "PASS"
+    assert second_output.out.splitlines().count(expected_phrase) == 1
+    assert "hoja-memoria:" not in second_output.out
+    first_verdict = [
+        line for line in first_output.out.splitlines() if line.startswith("VERDICT:")
+    ]
+    second_verdict = [
+        line for line in second_output.out.splitlines() if line.startswith("VERDICT:")
+    ]
+    assert first_verdict == second_verdict
+
+
+def test_582e_v10_receipt_without_state_path_suppresses_phrase(
+    tmp_path, capsys
+) -> None:
+    """Before: v-10 calls _receipt without a state path and with a valid sheet.
+    During: compare it with a second call that supplies the state path.
+    After: missing path suppresses the phrase while rc and verdict stay equal.
+    """
+    _, root, motor, state_path, state, destino_sha = _real_state_fixture(
+        tmp_path, repo="destino"
+    )
+    old_sha = destino_sha
+    (root / "pending-destino.txt").write_text("pending\n", encoding="utf-8")
+    _git(root, "add", "pending-destino.txt")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "pending destino",
+    )
+    destino_sha = _git(root, "rev-parse", "HEAD")
+    state["sha_by_repo"]["destino"] = destino_sha
+    ps_entry = state.pop(f"ps.destino.{old_sha}")
+    ps_entry["sha"] = destino_sha
+    state[f"ps.destino.{destino_sha}"] = ps_entry
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_last_run(root, destino_sha)
+    _publish_valid_ps_sidecar(state_path, state, "destino", destino_sha)
+    sheet_path = state_path.parent / "HOJA_MEMORIA.md"
+    sheet_path.write_bytes(
+        f"pipeline: {state['pipeline_id']}\nlecciones: 1\ntexto\n".encode()
+    )
+    first_payload, first_rc = check_presuite._receipt(
+        "destino", root, motor, destino_sha, state, True
+    )
+    first_output = capsys.readouterr()
+    second_payload, second_rc = check_presuite._receipt(
+        "destino", root, motor, destino_sha, state, True, state_path=state_path
+    )
+    second_output = capsys.readouterr()
+    assert first_rc == second_rc
+    assert first_payload["verdict"] == second_payload["verdict"] == "PASS"
+    assert "hoja-memoria:" in first_output.out
+    assert "PUSH " not in first_output.out
+    assert "PUSH " in second_output.out

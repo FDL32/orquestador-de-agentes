@@ -67,10 +67,10 @@ las 06:00 y frases de `main` y destino a las 09:30. La premisa viva es `push_ram
 
 La seccion de memoria del cierre de pipeline (la parte de anadir a la memoria; lo que se
 presenta es lo que ya exige `prompts/memory_upload.md`, procedimiento de promocion, paso 1)
-la APRUEBA el usuario. Se le presenta en el MISMO momento en que se le presenta el push,
-que es el momento en que se interactua con el usuario. Si la aprueba, primero se hace el
-push y despues, al INICIO del pipeline siguiente, se incorporan la memoria y las demas
-optimizaciones de proceso. (CAMBIO 2026-11-28; id 90b32f19-5a31-4673-99ec-a983d9d2905d)
+la APRUEBA el usuario. Se le presenta en el MISMO momento en que se le presenta el push, que es el momento en que se interactua con el usuario. Si la aprueba, primero se hace el push y despues, al INICIO del pipeline siguiente, se incorporan la memoria y las demas optimizaciones de proceso. (CAMBIO 2026-11-28; id 90b32f19-5a31-4673-99ec-a983d9d2905d)
+
+Cada cierre lleva su hoja de memoria (WOT-2026-582e) en `<destino>/.agent/runtime/pipeline_close/<pipeline>/HOJA_MEMORIA.md`. Contiene `pipeline: <id>` y `lecciones: <n>` con texto debajo, o `sin lecciones: <motivo>`. Sin una hoja valida de ESE cierre no se imprimen las frases de PP, P ni `--print-phrase --cierre`. `--print-phrase` exige `--cierre <state.json>` o `--sin-cierre "<motivo>"`. Que el usuario no apruebe la memoria sigue sin parar el push.
+
 
 #### Procedimiento minimo de cierre manual y recibo PP (WOT-2026-239z)
 

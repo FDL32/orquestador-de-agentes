@@ -2534,6 +2534,8 @@ def test_cli_print_phrase_blocks_when_pre_push_hook_rejects(tmp_path, capsys):
             ANCHOR_ID,
             "--environment-id",
             "env-synthetic",
+            "--sin-cierre",
+            "push manual",
             "--ledger",
             str(ledger_path),
         ]
@@ -2568,6 +2570,8 @@ def test_cli_print_phrase_allows_when_pre_push_hook_is_green(tmp_path, capsys):
             ANCHOR_ID,
             "--environment-id",
             "env-synthetic",
+            "--sin-cierre",
+            "push manual",
             "--ledger",
             str(ledger_path),
         ]
@@ -3332,11 +3336,14 @@ def test_cli_returns_12_on_usage(tmp_path, capsys):
             str(tmp_path / "unused.sqlite"),
             "--anchor-message-id",
             ANCHOR_ID,
+            "--sin-cierre",
+            "push manual",
         ]
     )
     captured = capsys.readouterr()
     assert rc == vua.EXIT_USAGE
     assert "USO" in captured.err
+    assert "--environment-id" in captured.err
 
 
 def test_cli_returns_20_on_push_failure(tmp_path, capsys):
@@ -3519,6 +3526,8 @@ def test_cli_print_phrase_is_already_filled(tmp_path, capsys):
             ANCHOR_ID,
             "--environment-id",
             "env-synthetic",
+            "--sin-cierre",
+            "push manual",
             "--ledger",
             str(tmp_path / "ledger.jsonl"),
         ]
@@ -4961,3 +4970,390 @@ def test_582d_p03_packing_runs_right_before_fetch(tmp_path) -> None:
     assert calls.count(pack) == 1
     assert calls.count(fetch) == 1
     assert calls[calls.index(pack) + 1] == fetch
+
+
+def _write_582e_close(
+    root: Path,
+    pipeline_id: str,
+    head: str,
+    sheet: bytes | None = None,
+    *,
+    folder_name: str | None = None,
+) -> Path:
+    close = (
+        root / ".agent" / "runtime" / "pipeline_close" / (folder_name or pipeline_id)
+    )
+    close.mkdir(parents=True)
+    state = close / "state.json"
+    state.write_bytes(
+        json.dumps({"pipeline_id": pipeline_id, "sha_by_repo": {"repo": head}}).encode(
+            "utf-8"
+        )
+    )
+    if sheet is not None:
+        (close / "HOJA_MEMORIA.md").write_bytes(sheet)
+    return state
+
+
+def _run_582e_cli(root: Path, state: Path, db: Path) -> int:
+    return vua.main(
+        [
+            "--print-phrase",
+            "--project-root",
+            str(root),
+            "--db",
+            str(db),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--environment-id",
+            "env-synthetic",
+            "--cierre",
+            str(state),
+        ]
+    )
+
+
+def test_582e_v01_missing_sheet_blocks_before_push_dry_run(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Before: v-01 has a real pending push without its memory sheet.
+    During: invoke --print-phrase with the matching close state.
+    After: rc 10 has no phrase and neither push helper was called.
+    """
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    state = _write_582e_close(root, "pipe-v01", head)
+    calls = {"dry": 0, "context": 0}
+    real_dry = vua.run_push_dry_run
+    real_context = vua.collect_push_context
+
+    def spy_dry(*args, **kwargs):
+        calls["dry"] += 1
+        return real_dry(*args, **kwargs)
+
+    def spy_context(*args, **kwargs):
+        calls["context"] += 1
+        return real_context(*args, **kwargs)
+
+    monkeypatch.setattr(vua, "run_push_dry_run", spy_dry)
+    monkeypatch.setattr(vua, "collect_push_context", spy_context)
+    rc = _run_582e_cli(root, state, build_db(tmp_path / "db"))
+    captured = capsys.readouterr()
+    assert rc == vua.EXIT_REJECTED
+    assert "Frase canonica" not in captured.out
+    assert "PUSH " not in captured.out
+    assert "Frase canonica" not in captured.err
+    assert "PUSH " not in captured.err
+    assert str(state.parent / "HOJA_MEMORIA.md") in captured.out
+    assert "pipeline:" in captured.out
+    assert "lecciones:" in captured.out
+    assert calls == {"dry": 0, "context": 0}
+
+
+@pytest.mark.parametrize(
+    "sheet",
+    [
+        b"pipeline: pipe-v02\nlecciones: 2\ntexto\n",
+        b"pipeline: pipe-v02\r\nlecciones: 2\r\ntexto\r\n",
+        b"pipeline: pipe-v02\nsin lecciones: nada\n",
+        b"pipeline: pipe-v02\r\nsin lecciones: nada\r\n",
+    ],
+    ids=["lecciones_lf", "lecciones_crlf", "sin_lecciones_lf", "sin_lecciones_crlf"],
+)
+def test_582e_v02_valid_sheet_prints_phrase_and_digest(tmp_path, capsys, sheet) -> None:
+    """Before: v-02 supplies each accepted memory-sheet form.
+    During: run --print-phrase against the matching close and pending push.
+    After: rc 0 prints the exact phrase, sheet path and byte digest after link.
+    """
+    root, bare = make_git_repo(tmp_path)
+    head = advance(root)
+    state = _write_582e_close(root, "pipe-v02", head, sheet)
+    sheet_path = state.parent / "HOJA_MEMORIA.md"
+    digest = vua.hashlib.sha256(sheet_path.read_bytes()).hexdigest()[:12]
+    rc = vua.main(
+        [
+            "--print-phrase",
+            "--project-root",
+            str(root),
+            "--db",
+            str(build_db(tmp_path / "db")),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--environment-id",
+            "env-synthetic",
+            "--cierre",
+            str(state),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == vua.EXIT_ALLOWED
+    phrase = f"PUSH {bare.stem} origin/main {head[:12]} 1"
+    assert captured.out.splitlines().count(phrase) == 1
+    assert str(sheet_path) in captured.out
+    assert digest in captured.out
+    assert captured.out.index(digest) > captured.out.index("Enlace:")
+
+
+@pytest.mark.parametrize(
+    "case,folder_name,sheet_id,pipeline_id",
+    [
+        ("hoja_de_otro", "pipe-v03", "other-v03", "pipe-v03"),
+        ("carpeta_distinta", "other-folder-v03", "pipe-v03", "pipe-v03"),
+    ],
+    ids=["hoja_de_otro", "carpeta_distinta"],
+)
+def test_582e_v03_sheet_and_folder_ids_must_match(
+    tmp_path, capsys, case, folder_name, sheet_id, pipeline_id
+) -> None:
+    """Before: v-03 supplies a mismatching sheet or folder identity.
+    During: validate the pending push through main for each case.
+    After: rc 10 emits both ids and no phrase.
+    """
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    state = _write_582e_close(
+        root,
+        pipeline_id,
+        head,
+        f"pipeline: {sheet_id}\nlecciones: 1\ntexto\n".encode(),
+        folder_name=folder_name,
+    )
+    rc = _run_582e_cli(root, state, build_db(tmp_path / f"db-{case}"))
+    captured = capsys.readouterr()
+    assert rc == vua.EXIT_REJECTED
+    assert "Frase canonica" not in captured.out
+    assert sheet_id in captured.out
+    assert folder_name in captured.out or pipeline_id in captured.out
+
+
+@pytest.mark.parametrize(
+    "sheet,expected",
+    [
+        (b"lecciones: 1\ntexto\n", "memory-sheet-pipeline-missing"),
+        (
+            b"pipeline: p\npipeline: p\nlecciones: 1\ntexto\n",
+            "memory-sheet-pipeline-duplicate",
+        ),
+        (b"pipeline: p\nlecciones: 0\ntexto\n", "memory-sheet-lecciones-invalid"),
+        (b"pipeline: p\nlecciones: 2\n", "memory-sheet-lecciones-text-missing"),
+        (
+            b"pipeline: p\nsin lecciones: \n",
+            "memory-sheet-sin-lecciones-reason-missing",
+        ),
+        (
+            b"pipeline: p\nlecciones: 1\nsin lecciones: x\ntexto\n",
+            "memory-sheet-forms-conflict",
+        ),
+        (b"pipeline: p\nlecciones: 1\n\xff\xfe\n", "memory-sheet-invalid-utf8"),
+    ],
+    ids=[
+        "missing-pipeline",
+        "duplicate-pipeline",
+        "zero-lessons",
+        "lessons-no-text",
+        "empty-no-lessons",
+        "both-forms",
+        "no_utf8",
+    ],
+)
+def test_582e_v04_invalid_sheet_reasons_are_specific(
+    tmp_path, capsys, sheet, expected
+) -> None:
+    """Before: v-04 supplies one malformed memory sheet.
+    During: invoke the pending push through main.
+    After: rc 10 has the exact reason, no phrase and no traceback.
+    """
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    state = _write_582e_close(root, "p", head, sheet)
+    rc = _run_582e_cli(root, state, build_db(tmp_path / "db"))
+    captured = capsys.readouterr()
+    assert rc == vua.EXIT_REJECTED
+    assert expected in captured.out
+    assert "Frase canonica" not in captured.out
+    assert "PUSH " not in captured.out
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_582e_v04_all_reasons_are_distinct(tmp_path) -> None:
+    """Before: v-04 defines all seven malformed-sheet reasons.
+    During: collect each reason from the direct validator.
+    After: the seven reasons are pairwise distinct.
+    """
+    cases = (
+        b"lecciones: 1\ntexto\n",
+        b"pipeline: p\npipeline: p\nlecciones: 1\ntexto\n",
+        b"pipeline: p\nlecciones: 0\ntexto\n",
+        b"pipeline: p\nlecciones: 2\n",
+        b"pipeline: p\nsin lecciones: \n",
+        b"pipeline: p\nlecciones: 1\nsin lecciones: x\ntexto\n",
+        b"pipeline: p\nlecciones: 1\n\xff\xfe\n",
+    )
+    reasons = []
+    for index, sheet in enumerate(cases):
+        close = tmp_path / str(index) / "p"
+        close.mkdir(parents=True)
+        state = close / "state.json"
+        (close / "HOJA_MEMORIA.md").write_bytes(sheet)
+        reasons.append(vua.check_memory_sheet(state, "p").reason)
+    assert len(set(reasons)) == 7
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["ninguna", "ambas", "vacio", "espacios"],
+    ids=["ninguna", "ambas", "vacio", "espacios"],
+)
+def test_582e_v06_usage_and_visible_manual_reason(
+    tmp_path, monkeypatch, capsys, variant
+) -> None:
+    """Before: v-06 supplies one invalid close-option combination.
+    During: count calls while invoking the CLI variant.
+    After: rc 12 has no phrase, no context call and names --sin-cierre.
+    """
+    calls = {"context": 0}
+    real_context = vua.collect_push_context
+
+    def spy_context(*args, **kwargs):
+        calls["context"] += 1
+        return real_context(*args, **kwargs)
+
+    monkeypatch.setattr(vua, "collect_push_context", spy_context)
+    base = [
+        "--print-phrase",
+        "--project-root",
+        str(tmp_path),
+        "--db",
+        str(tmp_path / "db"),
+        "--anchor-message-id",
+        ANCHOR_ID,
+        "--environment-id",
+        "env",
+    ]
+    options = {
+        "ninguna": [],
+        "ambas": ["--cierre", str(tmp_path / "state"), "--sin-cierre", "manual"],
+        "vacio": ["--sin-cierre", ""],
+        "espacios": ["--sin-cierre", "   "],
+    }
+    rc = vua.main([*base, *options[variant]])
+    captured = capsys.readouterr()
+    assert rc == vua.EXIT_USAGE
+    assert "Frase canonica" not in captured.out
+    assert "PUSH " not in captured.out
+    assert "--sin-cierre" in captured.err
+    assert calls["context"] == 0
+
+
+def test_582e_v06_manual_reason_precedes_phrase(tmp_path, capsys) -> None:
+    """Before: v-06 has a pending push outside a close.
+    During: invoke --print-phrase with a non-empty --sin-cierre reason.
+    After: rc 0 prints that reason before the canonical phrase.
+    """
+    root, _bare = make_git_repo(tmp_path)
+    advance(root)
+    rc = vua.main(
+        [
+            "--print-phrase",
+            "--project-root",
+            str(root),
+            "--db",
+            str(build_db(tmp_path / "db")),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--environment-id",
+            "env-synthetic",
+            "--sin-cierre",
+            "manual fuera de cierre",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == vua.EXIT_ALLOWED
+    assert captured.out.index(
+        "Sin cierre: manual fuera de cierre"
+    ) < captured.out.index("Frase canonica")
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("head_ausente", "state-head-not-listed"),
+        ("estado_ausente", "state-json-missing"),
+        ("json_roto", "state-json-invalid"),
+        ("estado_no_utf8", "state-json-invalid-utf8"),
+        ("sha_by_repo_lista", "state-sha-by-repo-not-object"),
+        ("entero_enorme", "state-json-invalid"),
+    ],
+    ids=[
+        "head_ausente",
+        "estado_ausente",
+        "json_roto",
+        "estado_no_utf8",
+        "sha_by_repo_lista",
+        "entero_enorme",
+    ],
+)
+def test_582e_v05_state_rejections(tmp_path, capsys, case, expected) -> None:
+    """Before: v-05 provides a valid sheet but a state without the current HEAD.
+    During: invoke the closure phrase command.
+    After: rc 10 names the missing HEAD and emits no phrase.
+    """
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    state = _write_582e_close(
+        root, "pipe-v05", head, b"pipeline: pipe-v05\nlecciones: 1\ntexto\n"
+    )
+    if case == "head_ausente":
+        state.write_bytes(
+            json.dumps(
+                {"pipeline_id": "pipe-v05", "sha_by_repo": {"repo": "0" * 40}}
+            ).encode()
+        )
+    elif case == "estado_ausente":
+        state.unlink()
+    elif case == "json_roto":
+        state.write_bytes(b"{")
+    elif case == "estado_no_utf8":
+        state.write_bytes(b"\xff\xfe")
+    elif case == "sha_by_repo_lista":
+        state.write_bytes(
+            json.dumps({"pipeline_id": "pipe-v05", "sha_by_repo": []}).encode()
+        )
+    else:
+        state.write_bytes(b'{"pipeline_id":' + b"9" * 5000 + b"}")
+    rc = _run_582e_cli(root, state, build_db(tmp_path / "db"))
+    captured = capsys.readouterr()
+    assert rc == vua.EXIT_REJECTED
+    assert expected in captured.out
+    assert "Frase canonica" not in captured.out
+    assert "PUSH " not in captured.out
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("sheet-folder", "memory-sheet-not-file"),
+        ("pipeline-none", "pipeline-id-invalid"),
+        ("nul-path", "memory-sheet-path-invalid"),
+    ],
+    ids=["sheet-folder", "pipeline-none", "nul-path"],
+)
+def test_582e_v04_direct_invalid_inputs_never_raise(tmp_path, case, expected) -> None:
+    """Before: v-04 passes one direct invalid input to the validator.
+    During: call the direct check for the parametrized case.
+    After: the named rejection is returned without raising.
+    """
+    close = tmp_path / ".agent" / "runtime" / "pipeline_close" / "p"
+    close.mkdir(parents=True)
+    state = close / "state.json"
+    if case == "sheet-folder":
+        (close / "HOJA_MEMORIA.md").mkdir()
+        result = vua.check_memory_sheet(state, "p")
+    elif case == "pipeline-none":
+        (close / "HOJA_MEMORIA.md").write_bytes(b"pipeline: p\nlecciones: 1\ntext\n")
+        result = vua.check_memory_sheet(state, None)
+    else:
+        result = vua.check_memory_sheet(Path(str(state) + "\x00"), "p")
+    assert result.ok is False
+    assert expected in result.reason

@@ -3652,7 +3652,13 @@ def test_wot582a_p13_templates_use_both_roots_and_main_reports_blocked(
     """P emite plantillas para ambos repos y main conserva su diagnostico."""
 
     motor, destino, _remotes = _p_repositories(tmp_path / "p13")
-    context = _p_context(motor, destino, tmp_path / "p13-state.json")
+    state_path = tmp_path / "p-582a" / "state.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_bytes(b"{}")
+    (state_path.parent / "HOJA_MEMORIA.md").write_bytes(
+        b"pipeline: p-582a\nlecciones: 1\ntexto\n"
+    )
+    context = _p_context(motor, destino, state_path)
     result = cp._default_phase("P", context, _p_state(motor, destino))
     assert str(motor) in result["output"]
     assert str(destino) in result["output"]
@@ -4377,3 +4383,228 @@ def test_422b_f15_real_interpreter_keeps_guards_green(
     )
     assert guard["rc"] == 0 and guard["verdict"] == "GREEN"
     assert presuite["rc"] == 0 and presuite["verdict"] == "GREEN"
+
+
+def test_582e_v07_push_templates_require_memory_sheet(tmp_path) -> None:
+    """Before: v-07 has two pending pushes and a correctly named close state.
+    During: run P first without, then with, the memory sheet.
+    After: only the valid run emits two line-1 closure templates; P is unchanged.
+    """
+    motor, destino, _remotes = _p_repositories(tmp_path / "v07")
+    state_path = tmp_path / "v07" / "p-582a" / "state.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_bytes(b"{}")
+    context = _p_context(motor, destino, state_path)
+    state = _p_state(motor, destino)
+    state["pipeline_id"] = "p-582a"
+    without = cp._default_phase("P", context, state)
+    sheet_path = state_path.parent / "HOJA_MEMORIA.md"
+    with_sheet = b"pipeline: p-582a\nlecciones: 1\ntexto\n"
+    sheet_path.write_bytes(with_sheet)
+    with_memory = cp._default_phase("P", context, state)
+    assert without["verdict"] == with_memory["verdict"]
+    assert without["rc"] == with_memory["rc"]
+    assert without["reason"] == with_memory["reason"] == "push-pendiente"
+    assert without["repos"] == with_memory["repos"]
+    assert without["output"].count("--print-phrase") == 0
+    assert without["output"].count("--tested-commit-sha") == 0
+    assert without["output"].count("hoja-memoria:") == 1
+    assert (
+        sum(line.startswith("hoja-memoria:") for line in without["output"].splitlines())
+        == 1
+    )
+    assert str(sheet_path) in without["output"]
+    assert "resume:" in without["output"]
+    assert with_memory["output"].count("--print-phrase") == 2
+    assert (
+        sum(line.startswith("1) ") for line in with_memory["output"].splitlines()) == 2
+    )
+    assert (
+        sum(line.startswith("2) ") for line in with_memory["output"].splitlines()) == 2
+    )
+    assert all(
+        f'--cierre "{state_path}"' in line
+        for line in with_memory["output"].splitlines()
+        if line.startswith("1) ")
+    )
+    assert all(
+        f'--cierre "{state_path}"' not in line
+        for line in with_memory["output"].splitlines()
+        if line.startswith("2) ")
+    )
+
+
+def test_582e_v08_published_pair_is_green_without_sheet(tmp_path, monkeypatch) -> None:
+    """Before: v-08 has two already published and authorized repositories.
+    During: run the real P phase without a memory sheet.
+    After: P is GREEN with rc 0 and no memory warning.
+    """
+    motor, destino, _remotes, db, _contexts = _p_authorize_pair(tmp_path / "v08")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    state_path = tmp_path / "v08" / "p-582a" / "state.json"
+    state_path.parent.mkdir(parents=True)
+    context = _p_context(motor, destino, state_path)
+    state = _p_state(motor, destino)
+    state["pipeline_id"] = "p-582a"
+    result = cp._default_phase("P", context, state)
+    assert result["verdict"] == "GREEN"
+    assert result["rc"] == 0
+    assert "hoja-memoria" not in result["output"]
+
+
+def _582e_s_red_runner(phase, context, state):
+    if phase == "S":
+        return {"verdict": "FAIL", "rc": 1, "output": "S: FAIL"}
+    return _green_runner(phase, context, state)
+
+
+@pytest.mark.parametrize(
+    "command,has_sheet",
+    [("run", False), ("run", True), ("resume", False), ("resume", True)],
+    ids=["run_sin-hoja", "run_con-hoja", "resume_sin-hoja", "resume_con-hoja"],
+)
+def test_582e_v09_s_failure_warns_only_without_sheet(
+    tmp_path, monkeypatch, capsys, command, has_sheet
+) -> None:
+    """Before: v-09 has a real run or resume whose S phase is red.
+    During: execute the real pipeline operation with an injected phase runner.
+    After: rc is 1, S is blocked, and only the no-sheet case warns.
+    """
+    motor, destino, _remotes = _p_repositories(tmp_path / command)
+    pipeline_id = "p-582e"
+    state_path = (
+        destino / ".agent" / "runtime" / "pipeline_close" / pipeline_id / "state.json"
+    )
+    state_path.parent.mkdir(parents=True)
+    if has_sheet:
+        (state_path.parent / "HOJA_MEMORIA.md").write_bytes(
+            b"pipeline: p-582e\nlecciones: 1\ntexto\n"
+        )
+    real_run = cp.run_pipeline
+    real_resume = cp.resume_pipeline
+
+    def run_with_s(**kwargs):
+        result = real_run(phase_runner=_582e_s_red_runner, **kwargs)
+        result.state["current_phase"] = "S"
+        return result
+
+    def resume_with_s(**kwargs):
+        result = real_resume(phase_runner=_582e_s_red_runner, **kwargs)
+        result.state["current_phase"] = "S"
+        return result
+
+    if command == "run":
+        monkeypatch.setattr(cp, "_preflight_run", lambda *_args: None)
+        monkeypatch.setattr(cp, "run_pipeline", run_with_s)
+    else:
+        initial = real_run(
+            project_root=destino,
+            motor_root=motor,
+            pipeline_id=pipeline_id,
+            phase_runner=_582e_s_red_runner,
+        )
+        assert initial.rc == 1
+        monkeypatch.setattr(
+            cp,
+            "resume_pipeline",
+            resume_with_s,
+        )
+    rc = cp.main(
+        [
+            "--project-root",
+            str(destino),
+            "--motor-root",
+            str(motor),
+            "--pipeline",
+            pipeline_id,
+            command,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert f"{command.upper()} BLOCKED S" in captured.err
+    warning = [
+        line
+        for line in captured.err.splitlines()
+        if line.startswith("AVISO hoja-memoria: ")
+    ]
+    assert len(warning) == (0 if has_sheet else 1)
+    if not has_sheet:
+        assert str(state_path.parent / "HOJA_MEMORIA.md") in warning[0]
+
+
+@pytest.mark.parametrize("kind", ["p-green", "success"], ids=["p-green", "success"])
+def test_582e_v09_no_warning_when_p_green_or_success(
+    tmp_path, monkeypatch, capsys, kind
+) -> None:
+    """Before: v-09 has either green P or a successful pipeline result.
+    During: run main with a deterministic result and no memory sheet.
+    After: stderr contains no early memory warning.
+    """
+    state_path = tmp_path / "p-582e" / "state.json"
+    state_path.parent.mkdir(parents=True)
+    state = {
+        "current_phase": "L2" if kind == "p-green" else "CERRADO",
+        "phases": {"P": {"verdict": "GREEN", "rc": 0}} if kind == "p-green" else {},
+    }
+    result = cp.PipelineResult(1 if kind == "p-green" else 0, state_path, state)
+    monkeypatch.setattr(cp, "run_pipeline", lambda **_kwargs: result)
+    monkeypatch.setattr(cp, "_preflight_run", lambda *_args: None)
+    rc = cp.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--motor-root",
+            str(tmp_path),
+            "--pipeline",
+            "p-582e",
+            "run",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == result.rc
+    assert "hoja-memoria" not in captured.err
+
+
+def test_582e_v09_missing_authority_warns_without_changing_rc(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Before: v-09 cannot load the push authority for a blocked run.
+    During: execute main with the real warning path and an ImportError loader.
+    After: rc remains 1 and exactly one memory warning is emitted.
+    """
+    state_path = tmp_path / "p-582e" / "state.json"
+    state_path.parent.mkdir(parents=True)
+    result = cp.PipelineResult(
+        1,
+        state_path,
+        {"current_phase": "P", "phases": {"P": {"verdict": "FAIL", "rc": 1}}},
+    )
+    monkeypatch.setattr(cp, "run_pipeline", lambda **_kwargs: result)
+    monkeypatch.setattr(cp, "_preflight_run", lambda *_args: None)
+    monkeypatch.setattr(
+        cp,
+        "_load_push_authority",
+        lambda *_args: (_ for _ in ()).throw(ImportError("missing")),
+    )
+    rc = cp.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--motor-root",
+            str(tmp_path),
+            "--pipeline",
+            "p-582e",
+            "run",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    warning = [
+        line
+        for line in captured.err.splitlines()
+        if line.startswith("AVISO hoja-memoria: ")
+    ]
+    assert len(warning) == 1
+    assert "memory-sheet-check-missing" in warning[0]
+    assert str(state_path.parent / "HOJA_MEMORIA.md") in warning[0]

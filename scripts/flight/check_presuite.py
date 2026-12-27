@@ -1958,11 +1958,15 @@ def _receipt(  # noqa: C901
     state: dict[str, Any],
     pp_ok: bool,
     pp_started: float | None = None,
+    state_path: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Before: state contains the completed phase observations.
     During: fetch the remote main ref, verify its ancestry, and compose the
-        operational PP receipt without treating an unreadable remote as safe.
-    After: write one receipt in pipeline_close and return its verdict/rc.
+        operational PP receipt without treating an unreadable remote as safe;
+        print the phrase only when the memory sheet is valid.
+    After: write one receipt in pipeline_close and return its verdict/rc;
+        an absent `state_path` suppresses the phrase, and the sheet never
+        changes the receipt or its rc.
     """
     auth = _load_script(
         motor_root,
@@ -2067,7 +2071,19 @@ def _receipt(  # noqa: C901
         except (OSError, ValueError, AttributeError):
             context = None
         if context is not None:
-            print(context.expected.phrase)
+            checker = getattr(auth, "check_memory_sheet", None)
+            if state_path is None:
+                print("hoja-memoria: memory-sheet-state-missing")
+            elif not callable(checker):
+                print("hoja-memoria: memory-sheet-check-missing")
+                print(state_path.parent / "HOJA_MEMORIA.md")
+            else:
+                memory = checker(state_path, state.get("pipeline_id"))
+                if memory.ok:
+                    print(context.expected.phrase)
+                else:
+                    print(f"hoja-memoria: {memory.reason}")
+                    print(memory.path)
     motor_sha = state.get("sha_by_repo", {}).get("motor")
     expected_tested_sha = {"PS": sha, "S": motor_sha, "PP": sha}
     mismatches = {
@@ -2154,7 +2170,14 @@ def run_pp(repo: str, root: Path, motor_root: Path, sha: str, state_path: Path) 
         and not observations["PP-clean"][1].strip()
     )
     _payload, receipt_rc = _receipt(
-        repo, root, motor_root, sha, state, ok, pp_started=started
+        repo,
+        root,
+        motor_root,
+        sha,
+        state,
+        ok,
+        pp_started=started,
+        state_path=state_path,
     )
     duration = time.monotonic() - started
     print(

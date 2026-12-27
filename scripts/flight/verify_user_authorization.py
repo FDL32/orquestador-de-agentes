@@ -3131,17 +3131,192 @@ def _read_anchor_thread(db_path: str | Path, anchor_message_id: str) -> str:
     return anchor.thread_id
 
 
-def _run_print_phrase(args) -> int:
+@dataclass(frozen=True)
+class MemorySheetCheck:
+    """Resultado de validar la hoja de memoria de un cierre.
+
+    Before: `state_path` identifica el `state.json` del cierre y `pipeline_id`
+        es el identificador que ya obtuvo el llamador.
+    During: lee una sola vez los bytes de `HOJA_MEMORIA.md`, valida su UTF-8,
+        estructura e identidad, sin abrir el `state.json`.
+    After: devuelve un resultado inmutable y nunca propaga errores de I/O,
+        decodificacion o validacion.
+    """
+
+    ok: bool
+    reason: str
+    path: Path
+    sha12: str
+
+
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+def check_memory_sheet(state_path: str | Path, pipeline_id: object) -> MemorySheetCheck:  # noqa: C901
+    """Valida la hoja de memoria que acompana a un cierre.
+
+    Before: recibe la ruta del `state.json` y el id de pipeline proporcionado
+        por el llamador; no confia en el contenido de ese JSON.
+    During: lee `HOJA_MEMORIA.md` una vez, comprueba UTF-8, las formas
+        mutuamente excluyentes y que hoja, cierre y carpeta tienen el mismo id.
+    After: devuelve `MemorySheetCheck` sin lanzar, incluso ante rutas invalidas,
+        permisos insuficientes o contenido mal formado.
+    """
+    try:
+        state = Path(state_path)
+        state_parent = state.resolve().parent
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return MemorySheetCheck(
+            False, "memory-sheet-path-invalid", Path("HOJA_MEMORIA.md"), ""
+        )
+    sheet_path = state_parent / "HOJA_MEMORIA.md"
+
+    try:
+        if sheet_path.is_dir():
+            return MemorySheetCheck(False, "memory-sheet-not-file", sheet_path, "")
+        raw = sheet_path.read_bytes()
+    except FileNotFoundError:
+        return MemorySheetCheck(False, "memory-sheet-missing", sheet_path, "")
+    except IsADirectoryError:
+        return MemorySheetCheck(False, "memory-sheet-not-file", sheet_path, "")
+    except (OSError, ValueError):
+        return MemorySheetCheck(False, "memory-sheet-unreadable", sheet_path, "")
+
+    sha12 = hashlib.sha256(raw).hexdigest()[:12]
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return MemorySheetCheck(False, "memory-sheet-invalid-utf8", sheet_path, sha12)
+
+    def fail(reason: str) -> MemorySheetCheck:
+        return MemorySheetCheck(False, reason, sheet_path, sha12)
+
+    if not isinstance(pipeline_id, str) or not pipeline_id:
+        return fail(f"pipeline-id-invalid: {pipeline_id!a}")
+    folder_id = state_parent.name
+
+    lines = text.split("\n")
+    lines = [line[:-1] if line.endswith("\r") else line for line in lines]
+    pipeline_lines = [line for line in lines if line.startswith("pipeline:")]
+    lesson_lines = [line for line in lines if line.startswith("lecciones:")]
+    no_lesson_lines = [line for line in lines if line.startswith("sin lecciones:")]
+
+    if not pipeline_lines:
+        return fail("memory-sheet-pipeline-missing")
+    if len(pipeline_lines) > 1:
+        return fail("memory-sheet-pipeline-duplicate")
+    if not lesson_lines and not no_lesson_lines:
+        return fail("memory-sheet-form-missing")
+    if len(lesson_lines) > 1:
+        return fail("memory-sheet-lecciones-duplicate")
+    if len(no_lesson_lines) > 1:
+        return fail("memory-sheet-sin-lecciones-duplicate")
+    if lesson_lines and no_lesson_lines:
+        return fail("memory-sheet-forms-conflict")
+
+    sheet_id = pipeline_lines[0][len("pipeline:") :].strip()
+    if sheet_id != pipeline_id:
+        return fail(
+            f"memory-sheet-pipeline-mismatch: hoja={sheet_id!a} cierre={pipeline_id!a}"
+        )
+    if folder_id != pipeline_id:
+        return fail(
+            f"memory-sheet-folder-mismatch: carpeta={folder_id!a} cierre={pipeline_id!a}"
+        )
+
+    if lesson_lines:
+        value = lesson_lines[0][len("lecciones:") :].strip()
+        if not _ASCII_DIGITS_RE.fullmatch(value) or not value.lstrip("0"):
+            return fail("memory-sheet-lecciones-invalid")
+        index = lines.index(lesson_lines[0])
+        if not any(
+            line.strip() and not line.startswith("pipeline:")
+            for line in lines[index + 1 :]
+        ):
+            return fail("memory-sheet-lecciones-text-missing")
+    else:
+        reason = no_lesson_lines[0][len("sin lecciones:") :].strip()
+        if not reason:
+            return fail("memory-sheet-sin-lecciones-reason-missing")
+
+    return MemorySheetCheck(True, "", sheet_path, sha12)
+
+
+def _run_print_phrase(args) -> int:  # noqa: C901
     """Imprime la frase ya rellenada y el enlace ?prompt= (no consume).
 
-    Before: args con project_root, db, anchor, environment_id, remote y branch.
-    During: genera el contexto desde git (tested=None -> HEAD), lee el hilo del
-        ancla SOLO para el enlace y compone el bloque de codigo.
-    After: EXIT_ALLOWED si imprime; EXIT_REJECTED si no puede generar la frase.
-        No escribe ledger ni ejecuta push.
+    Before: args con project_root, db, anchor, environment_id, remote, branch y
+        exactamente una de las opciones de cierre.
+    During: valida el cierre y su hoja antes del dry-run; despues genera el
+        contexto, lee el hilo del ancla SOLO para el enlace y compone el bloque.
+    After: EXIT_ALLOWED si imprime; EXIT_REJECTED si no puede generar la frase;
+        EXIT_USAGE para opciones de cierre invalidas. No escribe ledger.
     """
+    has_close = args.cierre is not None
+    has_without_close = args.sin_cierre is not None
+    if has_close == has_without_close:
+        raise UsageError("exactamente una de --cierre o --sin-cierre es obligatoria")
+    if has_without_close and not args.sin_cierre.strip():
+        raise UsageError("--sin-cierre no puede estar vacio")
     if not args.environment_id:
         raise UsageError("--environment-id es obligatorio con --print-phrase")
+
+    memory_check = None
+    if has_close:
+        close_path = Path(args.cierre)
+        try:
+            raw_state = close_path.read_bytes()
+        except FileNotFoundError:
+            return _print_memory_rejection(
+                f"state-json-missing: {close_path!a}", close_path, "<pipeline_id>"
+            )
+        except (OSError, ValueError):
+            return _print_memory_rejection(
+                f"state-json-unreadable: {close_path!a}", close_path, "<pipeline_id>"
+            )
+        try:
+            state = json.loads(raw_state.decode("utf-8"))
+        except UnicodeDecodeError:
+            return _print_memory_rejection(
+                "state-json-invalid-utf8", close_path, "<pipeline_id>"
+            )
+        except (ValueError, RecursionError):
+            return _print_memory_rejection(
+                "state-json-invalid", close_path, "<pipeline_id>"
+            )
+        if not isinstance(state, dict):
+            return _print_memory_rejection(
+                "state-json-not-object", close_path, "<pipeline_id>"
+            )
+        pipeline_id = state.get("pipeline_id")
+        display_id = (
+            pipeline_id
+            if isinstance(pipeline_id, str) and pipeline_id
+            else "<pipeline_id>"
+        )
+        if not isinstance(pipeline_id, str) or not pipeline_id:
+            return _print_memory_rejection(
+                "state-pipeline-id-invalid", close_path, display_id
+            )
+        memory_check = check_memory_sheet(close_path, pipeline_id)
+        if not memory_check.ok:
+            return _print_memory_rejection(
+                memory_check.reason, close_path, pipeline_id, memory_check.path
+            )
+        sha_by_repo = state.get("sha_by_repo")
+        if not isinstance(sha_by_repo, dict):
+            return _print_memory_rejection(
+                "state-sha-by-repo-not-object", close_path, pipeline_id
+            )
+        head = _head_full_sha(_default_git_runner(Path(args.project_root).resolve()))
+        if head not in sha_by_repo.values():
+            return _print_memory_rejection(
+                f"state-head-not-listed: {head}",
+                close_path,
+                pipeline_id,
+                memory_check.path,
+            )
+
     context, reason = collect_push_context(
         args.project_root,
         tested_commit_sha=None,
@@ -3171,12 +3346,40 @@ def _run_print_phrase(args) -> int:
         thread_id=thread_id,
         phrase=context.expected.phrase,
     )
+    if memory_check is None:
+        print(f"Sin cierre: {args.sin_cierre}")
     print("Frase canonica (bloque de codigo, ya rellenada):")
     print("```")
     print(context.expected.phrase)
     print("```")
     print(f"Enlace: {link}")
+    if memory_check is not None:
+        print(
+            f"Memoria del cierre: {memory_check.path} sha12={memory_check.sha12}; "
+            "va en el mismo mensaje que la frase."
+        )
     return EXIT_ALLOWED
+
+
+def _print_memory_rejection(
+    reason: str,
+    state_path: Path,
+    pipeline_id: str,
+    sheet_path: Path | None = None,
+) -> int:
+    """Imprime un rechazo de memoria antes de iniciar cualquier dry-run."""
+    if sheet_path is not None:
+        expected_sheet = sheet_path
+    else:
+        try:
+            expected_sheet = state_path.resolve().parent / "HOJA_MEMORIA.md"
+        except (OSError, RuntimeError, TypeError, ValueError):
+            expected_sheet = state_path.parent / "HOJA_MEMORIA.md"
+    print(f"NO DISPONIBLE ({reason}): no se puede generar la frase.")
+    print(f"Hoja esperada: {expected_sheet}")
+    print(f"pipeline: {pipeline_id}")
+    print("lecciones: <n> (con texto debajo) o sin lecciones: <motivo>")
+    return EXIT_REJECTED
 
 
 def _display_phrase(
@@ -3318,6 +3521,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--remote", default="origin")
     parser.add_argument("--branch", default="main")
     parser.add_argument("--environment-id", default=None)
+    parser.add_argument("--cierre", type=Path, default=None)
+    parser.add_argument("--sin-cierre", default=None)
     parser.add_argument("--ledger", type=Path, default=None)
     parser.add_argument("--print-phrase", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

@@ -353,3 +353,23 @@ def test_tbeta_section_outside_memory_block_has_no_messageid_placeholder() -> No
     assert tbeta_start >= pp_start or tbeta_end <= memory_start
     assert "\n" + _MEMORY_SECTION_START not in _tbeta_section()
     assert "MESSAGEID_USUARIO_PENDIENTE" not in _tbeta_section()
+
+
+def test_582e_v12_memory_subsection_matches_runtime_contract() -> None:
+    """Before: v-12 reads the bounded memory subsection of the policy.
+    During: inspect its required sheet forms, CLI options and approval terms.
+    After: every WOT-2026-582e contract phrase is present in that subsection.
+    """
+    text = _read(_FLIGHT_PUSH_POLICY)
+    start_marker = "#### Memoria del cierre de pipeline"
+    start = text.index(start_marker)
+    end = text.index("\n#### ", start + len(start_marker))
+    subsection = text[start:end]
+    assert "HOJA_MEMORIA.md" in subsection
+    assert "pipeline: <id>" in subsection
+    assert "lecciones: <n>" in subsection.replace("sin lecciones: <motivo>", "")
+    assert "sin lecciones: <motivo>" in subsection
+    assert "--cierre" in subsection
+    assert "--sin-cierre" in subsection
+    assert "la APRUEBA el usuario" in subsection
+    assert "90b32f19-5a31-4673-99ec-a983d9d2905d" in subsection
