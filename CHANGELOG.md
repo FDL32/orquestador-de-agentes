@@ -1,3 +1,18 @@
+# 2026-12-27 - WOT-2026-115c: lo que cambia para quien usa el motor desde un destino
+
+### Changed
+- WOT-2026-081b: `validate_contract_formation.py` exige también a un contrato cerrado sus diez campos, y con `plan_graph` que exista el `Plan-Link` de los vivos. Si falla: completa cada campo con `**Campo:** N/A (motivo)` y corrige el `Plan-Link`. Para contratos cerrados antes de actualizar, ejecuta una vez `--heredar-terminales <ticket_contracts.md>`.
+- WOT-2026-054h: `check_backlog_contract.py` ya no tiene filas exentas: pide `deliverable_type` a toda fila viva (code, mixed, documentation, research o analysis). Si falla: añádelo a la fila que nombra.
+- WOT-2026-068r: `check_deliverables_exist.py`, lanzado desde fuera del motor sin raíz, sale rc 2 (antes rc 0 sin mirar nada). Pasa `--project-root <destino>` o define `AGENT_PROJECT_ROOT`.
+- WOT-2026-426a: el gancho de admisión del backlog, si el checkout no trae su guard, usa el del motor enlazado y sin él sale rc 2. Si lo instalaste, reinstálalo desde el destino con `python <motor>/scripts/check_push_authority.py --install-commit-admission-hook`; ante rc 2, crea o corrige `.agent/config/motor_destination_link.json` para que `motor_root` apunte al motor.
+- WOT-2026-041v: `validate_batch_dag.py --tree-root` y `preflight_flight.py` rechazan una ruta de `shared_surfaces` que no existe. Corrige la ruta o, si el plan la va a crear, declárala en `surfaces_to_create` (y quita la marca si ya existe).
+- WOT-2026-127v: `reconcile_portable_memory.py` y `migrate_observations.py` fallan ante un `supersedes` o `refutes` a un id que no existe; `session_close_observations.py` no guarda esa lección, lo dice en su informe y sigue. Corrige el id o quita la relación. `migrate_observations.py` sobre un `--file` suelto y sin par solo avisa.
+- WOT-2026-104v y WOT-2026-200c: en fichas `redactada_por: tr`, la admisión rechaza un revisor que sea el mismo modelo que una lente o que cite su informe. En Claude, dos versiones de la misma línea (Sonnet 5 y Sonnet 5.6) cuentan como el mismo modelo, y dos líneas distintas (Sonnet y Opus), no; en las demás familias basta con que compartan familia. También pide que al menos una lente sea de otro laboratorio que el triador y el revisor. Si falla: deja una sola línea `revisor: backend|modelo|APPROVE`; si el revisor coincide con una lente, sustituye esa lente por otra de otro modelo, o repite la revisión con otro revisor; que `evidencia_revisor` no cite el informe de una lente; y si ninguna lente es de otro laboratorio, cambia una por otra que lo sea. Si no puede identificar un modelo, sale rc 2: usa un modelo registrado.
+- WOT-2026-052d: cada bloqueo de `guard_paths` se anota en `.agent/runtime/security/` (git la ignora) y el aviso de ruta ajena nombra las raíces autorizadas. No hay que hacer nada.
+- WOT-2026-069b: al escalar al motor, el WOT-id se comprueba en el backlog del motor (`motor_workspace_root` del enlace), no en el del destino. Si no puedes comprobarlo, la fila va sin WOT-id.
+- WOT-2026-041m: `check_backlog_contract.py` y el alta de filas rechazan una barra escapada (`\|`) en una fila viva. Si falla: quítala o escríbela con palabras.
+- WOT-2026-587a: al absorber una ficha en otra, `check_backlog_contract.py` exige que la absorbente exista, que no tenga menos prioridad y que lleve la condición de la absorbida. Se compara con lo ya publicado; el mensaje dice qué falta.
+
 # 2026-12-27 - WOT-2026-249b: retirada del upgrade por copia
 
 ### Removed
