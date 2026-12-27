@@ -74,7 +74,7 @@ la pone en rojo si divergen):
 | Referencia | Nivel declarado |
 |---|---|
 | `nan/glm5.3` (BA255/BA268) | `premium` |
-| REVISOR del IM/TR (`nan/mimo-v2.6-flash`, BA257) | `medio` |
+| `nan/mimo-v2.6-flash` (BA257): `role_models.REVISOR` heredado; el revisor de cada IM y TR lo fija `asignaciones` | `medio` |
 | `gpt-5.6-luna` (BA05, `niveles` `[medio, alto]`) | `alto` |
 
 ### 3.1 Estado de los proveedores (antes de elegir lentes)

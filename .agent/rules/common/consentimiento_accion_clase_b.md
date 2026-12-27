@@ -71,7 +71,9 @@ contenidos o equivalentes por parche, y nunca el arbol desde el que corre el mot
 `42455fe0-7d2b-42c6-97c9-862c72d5f5a4`); (c2) todos sus hilos asentados mas de 2 h, sin runs, subagentes ni
 tareas programadas activas, con T3 legible en solo lectura; (c3) sin marcas,
 locks pytest ni procesos vivos; (c4) punta de rama o detached contenido/anclado,
-sin cambios versionados ni flags de indice; y (c5) regenerables eliminables,
+sin cambios versionados ni flags de indice y, si hay rama, todos sus commits en
+la troncal del motor que ejecuta el barrido, contenidos o equivalentes por
+parche; y (c5) regenerables eliminables,
 evidencia archivada y nombres/volumen prohibidos conservados. Las enmiendas
 E1-E6 exigen reconsulta T3 despues de `git worktree move`, ZIP y manifiesto
 verificados, registro EN CURSO antes de mutar, retiro sin `--force` ni prune
