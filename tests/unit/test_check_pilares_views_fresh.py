@@ -201,7 +201,7 @@ def test_activity_map_is_generated_and_part_of_freshness_contract(
 
     assert "la etiqueta la declara el ancla; la semantica no se comprueba" in content
     assert (
-        "| A-01 | derivar el latido | .agent/rules/common/activity.md:2 | TIPIFICADA | ninguno | ninguno | ninguna |"
+        "| A-01 | derivar el latido | .agent/rules/common/activity.md#ACTIVIDAD: A-01 | TIPIFICADA | ninguno | ninguno | ninguna |"
         in content
     )
     row = next(line for line in content.splitlines() if line.startswith("| A-"))
@@ -424,7 +424,7 @@ def test_231y_y06_tipificadas_control_count_and_seven_cell_row(tmp_path: Path) -
     content = (output / "ACTIVITY_MAP.md").read_text(encoding="utf-8")
     assert content.count("<!-- TIPIFICADAS: 3; con control: 1 -->") == 1
     assert (
-        "| A-02 | derivar el latido | .agent/rules/common/activity.md:4 | TIPIFICADA | scripts/check.py | scripts/check.py#KEY | ninguna |"
+        "| A-02 | derivar el latido | .agent/rules/common/activity.md#ACTIVIDAD: A-02 | TIPIFICADA | scripts/check.py | scripts/check.py#KEY | ninguna |"
         in content
     )
 
@@ -556,7 +556,7 @@ def _619a_tree(root: Path) -> tuple[Path, Path]:
     return canon, output
 
 
-_619A_MAPA_HOY = (
+_619A_MAPA_VIEJO = (
     "<!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->\n"
     "<!-- ACTIVITY_UNIVERSE: mode=filesystem; files=2 -->\n"
     "<!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->\n"
@@ -584,35 +584,238 @@ _619A_MAPA_NUEVO = (
 )
 
 
+_619A_FRESCO = (0, ["pilares views are fresh"])
+_619A_CADUCO = (1, ["activity map: content mismatch"])
+_619A_ACTIVIDADES = ".agent/rules/common/activity.md"
+_619A_REMOTO = ".agent/rules/common/remoto.md"
+
+
+def _619a_check_change(
+    root: Path, ruta: str, viejo: str, nuevo: str
+) -> list[tuple[int, list[str]]]:
+    """Before: root is empty; the change is one route, replacement text and new text.
+    During: build the tree, generate views, check, change the file and check again.
+    After: return both checker results; raise ValueError unless replacement occurs once.
+    """
+    canon, output = _619a_tree(root)
+    generate_views_and_indices(canon, output, root)
+    antes = run_pilares_views_fresh_check(root, canon, output)
+    target = root / ruta
+    if viejo == "":
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            target.read_text(encoding="utf-8") + nuevo if target.is_file() else nuevo,
+            encoding="utf-8",
+            newline="\n",
+        )
+    else:
+        contenido = target.read_text(encoding="utf-8")
+        if contenido.count(viejo) != 1:
+            raise ValueError(f"expected one occurrence in {ruta}")
+        target.write_text(
+            contenido.replace(viejo, nuevo), encoding="utf-8", newline="\n"
+        )
+    despues = run_pilares_views_fresh_check(root, canon, output)
+    return [antes, despues]
+
+
 @pytest.mark.parametrize(
-    ("caso", "mapa", "esperado"),
+    ("caso", "ruta", "viejo", "nuevo"),
     [
-        ("hoy", _619A_MAPA_HOY, (0, ["pilares views are fresh"])),
-        ("nuevo", _619A_MAPA_NUEVO, (0, ["pilares views are fresh"])),
         (
-            "hoy_editado",
-            _619A_MAPA_HOY.replace("| uno |", "| uno editado |"),
-            (1, ["activity map: content mismatch"]),
+            "local",
+            _619A_ACTIVIDADES,
+            "# actividades\n",
+            "# actividades\nlinea nueva\notra linea nueva\n",
         ),
         (
-            "nuevo_editado",
-            _619A_MAPA_NUEVO.replace("| uno |", "| uno editado |"),
-            (1, ["activity map: content mismatch"]),
+            "remoto",
+            _619A_REMOTO,
+            "cabecera\n",
+            "cabecera\nlinea nueva\notra linea nueva\n",
         ),
     ],
-    ids=["hoy", "nuevo", "hoy_editado", "nuevo_editado"],
+    ids=["local", "remoto"],
 )
-def test_619a_m08_bridge_accepts_both_formats(
-    tmp_path: Path, caso: str, mapa: str, esperado: tuple[int, list[str]]
+def test_619a_m01_moving_lines_keeps_map_fresh(
+    tmp_path: Path, caso: str, ruta: str, viejo: str, nuevo: str
 ) -> None:
-    """Before: build the activity fixture and choose an old or new map.
-    During: write that map and run the production freshness check.
-    After: verify the bridge accepts both formats and rejects either edited map.
+    """Before: build the local or remote activity fixture.
+    During: insert two lines before an activity anchor or cited remote text.
+    After: verify both generated-map checks remain fresh.
+    """
+    resultado = _619a_check_change(tmp_path, ruta, viejo, nuevo)
+    assert resultado == [_619A_FRESCO, _619A_FRESCO], f"m-01 {caso}: {resultado!r}"
+
+
+def test_619a_m02_other_text_keeps_map_fresh(tmp_path: Path) -> None:
+    """Before: build the activity fixture with its generated views.
+    During: append a paragraph unrelated to any activity declaration.
+    After: verify the map remains fresh before and after the append.
+    """
+    resultado = _619a_check_change(
+        tmp_path,
+        _619A_ACTIVIDADES,
+        "",
+        "\nun parrafo que no es de ninguna actividad\n",
+    )
+    assert resultado == [_619A_FRESCO, _619A_FRESCO], f"m-02: {resultado!r}"
+
+
+def test_619a_m03_new_document_keeps_map_fresh(tmp_path: Path) -> None:
+    """Before: build the activity fixture with its generated views.
+    During: add a new markdown document to the activity universe, without anchors.
+    After: verify the generated map remains fresh after the new document.
+    """
+    resultado = _619a_check_change(tmp_path, "docs/protocol/nuevo.md", "", "# nuevo\n")
+    assert resultado == [_619A_FRESCO, _619A_FRESCO], f"m-03: {resultado!r}"
+
+
+@pytest.mark.parametrize(
+    ("caso", "viejo", "nuevo"),
+    [
+        ("nombre", "A-01 | uno |", "A-01 | uno nuevo |"),
+        (
+            "estado",
+            "uno | TIPIFICADA | dueno=aqui | programa=ninguno | control=ninguno | deuda=ninguna",
+            "uno | PARCIAL | dueno=aqui | programa=ninguno | control=ninguno | deuda=pendiente",
+        ),
+        ("dueno", "remoto.md#paso remoto", "remoto.md#cabecera"),
+        (
+            "programa",
+            "NO_TIPIFICADA | dueno=ninguno | programa=ninguno",
+            "NO_TIPIFICADA | dueno=ninguno | programa=sources/co.md",
+        ),
+        (
+            "control",
+            "control=ninguno | deuda=pendiente",
+            "control=sources/co.md#VIGENTE | deuda=pendiente",
+        ),
+        ("deuda", "deuda=pendiente", "deuda=WOT-2026-619a"),
+        (
+            "sin_ancla",
+            _activity_line(
+                identifier="A-03",
+                name="tres",
+                state="NO_TIPIFICADA",
+                owner="ninguno",
+                debt="pendiente",
+            )
+            + "\n",
+            "",
+        ),
+    ],
+    ids=["nombre", "estado", "dueno", "programa", "control", "deuda", "sin_ancla"],
+)
+def test_619a_m04_activity_change_makes_map_stale(
+    tmp_path: Path, caso: str, viejo: str, nuevo: str
+) -> None:
+    """Before: build the local and remote activity fixture.
+    During: change one activity contract field or remove its anchor.
+    After: verify only the post-change map check reports content mismatch.
+    """
+    resultado = _619a_check_change(tmp_path, _619A_ACTIVIDADES, viejo, nuevo)
+    assert resultado == [_619A_FRESCO, _619A_CADUCO], f"m-04 {caso}: {resultado!r}"
+
+
+@pytest.mark.parametrize(
+    ("caso", "viejo", "nuevo", "veces"),
+    [
+        ("falta", "paso remoto\n", "paso distinto\n", 0),
+        ("se_repite", "", "paso remoto otra vez\n", 2),
+    ],
+    ids=["falta", "se_repite"],
+)
+def test_619a_m05_cited_text_missing_or_repeated_is_r3(
+    tmp_path: Path, caso: str, viejo: str, nuevo: str, veces: int
+) -> None:
+    """Before: build the remote-owner activity fixture.
+    During: remove or duplicate the cited remote owner text.
+    After: verify R3 reports the exact observed line count.
+    """
+    resultado = _619a_check_change(tmp_path, _619A_REMOTO, viejo, nuevo)
+    esperado = [
+        _619A_FRESCO,
+        (
+            1,
+            [
+                f"activity map: R3 at .agent/rules/common/activity.md:4: A-02: remote owner text starts {veces} lines"
+            ],
+        ),
+    ]
+    assert resultado == esperado, f"m-05 {caso}: {resultado!r}"
+
+
+@pytest.mark.parametrize(
+    ("caso", "identificador", "esperada"),
+    [
+        (
+            "local",
+            "A-01",
+            "| A-01 | uno | .agent/rules/common/activity.md#ACTIVIDAD: A-01 | TIPIFICADA | ninguno | ninguno | ninguna |",
+        ),
+        (
+            "remota",
+            "A-02",
+            "| A-02 | dos | .agent/rules/common/remoto.md#paso remoto | TIPIFICADA | ninguno | ninguno | ninguna |",
+        ),
+        (
+            "ninguno",
+            "A-03",
+            "| A-03 | tres | ninguno | NO_TIPIFICADA | ninguno | ninguno | pendiente |",
+        ),
+    ],
+    ids=["local", "remota", "ninguno"],
+)
+def test_619a_m06_rows_cite_by_text(
+    tmp_path: Path, caso: str, identificador: str, esperada: str
+) -> None:
+    """Before: build the three activity fixture records.
+    During: generate the activity map and select one identifier row.
+    After: verify each row cites the configured text rather than a line number.
+    """
+    canon, output = _619a_tree(tmp_path)
+    generate_views_and_indices(canon, output, tmp_path)
+    fila = next(
+        line
+        for line in (output / "ACTIVITY_MAP.md")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.startswith(f"| {identificador} |")
+    )
+    assert fila == esperada, f"m-06 {caso}: {fila}"
+
+
+def test_619a_m06_whole_map_is_written(tmp_path: Path) -> None:
+    """Before: build the complete activity fixture.
+    During: generate all views and read the complete activity map.
+    After: verify the written map equals the literal new-format contract.
+    """
+    canon, output = _619a_tree(tmp_path)
+    generate_views_and_indices(canon, output, tmp_path)
+    contenido = (output / "ACTIVITY_MAP.md").read_text(encoding="utf-8")
+    assert contenido == _619A_MAPA_NUEVO, f"m-06 entero: {contenido!r}"
+
+
+@pytest.mark.parametrize(
+    ("caso", "mapa"),
+    [
+        ("editado", _619A_MAPA_NUEVO.replace("| uno |", "| uno editado |")),
+        ("formato_viejo", _619A_MAPA_VIEJO),
+    ],
+    ids=["editado", "formato_viejo"],
+)
+def test_619a_m07_edited_or_old_map_is_rejected(
+    tmp_path: Path, caso: str, mapa: str
+) -> None:
+    """Before: build the activity fixture; its map does not describe these activities yet.
+    During: replace the map with edited content or the retired old format.
+    After: verify the production checker rejects both stale maps.
     """
     canon, output = _619a_tree(tmp_path)
     (output / "ACTIVITY_MAP.md").write_text(mapa, encoding="utf-8", newline="\n")
     resultado = run_pilares_views_fresh_check(tmp_path, canon, output)
-    assert resultado == esperado, f"m-08 {caso}: {resultado!r}"
+    assert resultado == _619A_CADUCO, f"m-07 {caso}: {resultado!r}"
 
 
 def test_619a_m10_index_keeps_dueno_and_adds_cita(tmp_path: Path) -> None:
