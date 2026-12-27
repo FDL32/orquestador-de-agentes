@@ -31,6 +31,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 _render_latido = importlib.import_module("scripts.flight.render_latido")
 render_handoff_template = _render_latido.render_handoff_template
 _resolve_handoff_dynamic_markers = _render_latido._resolve_handoff_dynamic_markers
+_post_relevo_check = importlib.import_module("scripts.flight.post_relevo_check")
+_is_supervisora_puesto = _post_relevo_check._is_supervisora_puesto
+_supervisora_identity = _post_relevo_check._supervisora_identity
+_has_supervisora_marker = _post_relevo_check._has_supervisora_marker
+_check_cell_conformance = importlib.import_module(
+    "scripts.flight.check_cell_conformance"
+)
+is_activa = _check_cell_conformance.is_activa
 
 
 _role_key_load_error: Exception | None = None
@@ -939,7 +947,124 @@ def _check_phase_a_inputs(fl, a):  # noqa: C901
     return previous, old_sup_thread, old_sup_code
 
 
+def _rewrite_supervisora_marker(note, old_parent, new_parent):
+    """Change every exact supervisor-post marker in a pipe-delimited note.
+
+    Before: ``note`` contains the original marker and both parent values are
+        explicit strings.
+    During: split on pipes and replace only a segment whose trimmed value is
+        the exact old parent marker, preserving its surrounding whitespace.
+    After: return the note with all unrelated bytes and separators unchanged.
+    """
+    if not isinstance(note, str):
+        return note
+    old_marker = f"puesto_supervisora:{old_parent}"
+    new_marker = f"puesto_supervisora:{new_parent}"
+    segments = []
+    for segment in note.split("|"):
+        if segment.strip() == old_marker:
+            left = segment[: len(segment) - len(segment.lstrip())]
+            right = segment[len(segment.rstrip()) :]
+            segment = left + new_marker + right
+        segments.append(segment)
+    return "|".join(segments)
+
+
+def _supervisora_post_rows(sessions, old_sup_code):
+    """Select live IM/TR rows owned by one supervisor post.
+
+    Before: ``sessions`` is one registry snapshot and ``old_sup_code`` is the
+        supervisor code to match in that same snapshot.
+    During: build identity from the snapshot, then require canonical liveness,
+        supervisor-post conformance, and a parent row whose code matches.
+    After: return matching rows in registry order without copying or mutating.
+    """
+    identity = _supervisora_identity(sessions)
+    selected = []
+    for row in sessions:
+        if not isinstance(row, dict):
+            continue
+        if not (is_activa(row.get("status")) or row.get("status") == "PAUSADA"):
+            continue
+        if not _is_supervisora_puesto(row, identity):
+            continue
+        parent = identity.get(row.get("reporta_a"))
+        if isinstance(parent, dict) and parent.get("code") == old_sup_code:
+            selected.append(row)
+    return selected
+
+
+def _move_supervisora_post_rows(sessions, old_sup_code, new_sup_code):
+    """Move selected supervisor-post rows to the outgoing coordinator.
+
+    Before: ``sessions`` is the pre-role-change registry list.
+    During: select rows from that list and change only ``reporta_a`` and its
+        exact note marker.
+    After: return ``(code, messageId)`` pairs in registry order.
+    """
+    moved = []
+    for row in _supervisora_post_rows(sessions, old_sup_code):
+        old_parent = row["reporta_a"]
+        row["reporta_a"] = new_sup_code
+        row["nota"] = _rewrite_supervisora_marker(
+            row.get("nota"), old_parent, new_sup_code
+        )
+        moved.append((row["code"], row["celda_asignacion"]["orden"]["messageId"]))
+    return moved
+
+
+def _return_supervisora_post_rows(sessions, snapshot, out_code):
+    """Return eligible supervisor-post rows and classify the rest.
+
+    Before: ``sessions`` is the current registry and ``snapshot`` contains the
+        pre-rotation registry and previous supervisor roster identity.
+    During: select rows from the snapshot, update only current rows still under
+        ``out_code`` with their marker, and preserve all other current fields.
+    After: return ``(returned_codes, not_returned_codes)`` in snapshot order.
+    """
+    snapshot_supervisor = snapshot.get("roster_supervisor") or {}
+    old_sup_code = snapshot_supervisor.get("session_code")
+    snapshot_rows = _supervisora_post_rows(
+        snapshot.get("registry_sessions", []), old_sup_code
+    )
+    current_by_code = {
+        row.get("code"): row for row in sessions if isinstance(row, dict)
+    }
+    returned_codes = []
+    not_returned_codes = []
+    for snapshot_row in snapshot_rows:
+        code = snapshot_row.get("code")
+        current_row = current_by_code.get(code)
+        old_parent = snapshot_row.get("reporta_a")
+        if (
+            isinstance(current_row, dict)
+            and current_row.get("reporta_a") == out_code
+            and _has_supervisora_marker(current_row)
+        ):
+            current_row["reporta_a"] = old_parent
+            current_row["nota"] = _rewrite_supervisora_marker(
+                current_row.get("nota"), out_code, old_parent
+            )
+        if (
+            isinstance(current_row, dict)
+            and current_row.get("reporta_a") == old_parent
+            and _has_supervisora_marker(current_row)
+        ):
+            returned_codes.append(code)
+        else:
+            not_returned_codes.append(code)
+    return returned_codes, not_returned_codes
+
+
 def _phase_a_impl(fl, a, backups, actor, state, old_sup_thread, old_sup_code):
+    """Apply phase A and move the previous supervisor post in one registry write.
+
+    Before: phase-A inputs are validated and ``old_sup_code`` identifies the
+        supervisor whose post must be transferred.
+    During: copy the rollback surfaces, update roster and registry, and persist
+        the post transfer in the existing atomic registry write.
+    After: return moved ``(code, messageId)`` pairs in registry order.
+    """
     roster_p, reg_p, log_p = (
         fl / "flight_roster.json",
         fl / "session_registry.json",
@@ -999,6 +1124,7 @@ def _phase_a_impl(fl, a, backups, actor, state, old_sup_thread, old_sup_code):
     ts = now()
     sess = {s["code"]: s for s in reg["sessions"]}
     pre = sess.get(a.in_code)
+    moved = _move_supervisora_post_rows(reg["sessions"], old_sup_code, a.out_code)
     sess[a.out_code]["role"] = "supervisora"
     sess[a.out_code]["status"] = (
         f"SUPERVISORA directa de {a.in_code} (desde {ts}; vigila con su latido, sin autoridad)"
@@ -1089,6 +1215,7 @@ def _phase_a_impl(fl, a, backups, actor, state, old_sup_thread, old_sup_code):
         actor=actor,
         reason=f"relevo planificado {a.out_code} -> {a.in_code}; el supervisor es la coordinadora anterior (regla estructural); {reason}",
     )
+    return moved
 
 
 def _phase_b_impl(fl, a, actor, t3_note=None):  # noqa: C901
@@ -1263,7 +1390,16 @@ def _phase_b_impl(fl, a, actor, t3_note=None):  # noqa: C901
 
 
 def _rollback_impl(fl, a, actor):  # noqa: C901
-    """Revert an expired A window with durable inverse steps."""
+    """Revert an expired A window with durable inverse steps.
+
+    Before: an expired A journal, its snapshot, and the current registry are
+        available and pass the existing rollback CAS checks.
+    During: restore the three role rows, then restore only supervisor-post
+        ownership markers selected from the snapshot while preserving later
+        status and note changes.
+    After: persist the rollback and report every eligible post row by its final
+        state, including rows already repaired by an earlier interrupted pass.
+    """
     journal = _read_journal(fl)
     _validate_journal_actor(journal, a, actor)
     if journal.get("state") == "RB_DONE":
@@ -1376,6 +1512,9 @@ def _rollback_impl(fl, a, actor):  # noqa: C901
     registry["orquestador_activo"] = snapshot["registry_orquestador_activo"]
     registry["cadena_consulta"] = copy.deepcopy(snapshot["registry_cadena_consulta"])
     registry["actualizado"] = rollback_ts
+    returned_codes, not_returned_codes = _return_supervisora_post_rows(
+        registry.get("sessions", []), snapshot, a.out_code
+    )
     save_registry(registry_path, registry)
 
     if not _log_has_change(log_path, "relevo_rollback", journal["relevo_id"]):
@@ -1386,6 +1525,16 @@ def _rollback_impl(fl, a, actor):  # noqa: C901
             detail=(
                 f"relevo_id={journal['relevo_id']}; rollback {a.in_code} -> "
                 f"{a.out_code}; version {rollback_version}"
+                + (
+                    f"; puesto_devuelto={','.join(returned_codes)}"
+                    if returned_codes
+                    else ""
+                )
+                + (
+                    f"; puesto_no_devuelto={','.join(not_returned_codes)}"
+                    if not_returned_codes
+                    else ""
+                )
             ),
             reason=a.reason,
         )
@@ -1513,14 +1662,17 @@ def phase_a(fl, a, backups, actor):  # noqa: C901
         raise
     try:
         with state.install():
-            _phase_a_impl(
-                fl,
-                a,
-                backups,
-                actor,
-                state,
-                old_sup_thread,
-                old_sup_code,
+            moved = (
+                _phase_a_impl(
+                    fl,
+                    a,
+                    backups,
+                    actor,
+                    state,
+                    old_sup_thread,
+                    old_sup_code,
+                )
+                or []
             )
         roster_path = Path(fl) / "flight_roster.json"
         registry_path = Path(fl) / "session_registry.json"
@@ -1591,6 +1743,20 @@ def phase_a(fl, a, backups, actor):  # noqa: C901
             actor_thread=actor_thread,
             relevo_id=relevo_id,
         )
+        if moved:
+            codes = ",".join(code for code, _ in moved)
+            message_ids = ",".join(message_id for _, message_id in moved)
+            W._append_change_line(
+                Path(fl) / "roster_changes.jsonl",
+                by=actor,
+                change="traspaso_puesto_supervisora",
+                detail=(
+                    f"relevo_id={relevo_id}; old_supervisora={old_sup_code}; "
+                    f"new_supervisora={a.out_code}; incoming_coordinator={a.in_code}; "
+                    f"codes={codes}; message_ids={message_ids}"
+                ),
+                reason=a.reason,
+            )
         if override is not None:
             _append_override(Path(fl) / "roster_changes.jsonl", override)
     except Exception as exc:

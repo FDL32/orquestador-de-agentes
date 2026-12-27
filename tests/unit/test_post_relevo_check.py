@@ -2869,3 +2869,324 @@ def test_530a_t16_what_the_transfer_writes_the_check_reads(
     result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
     assert result.rc == 0
     assert result.message == "OK: relevo atendido; exentas de aviso: IM-HEREDADO-1"
+
+
+_146Z_MISSING = object()
+
+
+def _146z_relevo(tmp_path, monkeypatch, store, supervisor=_146Z_MISSING):
+    """Build a healthy measurable relevo fixture for WOT-2026-146z.
+
+    Before: ``tmp_path`` is an isolated directory and ``supervisor`` describes
+        the roster supervisor variant for the case.
+    During: materialize CO-OUT, two healthy incoming IMs, and a toy T3 store;
+        run one clean baseline tick with the alert double installed.
+    After: return the module, paths, registry, and captured alert calls.
+    """
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    roster = json.loads((flight / "flight_roster.json").read_text(encoding="utf-8"))
+    if supervisor is not _146Z_MISSING:
+        roster["active_roles"]["supervisor"] = supervisor
+    _write_json(flight / "flight_roster.json", roster)
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(store, "thread-co-out", settled=False)
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+    baseline = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", store=store
+    )
+    assert baseline.rc == 0
+    calls.clear()
+    return module, flight, ops, backlog, registry, calls
+
+
+def _146z_parent(registry, store, code, thread_id=None):
+    """Append one supervisor parent row to a WOT-2026-146z registry.
+
+    Before: ``registry`` is the mutable toy registry and ``store`` is its
+        isolated T3 projection.
+    During: append a supervisor parent and settle non-current parent threads.
+    After: return no value; the registry and projection contain the parent row.
+    """
+    parent_thread = thread_id or f"thread-{code.casefold()}"
+    if code != "CO-SUP":
+        _store_thread(store, parent_thread, settled=True)
+    registry["sessions"].append(
+        {
+            "code": code,
+            "role": "supervisora",
+            "threadId": parent_thread,
+            "started": "2026-11-16T15:00:00+00:00",
+            "status": "ACTIVA",
+        }
+    )
+
+
+def test_146z_m09a_puesto_residue_claims_active_and_paused_only(
+    tmp_path, monkeypatch, _t3_store
+) -> None:
+    """M-09a: old-post live rows are claimed exactly.
+
+    Before: the old supervisor owns active, paused, and delivered post rows.
+    During: evaluate the residue with the current supervisor set to CO-OUT.
+    After: only the active and paused codes are reported and the registry stays byte-identical.
+    """
+    module, flight, ops, backlog, registry, calls = _146z_relevo(
+        tmp_path, monkeypatch, _t3_store, {"session_code": "CO-OUT"}
+    )
+    _146z_parent(registry, _t3_store, "CO-OLD")
+    registry["sessions"].extend(
+        [
+            _226k_supervisora_row("IM-146Z-A", "implantacion")
+            | {"reporta_a": "CO-OLD", "nota": "puesto_supervisora:CO-OLD"},
+            _226k_supervisora_row("TR-146Z-B", "triaje")
+            | {
+                "reporta_a": "CO-OLD",
+                "status": "PAUSADA",
+                "nota": "puesto_supervisora:CO-OLD",
+            },
+            _226k_supervisora_row("IM-146Z-DONE", "implantacion")
+            | {
+                "reporta_a": "CO-OLD",
+                "status": "ENTREGADA",
+                "nota": "puesto_supervisora:CO-OLD",
+            },
+        ]
+    )
+    _write_json(flight / "session_registry.json", registry)
+    before = (flight / "session_registry.json").read_bytes()
+
+    result = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", store=_t3_store
+    )
+
+    key = "post-relevo-CO-IN-puesto-sin-trasladar"
+    assert result.rc == 1
+    assert result.reasons == (
+        "puesto-sin-trasladar: IM/TR vivos del puesto de la supervisora "
+        "cuyo padre no es la vigente IM-146Z-A, TR-146Z-B",
+    )
+    assert [args[0] for args, _kwargs in calls].count(key) == 1
+    assert (flight / "session_registry.json").read_bytes() == before
+
+
+def test_146z_m09b_current_supervisor_parent_by_code_and_thread_is_clean(
+    tmp_path, monkeypatch, _t3_store
+) -> None:
+    """M-09b: code and thread parent identities are accepted.
+
+    Before: two marked rows report to the current supervisor by code and thread.
+    During: evaluate the residue after asserting both rows are valid post rows.
+    After: the detector returns rc 0 without the residue alert key.
+    """
+    module, flight, ops, backlog, registry, calls = _146z_relevo(
+        tmp_path, monkeypatch, _t3_store, {"session_code": "CO-SUP"}
+    )
+    _146z_parent(registry, _t3_store, "CO-SUP", "thread-co-sup")
+    code_row = _226k_supervisora_row("IM-146Z-CODE", "implantacion")
+    thread_row = _226k_supervisora_row("TR-146Z-THREAD", "triaje")
+    code_row.update({"reporta_a": "CO-SUP", "nota": "puesto_supervisora:CO-SUP"})
+    thread_row.update(
+        {
+            "reporta_a": "thread-co-sup",
+            "nota": "puesto_supervisora:thread-co-sup",
+        }
+    )
+    registry["sessions"].extend([code_row, thread_row])
+    _write_json(flight / "session_registry.json", registry)
+    identity = module._supervisora_identity(registry["sessions"])
+    assert module._is_supervisora_puesto(code_row, identity)
+    assert module._is_supervisora_puesto(thread_row, identity)
+
+    result = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", store=_t3_store
+    )
+
+    key = "post-relevo-CO-IN-puesto-sin-trasladar"
+    assert result.rc == 0
+    assert not any(args[0] == key for args, _kwargs in calls)
+
+
+@pytest.mark.parametrize(
+    "supervisor",
+    [_146Z_MISSING, None, {"session_code": ""}],
+    ids=["missing", "none", "blank"],
+)
+def test_146z_m09c_missing_supervisor_claims_even_when_parent_is_outgoing(
+    tmp_path, monkeypatch, _t3_store, supervisor
+) -> None:
+    """M-09c: an unmeasured roster supervisor claims all.
+
+    Before: the marked row reports to the outgoing supervisor and the roster
+        supervisor is missing, null, or blank.
+    During: evaluate each roster variant with the outgoing row settled.
+    After: the row is reported under the residue key with rc 1.
+    """
+    module, flight, ops, backlog, registry, calls = _146z_relevo(
+        tmp_path, monkeypatch, _t3_store, supervisor
+    )
+    next(item for item in registry["sessions"] if item["code"] == "CO-OUT").update(
+        {"role": "supervisora", "status": "ASENTADA"}
+    )
+    registry["sessions"].append(
+        _226k_supervisora_row("TR-146Z-NOSUP", "triaje")
+        | {"nota": "puesto_supervisora:CO-OUT"}
+    )
+    _write_json(flight / "session_registry.json", registry)
+
+    result = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", store=_t3_store
+    )
+
+    key = "post-relevo-CO-IN-puesto-sin-trasladar"
+    assert result.rc == 1
+    assert result.reasons == (
+        "puesto-sin-trasladar: IM/TR vivos del puesto de la supervisora "
+        "cuyo padre no es la vigente TR-146Z-NOSUP",
+    )
+    assert [args[0] for args, _kwargs in calls].count(key) == 1
+
+
+def test_146z_m09d_unmeasured_outgoing_still_claims_post_residue(
+    tmp_path, monkeypatch, _t3_store
+) -> None:
+    """M-09d: residue is independent of outgoing measurement.
+
+    Before: the incoming row has no supersedes relation or predecessor thread.
+    During: assert the outgoing code is unmeasurable, then evaluate the residue.
+    After: the complete hand-written residue reason is reported with rc 1.
+    """
+    module, flight, ops, backlog, registry, calls = _146z_relevo(
+        tmp_path, monkeypatch, _t3_store, {"session_code": "CO-SUP"}
+    )
+    incoming = next(item for item in registry["sessions"] if item["code"] == "CO-IN")
+    incoming.pop("supersedes")
+    _146z_parent(registry, _t3_store, "CO-OLD")
+    registry["sessions"].append(
+        _226k_supervisora_row("IM-146Z-UNMEASURED", "implantacion")
+        | {"reporta_a": "CO-OLD", "nota": "puesto_supervisora:CO-OLD"}
+    )
+    _write_json(flight / "session_registry.json", registry)
+    roster = json.loads((flight / "flight_roster.json").read_text(encoding="utf-8"))
+    assert module._outgoing_code(registry, incoming, roster) is None
+
+    result = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", store=_t3_store
+    )
+
+    key = "post-relevo-CO-IN-puesto-sin-trasladar"
+    assert result.rc == 1
+    assert result.reasons == (
+        "puesto-sin-trasladar: IM/TR vivos del puesto de la supervisora "
+        "cuyo padre no es la vigente IM-146Z-UNMEASURED",
+    )
+    assert [args[0] for args, _kwargs in calls].count(key) == 1
+
+
+@pytest.mark.parametrize(
+    ("state_age", "acked", "expected"),
+    [
+        (None, False, "AVISO"),
+        (899, False, "AVISO"),
+        (900, False, "URGENTE"),
+        (900, True, "AVISO"),
+    ],
+    ids=["new", "before-900", "at-900", "at-900-acked"],
+)
+def test_146z_m10a_puesto_residue_alert_level_uses_900_second_window(
+    tmp_path, monkeypatch, _t3_store, state_age, acked, expected
+) -> None:
+    """M-10a: residue alert level follows shared state age.
+
+    Before: shared alert state is absent, younger than 900 seconds, exactly 900,
+        or acknowledged at exactly 900 seconds.
+    During: evaluate the same residue case for each state variant.
+    After: rc is 1 and the captured alert level matches the expected threshold.
+    """
+    module, flight, ops, backlog, registry, calls = _146z_relevo(
+        tmp_path, monkeypatch, _t3_store, {"session_code": "CO-IN"}
+    )
+    _146z_parent(registry, _t3_store, "CO-OLD")
+    registry["sessions"].append(
+        _226k_supervisora_row("TR-146Z-LEVEL", "triaje")
+        | {"reporta_a": "CO-OLD", "nota": "puesto_supervisora:CO-OLD"}
+    )
+    _write_json(flight / "session_registry.json", registry)
+    observed = module._parse_ts("2026-11-16T17:20:00+00:00").timestamp()
+    if state_age is not None:
+        _write_json(
+            ops / "comms_alert_state.json",
+            {
+                "event:post-relevo-CO-IN-puesto-sin-trasladar": {
+                    "level": "AVISO",
+                    "first": observed - state_age,
+                    "last": observed - state_age,
+                    "n": 1,
+                    "acked": acked,
+                }
+            },
+        )
+
+    result = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", store=_t3_store
+    )
+
+    key = "post-relevo-CO-IN-puesto-sin-trasladar"
+    pending = [call for call in calls if call[0][0] == key]
+    assert result.rc == 1
+    assert len(pending) == 1
+    assert pending[0][1]["level"] == expected
+
+
+def test_146z_m10b_corrected_parent_resolves_puesto_residue(
+    tmp_path, monkeypatch, _t3_store
+) -> None:
+    """M-10b: correction resolves exactly the residue key.
+
+    Before: a marked row reports to an old supervisor and activates the residue.
+    During: correct its parent and marker to CO-SUP, then resolve stale state.
+    After: only the residue key is resolved and it is absent from active state.
+    """
+    module, flight, ops, backlog, registry, _calls = _146z_relevo(
+        tmp_path, monkeypatch, _t3_store, {"session_code": "CO-SUP"}
+    )
+    _146z_parent(registry, _t3_store, "CO-OLD")
+    _146z_parent(registry, _t3_store, "CO-SUP")
+    row = _226k_supervisora_row("IM-146Z-FIX", "implantacion")
+    row.update({"reporta_a": "CO-OLD", "nota": "puesto_supervisora:CO-OLD"})
+    registry["sessions"].append(row)
+    _write_json(flight / "session_registry.json", registry)
+    first = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00", store=_t3_store
+    )
+    key = "post-relevo-CO-IN-puesto-sin-trasladar"
+    assert first.rc == 1
+    state_after_first = json.loads(
+        (ops / "post_relevo_state.json").read_text(encoding="utf-8")
+    )
+    assert key in state_after_first["active"]
+
+    row.update({"reporta_a": "CO-SUP", "nota": "puesto_supervisora:CO-SUP"})
+    _write_json(flight / "session_registry.json", registry)
+    identity = module._supervisora_identity(registry["sessions"])
+    assert module._is_supervisora_puesto(row, identity)
+    resolved = []
+    monkeypatch.setattr(
+        module, "_resolve", lambda value, _ops: resolved.append(value) or 0
+    )
+    second = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:21:00+00:00", store=_t3_store
+    )
+
+    state_after_second = json.loads(
+        (ops / "post_relevo_state.json").read_text(encoding="utf-8")
+    )
+    assert second.rc == 0
+    assert resolved == [key]
+    assert key not in state_after_second["active"]

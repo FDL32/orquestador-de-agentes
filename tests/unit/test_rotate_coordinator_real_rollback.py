@@ -163,6 +163,31 @@ def test_phase_b_validates_receipt_identity_window_and_nonce_without_writes(
     assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == original
 
 
+def _146z_rollback_fixture(tmp_path: Path, rows: list[dict]):
+    """Build an expired A fixture with extra supervisor-post rows.
+
+    Before: ``rows`` are complete synthetic registry rows for one isolated
+        flight fixture.
+    During: append them before phase A and make the resulting journal expired.
+    After: return the loaded module, flight directory, args, and backup path.
+    """
+    module = _load_module()
+    module.W = _load_writer()
+    fl = _make_fixtures(tmp_path)
+    registry = _read(fl / "session_registry.json")
+    registry["sessions"].extend(rows)
+    _write_json(fl / "session_registry.json", registry)
+    args = _make_phase_a_args()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    module.phase_a(fl, args, backups, "TEST")
+    journal = module._read_journal(fl)
+    journal["phase_a_ts"] = "2020-01-01T00:00:00+00:00"
+    journal["ack_deadline"] = "2020-01-01T00:15:00+00:00"
+    _write_json(module._journal_path(fl), journal)
+    return module, fl, args, backups
+
+
 def test_phase_b_is_idempotent_repairs_partial_and_preserves_x1(
     tmp_path: Path, monkeypatch
 ):
@@ -591,3 +616,216 @@ def test_rollback_is_reentrant_after_registry_failure(tmp_path: Path, monkeypatc
     assert module._read_journal(fl)["state"] == "RB_DONE"
     lines = (fl / "roster_changes.jsonl").read_text(encoding="utf-8").splitlines()
     assert sum('"change": "relevo_rollback"' in line for line in lines) == 1
+
+
+def test_146z_m06_public_rollback_full_rows(tmp_path: Path) -> None:
+    """M-06: public rollback preserves complete later rows.
+
+    Before: three marked rows are in an expired A journal.
+    During: change state and note, then invoke ``rollback``.
+    After: all three rows retain later fields and have the old parent marker;
+        the rollback detail is an exact full string.
+    """
+    rows = [
+        HELPERS._146z_row(
+            "TR-146Z-C06-A", "triaje", "00000000-0000-0000-0000-000000000101"
+        ),
+        HELPERS._146z_row(
+            "IM-146Z-C06-B",
+            "implantacion",
+            "00000000-0000-0000-0000-000000000102",
+            status="PAUSADA",
+        ),
+        HELPERS._146z_row(
+            "TR-146Z-C06-C", "triaje", "00000000-0000-0000-0000-000000000103"
+        ),
+    ]
+    module, fl, args, _backups = _146z_rollback_fixture(tmp_path, rows)
+    registry = _read(fl / "session_registry.json")
+    first = next(row for row in registry["sessions"] if row["code"] == rows[0]["code"])
+    first["status"] = "ENTREGADA"
+    first["nota"] += " | nota posterior"
+    next(row for row in registry["sessions"] if row["code"] == rows[1]["code"])[
+        "status"
+    ] = "ACTIVA"
+    _write_json(fl / "session_registry.json", registry)
+    expected = [copy.deepcopy(row) for row in rows]
+    expected[0]["status"] = "ENTREGADA"
+    expected[0]["reporta_a"] = "SUP-1"
+    expected[0]["nota"] = (
+        "nota TR-146Z-C06-A | puesto_supervisora:SUP-1 | fin | nota posterior"
+    )
+    expected[1]["status"] = "ACTIVA"
+    expected[1]["reporta_a"] = "SUP-1"
+    expected[1]["nota"] = "nota IM-146Z-C06-B | puesto_supervisora:SUP-1 | fin"
+    expected[2]["reporta_a"] = "SUP-1"
+    module.rollback(fl, args, "TEST")
+    journal = module._read_journal(fl)
+    after = _read(fl / "session_registry.json")
+    actual = {row["code"]: row for row in after["sessions"]}
+    assert actual[rows[0]["code"]] == expected[0]
+    assert actual[rows[1]["code"]] == expected[1]
+    assert actual[rows[2]["code"]] == expected[2]
+    events = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    event = [item for item in events if item["change"] == "relevo_rollback"][-1]
+    assert event["detail"] == (
+        f"relevo_id={journal['relevo_id']}; rollback CO-11 -> CO-10; "
+        f"version {journal['rollback_version']}; "
+        "puesto_devuelto=TR-146Z-C06-A,IM-146Z-C06-B,TR-146Z-C06-C"
+    )
+
+
+def test_146z_m07_public_rollback_full_no_return(tmp_path: Path) -> None:
+    """M-07: public rollback leaves altered rows byte-for-byte intact.
+
+    Before: three moved rows are altered, one deleted, and two ineligible rows
+        remain in the registry.
+    During: invoke ``rollback`` and capture every current complete row first.
+    After: surviving rows equal those captures and detail names only the three
+        eligible non-returned codes.
+    """
+    rows = [
+        HELPERS._146z_row(
+            "TR-146Z-C07-A", "triaje", "00000000-0000-0000-0000-000000000111"
+        ),
+        HELPERS._146z_row(
+            "IM-146Z-C07-B", "implantacion", "00000000-0000-0000-0000-000000000112"
+        ),
+        HELPERS._146z_row(
+            "TR-146Z-C07-C", "triaje", "00000000-0000-0000-0000-000000000113"
+        ),
+        {
+            "code": "SUP-0",
+            "role": "supervisora",
+            "threadId": "mcp:sup-0",
+            "status": "ACTIVA",
+        },
+        HELPERS._146z_row(
+            "IM-146Z-C07-SUP0",
+            "implantacion",
+            "00000000-0000-0000-0000-000000000114",
+            reporta_a="SUP-0",
+            nota="puesto_supervisora:SUP-0",
+        ),
+        HELPERS._146z_row(
+            "IM-146Z-C07-DONE",
+            "implantacion",
+            "00000000-0000-0000-0000-000000000115",
+            status="ENTREGADA",
+        ),
+    ]
+    module, fl, args, _backups = _146z_rollback_fixture(tmp_path, rows)
+    registry = _read(fl / "session_registry.json")
+    by_code = {row["code"]: row for row in registry["sessions"]}
+    by_code[rows[0]["code"]].update(
+        {"reporta_a": "CO-99", "nota": "puesto_supervisora:CO-99"}
+    )
+    by_code[rows[2]["code"]]["nota"] = "sin marca"
+    registry["sessions"] = [
+        row for row in registry["sessions"] if row["code"] != rows[1]["code"]
+    ]
+    expected = {
+        code: copy.deepcopy(by_code[code])
+        for code in (
+            rows[0]["code"],
+            rows[2]["code"],
+            "IM-146Z-C07-SUP0",
+            "IM-146Z-C07-DONE",
+        )
+    }
+    _write_json(fl / "session_registry.json", registry)
+    module.rollback(fl, args, "TEST")
+    journal = module._read_journal(fl)
+    actual = {
+        row["code"]: row for row in _read(fl / "session_registry.json")["sessions"]
+    }
+    assert {code: actual[code] for code in expected} == expected
+    assert rows[1]["code"] not in actual
+    events = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    event = [item for item in events if item["change"] == "relevo_rollback"][-1]
+    assert event["detail"] == (
+        f"relevo_id={journal['relevo_id']}; rollback CO-11 -> CO-10; "
+        f"version {journal['rollback_version']}; "
+        "puesto_no_devuelto=TR-146Z-C07-A,IM-146Z-C07-B,TR-146Z-C07-C"
+    )
+
+
+def test_146z_m08_public_rollback_same_error_and_rows(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """M-08: public rollback replays after the identical error.
+
+    Before: an expired journal contains two marked post rows.
+    During: save once, raise one saved error object, then invoke ``rollback``
+        again with the real writer.
+    After: the same error object is observed and the second pass reaches RB_DONE
+        with complete rows and exact detail.
+    """
+    rows = [
+        HELPERS._146z_row(
+            "TR-146Z-C08-A", "triaje", "00000000-0000-0000-0000-000000000121"
+        ),
+        HELPERS._146z_row(
+            "IM-146Z-C08-B", "implantacion", "00000000-0000-0000-0000-000000000122"
+        ),
+    ]
+    module, fl, args, _backups = _146z_rollback_fixture(tmp_path, rows)
+    real_save = module.save_registry
+    error = RuntimeError("same rollback error")
+    failed = {"value": False}
+
+    def save_then_fail(path, data):
+        real_save(path, data)
+        if not failed["value"]:
+            failed["value"] = True
+            raise error
+
+    monkeypatch.setattr(module, "save_registry", save_then_fail)
+    with pytest.raises(RuntimeError) as info:
+        module.rollback(fl, args, "TEST")
+    assert info.value is error
+    assert module._read_journal(fl)["state"] == "RB_INTENT"
+    after_cut = {
+        row["code"]: row for row in _read(fl / "session_registry.json")["sessions"]
+    }
+    assert after_cut[rows[0]["code"]] == rows[0]
+    assert after_cut[rows[1]["code"]] == rows[1]
+    cut_events = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert not [item for item in cut_events if item["change"] == "relevo_rollback"]
+    monkeypatch.setattr(module, "save_registry", real_save)
+    module.rollback(fl, args, "TEST")
+    journal = module._read_journal(fl)
+    assert journal["state"] == "RB_DONE"
+    final = {
+        row["code"]: row for row in _read(fl / "session_registry.json")["sessions"]
+    }
+    assert final[rows[0]["code"]] == rows[0]
+    assert final[rows[1]["code"]] == rows[1]
+    events = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    rollback_events = [item for item in events if item["change"] == "relevo_rollback"]
+    assert len(rollback_events) == 1
+    event = rollback_events[0]
+    assert event["detail"] == (
+        f"relevo_id={journal['relevo_id']}; rollback CO-11 -> CO-10; "
+        f"version {journal['rollback_version']}; puesto_devuelto=TR-146Z-C08-A,IM-146Z-C08-B"
+    )

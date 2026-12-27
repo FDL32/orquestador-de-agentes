@@ -147,6 +147,44 @@ def _is_supervisora_puesto(session, identity):
     )
 
 
+def _puesto_sin_trasladar(rows, identity, roster, is_activa):
+    """Return live supervisor-post rows whose parent is not current.
+
+    Before: ``rows`` are registry rows, ``identity`` resolves codes and threads,
+        ``roster`` contains the active supervisor, and ``is_activa`` is the
+        canonical activity predicate.
+    During: select marked IM/TR rows and compare their resolved parent code with
+        ``active_roles.supervisor.session_code``; a missing supervisor claims all.
+    After: return the selected row codes in deterministic order without mutation.
+    """
+    active_roles = roster.get("active_roles") if isinstance(roster, dict) else None
+    supervisor = (
+        active_roles.get("supervisor") if isinstance(active_roles, dict) else None
+    )
+    supervisor_code = (
+        supervisor.get("session_code") if isinstance(supervisor, dict) else None
+    )
+    if not isinstance(supervisor_code, str) or not supervisor_code.strip():
+        supervisor_code = None
+    result = []
+    for row in rows:
+        if not isinstance(row, dict) or not (
+            is_activa(row.get("status")) or row.get("status") == "PAUSADA"
+        ):
+            continue
+        if not _is_supervisora_puesto(row, identity):
+            continue
+        code = row.get("code")
+        if not isinstance(code, str) or not code:
+            continue
+        parent = identity.get(row.get("reporta_a"))
+        if supervisor_code is None or (
+            not isinstance(parent, dict) or parent.get("code") != supervisor_code
+        ):
+            result.append(code)
+    return sorted(result)
+
+
 @dataclass(frozen=True)
 class CheckResult:
     """The observable result of one detector tick."""
@@ -399,7 +437,8 @@ def _resolve(key: str, ops_dir: Path) -> int:
 def _traspaso_level(key: str, ops_dir: Path, now: float | None = None) -> str:
     """Calcula AVISO/URGENTE para una alerta compuesta de traspaso.
 
-    Before: ``key`` es una clave ``*-traspaso-pendiente`` o ``*-traspaso-sin-aviso``.
+    Before: ``key`` es una clave ``*-traspaso-pendiente``,
+        ``*-traspaso-sin-aviso`` o ``*-puesto-sin-trasladar``.
     During: consulta el estado compartido; ACK conserva AVISO y una alerta no ACKED
         escala exactamente al cumplir 900 segundos.
     After: devuelve ``AVISO`` para nacimiento, ACK o edad menor de 900; ``URGENTE``
@@ -765,7 +804,8 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
     Before: all three paths are supplied by the heartbeat and are readable.
     During: evaluate the deadline, read T3 settlement state, and measure the
         live IM count, created/traspasado capacity, drainage, transfer notices,
-        APTA, and P24. ``alert_dry_run`` is forwarded to every event.
+        supervisor-post residue, APTA, and P24. ``alert_dry_run`` is forwarded
+        to every event.
     After: update detector state and return a stable rc/message result.
     """
     try:
@@ -926,6 +966,17 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
                         "traspaso-sin-aviso: " + ", ".join(sorted(missing_notices)),
                     )
                 )
+        puesto_sin_trasladar = _puesto_sin_trasladar(
+            sessions, identity, roster, checker.is_activa
+        )
+        if puesto_sin_trasladar:
+            urgent_items.append(
+                (
+                    f"{key}-puesto-sin-trasladar",
+                    "puesto-sin-trasladar: IM/TR vivos del puesto de la supervisora "
+                    "cuyo padre no es la vigente " + ", ".join(puesto_sin_trasladar),
+                )
+            )
         if _apta_unclaimed(backlog, registry_path):
             reasons.append("ficha APTA sin brief")
         try:
@@ -971,6 +1022,7 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             f"{key}-latido-sin-fichero",
             f"{key}-latido-paridad-ilegible",
             f"{key}-relevo-fuera-de-guion",
+            f"{key}-puesto-sin-trasladar",
         }
         owned_keys = {
             item_key
@@ -1002,7 +1054,9 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             # URGENTE interrumpe al usuario; la limpieza de CO (p24) no le pide nada.
             if alert_key in (key, p24_key):
                 level = "AVISO"
-            elif alert_key.endswith(("-traspaso-pendiente", "-traspaso-sin-aviso")):
+            elif alert_key.endswith(
+                ("-traspaso-pendiente", "-traspaso-sin-aviso", "-puesto-sin-trasladar")
+            ):
                 level = _traspaso_level(alert_key, ops_dir, observed.timestamp())
             else:
                 level = "URGENTE"

@@ -622,6 +622,376 @@ def test_rotate_coordinator_real_fases_iguales_al_original() -> None:
     assert callable(module.guard)
 
 
+def _146z_row(code, role, message_id, **changes):
+    """Build a complete marked IM/TR supervisor-post row for WOT-2026-146z.
+
+    Before: ``code``, ``role``, and ``message_id`` identify one synthetic row.
+    During: compose the stable registry fields and apply explicit test changes.
+    After: return one isolated row whose supervisor order and note marker are
+        suitable for the real post selector.
+    """
+    row = {
+        "code": code,
+        "role": role,
+        "threadId": f"mcp:{code.lower()}-thread",
+        "started": "2026-12-27T10:00:00+00:00",
+        "status": "ACTIVA",
+        "reporta_a": "SUP-1",
+        "nota": f"nota {code} | puesto_supervisora:SUP-1 | fin",
+        "celda_asignacion": {
+            "orden": {"messageId": message_id},
+        },
+        "campo_extra": f"extra-{code}",
+    }
+    row.update(changes)
+    return row
+
+
+def test_146z_m01_mueve_tr_e_im_y_conserva_la_nota_entera(tmp_path: Path) -> None:
+    """M-01: phase A moves three live post rows and preserves every other field.
+
+    Before: the isolated registry contains a TR, a paused IM, and a TR whose
+        parent is SUP-1's thread, all in SUP-1's marked post.
+    During: execute phase A through the existing 586c fixture helper.
+    After: both complete rows equal their hand-written expected copies.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    tr = _146z_row(
+        "TR-146Z-1",
+        "triaje",
+        "11111111-2222-3333-4444-555555555555",
+        nota="alta del TR | puesto_supervisora:SUP-10 |  puesto_supervisora:SUP-1 |  puesto_supervisora:SUP |fin  ",
+    )
+    im = _146z_row(
+        "IM-146Z-1",
+        "implantacion",
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        status="PAUSADA",
+        nota=" IM |  puesto_supervisora:SUP-1  | otro |",
+    )
+    tr_thread_parent = _146z_row(
+        "TR-146Z-THREAD",
+        "triaje",
+        "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+        reporta_a="mcp:supervisor-thread",
+        nota="x | puesto_supervisora:mcp:supervisor-thread | y",
+    )
+    _edit_registry_586c(
+        fl, lambda data: data["sessions"].extend([tr, im, tr_thread_parent])
+    )
+    expected_tr = tr.copy()
+    expected_tr["reporta_a"] = OUT_CODE
+    expected_tr["nota"] = (
+        "alta del TR | puesto_supervisora:SUP-10 |  puesto_supervisora:CO-10 |  puesto_supervisora:SUP |fin  "
+    )
+    expected_im = im.copy()
+    expected_im["reporta_a"] = OUT_CODE
+    expected_im["nota"] = " IM |  puesto_supervisora:CO-10  | otro |"
+    expected_thread = tr_thread_parent.copy()
+    expected_thread["reporta_a"] = OUT_CODE
+    expected_thread["nota"] = "x | puesto_supervisora:CO-10 | y"
+
+    _run_a_586c(module, fl, backups)
+    registry = json.loads((fl / "session_registry.json").read_text(encoding="utf-8"))
+    actual = {row["code"]: row for row in registry["sessions"]}
+    assert actual[tr["code"]] == expected_tr
+    assert actual[im["code"]] == expected_im
+    assert actual[tr_thread_parent["code"]] == expected_thread
+
+
+def test_146z_m02_descarta_casos_no_elegibles_y_mueve_el_control(
+    tmp_path: Path,
+) -> None:
+    """M-02: only the marked live rows whose parent is SUP-1 move.
+
+    Before: the registry has six exclusion cases and one valid control row.
+    During: run phase A using the real selector and registry writer.
+    After: every exclusion row is byte-equivalent in content and the control
+        row alone points to CO-10.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    rows = [
+        _146z_row(
+            "IM-146Z-NOMARK",
+            "implantacion",
+            "00000000-0000-0000-0000-000000000001",
+            nota="sin marca",
+        ),
+        _146z_row(
+            "IM-146Z-OTHER",
+            "implantacion",
+            "00000000-0000-0000-0000-000000000002",
+            nota="puesto_supervisora:CO-9",
+        ),
+        _146z_row("IM-146Z-BADUUID", "implantacion", "bad"),
+        _146z_row(
+            "TR-146Z-DONE",
+            "triaje",
+            "00000000-0000-0000-0000-000000000003",
+            status="ENTREGADA",
+        ),
+        _146z_row(
+            "IM-146Z-SUP0",
+            "implantacion",
+            "00000000-0000-0000-0000-000000000004",
+            reporta_a="SUP-0",
+            nota="puesto_supervisora:SUP-0",
+        ),
+        _146z_row(
+            "IM-146Z-OUT",
+            "implantacion",
+            "00000000-0000-0000-0000-000000000005",
+            reporta_a=OUT_CODE,
+            nota=f"puesto_supervisora:{OUT_CODE}",
+        ),
+        _146z_row("TR-146Z-CONTROL", "triaje", "00000000-0000-0000-0000-000000000006"),
+    ]
+    sup0 = {
+        "code": "SUP-0",
+        "role": "supervisora",
+        "threadId": "mcp:supervisor-0",
+        "started": "2026-12-27T10:00:00+00:00",
+        "status": "ACTIVA",
+    }
+    before = {row["code"]: row.copy() for row in rows}
+    _edit_registry_586c(fl, lambda data: data["sessions"].extend([sup0, *rows]))
+    full_registry = json.loads(
+        (fl / "session_registry.json").read_text(encoding="utf-8")
+    )
+    identity_before = module._supervisora_identity(full_registry["sessions"])
+    assert module._is_supervisora_puesto(rows[4], identity_before) is True
+    assert module._is_supervisora_puesto(rows[3], identity_before) is True
+    _run_a_586c(module, fl, backups)
+    registry = json.loads((fl / "session_registry.json").read_text(encoding="utf-8"))
+    actual = {row["code"]: row for row in registry["sessions"]}
+    for code, expected in before.items():
+        expected = expected.copy()
+        if code == "TR-146Z-CONTROL":
+            expected["reporta_a"] = OUT_CODE
+            expected["nota"] = "nota TR-146Z-CONTROL | puesto_supervisora:CO-10 | fin"
+        assert actual[code] == expected
+
+
+def test_146z_m03_mantiene_la_conformidad_en_ambos_controles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """M-03: moved rows remain valid supervisor-post rows to both checkers.
+
+    Before: an isolated fixture contains one marked IM and one marked TR.
+    During: phase A moves both and the two checker modules are loaded by path.
+    After: both imported selectors accept both rows and their parent is CO-10.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    rows = [
+        _146z_row("IM-146Z-03", "implantacion", "00000000-0000-0000-0000-000000000011"),
+        _146z_row("TR-146Z-03", "triaje", "00000000-0000-0000-0000-000000000012"),
+    ]
+    _edit_registry_586c(fl, lambda data: data["sessions"].extend(rows))
+    _run_a_586c(module, fl, backups)
+    registry = json.loads((fl / "session_registry.json").read_text(encoding="utf-8"))
+    post = importlib.util.spec_from_file_location(
+        "post_146z", MOTOR_ROOT / "scripts/flight/post_relevo_check.py"
+    )
+    stall = importlib.util.spec_from_file_location(
+        "stall_146z", MOTOR_ROOT / "scripts/flight/flight_stall_check.py"
+    )
+    assert post is not None and post.loader is not None
+    assert stall is not None and stall.loader is not None
+    post_module = importlib.util.module_from_spec(post)
+    stall_module = importlib.util.module_from_spec(stall)
+    monkeypatch.setitem(sys.modules, post.name, post_module)
+    monkeypatch.setitem(sys.modules, stall.name, stall_module)
+    post.loader.exec_module(post_module)
+    stall.loader.exec_module(stall_module)
+    identity = post_module._supervisora_identity(registry["sessions"])
+    stall_identity = stall_module._supervisora_identity(registry["sessions"])
+    for row in rows:
+        actual = next(
+            item for item in registry["sessions"] if item["code"] == row["code"]
+        )
+        assert actual["reporta_a"] == OUT_CODE
+        assert post_module._is_supervisora_puesto(actual, identity) is True
+        assert stall_module._is_supervisora_puesto(actual, stall_identity) is True
+
+
+def test_146z_m11_mueve_tr_del_puesto_y_no_im_de_la_saliente(tmp_path: Path) -> None:
+    """M-11: the real mixed case moves three TR rows and no ordinary IM rows.
+
+    Before: three TR rows belong to SUP-1 and two IM rows belong to CO-10.
+    During: run phase A on the isolated fixture.
+    After: only the three marked TR parents change to CO-10.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    rows = [
+        _146z_row(
+            f"TR-146Z-11-{index}",
+            "triaje",
+            f"00000000-0000-0000-0000-00000000004{index}",
+        )
+        for index in range(1, 4)
+    ]
+    rows.extend(
+        _146z_row(
+            f"IM-146Z-11-{index}",
+            "implantacion",
+            f"00000000-0000-0000-0000-00000000005{index}",
+            reporta_a=OUT_CODE,
+            nota="IM corriente",
+        )
+        for index in range(1, 3)
+    )
+    expected_im_rows = [row.copy() for row in rows[3:]]
+    _edit_registry_586c(fl, lambda data: data["sessions"].extend(rows))
+    _run_a_586c(module, fl, backups)
+    registry = json.loads((fl / "session_registry.json").read_text(encoding="utf-8"))
+    actual = {row["code"]: row for row in registry["sessions"]}
+    assert [actual[row["code"]]["reporta_a"] for row in rows[:3]] == [OUT_CODE] * 3
+    assert [actual[row["code"]]["reporta_a"] for row in rows[3:]] == [OUT_CODE] * 2
+    assert [actual[row["code"]]["nota"] for row in rows[3:]] == ["IM corriente"] * 2
+    assert [actual[row["code"]] for row in rows[3:]] == expected_im_rows
+    assert actual[rows[0]["code"]]["nota"] == (
+        "nota TR-146Z-11-1 | puesto_supervisora:CO-10 | fin"
+    )
+    assert actual[rows[1]["code"]]["nota"] == (
+        "nota TR-146Z-11-2 | puesto_supervisora:CO-10 | fin"
+    )
+    assert actual[rows[2]["code"]]["nota"] == (
+        "nota TR-146Z-11-3 | puesto_supervisora:CO-10 | fin"
+    )
+
+
+def test_146z_m04a_reloj_y_rastro_secuencial_exactos(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """M-04a: a changing clock still yields one exact transfer record.
+
+    Before: two marked post rows exist in an isolated fixture.
+    During: replace now with a one-second clock and observe the disk journal at
+        the transfer append.
+    After: the event has exactly five keys, A_DONE is already durable, and its
+        detail is the hand-written contract string.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    rows = [
+        _146z_row("TR-146Z-04A", "triaje", "00000000-0000-0000-0000-000000000091"),
+        _146z_row(
+            "IM-146Z-04A", "implantacion", "00000000-0000-0000-0000-000000000092"
+        ),
+    ]
+    _edit_registry_586c(fl, lambda data: data["sessions"].extend(rows))
+    clock = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    ticks = {"count": 0}
+
+    def ticking_now():
+        value = clock + timedelta(seconds=ticks["count"])
+        ticks["count"] += 1
+        return value.isoformat(timespec="seconds")
+
+    monkeypatch.setattr(module, "now", ticking_now)
+    real_append = module.W._append_change_line
+    observed = {}
+
+    def observe_append(path, **kwargs):
+        if kwargs.get("change") == "traspaso_puesto_supervisora":
+            journal = module._read_journal(fl)
+            observed.update(state=journal["state"], relevo_id=journal["relevo_id"])
+        return real_append(path, **kwargs)
+
+    monkeypatch.setattr(module.W, "_append_change_line", observe_append)
+    _run_a_586c(module, fl, backups)
+    events = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    transfers = [
+        event for event in events if event["change"] == "traspaso_puesto_supervisora"
+    ]
+    assert len(transfers) == 1
+    transfer = transfers[0]
+    journal = json.loads((fl / "relevo_journal.json").read_text(encoding="utf-8"))
+    assert set(transfer) == {"ts", "by", "change", "detail", "reason"}
+    assert transfer["by"] == "SUP-1"
+    assert transfer["change"] == "traspaso_puesto_supervisora"
+    assert transfer["reason"] == "test"
+    assert transfer["detail"] == (
+        f"relevo_id={journal['relevo_id']}; old_supervisora=SUP-1; "
+        "new_supervisora=CO-10; incoming_coordinator=CO-11; "
+        "codes=TR-146Z-04A,IM-146Z-04A; "
+        "message_ids=00000000-0000-0000-0000-000000000091,"
+        "00000000-0000-0000-0000-000000000092"
+    )
+    assert observed == {"state": "A_DONE", "relevo_id": journal["relevo_id"]}
+
+
+def test_146z_m04b_sin_filas_del_puesto_no_hay_rastro(tmp_path: Path) -> None:
+    """M-04b: an ordinary CO-10 IM creates no supervisor-post transfer line.
+
+    Before: the isolated registry contains one unmarked IM owned by CO-10.
+    During: run phase A through the normal fixture path.
+    After: the journal is A_DONE and no transfer change exists.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    row = _146z_row(
+        "IM-146Z-04B",
+        "implantacion",
+        "00000000-0000-0000-0000-000000000093",
+        reporta_a=OUT_CODE,
+        nota="IM corriente",
+    )
+    _edit_registry_586c(fl, lambda data: data["sessions"].append(row))
+    _run_a_586c(module, fl, backups)
+    journal = json.loads((fl / "relevo_journal.json").read_text(encoding="utf-8"))
+    events = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert journal["state"] == "A_DONE"
+    assert not any(event["change"] == "traspaso_puesto_supervisora" for event in events)
+
+
+def test_146z_m05_error_original_y_registro_previamente_movido(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """M-05: the original append error observes the already-written move.
+
+    Before: one marked post row exists and all tracked bytes are captured.
+    During: write the real transfer line, record disk state, then raise one
+        saved error object.
+    After: pytest sees that same object, disk had CO-10 at failure time, and
+        phase-A restoration returns all tracked bytes.
+    """
+    module, fl, backups = _world_586c(tmp_path)
+    row = _146z_row("TR-146Z-05B", "triaje", "00000000-0000-0000-0000-000000000094")
+    _edit_registry_586c(fl, lambda data: data["sessions"].append(row))
+    before = _state_586c(fl)
+    real_append = module.W._append_change_line
+    error = RuntimeError("saved transfer failure")
+    observed = {}
+
+    def append_then_fail(path, **kwargs):
+        result = real_append(path, **kwargs)
+        if kwargs.get("change") == "traspaso_puesto_supervisora":
+            registry = json.loads(
+                (fl / "session_registry.json").read_text(encoding="utf-8")
+            )
+            observed["reporta_a"] = next(
+                item for item in registry["sessions"] if item["code"] == row["code"]
+            )["reporta_a"]
+            raise error
+        return result
+
+    monkeypatch.setattr(module.W, "_append_change_line", append_then_fail)
+    with pytest.raises(RuntimeError) as info:
+        _run_a_586c(module, fl, backups)
+    assert info.value is error
+    assert observed["reporta_a"] == OUT_CODE
+    assert _state_586c(fl) == before
+
+
 def test_argumentos_rutas_motor_fl_backups(tmp_path: Path) -> None:
     """Verify route arguments, validation codes, and the positive rehearsal path."""
     fl_dir = _make_fixtures(tmp_path)
