@@ -7,10 +7,13 @@ After: each case checks state, calls and boundary behavior.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +30,21 @@ def _clean_queue_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.delenv("COLA_PYTEST_PASE", raising=False)
     monkeypatch.delenv("COLA_PYTEST_FLIGHT_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _440h_short_tempdir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: pytest may redirect TEMP to a long sandbox path.
+    During: use the real short temporary directory for resultant checkouts and children.
+    After: pytest restores tempfile.tempdir and TEMP, TMP and TMPDIR automatically.
+    """
+    from tests.conftest import REAL_SYSTEM_TEMP
+
+    real_temp = str(REAL_SYSTEM_TEMP)
+    monkeypatch.setattr(tempfile, "tempdir", real_temp)
+    monkeypatch.setenv("TEMP", real_temp)
+    monkeypatch.setenv("TMP", real_temp)
+    monkeypatch.setenv("TMPDIR", real_temp)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1524,14 +1542,14 @@ def test_440g_q21_conflict_and_partial(tmp_path: Path) -> None:
     world = _new(tmp_path, "q21conflict")
     world.apunta("WOT-2026-440a", modo="cherry-pick")
     world.codigos["m1"] = [1]
-    _commit(
-        world.motor,
-        "src/WOT-2026-440a.py",
-        "motor version\n",
-        "motor conflict",
-    )
 
     def conflict(w: Mundo, argv: list[str], env: dict[str, str], out: Path) -> int:
+        _commit(
+            w.motor,
+            "src/WOT-2026-440a.py",
+            "motor version\n",
+            "motor conflict",
+        )
         candidate = argv[argv.index("--candidate") + 1]
         merge_base = _git(w.motor, "merge-base", "HEAD", candidate)
         subprocess.run(
@@ -1565,18 +1583,18 @@ def test_440g_q21_conflict_and_partial(tmp_path: Path) -> None:
     world.codigos["m1"] = [1]
     tree, _first = world.arbol("WOT-2026-440a")
     second = _commit(tree, "src/second.py", "second\n", "second window commit")
-    _commit(
-        world.motor,
-        "src/WOT-2026-440a.py",
-        "VALUE = 1\n",
-        "previo equivalente al primer commit",
-    )
     path = next(p for p in cola._entry_paths(world.flight) if "440a" in p.name)
     data = cola._entry(path)
     data["commit"] = second
     cola._atomic_write(path, data)
 
     def partial(w: Mundo, argv: list[str], _env: dict[str, str], out: Path) -> int:
+        _commit(
+            w.motor,
+            "src/WOT-2026-440a.py",
+            "VALUE = 1\n",
+            "previo equivalente al primer commit",
+        )
         out.write_text("FAIL partial history\n", encoding="utf-8")
         return 1
 
@@ -1970,3 +1988,615 @@ def test_440g_missing_script_does_not_stop_the_queue(mundo: Mundo) -> None:
     mundo.corre()
     assert _state(mundo, "WOT-2026-440a") == "no_verificable"
     assert _state(mundo, "WOT-2026-440b") == "integrada"
+
+
+def _440h_lines(changes: dict[int, str] | None = None) -> str:
+    """Before: changes maps line numbers to ASCII values. During: build 20 lines.
+    After: return a newline-terminated file for the toy Git repository.
+    """
+    values = changes or {}
+    return "".join(
+        f"{values.get(number, f'line {number}')}\n" for number in range(1, 21)
+    )
+
+
+def _440h_world(tmp_path: Path, name: str = "world") -> Mundo:
+    """Before: tmp_path is isolated. During: add the 440h files to M.
+    After: return a Mundo whose base contains a.txt and b.txt.
+    """
+    world = _new(tmp_path, name)
+    _commit(world.motor, "a.txt", _440h_lines(), "440h a")
+    _commit(world.motor, "b.txt", _440h_lines(), "440h b")
+    world.base = _git(world.motor, "rev-parse", "HEAD")
+    return world
+
+
+def _440h_delivery(world: Mundo, ticket: str, relative: str, content: str) -> None:
+    """Before: world has a base and a new ticket. During: create one delivery commit.
+    After: store the hand-made worktree and pointed SHA in world.arboles.
+    """
+    tree = world.root / f"manual_{ticket}"
+    _git(world.motor, "worktree", "add", "-q", "-b", ticket, str(tree), world.base)
+    sha = _commit(tree, relative, content, f"{ticket}: 440h delivery")
+    world.arboles[ticket] = (tree, sha)
+
+
+def _440h_delivery_many(
+    world: Mundo, ticket: str, files: list[tuple[str, str]]
+) -> None:
+    """Before: files describe ordered delivery commits. During: commit them by hand.
+    After: store the worktree and final delivery SHA for queue or prever.
+    """
+    tree = world.root / f"manual_{ticket}"
+    _git(world.motor, "worktree", "add", "-q", "-b", ticket, str(tree), world.base)
+    sha = world.base
+    for relative, content in files:
+        sha = _commit(tree, relative, content, f"{ticket}: 440h delivery {relative}")
+    world.arboles[ticket] = (tree, sha)
+
+
+def test_440h_h01_same_file_is_red_before_the_batch(tmp_path: Path) -> None:
+    """Before: M changes a.txt after the delivery is pointed. During: run the queue.
+    After: the entry is red before any fake batch call.
+    """
+    world = _440h_world(tmp_path, "h01")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h")
+    _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "440h motor")
+    world.codigos["m1"] = [1]
+    world.corre()
+    entry = world.entrada("WOT-2026-440h")
+    assert entry["estado"] == "roja_puerta", (
+        f"h-01 estado: {entry['estado']} {entry['detalle']}"
+    )
+    assert entry["detalle"].startswith("antes de la tanda: FAIL"), (
+        f"h-01 detalle: {entry['detalle']}"
+    )
+    assert "a.txt" in entry["detalle"], f"h-01 fichero: {entry['detalle']}"
+    assert world.llamadas == [], f"h-01 llamadas: {world.llamadas}"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["vacio", "mezcla", "conflicto", "ya_vacio", "largo", "fichero"],
+    ids=["vacio", "mezcla", "conflicto", "ya_vacio", "largo", "fichero"],
+)
+def test_440h_h16_only_a_proven_clash_is_red(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variant: str,
+) -> None:
+    """Before: one real or controlled preview has a candidate and M. During: call prever.
+    After: stdout has one verdict and rc separates proven conflicts from uncertainty.
+    """
+    world = _440h_world(tmp_path, f"h16-{variant}")
+    if variant in {"vacio", "mezcla", "conflicto"}:
+        _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+        commit = world.arboles["WOT-2026-440h"][1]
+        suffix = {
+            "vacio": "",
+            "mezcla": "Auto-merging a.txt",
+            "conflicto": "CONFLICT (content): Merge conflict in a.txt",
+        }[variant]
+        monkeypatch.setattr(
+            it,
+            "_resultant_tree_checkout",
+            lambda *args: (
+                None,
+                [
+                    "FAIL conflicto al previsualizar el cherry-pick en el checkout temporal: "
+                    + suffix
+                ],
+            ),
+        )
+    elif variant == "ya_vacio":
+        _440h_delivery_many(
+            world,
+            "WOT-2026-440h",
+            [
+                ("a.txt", _440h_lines({2: "same"})),
+                ("n.txt", "delivery\n"),
+            ],
+        )
+        commit = world.arboles["WOT-2026-440h"][1]
+        world.apunta("WOT-2026-440h")
+        _commit(world.motor, "a.txt", _440h_lines({2: "same"}), "440h already applied")
+    elif variant == "largo":
+        names = [f"long{number:02d}_{'x' * 50}.txt" for number in range(1, 7)]
+        for name in [*names, "zz.txt"]:
+            _commit(world.motor, name, _440h_lines(), f"440h base {name}")
+        world.base = _git(world.motor, "rev-parse", "HEAD")
+        files = [(name, _440h_lines({15: "delivery"})) for name in names]
+        files.append(("zz.txt", _440h_lines({2: "delivery"})))
+        _440h_delivery_many(world, "WOT-2026-440h", files)
+        commit = world.arboles["WOT-2026-440h"][1]
+        world.apunta("WOT-2026-440h")
+        for name in names:
+            _commit(world.motor, name, _440h_lines({2: "motor"}), f"440h motor {name}")
+        _commit(world.motor, "zz.txt", _440h_lines({2: "motor"}), "440h motor zz")
+    else:
+        _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+        commit = world.arboles["WOT-2026-440h"][1]
+        world.apunta("WOT-2026-440h")
+        monkeypatch.setattr(it, "_compare_blobs", lambda *args: (["a.txt"], {}))
+
+    if variant in {"vacio", "mezcla", "conflicto"}:
+        world.apunta("WOT-2026-440h")
+    capsys.readouterr()
+    rc = cola.main(
+        [
+            "prever",
+            "--motor-root",
+            str(world.motor),
+            "--commit",
+            commit,
+            "--modo",
+            "cherry-pick",
+        ],
+        world.entorno(),
+    )
+    output = capsys.readouterr().out
+    expected_rc = {
+        "vacio": 2,
+        "mezcla": 2,
+        "conflicto": 1,
+        "ya_vacio": 1,
+        "largo": 1,
+        "fichero": 2,
+    }[variant]
+    assert rc == expected_rc, f"h-16 rc: {rc}"
+    assert len(output.splitlines()) == 1, f"h-16 stdout: {output}"
+    expected_prefix = (
+        "FAIL" if variant in {"conflicto", "ya_vacio", "largo"} else "NO VERIFICABLE"
+    )
+    assert output.startswith(expected_prefix), f"h-16 stdout: {output}"
+    if variant == "largo":
+        assert "zz.txt" in output, f"h-16 fichero: {output}"
+    if variant in {"vacio", "mezcla"}:
+        assert "sin conflicto probado" in output, f"h-16 causa: {output}"
+    elif variant == "fichero":
+        assert "no se pudieron confirmar los ficheros" in output, (
+            f"h-16 causa: {output}"
+        )
+
+
+def test_440h_h02_conflict_is_red_before_the_batch(tmp_path: Path) -> None:
+    """Before: M and delivery edit the same line after pointing. During: run the queue.
+    After: the entry is a proven red conflict before any batch call.
+    """
+    world = _440h_world(tmp_path, "h02")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({2: "delivery"}))
+    world.apunta("WOT-2026-440h")
+    _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "440h motor")
+    world.codigos["m1"] = [1]
+    world.corre()
+    entry = world.entrada("WOT-2026-440h")
+    assert entry["estado"] == "roja_puerta", (
+        f"h-02 estado: {entry['estado']} {entry['detalle']}"
+    )
+    assert "CONFLICT" in entry["detalle"] and "a.txt" in entry["detalle"], (
+        f"h-02 detalle: {entry['detalle']}"
+    )
+    assert world.llamadas == [], f"h-02 llamadas: {world.llamadas}"
+    assert "[en conflicto: a.txt]" in entry["detalle"], (
+        f"h-02 ficheros: {entry['detalle']}"
+    )
+
+
+def test_440h_h03_stale_views_are_red_before_the_batch(tmp_path: Path) -> None:
+    """Before: M gets a canon without views after pointing. During: run the queue.
+    After: stale pillar views reject the entry before any batch call.
+    """
+    world = _440h_world(tmp_path, "h03")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h")
+    _commit(
+        world.motor,
+        ".agent/rules/common/vuelo_pilares.md",
+        "roto\n",
+        "440h canon",
+    )
+    world.codigos["m1"] = [1]
+    world.corre()
+    entry = world.entrada("WOT-2026-440h")
+    assert entry["estado"] == "roja_puerta", (
+        f"h-03 estado: {entry['estado']} {entry['detalle']}"
+    )
+    assert "vistas de pilares" in entry["detalle"], f"h-03 detalle: {entry['detalle']}"
+    assert world.llamadas == [], f"h-03 llamadas: {world.llamadas}"
+
+
+def test_440h_h04_no_clash_runs_the_batch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: M changes b.txt while delivery changes a.txt. During: run the queue.
+    After: one batch runs and the entry integrates.
+    """
+    world = _440h_world(tmp_path, "h04")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    _commit(world.motor, "b.txt", _440h_lines({2: "motor"}), "440h motor")
+    world.apunta("WOT-2026-440h")
+    world.codigos["m1"] = [1]
+    capsys.readouterr()
+    world.corre()
+    output = capsys.readouterr().out
+    batches = [call for call in world.llamadas if call["tipo"] == "guion"]
+    state = _state(world, "WOT-2026-440h")
+    assert len(batches) == 1, f"h-04 tanda: {world.llamadas}"
+    assert state == "integrada", f"h-04 estado: {state}"
+    assert "NO VERIFICABLE" not in output, f"h-04 medida: {output}"
+
+
+def test_440h_h05_ff_with_motor_ahead_is_red(tmp_path: Path) -> None:
+    """Before: an ff delivery is pointed before M advances. During: run the queue.
+    After: the fast-forward entry is red before any batch call.
+    """
+    world = _440h_world(tmp_path, "h05")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h", modo="ff")
+    _commit(world.motor, "b.txt", _440h_lines({2: "motor"}), "440h motor")
+    world.codigos["m1"] = [1]
+    world.corre()
+    state = _state(world, "WOT-2026-440h")
+    assert state == "roja_puerta", f"h-05 estado: {state}"
+    assert world.llamadas == [], f"h-05 llamadas: {world.llamadas}"
+
+
+def test_440h_h06_batch_only_entry_is_not_checked(tmp_path: Path) -> None:
+    """Before: a solo batch delivery clashes with M. During: run the queue.
+    After: the batch runs and no door is called.
+    """
+    world = _440h_world(tmp_path, "h06")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h", solo=True)
+    _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "440h motor")
+    world.codigos["m1"] = [1]
+    world.corre()
+    batches = [call for call in world.llamadas if call["tipo"] == "guion"]
+    state = _state(world, "WOT-2026-440h")
+    assert len(batches) == 1, f"h-06 tanda: {world.llamadas}"
+    assert state == "verde_sin_puerta", f"h-06 estado: {state}"
+
+
+@pytest.mark.parametrize(
+    "variant", ["rc2", "sin_fail", "plazo"], ids=["rc2", "sin_fail", "plazo"]
+)
+def test_440h_h07_not_measurable_runs_the_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variant: str,
+) -> None:
+    """Before: prever can be unverifiable, fail oddly or time out.
+    During: run each child-process variant. After: warn and consume one batch.
+    """
+    world = _440h_world(tmp_path, f"h07-{variant}")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h")
+    capsys.readouterr()
+    world.codigos["m1"] = [1]
+    programs = {
+        "rc2": "print('NO VERIFICABLE disco'); raise SystemExit(2)",
+        "sin_fail": "1/0",
+        "plazo": "import time; time.sleep(30)",
+    }
+    fake = tmp_path / f"prever-{variant}.py"
+    fake.write_text(programs[variant], encoding="ascii")
+    monkeypatch.setattr(cola, "__file__", str(fake))
+    if variant == "plazo":
+        monkeypatch.setattr(cola, "PREVER_TIMEOUT_SECONDS", 1)
+    world.corre()
+    output = capsys.readouterr().out
+    batches = [call for call in world.llamadas if call["tipo"] == "guion"]
+    warnings = [line for line in output.splitlines() if line.startswith("AVISO WOT-")]
+    state = _state(world, "WOT-2026-440h")
+    assert len(batches) == 1, f"h-07 tanda: {world.llamadas}"
+    assert len(warnings) == 1, f"h-07 aviso: {output}"
+    assert state == "integrada", f"h-07 estado: {state}"
+
+
+@pytest.mark.parametrize(
+    "variant", ["choque", "vistas", "sano"], ids=["choque", "vistas", "sano"]
+)
+def test_440h_h08_leaves_no_temporary_tree(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], variant: str
+) -> None:
+    """Before: one clash, stale-view and healthy world is prepared.
+    During: compare Git worktrees and motor state around the queue.
+    After: no temporary tree or motor mutation remains.
+    """
+    world = _440h_world(tmp_path, f"h08-{variant}")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h")
+    if variant == "vistas":
+        _commit(
+            world.motor,
+            ".agent/rules/common/vuelo_pilares.md",
+            "roto\n",
+            "440h canon",
+        )
+    elif variant == "choque":
+        _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "440h motor")
+    else:
+        _commit(world.motor, "b.txt", _440h_lines({2: "motor"}), "440h motor")
+    before_trees = _git(world.motor, "worktree", "list")
+    before_head = _git(world.motor, "rev-parse", "HEAD")
+    capsys.readouterr()
+    world.corre()
+    output = capsys.readouterr().out
+    after_trees = _git(world.motor, "worktree", "list")
+    after_head = _git(world.motor, "rev-parse", "HEAD")
+    clean = _git(world.motor, "status", "--porcelain")
+    state = _state(world, "WOT-2026-440h")
+    expected = "roja_tanda" if variant == "sano" else "roja_puerta"
+    assert after_trees == before_trees, f"h-08 arboles: {after_trees}"
+    assert after_head == before_head, f"h-08 HEAD: {after_head}"
+    assert clean == "", f"h-08 limpio: {clean}"
+    assert state == expected, f"h-08 estado: {state}"
+    assert "NO VERIFICABLE" not in output, f"h-08 medida: {output}"
+
+
+@pytest.mark.parametrize("variant", ["sigue", "pausa"], ids=["sigue", "pausa"])
+def test_440h_h09_the_queue_goes_on(tmp_path: Path, variant: str) -> None:
+    """Before: a red first entry and a healthy second entry are pointed.
+    During: run with or without the blocking-red option. After: queue behavior matches.
+    """
+    world = _440h_world(tmp_path, "h09")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    _440h_delivery(world, "WOT-2026-440i", "b.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h", bloquea=variant == "pausa")
+    world.apunta("WOT-2026-440i")
+    _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "440h motor")
+    world.codigos["m1"] = [1]
+    world.corre()
+    pausa = world.flight / "cola_pytest" / "pausa.json"
+    first = _state(world, "WOT-2026-440h")
+    second = _state(world, "WOT-2026-440i")
+    if variant == "sigue":
+        assert second == "integrada", f"h-09 segunda: {second}"
+        assert first == "roja_puerta", f"h-09 primera: {first}"
+        assert not pausa.exists(), f"h-09 pausa: {pausa.exists()}"
+    else:
+        assert pausa.exists(), f"h-09 pausa: {pausa.exists()}"
+        assert first == "roja_puerta", f"h-09 primera: {first}"
+        assert second == "apuntada", f"h-09 segunda: {second}"
+
+
+def test_440h_h13_judges_with_the_code_on_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: the in-process views checker is stale. During: run the queue.
+    After: disk code lets the batch pass and the entry integrates.
+    """
+    world = _440h_world(tmp_path, "h13")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h")
+    monkeypatch.setattr(
+        it,
+        "check_pilares_views",
+        lambda *args, **kwargs: (1, ["FAIL vistas viejas en memoria"]),
+    )
+    world.codigos["m1"] = [1]
+    capsys.readouterr()
+    world.corre()
+    output = capsys.readouterr().out
+    batches = [call for call in world.llamadas if call["tipo"] == "guion"]
+    state = _state(world, "WOT-2026-440h")
+    assert len(batches) == 1, f"h-13 tanda: {world.llamadas}"
+    assert state == "integrada", f"h-13 estado: {state}"
+    assert "NO VERIFICABLE" not in output, f"h-13 medida: {output}"
+
+
+@pytest.mark.parametrize("variant", ["rojo", "aviso"], ids=["rojo", "aviso"])
+def test_440h_h15_odd_text_does_not_kill_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    """Before: a child emits UTF-8 replacement text. During: run under cp1252.
+    After: the runner emits ASCII escapes and remains successful.
+    """
+    world = _440h_world(tmp_path, f"h15-{variant}")
+    if variant == "rojo":
+        _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+        _440h_delivery(world, "WOT-2026-440i", "b.txt", _440h_lines({15: "delivery"}))
+        world.apunta("WOT-2026-440h")
+        world.apunta("WOT-2026-440i")
+        first = world.entrada("WOT-2026-440h")
+        first_commit = first["commit"]
+        fake_body = (
+            "import sys\n"
+            f"first = {first_commit!r}\n"
+            "commit = sys.argv[sys.argv.index('--commit') + 1]\n"
+            "if commit == first:\n"
+            "    sys.stdout.buffer.write(b'FAIL conflicto \\xef\\xbf\\xbd a.txt\\n')\n"
+            "    raise SystemExit(1)\n"
+            "raise SystemExit(0)\n"
+        )
+        fake = tmp_path / "prever-odd-rojo.py"
+        fake.write_text(fake_body, encoding="ascii")
+        monkeypatch.setattr(cola, "__file__", str(fake))
+        world.codigos["m1"] = [1]
+        output_buffer = io.BytesIO()
+        output_stream = io.TextIOWrapper(output_buffer, encoding="cp1252")
+        with contextlib.redirect_stdout(output_stream):
+            rc = world.corre()
+        output_stream.flush()
+        output = output_buffer.getvalue()
+        second = world.entrada("WOT-2026-440i")
+        first_state = world.entrada("WOT-2026-440h")
+        assert second["estado"] == "integrada", f"h-15 segunda: {second}"
+        assert first_state["estado"] == "roja_puerta", f"h-15 primera: {first_state}"
+        assert "\\ufffd" in first_state["detalle"], (
+            f"h-15 detalle: {first_state['detalle']}"
+        )
+        assert rc == 0, f"h-15 rc: {rc}"
+        assert b"\\ufffd" in output, f"h-15 bytes: {output!r}"
+    else:
+        _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+        world.apunta("WOT-2026-440h")
+        fake = tmp_path / "prever-odd-aviso.py"
+        fake.write_bytes(
+            b"import sys\n"
+            b"sys.stdout.buffer.write(b'NO VERIFICABLE \\xef\\xbf\\xbd\\n')\n"
+            b"raise SystemExit(2)\n"
+        )
+        monkeypatch.setattr(cola, "__file__", str(fake))
+        world.codigos["m1"] = [1]
+        output_buffer = io.BytesIO()
+        output_stream = io.TextIOWrapper(output_buffer, encoding="cp1252")
+        with contextlib.redirect_stdout(output_stream):
+            rc = world.corre()
+        output_stream.flush()
+        output = output_buffer.getvalue()
+        batches = [call for call in world.llamadas if call["tipo"] == "guion"]
+        state = _state(world, "WOT-2026-440h")
+        assert len(batches) == 1, f"h-15 tanda: {world.llamadas}"
+        assert state == "integrada", f"h-15 estado: {state}"
+        assert rc == 0, f"h-15 rc: {rc}"
+        assert b"\\ufffd" in output, f"h-15 bytes: {output!r}"
+
+
+def test_440h_h17_withdrawal_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: prever withdraws the entry in a child process. During: run the queue.
+    After: withdrawal wins over the stale FAIL result without a batch call.
+    """
+    world = _440h_world(tmp_path, "h17")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    world.apunta("WOT-2026-440h")
+    real_program = Path(cola.__file__).resolve()
+    entry = world.entrada("WOT-2026-440h")
+    fake = tmp_path / "prever-withdraw.py"
+    fake.write_text(
+        "import subprocess, sys\n"
+        f"subprocess.run([sys.executable, {str(real_program)!r}, 'retirar', "
+        f"'--flight-dir', {str(world.flight)!r}, '--entrada', {entry['id']!r}], "
+        "check=False)\n"
+        "print('FAIL x')\n"
+        "raise SystemExit(1)\n",
+        encoding="ascii",
+    )
+    monkeypatch.setattr(cola, "__file__", str(fake))
+    rc = world.corre()
+    state = _state(world, "WOT-2026-440h")
+    assert state == "retirada", f"h-17 estado: {state}"
+    assert world.llamadas == [], f"h-17 llamadas: {world.llamadas}"
+    assert rc == 0, f"h-17 rc: {rc}"
+
+
+@pytest.mark.parametrize("variant", ["cruce", "sin_medir"], ids=["cruce", "sin_medir"])
+def test_440h_h10_pointing_warns_about_live_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], variant: str
+) -> None:
+    """Before: live and finished entries or an unreadable live commit are prepared.
+    During: point a new delivery and capture the warning channel.
+    After: one warning is emitted and stdout contains only the new entry id.
+    """
+    world = _440h_world(tmp_path, f"h10-{variant}")
+    if variant == "cruce":
+        _440h_delivery(world, "WOT-2026-440a", "a.txt", _440h_lines({15: "delivery"}))
+        _440h_delivery(world, "WOT-2026-440b", "a.txt", _440h_lines({15: "delivery"}))
+        world.apunta("WOT-2026-440a")
+        world.apunta("WOT-2026-440b")
+        finished_path = next(
+            path
+            for path in cola._entry_paths(world.flight)
+            if path.name.endswith("WOT-2026-440b.json")
+        )
+        finished = cola._entry(finished_path)
+        assert finished is not None, f"h-10 terminado: {finished}"
+        finished["estado"] = "integrada"
+        cola._atomic_write(finished_path, finished)
+        _440h_delivery(world, "WOT-2026-440c", "a.txt", _440h_lines({15: "delivery"}))
+        live_id = world.entrada("WOT-2026-440a")["id"]
+        expected_file = "a.txt"
+    else:
+        _440h_delivery(world, "WOT-2026-440a", "a.txt", _440h_lines({15: "delivery"}))
+        world.apunta("WOT-2026-440a")
+        unreadable_path = next(
+            path
+            for path in cola._entry_paths(world.flight)
+            if path.name.endswith("WOT-2026-440a.json")
+        )
+        unreadable = cola._entry(unreadable_path)
+        assert unreadable is not None, f"h-10 entrada: {unreadable}"
+        unreadable["commit"] = "f" * 40
+        cola._atomic_write(unreadable_path, unreadable)
+        _440h_delivery(world, "WOT-2026-440b", "b.txt", _440h_lines({15: "delivery"}))
+        live_id = world.entrada("WOT-2026-440a")["id"]
+        expected_file = "sin medir"
+    capsys.readouterr()
+    rc = world.apunta("WOT-2026-440c" if variant == "cruce" else "WOT-2026-440b")
+    captured = capsys.readouterr()
+    avisos = [line for line in captured.err.splitlines() if line.startswith("AVISO")]
+    new_id = world.entrada("WOT-2026-440c" if variant == "cruce" else "WOT-2026-440b")[
+        "id"
+    ]
+    assert len(avisos) == 1, f"h-10 avisos: {avisos}"
+    assert live_id in avisos[0] and expected_file in avisos[0], (
+        f"h-10 avisos: {avisos[0]}"
+    )
+    assert rc == 0, f"h-10 rc: {rc}"
+    assert captured.out.splitlines() == [new_id], f"h-10 stdout: {captured.out}"
+
+
+def test_440h_h11_pointing_warns_about_the_motor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: M changes one delivery file after its base. During: point the delivery.
+    After: only that M overlap is warned and stdout remains the entry id.
+    """
+    world = _440h_world(tmp_path, "h11")
+    _440h_delivery_many(
+        world,
+        "WOT-2026-440h",
+        [
+            ("a.txt", _440h_lines({15: "delivery"})),
+            ("n.txt", "delivery\n"),
+        ],
+    )
+    _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "440h motor")
+    capsys.readouterr()
+    rc = world.apunta("WOT-2026-440h")
+    captured = capsys.readouterr()
+    avisos = [line for line in captured.err.splitlines() if line.startswith("AVISO")]
+    entry_id = world.entrada("WOT-2026-440h")["id"]
+    assert len(avisos) == 1, f"h-11 avisos: {avisos}"
+    assert "M ya cambio" in avisos[0] and "a.txt" in avisos[0], (
+        f"h-11 avisos: {avisos[0]}"
+    )
+    assert "n.txt" not in avisos[0], f"h-11 avisos: {avisos[0]}"
+    assert rc == 0, f"h-11 rc: {rc}"
+    assert captured.out.splitlines() == [entry_id], f"h-11 stdout: {captured.out}"
+
+
+def test_440h_h12_a_failed_warning_does_not_stop_pointing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: the warning helper raises while a valid delivery is prepared.
+    During: point it through the guarded warning path. After: the entry survives.
+    """
+    world = _440h_world(tmp_path, "h12")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        """Before: the crossing check is called. During: raise a runtime failure.
+        After: pointing must receive no exception from this helper.
+        """
+        raise RuntimeError("juguete de h12")
+
+    monkeypatch.setattr(cola, "_cruces", fail, raising=False)
+    capsys.readouterr()
+    rc = world.apunta("WOT-2026-440h")
+    captured = capsys.readouterr()
+    entry = world.entrada("WOT-2026-440h")
+    avisos = [line for line in captured.err.splitlines() if line.startswith("AVISO")]
+    assert rc == 0, f"h-12 rc: {rc}"
+    assert entry["estado"] == "apuntada", f"h-12 guardada: {entry}"
+    assert len(avisos) == 1 and "sin medir" in avisos[0], f"h-12 aviso: {avisos}"
+    assert captured.out.splitlines() == [entry["id"]], f"h-12 stdout: {captured.out}"

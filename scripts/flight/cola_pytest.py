@@ -2,9 +2,9 @@
 """Cola secuencial de tandas y puertas de integracion.
 
 Uso: ``cola_pytest.py apuntar ...`` (rc 0/2), ``paso ...`` (rc 0/1/2/75),
-``correr ...`` (rc 0/2/3), ``retirar ...`` (rc 0/2), ``pausar ...`` y
-``reanudar ...`` (rc 0), o ``estado ...`` (rc 0). Cada orden escribe una causa
-ASCII cuando rechaza una operacion; una entrada no se integra ante duda.
+``correr ...`` (rc 0/2/3), ``prever ...`` (rc 0/1/2), ``retirar ...`` (rc 0/2),
+``pausar ...`` y ``reanudar ...`` (rc 0), o ``estado ...`` (rc 0). Cada orden
+escribe una causa ASCII cuando rechaza una operacion; no se integra ante duda.
 
 Before: el llamador proporciona un vuelo, un motor y, para cada operacion, las
     rutas declaradas por la ficha del vuelo.
@@ -719,6 +719,11 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--hasta", required=True)
     run.add_argument("--bash", required=True)
 
+    ask = subs.add_parser("prever", allow_abbrev=False)
+    ask.add_argument("--motor-root", required=True)
+    ask.add_argument("--commit", required=True)
+    ask.add_argument("--modo", choices=("cherry-pick", "ff"), required=True)
+
     withdraw = subs.add_parser("retirar", allow_abbrev=False)
     withdraw.add_argument("--flight-dir", required=True)
     withdraw.add_argument("--entrada", required=True)
@@ -778,8 +783,8 @@ def _check_live_duplicate(paths: list[Path], ticket: str) -> None:
 
 def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
     """Before: args contiene todos los requisitos de una entrada nueva.
-    During: valida roster, arbol, guion y duplicados bajo un unico cerrojo.
-    After: imprime el id y devuelve 0, o lanza una causa rc 2.
+    During: valida y guarda la entrada bajo cerrojo, luego mide cruces fuera de el.
+    After: imprime el id, avisa sin cambiar rc ni stdout y devuelve 0.
     """
     solo = bool(args.solo_tanda)
     steps = _validate_pointing(args, solo)
@@ -842,6 +847,13 @@ def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
             },
         )
     print(entry_id)
+    if not solo:
+        try:
+            avisos = _cruces(flight, motor, entry_id)
+        except Exception as exc:
+            avisos = [f"AVISO choques sin medir: {exc!r}"]
+        for aviso in avisos:
+            print(_ascii(aviso), file=sys.stderr)
     return 0
 
 
@@ -1739,6 +1751,257 @@ def _script_problem(data: dict[str, Any]) -> str | None:
     return None
 
 
+PREVER_TIMEOUT_SECONDS = 600
+
+
+def _ascii(text: str) -> str:
+    """Before: text es texto de una herramienta externa. During: codifica ASCII.
+    After: devuelve texto imprimible ASCII sin perder caracteres no ASCII.
+    """
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _confirma_distintos(tree: Path, commit: str, mismatches: list[str]) -> str:
+    """Before: mismatches son rutas que parecen distintas en el checkout resultante.
+    During: confirma las diferencias con Git en disco.
+    After: devuelve un rechazo o una causa no verificable.
+    """
+    rc, output = _git(
+        tree,
+        "--literal-pathspecs",
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "HEAD",
+        commit,
+        "--",
+        *mismatches,
+    )
+    distintos = output.splitlines()
+    if rc != 0 or not distintos:
+        return "NO VERIFICABLE no se pudieron confirmar los ficheros distintos"
+    return "FAIL M ya cambio estos ficheros: " + ", ".join(distintos)
+
+
+def _conflicto(motor: Path, head: str, commit: str, line: str) -> str:
+    """Before: line es el motivo truncado de un checkout resultante fallido.
+    During: pregunta siempre a Git y despues clasifica el texto de la puerta.
+    After: devuelve un conflicto probado, el FAIL original o una causa no verificable.
+    """
+    rc, output = _git(
+        motor,
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        head,
+        commit,
+    )
+    if rc == 1:
+        return f"{line} [en conflicto: {', '.join(output.splitlines()[1:])}]"
+    text = line.partition(":")[2]
+    if "CONFLICT (" in text or "You are currently cherry-picking" in text:
+        return line
+    return f"NO VERIFICABLE cherry-pick de prueba fallido sin conflicto probado: {line}"
+
+
+def _juzga_arbol(motor: Path, tree: Path, commit: str, paths: list[str]) -> str | None:
+    """Before: tree es el checkout resultante de aplicar commit sobre M.
+    During: comprueba blobs y vistas usando el codigo de la puerta en disco.
+    After: devuelve None si no ve rechazo o el motivo contractual.
+    """
+    from scripts.flight import integrate_ticket as puerta
+
+    mismatches, _ = puerta._compare_blobs(tree, "HEAD", commit, paths)
+    if mismatches:
+        return _confirma_distintos(tree, commit, mismatches)
+    rc, lines = puerta.check_pilares_views(
+        tree, canon_required=(motor / puerta.PILARES_CANON_REL).exists()
+    )
+    return None if rc == 0 else lines[0]
+
+
+def _rechazo_previsto(motor: Path, commit: str, modo: str) -> str | None:
+    """Before: commit y modo describen la entrega que se quiere anticipar.
+    During: reproduce la aplicacion y las comprobaciones de la puerta sin mover M.
+    After: devuelve None, FAIL o NO VERIFICABLE y retira siempre el checkout.
+    """
+    from scripts.flight import integrate_ticket as puerta
+
+    rc, head = _git(motor, "rev-parse", "HEAD")
+    if rc != 0:
+        return "NO VERIFICABLE HEAD del motor ilegible"
+    rc, _ancestor = _git(motor, "merge-base", "--is-ancestor", commit, head)
+    if rc == 0:
+        return None
+    if rc != 1:
+        return "NO VERIFICABLE no se pudo comprobar la ancestria"
+    rc, base = _git(motor, "merge-base", head, commit)
+    if rc != 0 or not base:
+        return "NO VERIFICABLE sin antepasado comun con M"
+    if modo == "ff" and base != head:
+        return "FAIL M avanzo y la entrega no permite fast-forward"
+    rc, paths, output = puerta._changed_paths(motor, base, commit)
+    if rc != 0:
+        return f"NO VERIFICABLE rutas de la entrega: {output[:200]}"
+    tree, lines = puerta._resultant_tree_checkout(
+        motor,
+        "cherry-pick" if modo == "cherry-pick" else "integrate",
+        head,
+        commit,
+        base,
+    )
+    if tree is None:
+        if not lines:
+            return "NO VERIFICABLE checkout resultante ilegible"
+        return _conflicto(motor, head, commit, lines[0])
+    try:
+        return _juzga_arbol(motor, tree, commit, paths)
+    finally:
+        puerta._remove_resultant_tree(motor, tree)
+
+
+def _prever(args: argparse.Namespace) -> int:
+    """Before: args trae motor, commit y modo. During: juzga la entrega en disco.
+    After: imprime un unico veredicto ASCII y devuelve 0, 1 o 2.
+    """
+    if not COMMIT_RE.fullmatch(args.commit):
+        raise RechazoError("prever", "el commit no son 40 hexadecimales")
+    with contextlib.redirect_stdout(sys.stderr):
+        rejection = _rechazo_previsto(
+            Path(args.motor_root).resolve(), args.commit, args.modo
+        )
+    verdict = _ascii(" ".join((rejection or "OK la puerta no la rechazaria").split()))
+    print(verdict)
+    if verdict.startswith("FAIL"):
+        return 1
+    return 0 if rejection is None else 2
+
+
+def _pregunta_previa(motor: Path, chosen: dict[str, Any]) -> str | None:
+    """Before: chosen contiene commit y modo. During: ejecuta prever en proceso nuevo.
+    After: devuelve None, FAIL o NO VERIFICABLE sin propagar fallos del hijo.
+    """
+    import tempfile
+
+    argv = [sys.executable, str(Path(__file__).resolve()), "prever"]
+    argv.extend(["--motor-root", str(motor), "--commit", chosen["commit"]])
+    argv.extend(["--modo", chosen["modo"]])
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            result = subprocess.run(  # noqa: S603
+                argv,
+                cwd=str(motor),
+                env=_clean_env({"PYTHONUTF8": "1"}),
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                timeout=PREVER_TIMEOUT_SECONDS,
+                check=False,
+            )
+            out.seek(0)
+            stdout = _ascii(out.read().decode("utf-8", errors="replace"))
+            err.seek(0)
+            stderr = _ascii(err.read().decode("utf-8", errors="replace"))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"NO VERIFICABLE comprobacion previa: {_ascii(str(exc))}"
+    first = next((line.strip() for line in stdout.splitlines() if line.strip()), "")
+    if result.returncode == 0:
+        return None
+    if result.returncode == 1 and first.startswith("FAIL"):
+        return first
+    fallback = next(
+        (line.strip() for line in reversed(stderr.splitlines()) if line.strip()), ""
+    )
+    detail = first or fallback
+    return f"NO VERIFICABLE comprobacion previa: rc={result.returncode}{' ' + detail if detail else ''}"
+
+
+def _descarta(
+    flight: Path, motor: Path, chosen: dict[str, Any], entorno: Entorno
+) -> bool:
+    """Before: chosen es la entrada siguiente. During: comprueba el rechazo previo.
+    After: cierra en roja_puerta la entrada rechazada o deja que consuma su tanda.
+    """
+    if chosen.get("solo_tanda"):
+        return False
+    rejection = _pregunta_previa(motor, chosen)
+    if rejection is None:
+        return False
+    if not rejection.startswith("FAIL"):
+        print(f"AVISO {chosen['ticket']}: {rejection}")
+        return False
+    detail = f"antes de la tanda: {rejection}"
+    changed = _transition(
+        flight,
+        chosen["id"],
+        {"apuntada"},
+        "roja_puerta",
+        detail,
+        entorno.ahora(),
+    )
+    if changed:
+        print(f"{chosen['ticket']}: {detail}")
+    return True
+
+
+def _rutas_entrega(motor: Path, head: str, commit: str) -> tuple[str, set[str]] | None:
+    """Before: head y commit identifican M y una entrega candidata.
+    During: resuelve su base comun y lista las rutas modificadas por la entrega.
+    After: devuelve la base y sus rutas, o None si Git no permite medirlas.
+    """
+    rc, base = _git(motor, "merge-base", head, commit)
+    if rc != 0 or not base:
+        return None
+    rc, output = _git(motor, "diff", "--no-renames", "--name-only", base, commit)
+    if rc != 0:
+        return None
+    return base, set(output.splitlines())
+
+
+def _cruces(flight: Path, motor: Path, entry_id: str) -> list[str]:
+    """Before: entry_id identifica una entrada recien guardada.
+    During: compara sus rutas con M y con otras entradas vivas sin escribir estado.
+    After: devuelve avisos de cruces o de medicion imposible.
+    """
+    entry = _entry(_queue_dir(flight) / f"{entry_id}.json") or {"commit": ""}
+    rc, head = _git(motor, "rev-parse", "HEAD")
+    if rc != 0 or not head:
+        return ["AVISO choques sin medir: HEAD de M ilegible"]
+    rutas = _rutas_entrega(motor, head, entry["commit"])
+    if rutas is None:
+        return ["AVISO choques sin medir: git no lista sus ficheros"]
+    base, propias = rutas
+    rc, output = _git(motor, "diff", "--no-renames", "--name-only", base, head)
+    if rc != 0:
+        return ["AVISO M sin medir: git no lista cambios de M"]
+    en_m = propias & set(output.splitlines())
+    avisos: list[str] = []
+    if en_m:
+        avisos.append(
+            "AVISO M ya cambio ficheros de la entrega: " + ", ".join(sorted(en_m))
+        )
+    for path in _entry_paths(flight):
+        otra = _entry(path)
+        if otra is None or otra.get("id") == entry_id:
+            continue
+        if otra.get("estado") not in LIVE_STATES or otra.get("solo_tanda"):
+            continue
+        suyos = _rutas_entrega(motor, head, otra["commit"])
+        if suyos is None:
+            avisos.append(
+                f"AVISO sin medir contra {otra['id']}: git no lista sus ficheros"
+            )
+            continue
+        comunes = propias & suyos[1]
+        if comunes:
+            avisos.append(
+                f"AVISO comparte ficheros con {otra['id']}: "
+                + ", ".join(sorted(comunes))
+            )
+    return avisos
+
+
 def _run_entry(
     flight: Path,
     project: Path,
@@ -1835,6 +2098,8 @@ def _run_queue(
                 problem,
                 entorno.ahora(),
             )
+            continue
+        if _descarta(flight, motor, chosen, entorno):
             continue
         _run_entry(flight, project, motor, bash, chosen, queue_lock, entorno)
 
@@ -2083,6 +2348,8 @@ def _dispatch(args: argparse.Namespace, raw: list[str], entorno: Entorno) -> int
         result = _paso(args, entorno, raw)
     elif args.comando == "correr":
         result = _correr(args, entorno)
+    elif args.comando == "prever":
+        result = _prever(args)
     elif args.comando == "retirar":
         result = _retirar(args, entorno)
     elif args.comando == "pausar":
@@ -2105,7 +2372,18 @@ def main(argv: list[str] | None = None, entorno: Entorno | None = None) -> int:
         args = _parser().parse_args(raw)
     except SystemExit as exc:
         code = int(exc.code) if isinstance(exc.code, int) else 2
-        if code == 2 and raw and raw[0] in {"apuntar", "paso", "correr", "retirar"}:
+        if (
+            code == 2
+            and raw
+            and raw[0]
+            in {
+                "apuntar",
+                "paso",
+                "correr",
+                "prever",
+                "retirar",
+            }
+        ):
             print(f"NO VERIFICABLE {raw[0]}: argumentos ilegibles")
         return code
     try:
