@@ -398,3 +398,162 @@ def test_cli_migrate_push_sin_repo_root_se_niega(tmp_path: Path, monkeypatch):
     )
     assert record.read_bytes() == before
     assert not list(tmp_path.glob(record.name + ".bak.*"))
+
+
+@pytest.mark.parametrize(
+    "condicion",
+    ["usuario", "fecha:2027-01-15", "ticket:WOT-2026-1a", "push:motor", "push:destino"],
+    ids=["usuario", "fecha", "ticket", "push_motor", "push_destino"],
+)
+def test_582b_b01_acepta(tmp_path: Path, condicion: str) -> None:
+    """Before: el alta recibe una condicion medible admisible.
+    During: ejecuta registrar_od.main por la CLI y lee la fila escrita.
+    After: rc es cero y la fila conserva la condicion solicitada (DoD b-01).
+    """
+    record = _record(tmp_path)
+    values = _args(condicion_medible=condicion)
+    argv = ["add", "--registro", str(record)]
+    for key, value in values.items():
+        argv.extend(["--" + key.replace("_", "-"), value])
+    assert registrar_od.main(argv) == 0
+    row = json.loads(record.read_text(encoding="utf-8"))
+    assert row["condicion_medible"] == condicion
+
+
+@pytest.mark.parametrize(
+    "condicion",
+    [
+        "cuando toque",
+        "usuario cuando pueda",
+        "Usuario",
+        "usuario\n",
+        "ticket:",
+        "ticket: WOT-2026-1a",
+        "ticket:cuando cierre",
+        "push:otro",
+        "fecha:manana",
+        "fecha:2027-02-30",
+    ],
+    ids=[
+        "prosa",
+        "usuario_prosa",
+        "mayuscula",
+        "salto",
+        "ticket_vacio",
+        "ticket_espacio",
+        "ticket_prosa",
+        "push_otro",
+        "fecha_prosa",
+        "fecha_inexistente",
+    ],
+)
+def test_582b_b01_b02_rechaza_sin_escribir(
+    tmp_path: Path,
+    condicion: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: el registro existente termina en CRLF y la condicion no es medible.
+    During: intenta el alta por CLI y captura su salida y los nombres del directorio.
+    After: rc es uno, no cambia ningun byte ni crea artefactos, y explica las formas
+        admitidas y el uso de --que (DoD b-01, b-02).
+    """
+    record = _record(tmp_path)
+    record.write_bytes(b'{"id":"OD-old","estado":"HECHA"}\r\n')
+    before = record.read_bytes()
+    before_files = sorted(path.name for path in tmp_path.iterdir())
+    locked_calls = []
+    original_locked = registrar_od._locked
+
+    def observe_locked(path: Path):
+        locked_calls.append(path)
+        return original_locked(path)
+
+    monkeypatch.setattr(registrar_od, "_locked", observe_locked)
+    values = _args(condicion_medible=condicion)
+    argv = ["add", "--registro", str(record)]
+    for key, value in values.items():
+        argv.extend(["--" + key.replace("_", "-"), value])
+    assert registrar_od.main(argv) == 1
+    error = capsys.readouterr().err
+    assert record.read_bytes() == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == before_files
+    for fragment in (
+        "usuario",
+        "fecha:AAAA-MM-DD",
+        "ticket:<id>",
+        "push:motor",
+        "push:destino",
+        "--que",
+    ):
+        assert fragment in error
+    assert locked_calls == []
+
+
+def test_582b_b01_rechaza_en_estado_cerrado(tmp_path: Path) -> None:
+    """Before: existen altas cerradas con una condicion no medible.
+    During: prueba HECHA por CLI y DESCARTADA con motivo mediante add.
+    After: ambas devuelven rc uno y conservan el registro (DoD b-01).
+    """
+    hecha = _record(tmp_path)
+    before_hecha = hecha.read_bytes()
+    argv = [
+        "add",
+        "--registro",
+        str(hecha),
+        "--que",
+        "hacer",
+        "--dueno",
+        "CO",
+        "--condicion-disparo",
+        "ahora",
+        "--artefacto-esperado",
+        "evidencia",
+        "--origen",
+        "ticket",
+        "--estado",
+        "HECHA",
+        "--registrada-por",
+        "test",
+        "--condicion-medible",
+        "cuando toque",
+    ]
+    assert registrar_od.main(argv) == 1
+    assert hecha.read_bytes() == before_hecha
+
+    discarded_dir = tmp_path / "descartada"
+    discarded_dir.mkdir()
+    descartada = _record(discarded_dir)
+    values = _args(
+        estado="DESCARTADA", motivo="decision", condicion_medible="cuando toque"
+    )
+    values.pop("backlog_ref")
+    before_descartada = descartada.read_bytes()
+    assert registrar_od.add(descartada, values) == 1
+    assert descartada.read_bytes() == before_descartada
+
+
+def test_582b_b02_campos_vacios_conserva_su_salida(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: --que esta vacio y la condicion tambien seria no medible.
+    During: ejecuta el alta por CLI.
+    After: rc es uno, no escribe y mantiene stderr vacio (DoD b-02).
+    """
+    record = _record(tmp_path)
+    values = _args(que="", condicion_medible="cuando toque")
+    argv = ["add", "--registro", str(record)]
+    for key, value in values.items():
+        argv.extend(["--" + key.replace("_", "-"), value])
+    assert registrar_od.main(argv) == 1
+    assert record.read_bytes() == b""
+    assert capsys.readouterr().err == ""
+
+
+def test_582b_paridad_formato_ticket() -> None:
+    """Before: ambas expresiones declaran el formato de referencia de ticket.
+    During: extrae el trozo de ticket de CONDICION_RE.
+    After: el texto extraido coincide por igualdad con BACKLOG_REF_RE.
+    """
+    ticket_pattern = registrar_od.od.CONDICION_RE.pattern.rsplit("|ticket:", 1)[1]
+    assert ticket_pattern == registrar_od.BACKLOG_REF_RE.pattern

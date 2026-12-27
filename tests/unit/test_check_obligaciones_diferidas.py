@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -125,3 +128,187 @@ def test_measure_conditions_ignora_en_curso(tmp_path: Path):
         [_new(estado="EN_CURSO")], tmp_path, tmp_path, {}
     )
     assert done == set() and unmeasured == set()
+
+
+def _582b_git(repo: Path, *args: str) -> str:
+    """Before: repo es un repositorio git de juguete ya inicializado.
+    During: ejecuta git con identidad explicita, -C <repo>, check y captura.
+    After: devuelve stdout tras ejecutar correctamente el comando (DoD b-06).
+    """
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout
+
+
+def _582b_ob_context(tmp_path: Path):
+    """Before: tmp_path esta vacio.
+    During: crea destino y motor git con upstream y un commit local no publicado.
+    After: devuelve el contexto OB, el registro y backlog.md reales (DoD b-03..b-06).
+    """
+    from scripts.flight import close_pipeline as cp
+
+    motor = tmp_path / "motor"
+    destino = tmp_path / "destino"
+    for repo in (motor, destino):
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        _582b_git(repo, "commit", "--allow-empty", "-m", "base")
+        bare = Path(str(repo) + ".git")
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        _582b_git(repo, "remote", "add", "origin", str(bare))
+        _582b_git(repo, "push", "-q", "-u", "origin", "main")
+        _582b_git(repo, "commit", "--allow-empty", "-m", "local")
+    collaboration = destino / ".agent" / "collaboration"
+    archive = collaboration / "_archive"
+    archive.mkdir(parents=True)
+    backlog = collaboration / "backlog.md"
+    backlog.write_text(
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| Alta | WOT-2026-1a | vivo | x | pending | WOT-2026-3c | x | - |\n",
+        encoding="utf-8",
+    )
+    (archive / "backlog_done.md").write_text(
+        "| Alta | WOT-2026-2b | hecho; cita a WOT-2026-1a |\n", encoding="utf-8"
+    )
+    flight = destino / ".agent" / "runtime" / "flight" / "ob"
+    flight.mkdir(parents=True)
+    record = flight / "OBLIGACIONES_DIFERIDAS_test.jsonl"
+    record.write_text("", encoding="utf-8")
+    context = cp.PhaseContext(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="ob",
+        state_path=destino / "state.json",
+        repo_roots={"motor": motor, "destino": destino},
+    )
+    assert not (
+        motor / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    ).exists()
+    return context, record, backlog, motor, destino
+
+
+def _582b_ob_verdict(context, record: Path, condition: str) -> str:
+    """Before: context y record pertenecen a un fixture OB real.
+    During: escribe una obligacion y ejecuta la barrera de cierre.
+    After: devuelve el veredicto emitido por la barrera (DoD b-03..b-06).
+    """
+    from scripts.flight import close_pipeline as cp
+
+    row = _new(condicion_medible=condition, backlog_ref="WOT-2026-1a")
+    record.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()):
+        return cp._run_obligations_barrier(context, {"cierre_vuelo": True})["verdict"]
+
+
+def test_582b_b03_ticket_vivo_citado_en_el_archivo(tmp_path: Path) -> None:
+    """Before: backlog.md contiene una fila viva y el archivo cita el mismo ticket.
+    During: ejecuta la barrera OB con ticket:WOT-2026-1a.
+    After: la fila viva prevalece y el veredicto es GREEN (DoD b-03).
+    """
+    context, record, _backlog, _motor, _destino = _582b_ob_context(tmp_path)
+    assert "WOT-2026-1a" in (
+        context.project_root / ".agent/collaboration/_archive/backlog_done.md"
+    ).read_text(encoding="utf-8")
+    assert _582b_ob_verdict(context, record, "ticket:WOT-2026-1a") == "GREEN"
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("ticket:WOT-2026-2b", "FAIL"),
+        ("ticket:WOT-2026-3c", "NO_VERIFICABLE"),
+        ("ticket:WOT-2026-9z", "NO_VERIFICABLE"),
+    ],
+    ids=["archivado", "depende_de", "desconocido"],
+)
+def test_582b_b04_lo_demas_como_hoy(
+    tmp_path: Path, condition: str, expected: str
+) -> None:
+    """Before: el ticket no tiene una fila viva en la segunda celda.
+    During: mide la condicion mediante la barrera OB.
+    After: conserva FAIL o NO_VERIFICABLE segun el archivo y la legibilidad (DoD b-04).
+    """
+    context, record, _backlog, _motor, _destino = _582b_ob_context(tmp_path)
+    assert _582b_ob_verdict(context, record, condition) == expected
+
+
+@pytest.mark.parametrize(
+    ("ticket", "payload", "expected"),
+    [
+        ("WOT-2026-2b", None, "FAIL"),
+        ("WOT-2026-9z", None, "NO_VERIFICABLE"),
+        ("WOT-2026-2b", b"\xff\xfe\xff", "FAIL"),
+        ("WOT-2026-9z", b"\xff\xfe\xff", "NO_VERIFICABLE"),
+    ],
+    ids=[
+        "ausente_archivado",
+        "ausente_desconocido",
+        "ilegible_archivado",
+        "ilegible_desconocido",
+    ],
+)
+def test_582b_b05_backlog_ausente_o_ilegible(
+    tmp_path: Path, ticket: str, payload: bytes | None, expected: str
+) -> None:
+    """Before: backlog.md falta o no es UTF-8 y el archivo contiene o no el ticket.
+    During: ejecuta la barrera OB con el fixture de cierre.
+    After: un archivo ilegible conserva el resultado fail-closed (DoD b-05).
+    """
+    context, record, backlog, _motor, _destino = _582b_ob_context(tmp_path)
+    if payload is None:
+        backlog.unlink()
+    else:
+        backlog.write_bytes(payload)
+    assert _582b_ob_verdict(context, record, "ticket:" + ticket) == expected
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["usuario", "fecha:2027-01-15", "ticket:WOT-2026-1a", "push:motor", "push:destino"],
+    ids=["usuario", "fecha", "ticket", "push_motor", "push_destino"],
+)
+def test_582b_b06_lo_que_el_alta_acepta_el_cierre_lo_mide(
+    tmp_path: Path, condition: str
+) -> None:
+    """Before: destino y motor tienen upstream y un commit local pendiente.
+    During: crea la fila mediante registrar_od.main y ejecuta la barrera OB.
+    After: toda forma aceptada por el alta produce GREEN (DoD b-06).
+    """
+    from scripts.flight import close_pipeline as cp, registrar_od
+
+    context, record, _backlog, motor, destino = _582b_ob_context(tmp_path)
+    for repo in (motor, destino):
+        count = _582b_git(repo, "rev-list", "--count", "@{upstream}..HEAD").strip()
+        assert count == "1"
+    values = {
+        "que": "hacer",
+        "dueno": "CO",
+        "condicion_disparo": "ahora",
+        "artefacto_esperado": "evidencia",
+        "origen": "ticket",
+        "estado": "PENDIENTE",
+        "registrada_por": "test",
+        "condicion_medible": condition,
+    }
+    argv = ["add", "--registro", str(record), "--backlog-ref", "WOT-2026-1a"]
+    for key, value in values.items():
+        argv.extend(["--" + key.replace("_", "-"), value])
+    assert registrar_od.main(argv) == 0
+    with contextlib.redirect_stdout(io.StringIO()):
+        verdict = cp._run_obligations_barrier(context, {"cierre_vuelo": True})[
+            "verdict"
+        ]
+    assert verdict == "GREEN"

@@ -10,6 +10,7 @@ After: se devuelven hallazgos estructurados; los errores de lectura son fail-clo
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import re
 import subprocess
@@ -31,6 +32,12 @@ REQUIRED_NEW_FIELDS = (
     "condicion_medible",
 )
 CANONICAL_ESTADOS = {"PENDIENTE", "EN_CURSO", "HECHA", "DESCARTADA"}
+# ``ticket:`` repite a proposito el formato de BACKLOG_REF_RE de registrar_od.py; una prueba vigila la paridad.
+CONDICION_RE = re.compile(
+    r"usuario|push:(?:motor|destino)|fecha:(?P<fecha>\d{4}-\d{2}-\d{2})"
+    r"|ticket:[A-Z][A-Za-z0-9]*(?:-[0-9]{4})?-[0-9]+[a-z]{0,2}",
+    re.ASCII,
+)
 
 
 class ODReadError(ValueError):
@@ -131,6 +138,39 @@ def read_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def condicion_valida(value: Any) -> bool:
+    """Before: ``value`` es la ``condicion_medible`` de un alta.
+    During: exige una de las cuatro formas que la fase OB sabe tratar.
+    After: devuelve si la forma es exacta; no mide si se cumple.
+    """
+    match = CONDICION_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return False
+    try:
+        return not match["fecha"] or bool(dt.date.fromisoformat(match["fecha"]))
+    except ValueError:
+        return False
+
+
+def _ticket_vivo(ticket: str, project_root: Path) -> bool:
+    """Before: ``project_root`` es el destino.
+    During: busca ``ticket`` como segunda celda de una fila de ``backlog.md``.
+    After: False tambien si no se puede leer: decide el archivo, como siempre.
+    """
+    path = project_root / ".agent" / "collaboration" / "backlog.md"
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        return False
+    for line in lines:
+        cells = line.split("|")
+        if len(cells) < 3 or not line.startswith("|"):
+            continue
+        if cells[2].strip() == ticket:
+            return True
+    return False
+
+
 def _token_done(text: str, token: str) -> bool:
     return (
         re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", text)
@@ -193,7 +233,9 @@ def measure_conditions(
     repo_roots: dict[str, Path],
 ) -> tuple[set[str], set[str]]:
     """Before: rows y roots describen el estado observable.
-    During: mide ticket y push; usuario/fecha y condiciones desconocidas quedan sin medir.
+    During: mide ticket y push; un ticket con fila viva en el backlog.md del destino
+        no esta hecho aunque el archivo lo mencione; si no esta vivo o no se puede
+        leer, decide el archivo. usuario/fecha y condiciones desconocidas quedan sin medir.
     After: devuelve ids cumplidos e ids no medidos, sin tomar decisiones.
     """
     done: set[str] = set()
@@ -212,9 +254,12 @@ def measure_conditions(
             continue
         if condition.startswith("ticket:"):
             token = condition.split(":", 1)[1].strip()
-            measured = (
-                _ticket_done(token, (project_root, motor_root)) if token else None
-            )
+            if not token:
+                measured = None
+            elif _ticket_vivo(token, project_root):
+                measured = False
+            else:
+                measured = _ticket_done(token, (project_root, motor_root))
         elif condition.startswith("push:"):
             token = condition.split(":", 1)[1].strip()
             measured = _push_done(repo_roots.get(token)) if token else None

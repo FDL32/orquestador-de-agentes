@@ -115,7 +115,8 @@ def _locked(path: Path):
 
 def add(path: Path, values: dict[str, Any]) -> int:
     """Before: values contiene campos de alta.
-    During: reserva lock, asigna el siguiente OD-NN y reemplaza atómicamente.
+    During: valida la condicion medible antes del cerrojo; reserva lock, asigna el
+        siguiente OD-NN y reemplaza atómicamente.
     After: añade una entrada esquema 2 o devuelve rc no cero sin escribir.
     """
     state = str(values.get("estado", "")).upper()
@@ -141,6 +142,13 @@ def add(path: Path, values: dict[str, Any]) -> int:
                 f"{BACKLOG_REF_FORMAT}",
                 file=sys.stderr,
             )
+        return 1
+    if not od.condicion_valida(values["condicion_medible"]):
+        print(
+            "condicion_medible no medible; usa usuario, fecha:AAAA-MM-DD, "
+            "ticket:<id>, push:motor o push:destino, y pon la prosa en --que",
+            file=sys.stderr,
+        )
         return 1
     lock = None
     try:
