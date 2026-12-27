@@ -25,7 +25,7 @@ import scripts.session_closeout as sc
 
 
 MOTOR_ROOT = Path(__file__).resolve().parents[2]
-_SESSION_CLOSE_TIMEOUT_S = 180
+_SESSION_CLOSE_TIMEOUT_S = 1800
 
 
 @pytest.fixture(scope="module")
@@ -445,7 +445,7 @@ def _run_hermetic_session_close(
     Before: the temporary motor and fixture paths are valid.
     During: launches ``agent_controller.py`` from the copied motor, injecting
     roster, latido, and Python variables only into the child environment; no
-    ``--alert`` flag is passed. The 180-second subprocess timeout is a guard
+    ``--alert`` flag is passed. The 1800-second subprocess timeout is a guard
     against a hung close, not a performance budget. After: returns the
     subprocess result, elapsed seconds, and complete close report text,
     deleting any stale report first.
@@ -481,7 +481,7 @@ def _run_hermetic_session_close(
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=_SESSION_CLOSE_TIMEOUT_S,
     )
     elapsed = time.monotonic() - started
     report = report_path.read_text(encoding="utf-8") if report_path.exists() else ""

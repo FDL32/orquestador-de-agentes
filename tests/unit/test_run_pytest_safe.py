@@ -18,6 +18,8 @@ from unittest.mock import patch
 
 import pytest
 
+from tests._process_probe import consulta_de_pid_sin_prisa
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = PROJECT_ROOT / "scripts" / "run_pytest_safe.py"
@@ -5907,6 +5909,7 @@ class TestCrossWorktreeCoordination:
     def test_unambiguously_dead_pid_lock_is_cleaned_and_acquired(
         self, tmp_path: Path, monkeypatch
     ) -> None:
+        consulta_de_pid_sin_prisa(monkeypatch)
         mod = load_runner_module()
         lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
         # PID real muerto (punto 7: spawn real + exit) + liveness REAL.

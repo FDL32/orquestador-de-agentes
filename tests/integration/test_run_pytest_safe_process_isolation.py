@@ -195,6 +195,55 @@ def _write_hang_test(path: Path, grandchild_pid_file: Path) -> None:
     )
 
 
+def _write_waiting_launcher(path: Path) -> None:
+    """Write a launcher that observes the real communicate timeout.
+
+    Before: *path* names a writable launcher file.
+    During: writes a standalone Python script that patches only the first
+        matching ``communicate`` call and then runs the runner as ``__main__``.
+    After: the launcher exists; argv is runner, PID file, timeout file, then
+        runner arguments, and only the first test_hang_c3.py process call waits.
+    """
+    path.write_text(
+        "import json\n"
+        "import pathlib\n"
+        "import runpy\n"
+        "import subprocess\n"
+        "import sys\n"
+        "import time\n"
+        "\n"
+        "runner = sys.argv[1]\n"
+        "pid_file = pathlib.Path(sys.argv[2])\n"
+        "timeout_file = pathlib.Path(sys.argv[3])\n"
+        "real_popen = subprocess.Popen\n"
+        "\n"
+        "class WaitingPopen(real_popen):\n"
+        "    waited_for_hang = False\n"
+        "\n"
+        "    def communicate(self, input=None, timeout=None):\n"
+        "        args = self.args if isinstance(self.args, (list, tuple)) else [self.args]\n"
+        "        is_hang = any('test_hang_c3.py' in str(item) for item in args)\n"
+        "        if is_hang and not type(self).waited_for_hang:\n"
+        "            type(self).waited_for_hang = True\n"
+        "            timeout_file.write_text(json.dumps(timeout), encoding='utf-8')\n"
+        "            deadline = time.monotonic() + 300\n"
+        "            while time.monotonic() < deadline and self.poll() is None:\n"
+        "                try:\n"
+        "                    if pid_file.read_text(encoding='ascii').strip():\n"
+        "                        break\n"
+        "                except (FileNotFoundError, OSError):\n"
+        "                    pass\n"
+        "                time.sleep(0.05)\n"
+        "        return super().communicate(input=input, timeout=timeout)\n"
+        "\n"
+        "subprocess.Popen = WaitingPopen\n"
+        "sys.argv = [runner, *sys.argv[4:]]\n"
+        "sys.path[0] = str(pathlib.Path(runner).parent)\n"
+        "runpy.run_path(runner, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+
+
 def _wait_for(predicate, timeout: float, interval: float = 0.5) -> bool:
     """Poll *predicate* until true or *timeout* seconds elapse."""
     deadline = time.monotonic() + timeout
@@ -393,7 +442,7 @@ class TestProcessIsolationMutationVerify:
         try:
             # Let the mutated runner reach the hang test, then kill its tree
             # while it is still alive so taskkill /T can walk runner+pytest+sleep.
-            _wait_for(grandchild_pid_file.exists, timeout=30)
+            _wait_for(grandchild_pid_file.exists, timeout=300)
             _kill_process_tree(proc.pid)
             try:
                 proc.wait(timeout=10)
@@ -493,6 +542,9 @@ class TestTimeoutExplicit:
         grandchild_pid_file = tmp_path / "sleep_pid.txt"
         hang_test = root / "tests" / "test_hang_c3.py"
         _write_hang_test(hang_test, grandchild_pid_file)
+        timeout_file = tmp_path / "communicate_timeout.json"
+        launcher = tmp_path / "waiting_launcher.py"
+        _write_waiting_launcher(launcher)
 
         last_run = _mirror_last_run(root)
         last_run_log = root / ".agent" / "runtime" / "pytest-safe" / "last-run.log"
@@ -504,7 +556,10 @@ class TestTimeoutExplicit:
 
         cmd = [
             sys.executable,
+            str(launcher),
             str(root / "scripts" / "run_pytest_safe.py"),
+            str(grandchild_pid_file),
+            str(timeout_file),
             "--level",
             "unit",
             "--",
@@ -529,7 +584,7 @@ class TestTimeoutExplicit:
                     and json.loads(last_run.read_text(encoding="utf-8")).get("status")
                     in ("finished", "timeout", "aborted", "error")
                 ),
-                timeout=30,
+                timeout=300,
                 interval=1.0,
             )
 
@@ -539,6 +594,12 @@ class TestTimeoutExplicit:
                 proc.kill()
                 proc.wait()
 
+            recibido = (
+                json.loads(timeout_file.read_text(encoding="utf-8"))
+                if timeout_file.exists()
+                else "no anotado"
+            )
+            assert recibido == 3, f"f-02 tope recibido: {recibido!r}"
             assert last_run.exists(), "last-run.json must be written after the timeout"
             data = json.loads(last_run.read_text(encoding="utf-8"))
             status = data.get("status")

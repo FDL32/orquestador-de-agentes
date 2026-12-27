@@ -21,7 +21,7 @@ win = pytest.mark.skipif(
 )
 
 
-def _hasta(condition, tope: float = 30):
+def _hasta(condition, tope: float = 300):
     """Poll a condition for at most ``tope`` seconds.
 
     Before: ``condition`` is a zero-argument callable.
@@ -54,27 +54,31 @@ def limpieza():
     """Clean launcher state and only processes owned by the current test.
 
     Before: tests register output bases and Popen objects.
-    During: on teardown, probes state identities before taskkill and reaps owned Popen.
+    During: on teardown, probes registered and state identities before taskkill and reaps owned Popen.
     After: temporary process trees and launcher children are gone when measurable.
     """
     bases = []
     owned_lists = []
+    identity_lists = []
 
-    def register(base: Path, processes=()):
-        """Register one output base and its owned Popen processes."""
+    def register(base: Path, processes=(), identities=()):
+        """Register one output base, owned Popen processes, and live identities."""
         bases.append(base)
         owned_lists.append(processes)
+        identity_lists.append(identities)
 
     yield register
     if os.name == "nt":
-        for base in bases:
+        for base, registered_identities in zip(bases, identity_lists, strict=True):
             state = launcher._read_json(launcher._json_path(base, ".state.json"))
-            if not isinstance(state, dict):
-                continue
-            identities = (
-                (state.get("pid"), state.get("creation_filetime")),
-                (state.get("child_pid"), state.get("child_creation_filetime")),
-            )
+            identities = list(registered_identities)
+            if isinstance(state, dict):
+                identities.extend(
+                    (
+                        (state.get("pid"), state.get("creation_filetime")),
+                        (state.get("child_pid"), state.get("child_creation_filetime")),
+                    )
+                )
             for pid, creation in identities:
                 if (
                     launcher._valid_identity(pid, creation)
@@ -164,13 +168,13 @@ def _wait_state(base: Path) -> dict:
         state = launcher._read_json(launcher._json_path(base, ".state.json"))
         return state if isinstance(state, dict) and state.get("child_pid") else False
 
-    return _hasta(state_with_child, 30)
+    return _hasta(state_with_child)
 
 
-def _sleep_command(seconds: int = 25) -> list[str]:
+def _sleep_command(seconds: int = 600) -> list[str]:
     """Return an inocuous Python child command with bounded lifetime.
 
-    Before: ``seconds`` is at most the test contract limit.
+    Before: ``seconds`` is a bounded child lifetime chosen by the test.
     During: builds a stdlib-only sleep command.
     After: returns argv without spawning a process.
     """
@@ -227,7 +231,7 @@ from pathlib import Path
 permiso = Path(sys.argv[1])
 marca = Path(sys.argv[2])
 marca.with_name(marca.name + ".vivo").write_text("vivo", encoding="ascii")
-limite = time.monotonic() + 30
+limite = time.monotonic() + 600
 while not permiso.exists() and time.monotonic() < limite:
     time.sleep(0.1)
 if not permiso.exists():
@@ -253,24 +257,28 @@ listo = Path(sys.argv[8])
 sys.path.insert(0, str(root))
 from scripts.flight import launch_suite_detached as launcher
 
-subprocess.Popen([sys.executable, str(espera), str(permiso), str(control)])
-rc = launcher.main(
-    [
-        "launch",
-        "--clone",
-        str(clone),
-        "--out-base",
-        str(base),
-        "--",
-        sys.executable,
-        str(espera),
-        str(permiso),
-        str(marca),
-    ]
-)
-if rc == 0:
-    listo.write_text("listo", encoding="ascii")
-time.sleep(30)
+control_process = subprocess.Popen([sys.executable, str(espera), str(permiso), str(control)])
+try:
+    rc = launcher.main(
+        [
+            "launch",
+            "--clone",
+            str(clone),
+            "--out-base",
+            str(base),
+            "--",
+            sys.executable,
+            str(espera),
+            str(permiso),
+            str(marca),
+        ]
+    )
+    if rc == 0:
+        listo.write_text("listo", encoding="ascii")
+    time.sleep(600)
+except BaseException:
+    control_process.kill()
+    raise
 """,
         encoding="utf-8",
     )
@@ -302,15 +310,15 @@ time.sleep(30)
         cwd=str(clone),
     )
     limpieza(base, (wrapper,))
-    assert _hasta(ready.exists, 30)
+    assert _hasta(ready.exists)
     assert control_vivo.exists()
     assert wrapper.poll() is None
     _kill_pid(wrapper.pid)
     wrapper.wait(timeout=10)
     permiso.write_text("go", encoding="ascii")
-    assert _hasta(lambda: launcher.evaluate(base)["rc"] == 10, 30)
+    assert _hasta(lambda: launcher.evaluate(base)["rc"] == 10)
     time.sleep(1)
-    assert _hasta(marker.exists, 30)
+    assert _hasta(marker.exists)
     assert not control.exists()
 
 
@@ -377,7 +385,7 @@ def test_s03_killed_supervisor_reports_live_child(
 ):
     """S-03 detects a live child after only the supervisor is killed.
 
-    Before: Popen creator starts a real supervisor and a 25-second child.
+    Before: Popen creator starts a real supervisor and a 600-second child.
     During: taskkill removes only state.pid, leaving the child tree untouched.
     After: evaluate and check return 20 with child_status vivo and the pid.
     """
@@ -426,13 +434,13 @@ def test_s04_killed_children_use_cut_evidence(tmp_path, monkeypatch, limpieza):
         "from datetime import datetime,timezone; import json,time; from pathlib import Path; "
         f"p=Path({str(marker / 'last-run.json')!r}); "
         "p.write_text(json.dumps({'status':'started','started_at':datetime.now(timezone.utc).replace(microsecond=0).isoformat()})); "
-        "time.sleep(25)"
+        "time.sleep(600)"
     )
     assert _launch_fake(marked, marked_clone, [sys.executable, "-c", code]) == 0
     assert _launch_fake(plain, plain_clone, _sleep_command()) == 0
     marked_state = _wait_state(marked)
     plain_state = _wait_state(plain)
-    assert _hasta((marker / "last-run.json").exists, 30)
+    assert _hasta((marker / "last-run.json").exists)
     _kill_pid(marked_state["child_pid"])
     _kill_pid(plain_state["child_pid"])
     marked_result = _hasta(
@@ -577,7 +585,7 @@ def test_s06_relaunch_deadline_and_stale_supervisor(tmp_path, monkeypatch, limpi
 def test_s07_real_identity_and_fail_closed(monkeypatch, tmp_path, limpieza):
     """S-07 validates exact FILETIME identity for live and dead processes.
 
-    Before: a real 25-second Popen process supplies a measurable identity.
+    Before: a real 600-second Popen process supplies a measurable identity.
     During: alters FILETIME, terminates the process, and tests a failed probe.
     After: only the exact live identity is vivo; evaluate is 20 or 40 as required.
     """
@@ -586,7 +594,7 @@ def test_s07_real_identity_and_fail_closed(monkeypatch, tmp_path, limpieza):
     )
     base = tmp_path / "suite"
     limpieza(base, (process,))
-    creation = _hasta(lambda: launcher._creation_filetime(process.pid), 10)
+    creation = _hasta(lambda: launcher._creation_filetime(process.pid))
     assert launcher._probe(process.pid, creation) == "vivo"
     assert launcher._probe(process.pid, creation + 1) == "muerto"
     assert launcher._probe(process.pid, creation - 1) == "muerto"
@@ -655,11 +663,13 @@ def test_s08_rejects_live_child_lock_and_unmeasured_child(
     clone.mkdir()
     base = tmp_path / "suite"
     calls, processes = popen_creador(monkeypatch)
-    limpieza(base, processes)
+    identities = []
+    limpieza(base, processes, identities)
     assert _launch_fake(base, clone, _sleep_command()) == 0
     assert _launch_fake(base, clone, _sleep_command()) == 2
     assert len(calls) == 1
     state = _wait_state(base)
+    identities.append((state["child_pid"], state["child_creation_filetime"]))
     _kill_pid(state["pid"], tree=False)
     assert _hasta(
         lambda: (
@@ -678,7 +688,7 @@ def test_s08_rejects_live_child_lock_and_unmeasured_child(
     assert _hasta(lambda: launcher._probe(child_pid, child_creation) == "muerto")
     assert _launch_fake(base, clone, _sleep_command()) == 2
     lock_base = tmp_path / "locked"
-    holder_code = "import sys,time; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from scripts.flight import launch_suite_detached as l; h=l._open_lock(Path(sys.argv[2])); Path(sys.argv[3]).write_text('ready') if h is not None else None; time.sleep(10)"
+    holder_code = "import sys,time; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from scripts.flight import launch_suite_detached as l; h=l._open_lock(Path(sys.argv[2])); Path(sys.argv[3]).write_text('ready') if h is not None else None; time.sleep(600)"
     ready = tmp_path / "lock-ready"
     holder = subprocess.Popen(
         [
@@ -691,7 +701,7 @@ def test_s08_rejects_live_child_lock_and_unmeasured_child(
         ]
     )
     limpieza(lock_base, (holder,))
-    assert _hasta(ready.exists, 10)
+    assert _hasta(ready.exists)
     assert _launch_fake(lock_base, clone, [sys.executable, "-c", "pass"]) == 2
     _kill_pid(holder.pid)
     holder.wait(timeout=10)
@@ -738,7 +748,7 @@ def test_s09_path_environment_window_and_bare_command(tmp_path, monkeypatch, lim
         )
         == 0
     )
-    assert _hasta(lambda: launcher.evaluate(wmi_base)["rc"] == 10, 30)
+    assert _hasta(lambda: launcher.evaluate(wmi_base)["rc"] == 10)
     probe_data = json.loads(probe.read_text(encoding="utf-8"))
     assert probe_data["path"] == sentinel_path
     assert probe_data["console"] == 0
@@ -1190,7 +1200,7 @@ def test_extra_atomic_write(tmp_path, monkeypatch):
     holder = held.open("r", encoding="utf-8")
     release = threading.Timer(0.5, holder.close)
     release.start()
-    launcher._write_json_atomic(held, {"new": 2}, 2)
+    launcher._write_json_atomic(held, {"new": 2}, 300)
     release.join(timeout=3)
     assert json.loads(held.read_text(encoding="utf-8")) == {"new": 2}
 

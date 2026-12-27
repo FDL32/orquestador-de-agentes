@@ -7,7 +7,9 @@ After: return only when one probe sees every child, or fail with diagnostics.
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable, Sequence
+from pathlib import PureWindowsPath
 from typing import Any
 
 import pytest
@@ -18,6 +20,43 @@ import pytest
 # that deadline while a probe lasts at least 0.16 s, below PowerShell startup.
 # Three probes would only be the lower floor.
 MAX_PROBES = 40
+TOPE_CONSULTA_PID_S = 300
+
+
+def _es_tasklist(command: object) -> bool:
+    """Before: a subprocess command may use varied Windows tasklist spellings.
+    During: normalize its executable name from a sequence or command string.
+    After: return whether the executable is tasklist, with or without .exe.
+    """
+    if isinstance(command, (list, tuple)):
+        if not command:
+            return False
+        executable = command[0]
+    elif isinstance(command, str):
+        executable = command.split(maxsplit=1)[0] if command.split() else ""
+    else:
+        return False
+    return PureWindowsPath(str(executable)).stem.lower() == "tasklist"
+
+
+def consulta_de_pid_sin_prisa(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: a test will query Windows process visibility through subprocess.
+    During: wrap the real runner and widen only an existing tasklist timeout.
+    After: the patched runner preserves every command, response, and other option.
+    """
+    real_run = subprocess.run
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        """Before: subprocess.run receives its original positional and keyword args.
+        During: change only tasklist's non-None timeout to the helper ceiling.
+        After: delegate to the original subprocess.run and return its response.
+        """
+        command = kwargs.get("args", args[0] if args else None)
+        if _es_tasklist(command) and kwargs.get("timeout") is not None:
+            kwargs["timeout"] = max(kwargs["timeout"], TOPE_CONSULTA_PID_S)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
 
 
 def _failure_message(

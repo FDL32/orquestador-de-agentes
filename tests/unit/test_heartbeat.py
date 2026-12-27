@@ -576,6 +576,38 @@ class TestHangWatchdogThread:
             for path in sorted(dump_dir.glob(pattern))
         )
 
+    def _waiting_test_source(self, after_dump=""):
+        """Build a child test that waits for its own watchdog dump.
+
+        Before: the child has a ``hangs`` directory beside its test file.
+        During: the generated test polls for ``Timeout (`` with a broad safety
+            ceiling instead of sleeping for a guessed preparation duration.
+        After: returns source whose optional tail runs only after a dump exists.
+        """
+        return (
+            "import pathlib, time\n"
+            "\n"
+            "def test_slow():\n"
+            "    started = time.monotonic()\n"
+            "    dump_dir = pathlib.Path(__file__).resolve().parent / 'hangs'\n"
+            "    deadline = started + 300\n"
+            "    dump_seen_at = None\n"
+            "    while time.monotonic() < deadline:\n"
+            "        for path in dump_dir.glob('hang-*.txt'):\n"
+            "            try:\n"
+            "                if 'Timeout (' in path.read_text(encoding='utf-8', errors='replace'):\n"
+            "                    dump_seen_at = time.monotonic()\n"
+            "                    break\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "        if dump_seen_at is not None:\n"
+            "            break\n"
+            "        time.sleep(0.1)\n"
+            "    if dump_seen_at is None:\n"
+            "        return\n"
+            f"{after_dump}"
+        )
+
     def _run_child(
         self,
         test_source,
@@ -606,7 +638,7 @@ class TestHangWatchdogThread:
                 command,
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=600,
                 cwd=str(work),
                 env=env,
             )
@@ -642,11 +674,13 @@ class TestHangWatchdogThread:
     def test_070o_v02_single_python_dump(self):
         """v-02: one Python-thread dump appears at N seconds."""
         _, text, _, _ = self._run_child(
-            "import time\n\ndef test_slow():\n    time.sleep(3)\n",
-            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+            self._waiting_test_source("    time.sleep(7)\n"),
+            # The thread checks again five seconds after the first dump; two
+            # extra seconds let that second observation fit.
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "5"},
         )
         assert text.count("Timeout (") == 1
-        assert "Timeout (0:00:01)!" in text
+        assert "Timeout (0:00:05)!" in text
         assert "in test_slow" in text
 
     def test_070o_v03_parallel_dump_filename(self):
@@ -658,15 +692,16 @@ class TestHangWatchdogThread:
         )
         try:
             _, text, _, _ = self._run_child(
-                "import time\n\ndef test_slow():\n    time.sleep(3)\n",
+                self._waiting_test_source(),
                 env_updates={
-                    "FAULTHANDLER_WATCHDOG_SECONDS": "1",
+                    # The child ends as soon as it sees the dump.
+                    "FAULTHANDLER_WATCHDOG_SECONDS": "5",
                     "PYTEST_SAFE_REHEARSAL_ROOT": str(work_root),
                     "PYTEST_SAFE_PROCESS_ROLE": "worker",
                 },
                 dump_pattern="hang-worker-*.txt",
             )
-            assert "Timeout (0:00:01)!" in text
+            assert "Timeout (0:00:05)!" in text
             assert "in test_slow" in text
         finally:
             shutil.rmtree(work_root, ignore_errors=True)
@@ -693,9 +728,9 @@ class TestHangWatchdogThread:
             "def test_held():\n"
             f"    pathlib.Path({str(marker)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
             "    if os.name == 'nt':\n"
-            "        ctypes.PyDLL('kernel32').Sleep(60000)\n"
+            "        ctypes.PyDLL('kernel32').Sleep(600000)\n"
             "    else:\n"
-            "        ctypes.PyDLL(None).sleep(60)\n",
+            "        ctypes.PyDLL(None).sleep(600)\n",
             encoding="utf-8",
         )
         env = self._clean_env({"FAULTHANDLER_WATCHDOG_SECONDS": "2"})
@@ -715,7 +750,7 @@ class TestHangWatchdogThread:
             stderr=subprocess.DEVNULL,
         )
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 300
             dump_text = ""
             while time.monotonic() < deadline:
                 dump_text = self._read_dumps(dump_dir)
@@ -791,24 +826,34 @@ class TestHangWatchdogThread:
         _, text, _, _ = self._run_child(
             "def test_fast():\n    pass\n",
             extra=(
-                "motor_conftest._WATCHDOG_CEILING_FACTOR = 4\n"
+                # The five-second ceiling is one watchdog interval, so a
+                # session-finish sleep of seven seconds would expose a late
+                # cancellation if teardown did not disarm it.
+                "motor_conftest._WATCHDOG_CEILING_FACTOR = 1\n"
                 "def pytest_sessionfinish(session, exitstatus):\n"
                 "    import time\n"
-                "    time.sleep(6)\n"
+                "    time.sleep(7)\n"
             ),
-            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "5"},
         )
         assert "Timeout (" not in text
 
     def test_070o_v09_ceiling_does_not_duplicate_dump(self):
         """v-09: a long test still produces one Python-thread dump."""
         _, text, _, _ = self._run_child(
-            "import time\n\ndef test_slow():\n    time.sleep(6)\n",
-            extra="motor_conftest._WATCHDOG_CEILING_FACTOR = 4\n",
-            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+            self._waiting_test_source(
+                "    # Thirteen seconds covers the native 10-second ceiling (2 x 5)\n"
+                "    # if nobody rearms it, plus five seconds from the dump for\n"
+                "    # another watchdog-thread dump to fit.\n"
+                "    while (time.monotonic() - started < 13 or\n"
+                "           time.monotonic() - dump_seen_at < 5):\n"
+                "        time.sleep(0.1)\n"
+            ),
+            extra="motor_conftest._WATCHDOG_CEILING_FACTOR = 2\n",
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "5"},
         )
         assert text.count("Timeout (") == 1
-        assert "Timeout (0:00:01)!" in text
+        assert "Timeout (0:00:05)!" in text
 
     def test_070o_v10_clock_capture_avoids_other_thread_calls(self):
         """v-10: the watchdog uses its captured monotonic clock."""

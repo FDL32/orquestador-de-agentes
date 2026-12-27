@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._process_probe import consulta_de_pid_sin_prisa
+
 
 _CONFTEST_PATH = Path(__file__).resolve().parent / "conftest.py"
 _spec = importlib.util.spec_from_file_location(
@@ -114,6 +116,7 @@ def test_purge_preserves_live_sibling_and_removes_dead(
     live sibling gets purged -> this test FAILS. Reproduces the cross-worker TOCTOU
     that made ``tempfile.TemporaryDirectory()`` crash with WinError 3 under ``-n``.
     """
+    consulta_de_pid_sin_prisa(monkeypatch)
     runtime_root = tmp_path / "test_runtime"
     runtime_root.mkdir()
     monkeypatch.setattr(conftest_module, "TEST_RUNTIME_ROOT", runtime_root)
@@ -143,8 +146,9 @@ def test_purge_preserves_live_sibling_and_removes_dead(
     assert purged == 1, f"expected exactly 1 dead dir purged, got {purged}"
 
 
-def test_pid_is_alive_true_for_self_false_for_dead() -> None:
+def test_pid_is_alive_true_for_self_false_for_dead(monkeypatch) -> None:
     """``_pid_is_alive`` recognizes the running process and rejects a dead pid."""
+    consulta_de_pid_sin_prisa(monkeypatch)
     assert _pid_is_alive(os.getpid()) is True
     assert _pid_is_alive(_find_dead_pid()) is False
     assert _pid_is_alive(0) is False

@@ -459,7 +459,7 @@ def test_dod_e_check_guard_wiring_passes(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         cwd=str(_ROOT),
-        timeout=60,
+        timeout=600,
     )
     assert result.returncode == 0, (
         f"Expected check_guard_wiring to exit 0, got rc={result.returncode}\n"

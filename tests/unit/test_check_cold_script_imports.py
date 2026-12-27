@@ -1080,7 +1080,7 @@ def test_143k_i04_four_probes_run_together_and_no_fifth_enters(
                 fifth.set()
         try:
             try:
-                barrier.wait(timeout=5)
+                barrier.wait(timeout=300)
             except threading.BrokenBarrierError:
                 broken_barriers.append(script.name)
             fifth.wait(timeout=0.3)

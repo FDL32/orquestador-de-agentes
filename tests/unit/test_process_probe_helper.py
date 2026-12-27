@@ -7,12 +7,53 @@ After: the helper contract is verified without processes, waits, or real clocks.
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from tests import _process_probe
+
+
+def test_251f_f07_only_tasklist_gets_more_time(monkeypatch) -> None:
+    """Before: subprocess.run receives tasklist and unrelated commands.
+    During: install the helper and record each delegated invocation.
+    After: only tasklist's existing timeout is widened and responses are preserved.
+    """
+    calls = []
+    response = object()
+
+    def fake_run(*args, **kwargs):
+        """Before: a subprocess call is delegated by the helper.
+        During: record its command and options without executing a process.
+        After: return the sentinel response for identity verification.
+        """
+        calls.append((args, kwargs))
+        return response
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    _process_probe.consulta_de_pid_sin_prisa(monkeypatch)
+
+    subprocess.run(["git", "status"], timeout=5, capture_output=True)
+    assert calls[-1][1]["timeout"] == 5, f"f-07 otra orden: {calls[-1]}"
+    subprocess.run(
+        [r"C:\Windows\System32\tasklist.exe", "/NH"],
+        timeout=5,
+        capture_output=True,
+    )
+    assert calls[-1][1]["timeout"] == 300, f"f-07 tasklist: {calls[-1]}"
+    subprocess.run(["tasklist"])
+    assert "timeout" not in calls[-1][1], f"f-07 sin tope: {calls[-1]}"
+    subprocess.run(["git", "status"])
+    assert "timeout" not in calls[-1][1], f"f-07 otra sin tope: {calls[-1]}"
+    assert calls[1][0][0] == [r"C:\Windows\System32\tasklist.exe", "/NH"], (
+        f"f-07 orden: {calls[1]}"
+    )
+    result = subprocess.run(["tasklist"], capture_output=True)
+    assert result is response and calls[-1][1]["capture_output"] is True, (
+        f"f-07 respuesta: {calls[-1]}"
+    )
 
 
 class _FakeChild:

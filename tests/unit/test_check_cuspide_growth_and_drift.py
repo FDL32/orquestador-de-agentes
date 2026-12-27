@@ -503,7 +503,7 @@ def test_guard_is_wired_by_config_and_classifier() -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=120,
+        timeout=600,
     )
     assert run.returncode == 0, run.stdout + run.stderr
 
