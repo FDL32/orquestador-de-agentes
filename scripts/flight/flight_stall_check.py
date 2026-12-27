@@ -1460,6 +1460,8 @@ def _git_markers(p):
         entrada se detecta sin seguir enlaces mediante ``os.path.lexists``; un enlace colgante cuenta.
     During: una entrada ``.git`` ausente se trata como no-repo; si existe pero ``rev-parse``
         falla, se emite un AVISO con solo el basename de ``p``; después busca los marcadores.
+        ``REBASE_HEAD`` puede quedar tras un rebase acabado: solo cuenta si en ese mismo
+        gitdir hay un rebase en curso (``rebase-merge/`` o ``rebase-apply/``).
     After: ``list`` de hallazgos ``git-*`` sin rutas absolutas; el no-repo sigue siendo silencio.
     """
     git_entry = p / ".git"
@@ -1475,6 +1477,7 @@ def _git_markers(p):
             )
         ]
     gd = Path(gitdir)
+    rebasing = any((gd / d).is_dir() for d in ("rebase-merge", "rebase-apply"))
     return [
         (
             f"git-{name.lower()}-{p.name}",
@@ -1482,7 +1485,7 @@ def _git_markers(p):
             f"Git bloqueado en {p.name}: existe {name}",
         )
         for name in GIT_MARKERS
-        if (gd / name).exists()
+        if (gd / name).exists() and (name != "REBASE_HEAD" or rebasing)
     ]
 
 

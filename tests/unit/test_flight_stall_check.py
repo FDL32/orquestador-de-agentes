@@ -1042,6 +1042,8 @@ def test_d2_gitdir_roto_avisa_con_basename_y_sin_ruta(box, tmp_path):
 def test_filas95_a_98_marcador_de_git_avisa_una_vez_por_nombre(box, nombre):
     """Filas 95-98 (N71, X5, N72, N73): cada marcador da su clave AVISO propia y la clave se limpia al quitarlo."""
     gitdir = box.wt / ".git"
+    if nombre == "REBASE_HEAD":
+        (gitdir / "rebase-merge").mkdir()
     (gitdir / nombre).write_text("", encoding="utf-8")
     r = box.tick()
     clave = f"git-{nombre.lower()}-wt"
@@ -1072,6 +1074,106 @@ def test_fila95_motor_que_casa_con_su_propio_glob_no_se_duplica(box):
     (box.wt / ".git" / "index.lock").write_text("", encoding="utf-8")
     box.monkeypatch.setenv("STALL_WT_GLOB", str(box.wt.parent / "w*"))
     assert box.tick().keys.count("git-index.lock-wt") == 1
+
+
+def _184j_enlazado(box, tmp_path):
+    """Before: ``box.wt`` es un repositorio de juguete disponible.
+    During: crea el worktree enlazado ``impl-1`` y resuelve su gitdir real.
+    After: devuelve el arbol enlazado y su gitdir separado como ``Path``.
+    """
+    hermanos = tmp_path / "hermanos"
+    hermanos.mkdir()
+    arbol = hermanos / "impl-1"
+    _git(box.wt, "worktree", "add", "-q", "-b", "sib-184j", str(arbol))
+    gitdir = subprocess.run(
+        ["git", "-C", str(arbol), "rev-parse", "--absolute-git-dir"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return arbol, Path(gitdir)
+
+
+@pytest.mark.parametrize(
+    "caso, esperadas",
+    [
+        ("suelto", []),
+        ("fichero", []),
+        ("enlazado", []),
+    ],
+    ids=["suelto", "fichero", "enlazado"],
+)
+def test_184j_c10_sin_rebase_en_curso_no_avisa(box, tmp_path, caso, esperadas) -> None:
+    """Before: cada caso conserva solo un ``REBASE_HEAD`` sin rebase activo.
+    During: prepara el caso en el gitdir propio o comun y llama al detector.
+    After: no queda ninguna clave de git en los hallazgos.
+    """
+    if caso == "enlazado":
+        arbol, gitdir = _184j_enlazado(box, tmp_path)
+        assert (arbol / ".git").is_file(), f"c-10 enlazado: .git={(arbol / '.git')}"
+        (gitdir / "REBASE_HEAD").write_text("", encoding="utf-8")
+        (box.wt / ".git" / "rebase-merge").mkdir()
+    else:
+        arbol = box.wt
+        gitdir = box.wt / ".git"
+        (gitdir / "REBASE_HEAD").write_text("", encoding="utf-8")
+        if caso == "fichero":
+            (gitdir / "rebase-merge").write_text("", encoding="utf-8")
+
+    hallazgos = box.m._git_markers(arbol)
+    claves = [clave for clave, _nivel, _texto in hallazgos]
+    assert claves == esperadas, f"c-10 {caso}: claves={claves}"
+
+
+@pytest.mark.parametrize(
+    "caso, esperadas",
+    [
+        ("rebase_merge", ["git-rebase_head-wt"]),
+        ("rebase_apply", ["git-rebase_head-wt"]),
+        ("enlazado", ["git-rebase_head-impl-1"]),
+        ("index_lock", ["git-index.lock-wt"]),
+        ("merge_head", ["git-merge_head-wt"]),
+        ("cherry_pick_head", ["git-cherry_pick_head-wt"]),
+    ],
+    ids=[
+        "rebase_merge",
+        "rebase_apply",
+        "enlazado",
+        "index_lock",
+        "merge_head",
+        "cherry_pick_head",
+    ],
+)
+def test_184j_c11_operacion_en_curso_avisa(box, tmp_path, caso, esperadas) -> None:
+    """Before: un marcador representa una operacion activa en el gitdir.
+    During: prepara rebase, lock, merge o cherry-pick y llama al detector.
+    After: solo aparece la clave esperada para el arbol probado.
+    """
+    if caso == "enlazado":
+        arbol, gitdir = _184j_enlazado(box, tmp_path)
+        assert (arbol / ".git").is_file(), f"c-11 enlazado: .git={(arbol / '.git')}"
+        (gitdir / "REBASE_HEAD").write_text("", encoding="utf-8")
+        (gitdir / "rebase-merge").mkdir()
+    else:
+        arbol = box.wt
+        gitdir = box.wt / ".git"
+        if caso == "rebase_merge":
+            (gitdir / "REBASE_HEAD").write_text("", encoding="utf-8")
+            (gitdir / "rebase-merge").mkdir()
+        elif caso == "rebase_apply":
+            (gitdir / "REBASE_HEAD").write_text("", encoding="utf-8")
+            (gitdir / "rebase-apply").mkdir()
+        else:
+            marcadores = {
+                "index_lock": "index.lock",
+                "merge_head": "MERGE_HEAD",
+                "cherry_pick_head": "CHERRY_PICK_HEAD",
+            }
+            (gitdir / marcadores[caso]).write_text("", encoding="utf-8")
+
+    hallazgos = box.m._git_markers(arbol)
+    claves = [clave for clave, _nivel, _texto in hallazgos]
+    assert claves == esperadas, f"c-11 {caso}: claves={claves}"
 
 
 def test_fila99_status_fallido_es_ceguera_con_aviso_y_no_borra_claves_git(
