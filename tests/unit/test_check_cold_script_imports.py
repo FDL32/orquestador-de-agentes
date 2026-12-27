@@ -99,7 +99,6 @@ def test_d4_scripts_start_from_external_cwd(tmp_path: Path) -> None:
     scripts = (
         ROOT / "scripts" / "batch_destination_controller.py",
         ROOT / "scripts" / "flight" / "migrate_archive_index.py",
-        ROOT / "scripts" / "upgrade.py",
     )
 
     for script in scripts:

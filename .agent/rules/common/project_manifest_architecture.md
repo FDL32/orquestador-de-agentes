@@ -58,18 +58,6 @@ No saltar pasos; usar el primer manifest disponible para determinar rutas canón
 - Si faltan manifests, sugiere creación.
 - Modo `--repair-manifest`: Crea manifests básicos desde markers legacy, actualizando status a "recovered" y confidence a "recovered_from_markers".
 
-### `upgrade_agent_system.py --dry-run`
-- Simula cambios sin modificar archivos.
-- Valida manifests contra versiones disponibles.
-- Reporta drift, conflictos y acciones necesarias.
-- No requiere manifests para dry-run.
-
-### `upgrade_agent_system.py --confirm`
-- Estricto: Bloquea si faltan manifests, hay rutas ambiguas o existe drift crítico.
-- Actualiza `.version_manifest.json` con nuevo status/confidence.
-- Crea backups antes de cambios destructivos.
-- Falla si markers legacy no coinciden con manifest.
-
 ### `orquestador.py`
 - Lanzador de skills locales (v3.0): descubre triggers vía `discover_skills.py --json`.
 - Ejecuta una skill por trigger: lee el `SKILL.md`, extrae la sección `[Workflow]` y la muestra.
@@ -86,7 +74,7 @@ No saltar pasos; usar el primer manifest disponible para determinar rutas canón
 
 - **Status**: "recovered" para proyectos reparados desde markers legacy.
 - **Confidence**: "recovered_from_markers" para indicar origen no-canónico.
-- **Acciones**: Solo herramientas autorizadas (upgrade, migrate) pueden cambiar status/confidence.
+- **Acciones**: Solo herramientas autorizadas (doctor con `--repair-manifest`, migrate) pueden cambiar status/confidence.
 - **Auditoría**: Cambios se registran en `execution_log.md` con timestamp y herramienta.
 - **--auto no destructivo**: Modos `--auto` (como en migrate_legacy_project.py) solo diagnostican y generan reportes; cambios destructivos requieren `--confirm`.
 

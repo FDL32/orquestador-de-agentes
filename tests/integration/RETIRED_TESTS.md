@@ -41,9 +41,23 @@ WP-2026-066 aligns the recovered baseline with integration tests by either updat
 
 **Reason:** These tests covered the Goose orchestration engine, which was deprecated by **WT-2026-254a** (Claude Code is now the primary AI backend). Both files carried the header `# DEPRECATED (WT-2026-254a): Goose integration deprecated. Moved from scripts/ to tests/deprecated/.`
 
-**Why removal is safe (zero impact on canonical collection):** The directory was already excluded from the runner via `norecursedirs = ... tests/deprecated ...` in `pytest.ini`, so these files were never collected by `python scripts/run_pytest_safe.py` nor by `python -m pytest tests`. Pruning them does **not** reduce the canonical test count: collect-only stays at 3111 before and after (verified in the WOT-2026-013f execution log). No live consumer references `tests/deprecated/` — `scripts/cleanup_legacy.py` resolves its `OLD_SCRIPT_NAMES` only against `scripts/` (not this directory), and the only other references are in gitignored generated cache (`graphify-out/`) and a historical, already-deprecated note in `.claude/rules/03-skills-discovery.md`.
+**Why removal is safe (zero impact on canonical collection):** The directory was already excluded from the runner via `norecursedirs = ... tests/deprecated ...` in `pytest.ini`, so these files were never collected by `python scripts/run_pytest_safe.py` nor by `python -m pytest tests`. Pruning them does **not** reduce the canonical test count: collect-only stays at 3111 before and after (verified in the WOT-2026-013f execution log). No live consumer references `tests/deprecated/` -- `scripts/cleanup_legacy.py` resolves its `OLD_SCRIPT_NAMES` only against `scripts/` (not this directory), and the only other references are in gitignored generated cache (`graphify-out/`) and a historical, already-deprecated note in `.claude/rules/03-skills-discovery.md`.
 
 **Audit source:** WOT-2026-013e suite audit (`docs/test_performance/test_suite_audit.md`) classified `tests/deprecated/` as a `legacy candidate` and proposed this prune as follow-up FU-013E-2.
+
+## Retired: copy-upgrade chain tests
+
+**Status:** RETIRED in WOT-2026-249b
+
+**Files removed:**
+- `tests/unit/test_upgrade.py`
+- `tests/unit/test_rollback.py`
+- `tests/unit/test_cleanup_legacy.py`
+- `tests/integration/test_lifecycle_integration.py`
+
+**Reason:** These tests only exercised retired code: copy-upgrade, rollback, and legacy cleanup. Version detection remains covered by `tests/unit/test_detect_version.py`.
+
+The two `Keep` tests removed from `test_claude_surface_no_dead_refs.py` belonged to the same retired cleanup contract.
 
 ## Known Debt
 

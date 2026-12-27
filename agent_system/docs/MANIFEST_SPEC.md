@@ -174,11 +174,11 @@ Estado técnico del sistema instalado. Registra versiones, status y confidence. 
 
 - project_manifest.toml prevalece: Cualquier detección heurística debe coincidir.
 - Discrepancias = drift: Reportar como WARNING, sugerir repair.
-- Repair con doctor --repair-manifest o upgrade --confirm: Actualiza status a "recovered", confidence a "recovered_from_markers".
+- Repair con doctor --repair-manifest: Actualiza status a "recovered", confidence a "recovered_from_markers".
 
 ### Para Status y Confidence
 
-- Solo herramientas autorizadas (upgrade, doctor --repair-manifest, migrate) pueden modificar.
+- Solo herramientas autorizadas (doctor --repair-manifest, migrate) pueden modificar.
 - Status refleja estado real del sistema.
 - Confidence refleja origen y validación de la información.
 - Cambios auditados en execution_log.md con timestamp.
@@ -194,7 +194,7 @@ Estado técnico del sistema instalado. Registra versiones, status y confidence. 
 - **Versión mínima**: Sistema 8.0 soporta manifiestos; versiones anteriores usan markers legacy.
 - **Backward compatibility**: Manifests antiguos válidos si cumplen schema mínimo.
 - **Forward compatibility**: Nuevos campos opcionales; herramientas ignoran desconocidos.
-- **Upgrade path**: doctor_agent_system.py detecta versiones, upgrade_agent_system.py migra schema.
+- **Upgrade path**: doctor_agent_system.py detecta versiones; el upgrade por copia está retirado (ver `UPGRADE_GUIDE.md`).
 - **Deprecation**: Campos obsoletos marcados en changelog; removidos en versiones mayores.
 
 ## Ejemplos

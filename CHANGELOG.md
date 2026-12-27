@@ -1,3 +1,10 @@
+# 2026-12-27 - WOT-2026-249b: retirada del upgrade por copia
+
+### Removed
+- `scripts/upgrade.py`, `scripts/upgrade_agent_system.py`, `scripts/rollback.py` y
+  `scripts/cleanup_legacy.py`, con sus pruebas, y la guia
+  `UPGRADE_CLEANUP_GUIDE.md`. Ver `UPGRADE_GUIDE.md`.
+
 # 2026-12-25 - WOT-2026-120c: minimo declarado de pruebas recogidas
 
 ### Added

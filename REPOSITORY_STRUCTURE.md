@@ -41,7 +41,6 @@ orquestador_de_agentes/
 |-- README.md
 |-- REPOSITORY_STRUCTURE.md
 |-- RELEASE_CHECKLIST.md
-|-- UPGRADE_CLEANUP_GUIDE.md
 |-- UPGRADE_GUIDE.md
 |-- plan_graph.md
 |-- repo_charter.md

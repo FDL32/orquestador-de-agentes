@@ -559,6 +559,8 @@ allowlist explicita para el directorio de memoria del harness.
 
 ## FP-012: Mock-drift en test de upgrade -> falso verde sobre operacion destructiva
 
+RETIRADO por WOT-2026-249b: el codigo ya no existe y su arreglo propuesto no aplica
+
 **Estado de evidencia:** VERIFICADO POR BYTES
 
 ### Sintoma observable

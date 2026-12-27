@@ -105,11 +105,8 @@ The motor lives **once** in this repo. A destination project:
 
 - `pyproject.toml` → portable package version.
 - `.agent/.version_manifest.json` → installed core/system version.
-- Canonical upgrade scripts: `scripts/detect_version.py`, `scripts/upgrade.py`, `scripts/rollback.py`.
-  - `scripts/upgrade.py` is the public, documented entrypoint; the single owner of
-    the `UpgradeManager` logic is `scripts/upgrade_agent_system.py`, which
-    `scripts/upgrade.py` re-exports (WOT-2026-013t). There is no second editable
-    `UpgradeManager` fork.
+- `scripts/detect_version.py` remains the version detector. The copy-upgrade
+  chain is retired; see `UPGRADE_GUIDE.md`.
 
 ## Main layers
 
@@ -122,7 +119,7 @@ The motor lives **once** in this repo. A destination project:
 - `.agent/hooks/` — safety and validation hooks
 - `bus/` — event bus, supervisor, state machine, review bridge, redaction
 - `skills/` — bundled default skills (catalog of 20); destination can override via `.agent/skills/`
-- `scripts/` — install, upgrade, gates dispatch, skill discovery, audits, maintenance
+- `scripts/` — install, gates dispatch, skill discovery, audits, maintenance
 - `MANIFEST.distribute` — frontera del motor central (codigo operativo)
 - `MANIFEST.workspace` — contrato del workspace destino (estado, memoria, eventos, config)
 

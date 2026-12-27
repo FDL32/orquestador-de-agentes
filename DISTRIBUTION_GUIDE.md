@@ -14,20 +14,15 @@ This template is meant to be copied into a new project and used locally.
 
 ```powershell
 python scripts/detect_version.py .
-python scripts/upgrade.py . --dry-run
-python scripts/upgrade.py . --confirm
-python scripts/upgrade.py . --verify
-python scripts/rollback.py --latest
 ```
 
 ## Legacy aliases
 
 ```powershell
 python scripts/detect_agent_system_version.py .
-python scripts/upgrade_agent_system.py . --dry-run
-python scripts/upgrade_agent_system.py . --confirm
-python scripts/upgrade_agent_system.py . --verify
 ```
+
+The copy-upgrade chain is retired; see `UPGRADE_GUIDE.md`.
 
 ## Distribution checklist
 
