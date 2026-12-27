@@ -62,6 +62,8 @@ tests/.test_workspace/
 .agent/runtime/reviews/
 .agent/runtime/review_packets/
 .agent/runtime/reconcile/
+# WOT-2026-621a: recibos y estado del cierre; quien los lee abre la ruta en disco, no pregunta a git.
+.agent/runtime/pipeline_close/
 .agent/runtime/events/logs/
 .agent/collaboration/.session_state.json
 # WOT-2026-090q: .session/ es session-scratch del motor (repo-compare escribe aqui
