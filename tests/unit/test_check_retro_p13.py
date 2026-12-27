@@ -851,6 +851,7 @@ def test_m09_audit_is_called_with_documentation_type_and_no_extra_policy(
     assert calls and calls[0] == {
         "commit_shas": [calls[0]["commit_shas"][0]],
         "deliverable_type": "documentation",
+        "incluir_retro": True,
     }
     assert "phase" not in calls[0] and "delivery_authority" not in calls[0]
     capsys.readouterr()
@@ -1525,3 +1526,84 @@ def test_401b_ticket_no_ascii_sale_escapado(tmp_path, monkeypatch, capsys):
     )
     assert all(line.isascii() for line in out)
     assert _corte(out) == []
+
+
+def test_580e_c06_fase_k_pasa_con_retro_registrada_por_cli(tmp_path: Path) -> None:
+    """Before: el fixture no aporta rondas y el nonce usa UNI-2.
+    During: registra dos lentes con la CLI real y valida la bitacora por subprocess.
+    After: las filas son retro y check_retro_p13 devuelve VERDICT GREEN.
+    """
+    from tests.unit.test_record_t3_lens import (
+        _distinct_registered_lens_key,
+        _record_command,
+    )
+
+    motor, destino, motor_sha, _destino_sha, _old_nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    subprocess.run(
+        ["git", "-C", str(destino), "fetch", "-q", str(motor), motor_sha],
+        check=True,
+    )
+    nonce, _ = ed.emit_nonce(
+        destino,
+        commit_sha=motor_sha,
+        loop_id="UNI-2",
+        issuer_role="orchestrator",
+        issuer_backend_key="BA01",
+        nonce="580e0000000000000000000000000006",
+    )
+    second_key = _distinct_registered_lens_key(
+        json.loads(
+            (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+        )
+    )
+    for index, backend in enumerate(("BA273", second_key), start=1):
+        output = destino / f"c06-{index}.txt"
+        output.write_text(
+            f"Hallazgo sustantivo para {nonce}.\nVEREDICTO: APPROVE\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            _record_command(
+                destino,
+                output,
+                commit=motor_sha,
+                ticket="RETRO-P13-p13",
+                nonce=nonce,
+                candidato=backend,
+            ),
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0
+    rows = [
+        json.loads(line)
+        for line in (destino / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert [row["objeto"] for row in rows] == ["retro", "retro"]
+    bitacora = _log(destino, _emit(motor, destino, nonce))
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--project-root",
+            str(destino),
+            "--motor-root",
+            str(motor),
+            "--pipeline",
+            "p13",
+            "--bitacora",
+            str(bitacora),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "VERDICT: GREEN" in result.stdout

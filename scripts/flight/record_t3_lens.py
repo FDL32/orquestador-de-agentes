@@ -67,17 +67,30 @@ def _objeto_ronda(
     project_root: Path, ticket: str, commit_sha: str
 ) -> tuple[str | None, str]:
     """Before: `ticket` y `commit_sha` identifican la ronda que se va a guardar.
-    During: si el ticket es canonico, compara su forma completa y la forma base
-        con el asunto, buscando primero en `MOTOR_ROOT` y luego en el destino.
-        Un ticket con sufijo `R1` cuenta como su ticket base, tambien en sus
-        rondas de ficha, a proposito.
-    After: devuelve `(None, "")` si el ticket no es canonico o aparece en el
-        asunto; `("ficha", aviso)` si el commit se lee y no lo lleva; o
-        `(None, aviso)` si el commit no se resuelve.
+    During: clasifica primero las retros y tickets no canonicos sin leer Git;
+        despues distingue commits no resolubles y, para tickets canonicos,
+        compara la forma completa y la forma base con el asunto, buscando
+        primero en `MOTOR_ROOT` y luego en el destino. Un ticket con sufijo `R1`
+        cuenta como su ticket base, tambien en sus rondas de ficha, a proposito.
+    After: devuelve `retro`, `sin_ticket`, `sin_commit`, `ficha` o `None` segun
+        el orden de clasificacion, con el aviso literal correspondiente.
     """
+    sha12 = commit_sha[:12]
+    if ticket.startswith("RETRO-P13-"):
+        return (
+            "retro",
+            f"AVISO: ronda de RETRO: {ticket} solo cuenta para la fase K; "
+            f"no acredita el codigo de {sha12}",
+        )
+
     match = TICKET_ID_RE.match(ticket)
     if match is None:
-        return None, ""
+        return (
+            "sin_ticket",
+            f"AVISO: ronda SIN TICKET: {ticket} no es un id de ticket; "
+            f"no acredita el codigo de {sha12}. Registrala otra vez con el id "
+            "del ticket del commit y el mismo nonce",
+        )
 
     complete_id = match.group(0)
     shortened_id = None
@@ -92,11 +105,12 @@ def _objeto_ronda(
             commit_info = commits[commit_sha]
             break
 
-    sha12 = commit_sha[:12]
     if commit_info is None:
         return (
-            None,
-            f"AVISO: commit {sha12} no resoluble; ronda registrada como de codigo",
+            "sin_commit",
+            f"AVISO: ronda SIN COMMIT: {sha12} no se encuentra en el motor ni "
+            "en el destino; no acredita. Registrala otra vez, con el mismo nonce, "
+            "desde un arbol que tenga el commit",
         )
 
     subject = commit_info[1]

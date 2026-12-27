@@ -538,6 +538,7 @@ def _validate(args: argparse.Namespace) -> int:  # noqa: C901 - ordered contract
                 args.project_root,
                 commit_shas=[corte.group(1)],
                 deliverable_type="documentation",
+                incluir_retro=True,
             )
             if not isinstance(verdicts, list) or not verdicts:
                 raise ValueError("lista de veredictos vacia")

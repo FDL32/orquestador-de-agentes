@@ -131,6 +131,9 @@ DEFAULT_MIN_DISTINCT_BACKENDS = {
 FALLBACK_MIN_DISTINCT = 4
 _LEVEL_ORDER = {"base": 0, "medio": 1, "alto": 2, "premium": 3}
 LEVEL_GATE_VERSION = _LEVEL_GATE_VERSION
+# Estos objetos quedan registrados, pero no acreditan el codigo. Es una tupla:
+# con un conjunto, una fila corrupta con `objeto` no hasheable reventaria.
+NON_ACCREDITING_ROUND_OBJECTS = ("ficha", "sin_ticket", "sin_commit", "retro")
 
 
 def validate_level_receipt(row: dict) -> dict[str, object]:
@@ -1842,6 +1845,26 @@ def counted_lenses_for_commit(
     )
 
 
+def _filas_para_auditar(rows: list, incluir_retro: bool) -> list:
+    """Prepara una vista de filas para una auditoria concreta.
+
+    Before: ``rows`` contiene las filas leidas del scorecard, posiblemente con
+        entradas corruptas que no son diccionarios.
+    During: conserva la lista exacta sin la opcion; con ``incluir_retro`` copia
+        solo los diccionarios cuyo objeto es ``retro`` y cambia esa copia a
+        ``objeto=None``.
+    After: devuelve una vista en memoria sin mutar ninguna fila de entrada.
+    """
+    if not incluir_retro:
+        return rows
+    return [
+        {**row, "objeto": None}
+        if isinstance(row, dict) and row.get("objeto") == "retro"
+        else row
+        for row in rows
+    ]
+
+
 def structurally_valid_rounds(
     scorecard_rows: list[dict],
     emitted: list[dict],
@@ -1877,8 +1900,8 @@ def structurally_valid_rounds(
         # excluye POR TIPO, antes (no en vez de) del filtro de nonce.
         if row.get("task_type") == "exploracion":
             continue
-        # Las fichas no acreditan codigo; se mira objeto, no task_type, para conservar historicas.
-        if row.get("objeto") == "ficha":
+        # Los objetos no acreditables se miran, no task_type, para conservar historicas.
+        if row.get("objeto") in NON_ACCREDITING_ROUND_OBJECTS:
             continue
         if row.get("commit_sha") != commit_sha:
             continue
@@ -2099,7 +2122,7 @@ def orphan_nonces(
 
     Returns a list of dicts with nonce, loop_id, and issued_before_ts for each
     orphan. Empty list means all emitted nonces have at least one round; una
-    fila de ficha del mismo commit y nonce es una excepcion no huerfana.
+    una ronda no acreditable del mismo commit y nonce es una excepcion no huerfana.
     """
     valid_nonces = _valid_nonces_for(emitted, commit_sha, loop_id)
     if not valid_nonces:
@@ -2114,20 +2137,20 @@ def orphan_nonces(
         if nonce:
             rounds_with_nonce.add(nonce)
 
-    ficha_nonces = {
+    excluded_nonces = {
         row.get("challenge_nonce")
         for row in scorecard_rows
         if (
             row.get("event") == "ronda"
             and row.get("commit_sha") == commit_sha
-            and row.get("objeto") == "ficha"
+            and row.get("objeto") in NON_ACCREDITING_ROUND_OBJECTS
             and row.get("challenge_nonce")
         )
     }
 
     orphans = []
     for nonce, ts in valid_nonces.items():
-        if nonce not in rounds_with_nonce and nonce not in ficha_nonces:
+        if nonce not in rounds_with_nonce and nonce not in excluded_nonces:
             # Find the loop_id from the emitted record
             emitted_loop = None
             for row in emitted:
@@ -3091,6 +3114,7 @@ def audit(
     fallback_events: list[dict] | None = None,
     require_destino_lens: bool = False,
     git_root: Path | None = None,
+    incluir_retro: bool = False,
 ) -> list[dict]:
     """Veredicto por cada commit del vuelo, leyendo scorecard + emitted del destino.
 
@@ -3111,9 +3135,11 @@ def audit(
         se valida en Git y sus filas se proyectan en memoria sobre T antes de
         repetir el mismo pipeline.
     After: lista de veredictos por commit. NO imprime ni sale; el CLI formatea.
-        Sin efectos de escritura.
+        Sin efectos de escritura. Con `incluir_retro=True`, las filas `retro`
+        se proyectan en memoria a `objeto=None`, sin mutar el scorecard.
     """
     scorecard_rows, _sha = _read_scorecard(project_root)
+    scorecard_rows = _filas_para_auditar(scorecard_rows, incluir_retro)
     emitted = read_emitted_nonces(project_root)
     coverage_entry: dict | None = None
     coverage_reason: str | None = None

@@ -5314,30 +5314,33 @@ def _eq_audit(repo_root, dest, sha, **kw):
 
 
 def test_580c_c04_orphan_nonces_exige_las_tres_cosas() -> None:
-    """Before: un nonce puede tener rondas de ficha completas o incompletas.
-    During: cambia por separado evento, commit y objeto de cada fila candidata.
-    After: solo la fila con las tres cosas evita el diagnostico de huerfano.
+    """Before: un nonce puede tener rondas no acreditables completas o incompletas.
+    During: comprueba ficha, sin_ticket, sin_commit y retro, mas un objeto desconocido.
+    After: cada objeto conocido evita el huerfano; el desconocido no.
     """
-    emitted = [_emitted(nonce="N-FICHA", commit="abc")]
-    ficha = {
-        "event": "ronda",
-        "commit_sha": "abc",
-        "objeto": "ficha",
-        "challenge_nonce": "N-FICHA",
-    }
-    assert cle.orphan_nonces([ficha], emitted, commit_sha="abc") == []
-    assert cle.orphan_nonces([], emitted, commit_sha="abc")
-    assert cle.orphan_nonces(
-        [{**ficha, "commit_sha": "otro"}], emitted, commit_sha="abc"
-    )
-    assert cle.orphan_nonces(
-        [{**ficha, "event": "otro-evento"}], emitted, commit_sha="abc"
-    )
-    assert cle.orphan_nonces(
-        [{key: value for key, value in ficha.items() if key != "objeto"}],
-        emitted,
-        commit_sha="abc",
-    )
+    for objeto in ("ficha", "sin_ticket", "sin_commit", "retro"):
+        nonce = f"N-{objeto}"
+        emitted = [_emitted(nonce=nonce, commit="abc")]
+        row = {
+            "event": "ronda",
+            "commit_sha": "abc",
+            "objeto": objeto,
+            "challenge_nonce": nonce,
+        }
+        assert cle.orphan_nonces([row], emitted, commit_sha="abc") == []
+        assert cle.orphan_nonces([], emitted, commit_sha="abc")
+        assert cle.orphan_nonces(
+            [{**row, "commit_sha": "otro"}], emitted, commit_sha="abc"
+        )
+        assert cle.orphan_nonces(
+            [{**row, "event": "otro-evento"}], emitted, commit_sha="abc"
+        )
+        assert cle.orphan_nonces(
+            [{key: value for key, value in row.items() if key != "objeto"}],
+            emitted,
+            commit_sha="abc",
+        )
+        assert cle.orphan_nonces([{**row, "objeto": "otro"}], emitted, commit_sha="abc")
 
 
 def test_580c_c05_equivalencia_no_recupera_rondas_de_ficha(_eq_repo, tmp_path) -> None:
@@ -5880,3 +5883,226 @@ def test_246h_r11_d_relectura_fallida_no_cambia_veredicto(
     verdict = _246h_audit(_reloc_repo, tmp_path, _reloc_repo.target, _reloc_repo.source)
     assert verdict["ok"] is True
     assert all("difieren" not in item for item in verdict["equivalentes"])
+
+
+def test_580e_c05_incluir_retro_proyecta_solo_en_memoria(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before: el scorecard mezcla cuatro clases con nonces independientes.
+    During: escribe dos lentes por clase y audita con y sin incluir_retro.
+    After: solo las dos retros acreditan al pedir la proyeccion y el disco no cambia.
+    """
+    monkeypatch.setattr(ed, "_now_iso", lambda: "2026-12-27T00:00:00+00:00")
+    sha = "d" * 40
+    dest = tmp_path / "dest"
+    ensemble = dest / ".agent" / "runtime" / "ensemble"
+    ensemble.mkdir(parents=True)
+    classes = (
+        ("retro", "N-580E-RETRO", ("BA10", "BA11")),
+        ("sin_ticket", "N-580E-TICKET", ("BA12", "BA13")),
+        ("sin_commit", "N-580E-COMMIT", ("BA14", "BA15")),
+        ("ficha", "N-580E-FICHA", ("BA16", "BA17")),
+    )
+    for objeto, nonce, backends in classes:
+        ed.emit_nonce(
+            dest,
+            commit_sha=sha,
+            loop_id="UNI-2",
+            issuer_role="orchestrator",
+            issuer_backend_key="BA01",
+            nonce=nonce,
+        )
+        for backend in backends:
+            ed.append_scorecard(
+                dest,
+                {
+                    **_ronda(
+                        backend,
+                        nonce=nonce,
+                        commit=sha,
+                        ts="2026-12-27T00:00:01+00:00",
+                        loop_id="UNI-2",
+                    ),
+                    "objeto": objeto,
+                    **_valid_level_receipt_fields(),
+                },
+            )
+    path = ensemble / "scorecard.jsonl"
+    before = path.read_bytes()
+    without = cle.audit(dest, commit_shas=[sha], deliverable_type="documentation")[0]
+    with_retro = cle.audit(
+        dest,
+        commit_shas=[sha],
+        deliverable_type="documentation",
+        incluir_retro=True,
+    )[0]
+    assert without["ok"] is False
+    assert without["distinct_backends"] == []
+    assert without["orphan_nonces"] == []
+    assert with_retro["ok"] is True
+    assert with_retro["distinct_backends"] == ["BA10", "BA11"]
+    assert with_retro["orphan_nonces"] == []
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "objeto",
+    ["sin_ticket", "sin_commit", "retro"],
+    ids=["sin_ticket", "sin_commit", "retro"],
+)
+def test_580e_c05_recolocacion_solo_retro(
+    _eq_repo, tmp_path: Path, objeto: str
+) -> None:
+    """Before: las rondas viven sobre S y la auditoria recibe T.
+    During: comprueba la equivalencia con y sin la proyeccion de retros.
+    After: solo retro acredita T cuando se solicita incluir_retro.
+    """
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07", nonce="N-580E")
+    for row in rows:
+        row["objeto"] = objeto
+        row.update(_valid_level_receipt_fields())
+    dest = _eq_dest(tmp_path, rows, [_eq_emit(_eq_repo.sha["S"], nonce="N-580E")])
+    without = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    with_retro = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"], incluir_retro=True)
+    assert (
+        cle.counted_lenses_for_commit(dest, _eq_repo.sha["T"], git_root=_eq_repo.root)
+        == []
+    )
+    if objeto == "retro":
+        assert without["ok"] is False
+        assert with_retro["ok"] is True
+        assert with_retro["equivalentes"] == [
+            {
+                "commit_sha": _eq_repo.sha["S"],
+                "nonce": "N-580E",
+                "backend_keys": ["BA03", "BA07"],
+            }
+        ]
+    else:
+        assert without["ok"] is False
+        assert with_retro["ok"] is False
+
+
+def test_580e_c05_copia_no_muta_filas_leidas(monkeypatch, tmp_path: Path) -> None:
+    """Before: _read_scorecard entrega filas retro guardadas por la prueba.
+    During: ejecuta audit con incluir_retro.
+    After: la lista original conserva objeto retro.
+    """
+    sha = "e" * 40
+    rows = [
+        {
+            **_ronda("BA10", nonce="N-COPY", commit=sha, loop_id="UNI-2"),
+            "objeto": "retro",
+            **_valid_level_receipt_fields(),
+        },
+        {
+            **_ronda("BA11", nonce="N-COPY", commit=sha, loop_id="UNI-2"),
+            "objeto": "retro",
+            **_valid_level_receipt_fields(),
+        },
+    ]
+    saved = list(rows)
+    monkeypatch.setattr(cle, "_read_scorecard", lambda _root: (saved, "sha"))
+    monkeypatch.setattr(
+        cle,
+        "read_emitted_nonces",
+        lambda _root: [_emitted(nonce="N-COPY", commit=sha, loop="UNI-2")],
+    )
+    result = cle.audit(
+        tmp_path,
+        commit_shas=[sha],
+        deliverable_type="documentation",
+        incluir_retro=True,
+    )[0]
+    assert result["distinct_backends"] == ["BA10", "BA11"]
+    assert [row["objeto"] for row in saved] == ["retro", "retro"]
+
+
+@pytest.mark.parametrize(
+    "incluir_retro",
+    [False, True],
+    ids=["sin_retro", "con_retro"],
+)
+def test_580e_c13_level_failures_incluyen_no_acreditables(
+    tmp_path: Path, incluir_retro: bool
+) -> None:
+    """Before: dos rondas de codigo validas acreditan un commit documental.
+    During: anade retro y sin_ticket con recibos de nivel no autorizados.
+    After: las dos filas no acreditables siguen bloqueando solo por nivel.
+    """
+    sha = "f" * 40
+    rows = [
+        {
+            **_ronda("BA10", nonce="N-580E-C13", commit=sha, loop_id="UNI-2"),
+            **_valid_level_receipt_fields(),
+        },
+        {
+            **_ronda("BA11", nonce="N-580E-C13", commit=sha, loop_id="UNI-2"),
+            **_valid_level_receipt_fields(),
+        },
+    ]
+    emitted = [_emitted(nonce="N-580E-C13", commit=sha, loop="UNI-2")]
+    dest = _eq_dest(tmp_path, rows, emitted)
+    config = _cov_config(keys=("BA10", "BA11", "BA12", "BA13"))
+    baseline = cle.audit(
+        dest,
+        commit_shas=[sha],
+        deliverable_type="documentation",
+        phase="MANAGER_REVIEW",
+        delivery_authority="repo_motor",
+        config=config,
+    )[0]
+    assert baseline["ok"] is True
+    for backend, objeto in (("BA12", "retro"), ("BA13", "sin_ticket")):
+        bad = {
+            **_ronda(backend, nonce="N-580E-C13", commit=sha, loop_id="UNI-2"),
+            "objeto": objeto,
+            **_valid_level_receipt_fields(),
+            "nivel_max_uso": "base",
+            "nivel_clave": "medio",
+        }
+        ed.append_scorecard(dest, bad)
+    verdict = cle.audit(
+        dest,
+        commit_shas=[sha],
+        deliverable_type="documentation",
+        phase="MANAGER_REVIEW",
+        delivery_authority="repo_motor",
+        config=config,
+        incluir_retro=incluir_retro,
+    )[0]
+    assert verdict["ok"] is False
+    assert [row["backend_key"] for row in verdict["level_failures"]] == ["BA12", "BA13"]
+
+
+def test_580e_c13_lista_en_objeto_no_rompe_ni_excluye(tmp_path: Path) -> None:
+    """Before: una fila corrupta tiene objeto lista y otra es una ronda normal.
+    During: ejecuta filtros, orphan_nonces y audit con la proyeccion de retro.
+    After: la lista no revienta y ambas filas cuentan como evidencia normal.
+    """
+    sha = "1" * 40
+    emitted = [_emitted(nonce="N-580E-LIST", commit=sha, loop="UNI-2")]
+    rows = [
+        {
+            **_ronda("BA10", nonce="N-580E-LIST", commit=sha, loop_id="UNI-2"),
+            "objeto": ["retro"],
+            **_valid_level_receipt_fields(),
+        },
+        {
+            **_ronda("BA11", nonce="N-580E-LIST", commit=sha, loop_id="UNI-2"),
+            **_valid_level_receipt_fields(),
+        },
+    ]
+    valid = cle.structurally_valid_rounds(
+        rows, emitted, commit_sha=sha, loop_id="UNI-2"
+    )
+    assert [row["backend_key"] for row in valid] == ["BA10", "BA11"]
+    assert cle.orphan_nonces(rows, emitted, commit_sha=sha, loop_id="UNI-2") == []
+    dest = _eq_dest(tmp_path, rows, emitted)
+    verdict = cle.audit(
+        dest,
+        commit_shas=[sha],
+        deliverable_type="documentation",
+        incluir_retro=True,
+    )[0]
+    assert verdict["distinct_backends"] == ["BA10", "BA11"]
