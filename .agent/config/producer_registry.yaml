@@ -123,6 +123,15 @@ productores:
       ticket: "WOT-2026-276b"
       criterio_salida: "registro de obligaciones diferidas cubierto por el ciclo de vuelo"
 
+  - ruta_o_patron: ".agent/runtime/flight/**/ordenes_usuario.jsonl"
+    script_linea: "scripts/flight/user_orders_registry.py:59"
+    script_contiene: "registrar_od._atomic_append(path, existing, row)"
+    dueno: "user_orders_registry.py (WOT-2026-369g)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "WOT-2026-369g"
+      criterio_salida: "un registro por vuelo que solo anade; acaba con el vuelo"
+
   - ruta_o_patron: "<ops_dir>/delivery_inbox.jsonl|<ops_dir>/webhook_rotation.json|<ops_dir>/delivery_alarm_state.json"
     script_linea: 'scripts/flight/t3_delivery.py:126'
     script_contiene: 'path.open("a"'

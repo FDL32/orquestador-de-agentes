@@ -6190,8 +6190,8 @@ def test_alta_excepcion_por_orden_m8(tmp_path, apply):
     )
     assert result.returncode == 2
     assert (
-        "excepcion M8 no disponible: el registro de ordenes del usuario "
-        "(WOT-2026-369g) aun no existe"
+        "excepcion M8 no disponible: el registro de ordenes del usuario no declara "
+        "alcance; para otras lentes, cambia su fila del panel de asignaciones"
     ) in result.stderr
     assert registry.read_bytes() == before
     assert not ledger.exists()
@@ -11331,3 +11331,60 @@ def test_232r_m509_fila_renunciada_posterior_no_habilita_vuelve_a_renunciar(
         "waiver": "nuevo motivo",
         "encargo_sha256": hashlib.sha256(caso.brief.read_bytes()).hexdigest(),
     }
+
+
+def test_369g_o10_excepcion_m8_sigue_rechazada(tmp_path) -> None:
+    """o-10 mantiene rechazada la excepcion M8 con el motivo vigente.
+
+    Before: el registro y un ordenes_usuario.jsonl valido contienen la misma orden.
+    During: se solicita alta con --apply y la excepcion por orden.
+    After: rc 2, texto nuevo, bytes intactos y ningun ledger.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    orders = tmp_path / "ordenes_usuario.jsonl"
+    write_registry(registry)
+    order_id = "00000000-0000-4000-8000-000000000001"
+    orders.write_text(
+        json.dumps(
+            {
+                "tipo": "orden",
+                "messageId": order_id,
+                "fecha": "2026-12-01T10:00:00.000Z",
+                "hilo": "h1",
+                "texto": "texto",
+                "resumen": "resumen",
+                "anotada_por": "CO-1",
+                "pendientes": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    before_registry = registry.read_bytes()
+    before_orders = orders.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--orden-message-id",
+        order_id,
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/deepseek-v4-flash",
+                "opencode|nan/qwen4-35b-a3b",
+            ]
+        ),
+        "--apply",
+        ledger=ledger,
+    )
+    assert result.returncode == 2, "o-10 rc"
+    assert (
+        "excepcion M8 no disponible: el registro de ordenes del usuario no declara "
+        "alcance; para otras lentes, cambia su fila del panel de asignaciones"
+    ) in result.stderr, f"o-10 texto {result.stderr!r}"
+    assert "aun no existe" not in result.stderr, "o-10 viejo"
+    assert registry.read_bytes() == before_registry, "o-10 bytes"
+    assert orders.read_bytes() == before_orders, "o-10 bytes"
+    assert not ledger.exists(), "o-10 bytes"

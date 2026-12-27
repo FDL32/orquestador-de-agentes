@@ -1532,8 +1532,8 @@ _LENTES_PREVISTAS_SKIP_REASONS = frozenset(
     {"sin_cupo", "caida", "gate", "familia_autor"}
 )
 _M8_ORDER_EXCEPTION_UNAVAILABLE = (
-    "excepcion M8 no disponible: el registro de ordenes del usuario "
-    "(WOT-2026-369g) aun no existe"
+    "excepcion M8 no disponible: el registro de ordenes del usuario no declara "
+    "alcance; para otras lentes, cambia su fila del panel de asignaciones"
 )
 
 

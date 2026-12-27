@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import importlib
+import io
 import json
 import os
 import re
@@ -2811,7 +2812,7 @@ def test_232v_vhelp_opciones_y_pasos_tienen_texto_real() -> None:
 def test_232v_vma_mensaje_a(
     tmp_path: Path, monkeypatch, capsys, with_draft: bool
 ) -> None:
-    """Mensaje A coincide exactamente con las nueve lineas del contrato."""
+    """Mensaje A coincide exactamente con las once lineas del contrato."""
     motor, destino, flight = _world(tmp_path)
     executor = ToyExecutor(flight)
     _e3_ready(monkeypatch, flight, motor, executor)
@@ -2852,6 +2853,10 @@ def test_232v_vma_mensaje_a(
         f'1. ARRANQUE "{arranque}" {sha12(arranque)}',
         f'2. HANDOFF "{handoff}" {sha12(handoff)}',
         f'3. BORRADOR "{draft}" {sha12(draft)}' if draft else "3. BORRADOR no consta",
+        "4. ORDENES DEL USUARIO: NO MEDIDO (FileNotFoundError: ordenes_usuario.jsonl)",
+        "El resumen es lectura de quien anoto; manda el texto. Leelo, y anota o retira ordenes, con: "
+        f'"{sys.executable}" "{motor / "scripts" / "flight" / "user_orders_registry.py"}" '
+        f'listar|anotar|aplicar|retirar --flight-dir "{flight}"',
         f'Mide git rev-parse HEAD en "{motor}" y en "{git_root(destino)}".',
         f"Medido por el actor: HEAD {head(motor)}, D {head(destino)}",
         f"Envia a {ACTOR_THREAD}, antes de 2026-12-26T06:15:00+00:00, exactamente: ACK {IN}: HEAD <sha12>, D <sha12>",
@@ -3383,3 +3388,206 @@ def test_232v_v17a_norma_coincide_con_help_real() -> None:
     help_options = set(re.findall(r"--[A-Za-z0-9-]+", help_text))
     assert named_options
     assert named_options <= help_options
+
+
+def test_369g_o21_mensaje_a_cp1252(tmp_path: Path, monkeypatch) -> None:
+    """o-21 hace imprimible el mensaje A cuando stdout es cp1252.
+
+    Before: el vuelo rotado contiene una orden con parte y resumen Unicode.
+    During: mensaje A se ejecuta con stdout reemplazado por un buffer cp1252.
+    After: rc 0, la parte contiene el escape de flecha y el mensaje termina entero.
+    """
+    motor, _destino, flight = _world(tmp_path)
+    executor = ToyExecutor(flight)
+    _e3_ready(monkeypatch, flight, motor, executor)
+    _rotated_journal(flight, state="A_DONE")
+    orders = flight / "ordenes_usuario.jsonl"
+    row = {
+        "tipo": "orden",
+        "messageId": "00000000-0000-4000-8000-000000000001",
+        "fecha": "2026-12-01T10:00:00.000Z",
+        "hilo": "h1",
+        "texto": "texto \u2192 \U0001f680",
+        "resumen": "resumen \u2192 \U0001f680",
+        "anotada_por": "CO-1",
+        "pendientes": ["parte \u2192 \U0001f680"],
+    }
+    orders.write_text(
+        json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
+    buffer = io.BytesIO()
+    wrapper = io.TextIOWrapper(buffer, encoding="cp1252")
+    original = sys.stdout
+    sys.stdout = wrapper
+    try:
+        rc = _invoke(monkeypatch, flight, motor, executor, "mensaje", "A")
+    finally:
+        wrapper.flush()
+        sys.stdout = original
+    output = buffer.getvalue().decode("cp1252").splitlines()
+    assert rc == 0, "o-21 rc"
+    part_line = next(line for line in output if line.startswith("- SIN APLICAR"))
+    assert part_line == (
+        "- SIN APLICAR 2026-12-01 00000000-0000-4000-8000-000000000001 "
+        "parte \\u2192 \\U0001f680"
+    ), "o-21 parte"
+    assert output[-1] == "No lances nada ni toques el registro hasta recibir FASE B.", (
+        "o-21 entero"
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["lista", "objeto", "anidada"], ids=["lista", "objeto", "anidada"]
+)
+def test_369g_o22_mensaje_a_entero(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """o-22 mantiene entero el mensaje A ante una linea rara del registro.
+
+    Before: el vuelo rotado contiene una orden valida y una linea ilegible.
+    During: mensaje A genera el relevo sin leer parcialmente el registro.
+    After: rc 0, la linea 4 es NO MEDIDO y el mensaje conserva su ultima linea.
+    """
+    motor, _destino, flight = _world(tmp_path)
+    executor = ToyExecutor(flight)
+    _e3_ready(monkeypatch, flight, motor, executor)
+    _rotated_journal(flight, state="A_DONE")
+    orders = flight / "ordenes_usuario.jsonl"
+    row = {
+        "tipo": "orden",
+        "messageId": "00000000-0000-4000-8000-000000000001",
+        "fecha": "2026-12-01T10:00:00.000Z",
+        "hilo": "h1",
+        "texto": "texto",
+        "resumen": "resumen",
+        "anotada_por": "CO-1",
+        "pendientes": [],
+    }
+    rare = (
+        b'{"tipo": []}\n'
+        if case == "lista"
+        else b'{"tipo": {}}\n'
+        if case == "objeto"
+        else b"[" * 100000
+    )
+    orders.write_bytes((json.dumps(row) + "\n").encode("utf-8") + rare)
+    capsys.readouterr()
+    rc = _invoke(monkeypatch, flight, motor, executor, "mensaje", "A")
+    captured = capsys.readouterr()
+    output = captured.out.splitlines()
+    assert rc == 0, f"o-22 rc: {rc} {output[-1:]}"
+    draft_index = next(
+        index for index, line in enumerate(output) if line.startswith("3. BORRADOR")
+    )
+    assert (
+        output[draft_index + 1].startswith("4. ")
+        and "NO MEDIDO" in output[draft_index + 1]
+    ), "o-22 linea 4"
+    assert output[-1] == "No lances nada ni toques el registro hasta recibir FASE B.", (
+        "o-22 entero"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["con_fichero", "sin_fichero", "roto"],
+    ids=["con_fichero", "sin_fichero", "roto"],
+)
+def test_369g_o09_mensaje_a_lleva_ordenes(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """o-09 entrega a la entrante las ordenes y el uso del registro.
+
+    Before: el vuelo esta rotado y puede tener un registro valido, ausente o roto.
+    During: se genera mensaje A mediante el mundo ToyExecutor canonico.
+    After: rc 0 conserva el mensaje entero y muestra la linea de ordenes esperada.
+    """
+    motor, _destino, flight = _world(tmp_path)
+    executor = ToyExecutor(flight)
+    _e3_ready(monkeypatch, flight, motor, executor)
+    _rotated_journal(flight, state="A_DONE")
+    orders = flight / "ordenes_usuario.jsonl"
+    if case == "con_fichero":
+        rows = [
+            {
+                "tipo": "orden",
+                "messageId": "00000000-0000-4000-8000-000000000001",
+                "fecha": "2026-12-01T10:00:00.000Z",
+                "hilo": "h1",
+                "texto": "texto viejo",
+                "resumen": "vieja",
+                "anotada_por": "CO-1",
+                "pendientes": ["parte uno"],
+            },
+            {
+                "tipo": "orden",
+                "messageId": "00000000-0000-4000-8000-000000000002",
+                "fecha": "2026-12-02T10:00:00.000Z",
+                "hilo": "h1",
+                "texto": "texto nueva",
+                "resumen": "nueva",
+                "anotada_por": "CO-2",
+                "pendientes": [],
+            },
+            {
+                "tipo": "orden",
+                "messageId": "00000000-0000-4000-8000-000000000003",
+                "fecha": "2026-12-03T10:00:00.000Z",
+                "hilo": "h1",
+                "texto": "texto retirada",
+                "resumen": "retirada",
+                "anotada_por": "CO-3",
+                "pendientes": [],
+            },
+            {
+                "tipo": "retirada",
+                "messageId": "00000000-0000-4000-8000-000000000004",
+                "fecha": "2026-12-04T10:00:00.000Z",
+                "hilo": "h1",
+                "texto": "texto retirada Z",
+                "resumen": "retira C",
+                "anotada_por": "CO-4",
+                "orden": "00000000-0000-4000-8000-000000000003",
+                "pendientes": [],
+            },
+        ]
+        orders.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+            encoding="utf-8",
+            newline="\n",
+        )
+    elif case == "roto":
+        orders.write_text('{"tipo":"orden"\n', encoding="utf-8", newline="\n")
+    capsys.readouterr()
+    rc = _invoke(monkeypatch, flight, motor, executor, "mensaje", "A")
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 0, "o-09 rc"
+    draft_index = next(
+        index for index, line in enumerate(out) if line.startswith("3. BORRADOR")
+    )
+    line_four = out[draft_index + 1]
+    if case == "con_fichero":
+        assert (
+            line_four
+            == "4. ORDENES DEL USUARIO: 1 partes SIN APLICAR, 2 vigentes, 1 retiradas"
+        ), "o-09 linea 4"
+        assert out[draft_index + 2 : draft_index + 5] == [
+            "- SIN APLICAR 2026-12-01 00000000-0000-4000-8000-000000000001 parte uno",
+            "- 2026-12-02 00000000-0000-4000-8000-000000000002 nueva",
+            "- 2026-12-01 00000000-0000-4000-8000-000000000001 vieja",
+        ], "o-09 ordenes"
+        usage = out[draft_index + 5]
+        assert (
+            "user_orders_registry.py" in usage
+            and "listar|anotar|aplicar|retirar" in usage
+            and str(flight) in usage
+        ), "o-09 orden de uso"
+        assert (
+            out[-1] == "No lances nada ni toques el registro hasta recibir FASE B."
+        ), "o-09 entero"
+    else:
+        cause = "FileNotFoundError" if case == "sin_fichero" else "JSONDecodeError"
+        assert "NO MEDIDO" in line_four and cause in line_four, "o-09 linea 4"
+        assert (
+            out[-1] == "No lances nada ni toques el registro hasta recibir FASE B."
+        ), "o-09 entero"

@@ -1188,6 +1188,16 @@ def _message(args: argparse.Namespace, kind: str) -> None:  # noqa: C901
             print(f'3. BORRADOR "{draft[-1]}" {_sha12(draft[-1])}')
         else:
             print("3. BORRADOR no consta")
+        orders = importlib.import_module("scripts.flight.user_orders_registry")
+        first, *rest = orders.summary_lines(args.flight_dir / orders.FILE_NAME)
+        print(f"4. {orders.printable(first)}")
+        for line in rest:
+            print(orders.printable(line))
+        print(
+            "El resumen es lectura de quien anoto; manda el texto. Leelo, y anota o retira ordenes, con: "
+            f'"{sys.executable}" "{_python(args, "flight/user_orders_registry.py")}" '
+            f'listar|anotar|aplicar|retirar --flight-dir "{args.flight_dir}"'
+        )
         print(
             f'Mide git rev-parse HEAD en "{args.motor_root}" y en "{_destination_root(args)}".'
         )
