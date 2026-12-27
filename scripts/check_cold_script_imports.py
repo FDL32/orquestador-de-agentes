@@ -20,12 +20,16 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 
 _MOTOR_ROOT = Path(__file__).resolve().parent.parent
 _RESULT_MARKER = "__COLD_SCRIPT_RESULT__"
+# cuatro sondas a la vez; ocho apenas gana y carga el doble la maquina.
+_WORKERS = 4
 _PROBE = r"""
 import importlib.util
 import json
@@ -704,8 +708,9 @@ def _analyze_script(root: Path, script: Path) -> tuple[list[Finding], int, int]:
 
 def main(argv: list[str] | None = None) -> int:
     """Before: receive the complete guard CLI, including optional staged files.
-    During: analyze the selected scripts, suppress only live declared debt, and
-        publish deterministic findings.
+    During: analyze up to four selected scripts at once when there is more than
+        one script, suppress only live declared debt, and publish deterministic
+        findings in the input order.
     After: return zero for a clean selected surface or explicit staged skip.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -720,7 +725,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         scripts = _collect_scripts(root, args.staged)
         debt = _load_debt(args.debt_file)
-        analyzed = [_analyze_script(root, script) for script in scripts]
+        if len(scripts) > 1:
+            with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+                analyzed = list(pool.map(partial(_analyze_script, root), scripts))
+        else:
+            analyzed = [_analyze_script(root, script) for script in scripts]
         findings = [finding for rows, _, _ in analyzed for finding in rows]
         scripts_sites = sum(scripts_count for _, scripts_count, _ in analyzed)
         motor_sites = sum(motor_count for _, _, motor_count in analyzed)

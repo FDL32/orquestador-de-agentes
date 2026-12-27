@@ -15,7 +15,13 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
+from scripts import check_cold_script_imports as cold
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -814,3 +820,335 @@ if __name__ == "__main__":
     )
     result = _run_guard(agent, "--staged", "scripts/a.py")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _parallel_fixture_repo(tmp_path: Path, count: int, *, clean: bool = False) -> Path:
+    """Before: receive a temporary root for the concurrency probes.
+    During: create only numbered scripts, without copying the guard itself.
+    After: return a fixture whose scripts can be passed to the real module.
+    """
+    scripts = tmp_path / "scripts"
+    scripts.mkdir(parents=True)
+    for index in range(count):
+        name = f"g{index:02d}"
+        if clean:
+            source = 'import json\n\nif __name__ == "__main__":\n    pass\n'
+        elif index % 2 == 0:
+            source = (
+                f'import scripts.x{index:02d}\n\nif __name__ == "__main__":\n    pass\n'
+            )
+        else:
+            source = (
+                "def load():\n"
+                f"    import scripts.x{index:02d}\n\n"
+                'if __name__ == "__main__":\n    pass\n'
+            )
+        (scripts / f"{name}.py").write_text(source, encoding="utf-8")
+    return tmp_path
+
+
+def _parallel_probe(
+    script: Path, function_modules: list[str]
+) -> tuple[str | None, dict[str, str]]:
+    """Before: receive one numbered fixture script.
+    During: finish the last script first inside each group of four, so arrival
+        order is the reverse, then return deterministic findings.
+    After: expose the probe result expected by the concurrency tests.
+    """
+    index = int(script.stem[1:])
+    time.sleep(0.03 * (3 - index % 4))
+    if index % 2 == 0:
+        return f"RuntimeError: probe g{index:02d}", {}
+    return None, {module: f"missing g{index:02d}" for module in function_modules}
+
+
+def _capture_parallel_run(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    repo: Path,
+    workers: int | None,
+    *,
+    debt_file: Path | None = None,
+) -> tuple[int, str, str]:
+    """Before: receive a fixture and the requested worker count.
+    During: patch only the cold probe and execute the real guard main function.
+    After: return rc and complete captured stdout/stderr.
+    """
+    monkeypatch.setattr(cold, "_cold_probe", _parallel_probe)
+    arguments = ["--motor-root", str(repo)]
+    if debt_file is not None:
+        arguments.extend(["--debt-file", str(debt_file)])
+    with monkeypatch.context() as patch:
+        if workers is not None:
+            patch.setattr(cold, "_WORKERS", workers, raising=False)
+        result = cold.main(arguments)
+        captured = capsys.readouterr()
+    return result, captured.out, captured.err
+
+
+def _spy_executor(calls: list[int]) -> type:
+    """Before: receive a call log for executor construction.
+    During: wrap the real executor while recording its worker count.
+    After: return a context manager compatible with production execution.
+    """
+
+    class SpyExecutor:
+        def __init__(self, *, max_workers: int) -> None:
+            calls.append(max_workers)
+            self._executor = ThreadPoolExecutor(max_workers=max_workers)
+
+        def __enter__(self) -> SpyExecutor:
+            self._executor.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self._executor.__exit__(*args)
+
+        def map(self, *args: object, **kwargs: object) -> object:
+            return self._executor.map(*args, **kwargs)
+
+    return SpyExecutor
+
+
+def test_143k_i01_parallel_output_matches_serial_and_is_ordered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-01. Before: twelve alternating fixture scripts have both finding classes.
+    During: finish probes in reverse order and compare four workers with one.
+    After: rc and complete streams match the hand-written ordered output.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 12)
+    parallel = _capture_parallel_run(monkeypatch, capsys, repo, None)
+    serial = _capture_parallel_run(monkeypatch, capsys, repo, 1)
+    expected = "".join(
+        (
+            f"[check-cold] MODULO_ROTO scripts/g{index:02d}.py:1 "
+            f"scripts.x{index:02d} RuntimeError: probe g{index:02d}\n"
+            if index % 2 == 0
+            else f"[check-cold] NO_RESUELVE scripts/g{index:02d}.py:2 "
+            f"scripts.x{index:02d} missing g{index:02d}\n"
+        )
+        for index in range(12)
+    )
+    expected += (
+        "[check-cold] sitios scripts=12 motor=0\n[check-cold] N=12 hallazgos=12\n"
+    )
+    assert parallel == serial == (1, expected, "")
+
+
+def test_143k_i01_debt_keeps_order_and_reports_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-01. Before: several findings are declared as debt in a shuffled file.
+    During: run four workers and suppress live rows in script order.
+    After: suppression, stale debt, findings, counts, and rc are exact.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 12)
+    debt = repo / "debt.json"
+    debt.write_text(
+        json.dumps(
+            [
+                {
+                    "script": "scripts/g05.py",
+                    "module": "scripts.x05",
+                    "kind": "NO_RESUELVE",
+                    "owner": "owner-05",
+                },
+                {
+                    "script": "scripts/g00.py",
+                    "module": "scripts.x00",
+                    "kind": "MODULO_ROTO",
+                    "owner": "owner-00",
+                },
+                {
+                    "script": "scripts/g11.py",
+                    "module": "scripts.x11",
+                    "kind": "NO_RESUELVE",
+                    "owner": "owner-11",
+                },
+                {
+                    "script": "scripts/old.py",
+                    "module": "scripts.x99",
+                    "kind": "MODULO_ROTO",
+                    "owner": "owner-old",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parallel = _capture_parallel_run(monkeypatch, capsys, repo, None, debt_file=debt)
+    expected = (
+        "[check-cold] DEUDA suprimida scripts/g00.py:1 scripts.x00 owner=owner-00\n"
+        "[check-cold] DEUDA suprimida scripts/g05.py:2 scripts.x05 owner=owner-05\n"
+        "[check-cold] DEUDA suprimida scripts/g11.py:2 scripts.x11 owner=owner-11\n"
+        "[check-cold] STALE deuda scripts/old.py scripts.x99 owner=owner-old\n"
+    )
+    for index in (1, 2, 3, 4, 6, 7, 8, 9, 10):
+        if index % 2 == 0:
+            expected += f"[check-cold] MODULO_ROTO scripts/g{index:02d}.py:1 scripts.x{index:02d} RuntimeError: probe g{index:02d}\n"
+        else:
+            expected += f"[check-cold] NO_RESUELVE scripts/g{index:02d}.py:2 scripts.x{index:02d} missing g{index:02d}\n"
+    expected += (
+        "[check-cold] sitios scripts=12 motor=0\n[check-cold] N=12 hallazgos=10\n"
+    )
+    serial = _capture_parallel_run(monkeypatch, capsys, repo, 1, debt_file=debt)
+    assert parallel == serial == (1, expected, "")
+
+
+def test_143k_i02_last_script_is_counted_and_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-02. Before: the last of twelve scripts has a cold-import finding.
+    During: analyze the complete tree with four workers.
+    After: exact site and finding counts include g11.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 12)
+    result, stdout, stderr = _capture_parallel_run(monkeypatch, capsys, repo, None)
+    assert result == 1
+    assert stderr == ""
+    assert "[check-cold] sitios scripts=12 motor=0\n" in stdout
+    assert "[check-cold] N=12 hallazgos=12\n" in stdout
+    assert (
+        "[check-cold] NO_RESUELVE scripts/g11.py:2 scripts.x11 missing g11\n" in stdout
+    )
+
+
+def test_143k_i03_runtime_error_from_probe_is_not_green(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-03. Before: six clean scripts complete with a healthy probe.
+    During: make a middle probe raise RuntimeError in a four-worker run.
+    After: the healthy run is zero and the broken run raises the exception.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 6, clean=True)
+    monkeypatch.setattr(cold, "_cold_probe", lambda script, modules: (None, {}))
+    assert cold.main(["--motor-root", str(repo)]) == 0
+    capsys.readouterr()
+
+    def broken(script: Path, modules: list[str]) -> tuple[str | None, dict[str, str]]:
+        if script.stem == "g02":
+            raise RuntimeError("probe exploded")
+        return None, {}
+
+    monkeypatch.setattr(cold, "_cold_probe", broken)
+    with pytest.raises(RuntimeError, match="probe exploded"):
+        cold.main(["--motor-root", str(repo)])
+
+
+def test_143k_i03_value_error_returns_error_without_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-03. Before: a selected probe raises ValueError.
+    During: execute it through the real main try/except boundary.
+    After: rc, stderr, and absence of the N line match the contract.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 6, clean=True)
+
+    def broken(script: Path, modules: list[str]) -> tuple[str | None, dict[str, str]]:
+        if script.stem == "g02":
+            raise ValueError("sonda rota")
+        return None, {}
+
+    monkeypatch.setattr(cold, "_cold_probe", broken)
+    result = cold.main(["--motor-root", str(repo)])
+    captured = capsys.readouterr()
+    assert result == 1
+    assert captured.err == "[check-cold] ERROR: sonda rota\n"
+    assert "N=" not in captured.out
+
+
+def test_143k_i04_four_probes_run_together_and_no_fifth_enters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-04. Before: eight clean scripts can synchronize in groups of four.
+    During: count active probes under a lock and use a timed barrier.
+    After: the barrier is sound and the exact maximum concurrency is four.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 8, clean=True)
+    lock = threading.Lock()
+    barrier = threading.Barrier(4)
+    fifth = threading.Event()
+    broken_barriers: list[str] = []
+    active = 0
+    maximum = 0
+
+    def probe(script: Path, modules: list[str]) -> tuple[str | None, dict[str, str]]:
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+            if active >= 5:
+                fifth.set()
+        try:
+            try:
+                barrier.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                broken_barriers.append(script.name)
+            fifth.wait(timeout=0.3)
+            return None, {}
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(cold, "_cold_probe", probe)
+    assert cold.main(["--motor-root", str(repo)]) == 0
+    capsys.readouterr()
+    assert broken_barriers == []
+    assert maximum == 4
+
+
+def test_143k_i05_single_staged_script_does_not_create_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-05. Before: one staged clean script is selected.
+    During: spy on executor construction while running main directly.
+    After: the single-script path has no executor calls and returns zero.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 1, clean=True)
+    calls: list[int] = []
+    monkeypatch.setattr(cold, "ThreadPoolExecutor", _spy_executor(calls), raising=False)
+    monkeypatch.setattr(cold, "_cold_probe", lambda script, modules: (None, {}))
+    result = cold.main(["--motor-root", str(repo), "--staged", "scripts/g00.py"])
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "N=1" in captured.out
+    assert calls == []
+
+
+def test_143k_i04b_two_scripts_create_one_four_worker_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-04. Before: two staged clean scripts are selected.
+    During: spy on the production executor and delegate to its implementation.
+    After: exactly one executor is created with four workers.
+    """
+    repo = _parallel_fixture_repo(tmp_path, 2, clean=True)
+    calls: list[int] = []
+    monkeypatch.setattr(cold, "ThreadPoolExecutor", _spy_executor(calls), raising=False)
+    monkeypatch.setattr(cold, "_cold_probe", lambda script, modules: (None, {}))
+    result = cold.main(["--motor-root", str(repo)])
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "N=2" in captured.out
+    assert calls == [4]
+
+
+def test_143k_i05b_empty_scripts_tree_does_not_create_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """i-05. Before: the selected motor root has an empty scripts directory.
+    During: run tree mode with an executor spy and no candidate scripts.
+    After: the empty denominator is clean and no executor is constructed.
+    """
+    (tmp_path / "scripts").mkdir()
+    calls: list[int] = []
+    monkeypatch.setattr(cold, "ThreadPoolExecutor", _spy_executor(calls), raising=False)
+    result = cold.main(["--motor-root", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert result == 0
+    assert (
+        captured.out
+        == "[check-cold] sitios scripts=0 motor=0\n[check-cold] N=0 hallazgos=0\n"
+    )
+    assert captured.err == ""
+    assert calls == []
