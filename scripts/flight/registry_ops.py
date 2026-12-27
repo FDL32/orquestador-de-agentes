@@ -34,6 +34,7 @@ responsabilidad entre alta/asiento/nota es deliberada.
 import argparse
 import contextlib
 import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -106,6 +107,8 @@ RC_LOCK = 5
 RC_LOCK_RELEASE = 6
 RC_REPLACE_BUSY = 7
 CUTOFF_DATE = "2026-11-10"  # espejo de check_cell_conformance.CUTOFF_DATE
+# Entrada en vigor del recibo; no es espejo de ninguna otra fecha.
+RECIBO_CUTOFF = "2027-01-10"
 CANONICAL_ROLES = ("implantacion", "triaje", "orquestadora", "supervisora")
 TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}", re.IGNORECASE)
 PAUSE_TICKET_RE = re.compile(r"WOT-\d{4}-\d+[a-z]?")
@@ -120,6 +123,7 @@ NON_CANONICAL_CLOSURE_PREFIXES = (
 )
 _CELL_CHECKER = None
 _ASSIGNMENT_RESOLVER = None
+_PREFLIGHT_BRIEF = None
 LOCK_ATTEMPTS = 20
 LOCK_DELAY_S = 0.05
 REPLACE_ATTEMPTS = 10
@@ -230,6 +234,28 @@ def _load_assignment_resolver():
     return module
 
 
+def _load_preflight_brief():
+    """Carga el validador de recibos solo cuando una alta lo necesita.
+
+    Before: ``preflight_brief.py`` vive junto a este modulo y expone
+        ``validar_recibo``.
+    During: importa el archivo por ruta y conserva una unica instancia.
+    After: devuelve el modulo cargado o eleva ``RuntimeError``.
+    """
+    global _PREFLIGHT_BRIEF
+    if _PREFLIGHT_BRIEF is not None:
+        return _PREFLIGHT_BRIEF
+    path = Path(__file__).resolve().with_name("preflight_brief.py")
+    spec = importlib.util.spec_from_file_location("preflight_brief", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"no se pudo cargar {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    _PREFLIGHT_BRIEF = module
+    return module
+
+
 _IS_ACTIVA = _load_cell_checker().is_activa
 
 
@@ -289,6 +315,168 @@ def _before_cutoff(started):
         )
     except ValueError:
         return False
+
+
+def _recibo_en_vigor(started):
+    """Determina si una fecha textual activa el recibo de preflight.
+
+    Before: ``started`` puede ser un timestamp del registro o un valor ilegible.
+    During: compara solo la fecha escrita, sin convertir zonas horarias.
+    After: retorna ``True`` desde ``RECIBO_CUTOFF`` o ante una fecha ilegible.
+    """
+    try:
+        written = started.strip().replace("Z", "+00:00")
+        parsed_date = datetime.fromisoformat(written).date().isoformat()
+    except (AttributeError, TypeError, ValueError):
+        return True
+    return parsed_date >= RECIBO_CUTOFF
+
+
+def _recibo_exigido(role, started, data):
+    """Decide si una alta de IM o TR debe llevar recibo.
+
+    Before: ``data`` es el registro leido y ``started`` conserva su texto.
+    During: aplica la fecha de entrada en vigor o la primera fila ya recibida.
+    After: retorna ``True`` solo para implantacion o triaje exigibles.
+    """
+    if role not in ("implantacion", "triaje"):
+        return False
+    if _recibo_en_vigor(started):
+        return True
+    return any(
+        isinstance(row, dict)
+        and row.get("role") in ("implantacion", "triaje")
+        and _recibo_en_vigor(row.get("started"))
+        and "recibo_preflight" in row
+        for row in data.get("sessions", [])
+    )
+
+
+def _preflight_order(args):
+    """Before: ``args`` contiene la identidad de una alta IM o TR.
+    During: compone la orden autocontenida para producir el recibo.
+    After: devuelve texto de ayuda sin escribir ni validar rutas.
+    """
+
+    def marker(value, fallback):
+        return value.strip() if isinstance(value, str) and value.strip() else fallback
+
+    ticket_value = getattr(args, "ticket", None)
+    ticket = f" --ticket {marker(ticket_value, '<TICKET>')}" if ticket_value else ""
+    return (
+        "python scripts/flight/preflight_brief.py --rol "
+        f"{args.role} --brief {marker(getattr(args, 'brief', None), '<ENCARGO>')} "
+        f"--documento {marker(getattr(args, 'documento', None), '<DOCUMENTO>')}"
+        f"{ticket} --reporta-a "
+        f"{marker(getattr(args, 'reporta_a', None), '<COORDINADORA>')} "
+        f"--thread-id {args.thread_id} --out <RECIBO>"
+    )
+
+
+def _preflight_failure(args, message):
+    """Before: ``message`` nombra un fallo del recibo o sus entradas.
+    During: anade la orden de preflight y la renuncia documentada.
+    After: devuelve un RegistryError rc 2 autocontenido.
+    """
+    return RegistryError(
+        f"{message}; ejecuta: {_preflight_order(args)}; "
+        'si el generador o el preflight fallan, usa --recibo-preflight-waiver "<motivo>"',
+        RC_INVALID,
+    )
+
+
+def _validate_preflight_waiver(args, waiver, receipt, exigido):
+    """Before: la renuncia y su exigibilidad ya fueron identificadas.
+    During: valida el motivo, las opciones minimas y hash del encargo.
+    After: devuelve la renuncia hashada o lanza rc 2 sin cargar preflight.
+    """
+    if not isinstance(waiver, str) or not waiver.strip():
+        raise RegistryError(
+            "--recibo-preflight-waiver no puede estar vacio", RC_INVALID
+        )
+    if receipt is not None:
+        raise RegistryError(
+            "--recibo-preflight-waiver no se puede combinar con --recibo-preflight",
+            RC_INVALID,
+        )
+    if not exigido:
+        raise RegistryError(
+            "--recibo-preflight-waiver solo procede cuando el recibo es exigible",
+            RC_INVALID,
+        )
+    brief = getattr(args, "brief", None)
+    reporta_a = getattr(args, "reporta_a", None)
+    if not isinstance(brief, str) or not brief.strip():
+        raise RegistryError("--recibo-preflight-waiver exige --brief", RC_INVALID)
+    if not isinstance(reporta_a, str) or not reporta_a.strip():
+        raise RegistryError("--recibo-preflight-waiver exige --reporta-a", RC_INVALID)
+    try:
+        encargo_sha256 = hashlib.sha256(Path(brief).read_bytes()).hexdigest()
+    except (OSError, UnicodeError) as exc:
+        raise RegistryError(
+            f"--brief no se puede leer para la renuncia: {exc}", RC_INVALID
+        ) from exc
+    return {"waiver": waiver.strip(), "encargo_sha256": encargo_sha256}
+
+
+def _validate_preflight_receipt(args, item, receipt):
+    """Before: hay un recibo y la alta declara sus entradas vinculadas.
+    During: carga el validador por ruta y compara el recibo con el estado vivo.
+    After: devuelve la identidad validada o eleva RegistryError rc 2.
+    """
+    brief = getattr(args, "brief", None)
+    documento = getattr(args, "documento", None)
+    reporta_a = getattr(args, "reporta_a", None)
+    for option, value in (
+        ("--brief", brief),
+        ("--documento", documento),
+        ("--reporta-a", reporta_a),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise _preflight_failure(
+                args, f"{option} es obligatorio con --recibo-preflight"
+            )
+    try:
+        resolver = _load_assignment_resolver()
+        agents_json = getattr(args, "agents_json", None) or resolver.DEFAULT_AGENTS_JSON
+        module = _load_preflight_brief()
+    except (ImportError, OSError, RuntimeError, SyntaxError) as exc:
+        raise _preflight_failure(args, f"no se pudo cargar preflight: {exc}") from exc
+    try:
+        return module.validar_recibo(
+            receipt,
+            rol=item["role"],
+            ticket=item.get("ticket"),
+            thread_id=item["threadId"],
+            reporta_a=item["reporta_a"],
+            brief=brief,
+            documento=documento,
+            agents_json=agents_json,
+        )
+    except (module.PreflightError, OSError, ValueError) as exc:
+        message = str(exc) or "recibo-preflight no conforme"
+        raise _preflight_failure(args, message) from exc
+
+
+def _validate_recibo_preflight(args, item, data):
+    """Valida el recibo o la renuncia de preflight dentro de cada alta.
+
+    Before: ``item`` ya paso los controles ordinarios y ``data`` es el registro.
+    During: exige el recibo segun el corte, valida sus huellas o registra una
+        renuncia explicita sin cargar el generador.
+    After: devuelve la fila ``recibo_preflight`` o ``None``; los fallos son rc 2.
+    """
+    role = item["role"]
+    receipt = getattr(args, "recibo_preflight", None)
+    waiver = getattr(args, "recibo_preflight_waiver", None)
+    exigido = _recibo_exigido(role, item.get("started"), data)
+    if waiver is not None:
+        return _validate_preflight_waiver(args, waiver, receipt, exigido)
+    if receipt is None:
+        if not exigido:
+            return None
+        raise _preflight_failure(args, "falta --recibo-preflight")
+    return _validate_preflight_receipt(args, item, receipt)
 
 
 def _check_cierre_no_canonico(role, status, started):
@@ -1161,8 +1349,8 @@ def _session_for_alta(args, data):  # noqa: C901
 
     Before: ``args`` contiene los seis campos obligatorios y ``data`` es valido.
     During: rechaza code/threadId y claims activos duplicados, conserva opcionales
-        explicitamente dados y aplica el recibo detectivo de quota_gate; IM y TR
-        bloquean rc 4, 5 y 9 sin waiver; rc 3 se admite.
+        explicitamente dados y aplica los recibos de quota_gate y preflight; IM y
+        TR bloquean rc 4, 5 y 9 sin waiver; rc 3 se admite.
     After: retorna el diccionario listo para anadir o lanza rc 2/4. Dry-run y
         apply comparten esta validacion; el campo es opcional para otros roles.
     """
@@ -1276,6 +1464,9 @@ def _session_for_alta(args, data):  # noqa: C901
     )
     if lentes_previstas is not None:
         item["lentes_previstas"] = lentes_previstas
+    recibo = _validate_recibo_preflight(args, item, data)
+    if recibo is not None:
+        item["recibo_preflight"] = recibo
     return item
 
 
@@ -2051,7 +2242,8 @@ def _handle_alta(args):
     During: genera el plan sin escribir o ejecuta la mutacion bajo lock. En
         implantacion y triaje con quota-gate-rc 3, con renuncia o sin ella,
         escribe UNA linea de AVISO en stderr por invocacion, en simulacion y
-        con --apply; stdout no cambia.
+        con --apply; y con renuncia de recibo avisa una vez por invocacion;
+        stdout no cambia.
     After: imprime el dict de alta o retorna rc 0; los errores usan el contrato.
         ``cadena_consulta``, ``protocolo`` y ``autoridad`` son top-level del
         registry y no se crean por sesion desde alta; asiento y reconcile los
@@ -2081,6 +2273,16 @@ def _handle_alta(args):
             "el alta sigue sin renuncia obligatoria",
             file=sys.stderr,
         )
+    preflight_receipt = item.get("recibo_preflight")
+    waiver = (
+        preflight_receipt.get("waiver") if isinstance(preflight_receipt, dict) else None
+    )
+    if waiver is not None:
+        print(
+            "registry_ops: AVISO recibo-preflight-waiver: alta sin recibo del "
+            f"encargo; motivo: {' '.join(waiver.splitlines())}",
+            file=sys.stderr,
+        )
     if not args.apply:
         print(json.dumps(item, ensure_ascii=False, indent=2))
         return RC_OK
@@ -2097,6 +2299,7 @@ def _handle_alta(args):
         "alta",
         f"code={args.code}",
         mutate,
+        metadata=({"recibo_preflight_waiver": waiver} if waiver is not None else None),
     )
     return RC_OK
 
@@ -2813,6 +3016,13 @@ def _parser():
     alta.add_argument("--started", required=True)
     alta.add_argument("--status", required=True)
     alta.add_argument("--agents-json", dest="agents_json", default=None)
+    alta.add_argument("--recibo-preflight", dest="recibo_preflight", default=None)
+    alta.add_argument("--documento", dest="documento", default=None)
+    alta.add_argument(
+        "--recibo-preflight-waiver",
+        dest="recibo_preflight_waiver",
+        default=None,
+    )
     alta.add_argument("--celda-de", choices=("im", "tr"), default=None)
     alta.add_argument("--orden-message-id", dest="orden_message_id", default=None)
     alta.add_argument("--motivo", default=None)

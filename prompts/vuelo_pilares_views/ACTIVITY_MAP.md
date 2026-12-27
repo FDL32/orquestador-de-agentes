@@ -2,7 +2,7 @@
 <!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=193 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
 <!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md cbc63d1404030fa3e3d12d91f53229188c3cdabc0939b6762368f38243fdd3dc -->
-<!-- SOURCE_SHA256: .agent/rules/common/t3_lanzamiento_hilos_vuelo.md e9c187b7062ca545d5ca1dfd036f5f8a565ae8c4daadaf0028d037919fbb9c9b -->
+<!-- SOURCE_SHA256: .agent/rules/common/t3_lanzamiento_hilos_vuelo.md 4e519a4339e8687aa5704abd71f18bf7093b9563d772419fc62d5f6bfbd66e12 -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
 <!-- TIPIFICADAS: 21; con control: 13 -->
 
@@ -17,7 +17,7 @@
 | A-07 | settle P24 | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:107 | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-08 | lanzar un IM | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-09 | lanzar un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | TIPIFICADA | ninguno | ninguno | ninguna |
-| A-10 | brief IM desde el borrador de un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:51 | TIPIFICADA | scripts/flight/gen_brief_roles.py brief-im | ninguno | ninguna |
+| A-10 | brief IM desde el borrador de un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:67 | TIPIFICADA | scripts/flight/gen_brief_roles.py brief-im | ninguno | ninguna |
 | A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | .agent/rules/common/arranque_coordinadora_agnostica.md:206 | TIPIFICADA | scripts/flight/integrate_ticket.py --check-family | ninguno | ninguna |
 | A-12 | integrar un IM y verificar | .agent/rules/common/arranque_coordinadora_agnostica.md:215 | TIPIFICADA | scripts/flight/integrate_ticket.py | scripts/closeout_steps/gates.py#integration_receipts | ninguna |
 | A-13 | alta de backlog con recibo | prompts/backlog_admit.md:54 | TIPIFICADA | scripts/backlog_admit_atomic.py | scripts/check_backlog_admission.py#BACKLOG-ADMISSION-RECIBO | ninguna |

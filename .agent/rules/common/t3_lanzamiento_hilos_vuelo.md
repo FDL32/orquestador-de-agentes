@@ -29,7 +29,23 @@ El alta de un IM o un TR exige `--lentes-previstas` con una lista JSON de al
 menos dos lentes distintas en forma `backend|modelo`; una tarea sin lentes se
 lanza como subagente por `delegate_task` y no se da de alta en el registry.
 
-    registry_ops.py alta --code <CODE> --role implantacion --slot <SLOT> --thread-id <THREAD> --started <ISO> --status ACTIVA --ticket <WOT-YYYY-NNNx> --celda-de im --orden-message-id <UUID> --motivo <TEXTO> --lentes-previstas '["<primera elegible>","<segunda elegible>"]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
+Antes de lanzar, ejecuta el paso 1, sin hilo: comprueba el encargo y pega el
+mensaje inicial que imprime `preflight_brief.py` al lanzar el hilo.
+
+    python scripts/flight/preflight_brief.py --rol <ROL> --brief <ENCARGO> --documento <FICHA> --ticket <WOT-AAAA-NNNx> --reporta-a <CO>
+
+Con el hilo ya creado, ejecuta el paso 2: repite la comprobacion y deja el recibo en `<RECIBO>`.
+
+    python scripts/flight/preflight_brief.py --rol <ROL> --brief <ENCARGO> --documento <FICHA> --ticket <WOT-AAAA-NNNx> --reporta-a <CO> --thread-id <THREAD> --out <RECIBO>
+
+Despues, el alta, con ese recibo y los mismos encargo y ficha:
+
+    registry_ops.py alta --code <CODE> --role implantacion --slot <SLOT> --thread-id <THREAD> --started <ISO> --status ACTIVA --ticket <WOT-YYYY-NNNx> --reporta-a <CO> --brief <ENCARGO> --documento <FICHA> --recibo-preflight <RECIBO> --celda-de im --orden-message-id <UUID> --motivo <TEXTO> --lentes-previstas '["<primera elegible>","<segunda elegible>"]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
+
+Para un TR, el ticket es opcional. Si el generador o el preflight fallan, puede
+usarse la renuncia explicita `--recibo-preflight-waiver "<motivo>"`; los
+mensajes de rc 2 dicen que falla y con que orden se arregla, y `RECIBO_CUTOFF`,
+en `registry_ops.py`, desde cuando se exige.
 
 Los marcadores de primera y segunda elegible se resuelven desde
 ``resolver_asignacion.py::derive_eligible`` y la configuración vigente; no son

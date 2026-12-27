@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10082,3 +10084,1250 @@ def test_599c_c05g_parada_is_not_transferable(tmp_path):
         "x",
     )
     assert result.returncode == 2 and "no esta viva" in result.stderr
+
+
+# WOT-2026-232r: tests for the preflight receipt at the alta boundary.
+def _232r_fecha(dias=0, hora="10:00:00+01:00"):
+    """Build a timestamp relative to the live receipt cutoff.
+
+    Before: the registry module exposes the authoritative cutoff date.
+    During: add the requested day delta without hard-coding a calendar date.
+    After: return an ISO timestamp suitable for an alta argument.
+    """
+    fecha = date.fromisoformat(_REGISTRY_OPS_MODULE.RECIBO_CUTOFF) + timedelta(
+        days=dias
+    )
+    return f"{fecha.isoformat()}T{hora}"
+
+
+def _232r_caso(
+    tmp_path,
+    monkeypatch,
+    role,
+    *,
+    celda_de=True,
+    started=None,
+    ticket="WOT-2026-232z",
+):
+    """Create an isolated generated brief, receipt, and alta command.
+
+    Before: the test needs no live registry, ledger, roster, templates, or config.
+    During: copy the inputs, stub only the generator emission check, and emit the receipt.
+    After: return paths and a complete command whose mutable options can be replaced by name.
+    """
+    import scripts.flight.gen_brief_roles as gen
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    role_code = "IM" if role == "implantacion" else "TR"
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry)
+    write_roster(roster)
+    document = tmp_path / (
+        f"FICHA_{ticket}.md" if role == "implantacion" else "encargo.md"
+    )
+    document.write_text("documento WOT-2026-232z\n", encoding="utf-8", newline="\n")
+    agents = tmp_path / "agents.json"
+    agents.write_bytes((ROOT / ".agent/config/agents.json").read_bytes())
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    for name in ("BRIEF_IM_PLANTILLA.md", "BRIEF_TR_PLANTILLA.md"):
+        (templates / name).write_bytes(
+            (ROOT / "prompts/vuelo_pilares_templates" / name).read_bytes()
+        )
+    brief = tmp_path / "brief.md"
+    tipo = "brief-im" if role == "implantacion" else "brief-tr"
+    payload = {
+        "tipo": tipo,
+        "entradas": {
+            "ficha": {
+                "ruta": str(document),
+                "sha12": hashlib.sha256(document.read_bytes()).hexdigest()[:12],
+            }
+        },
+        "valores": {},
+    }
+    brief.write_text(
+        "# Encargo generado\n"
+        + "<!-- GENERADO por gen_brief_roles.py; Fuente: "
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        + " -->\n"
+        + "contenido generado\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    receipt = tmp_path / "recibo.json"
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE._load_preflight_brief(), "TEMPLATES_DIR", templates
+    )
+    monkeypatch.setattr(gen, "_main", lambda argv: 0)
+    preflight = _REGISTRY_OPS_MODULE._load_preflight_brief()
+    receipt_rc = preflight.main(
+        [
+            "--rol",
+            role,
+            "--brief",
+            str(brief),
+            "--documento",
+            str(document),
+            *(["--ticket", ticket] if ticket is not None else []),
+            "--reporta-a",
+            "CO-232R",
+            "--agents-json",
+            str(agents),
+            "--thread-id",
+            f"thread-{role_code.lower()}-232r",
+            "--out",
+            str(receipt),
+        ]
+    )
+    assert receipt_rc == 0
+    args = [
+        "alta",
+        "--code",
+        f"{role_code}-232r",
+        "--role",
+        role,
+        "--slot",
+        f"{role}-slot",
+        "--thread-id",
+        f"thread-{role_code.lower()}-232r",
+        "--started",
+        started or _232r_fecha(),
+        "--status",
+        "ACTIVA",
+        "--reporta-a",
+        "CO-232R",
+        "--brief",
+        str(brief),
+        "--documento",
+        str(document),
+        "--recibo-preflight",
+        str(receipt),
+        "--agents-json",
+        str(agents),
+        "--quota-gate-rc",
+        "0",
+    ]
+    if ticket is not None:
+        args += ["--ticket", ticket]
+    if celda_de:
+        args += [
+            "--celda-de",
+            "im" if role == "implantacion" else "tr",
+            "--orden-message-id",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "--motivo",
+            "m232r",
+        ]
+    else:
+        args += [
+            "--celda",
+            json.dumps(
+                {"builder": "codex"}
+                if role == "implantacion"
+                else {
+                    "triador": "opencode nan/gemma4",
+                    "revisor": "opencode nan/mimo-v2.6-flash",
+                }
+            ),
+            "--lentes-previstas",
+            _wot_183c_lenses_json(role),
+        ]
+    args += [
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--by",
+        "builder-232r",
+        "--reason",
+        "preflight",
+        "--apply",
+    ]
+    return SimpleNamespace(
+        role=role,
+        registry=registry,
+        ledger=ledger,
+        roster=roster,
+        document=document,
+        agents=agents,
+        templates=templates,
+        brief=brief,
+        receipt=receipt,
+        args=args,
+    )
+
+
+def _232r_alta(caso, capsys, *cambios):
+    """Run registry_ops.main in process after named option substitutions.
+
+    Before: caso.args is a complete isolated alta command.
+    During: replace only the requested option/value pairs and capture both streams.
+    After: return rc, stdout, stderr, and leave all artifacts available to the caller.
+    """
+    args = list(caso.args)
+    for cambio in cambios:
+        nombre, valor = cambio
+        if nombre not in args:
+            if valor is not None:
+                args.extend([nombre, str(valor)])
+            continue
+        indice = args.index(nombre)
+        if valor is None:
+            del args[indice : indice + 2]
+        else:
+            args[indice + 1] = str(valor)
+    rc = _REGISTRY_OPS_MODULE.main(args)
+    salida = capsys.readouterr()
+    return rc, salida.out, salida.err
+
+
+def _232r_rechaza(caso, capsys, causa, *cambios, allow_ledger=False, startswith=False):
+    """Assert a fail-closed alta and all protected artifact bytes.
+
+    Before: the temporary registry has no sessions and no ledger or backups.
+    During: invoke one malformed or mismatched preflight alta.
+    After: rc 2 names the requested field and no protected artifact changed.
+    """
+    before = caso.registry.read_bytes()
+    rc, _out, err = _232r_alta(caso, capsys, *cambios)
+    assert rc == 2
+    lines = [line for line in err.splitlines() if line.startswith("registry_ops: ")]
+    assert lines
+    line = lines[-1]
+    if "; ejecuta:" in line:
+        actual = line.removeprefix("registry_ops: ").split("; ejecuta:", 1)[0]
+    else:
+        actual = line
+    if startswith:
+        assert actual.startswith(causa), actual
+    else:
+        assert actual == causa, actual
+    assert caso.registry.read_bytes() == before
+    if allow_ledger:
+        assert not caso.ledger.exists() or caso.ledger.read_bytes() in (b"", b"\n")
+    else:
+        assert not caso.ledger.exists()
+    assert not list(caso.registry.parent.glob(caso.registry.name + ".bak*"))
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+def test_232r_m502_conforme_guarda_recibo_preflight(
+    tmp_path, monkeypatch, capsys, role, celda_de
+):
+    """Accept both governed roles and both cell declaration forms.
+
+    Before: an isolated generated brief has a current receipt and every alta input.
+    During: apply the alta through the in-process production entry point.
+    After: the row stores independently calculated receipt and brief hashes.
+    """
+    caso = _232r_caso(tmp_path, monkeypatch, role, celda_de=celda_de)
+    rc, _out, err = _232r_alta(caso, capsys)
+    assert rc == 0, err
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"][0]
+    receipt_bytes = caso.receipt.read_bytes()
+    assert row["recibo_preflight"] == {
+        "ruta": str(caso.receipt.resolve()).replace("\\", "/"),
+        "sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+        "encargo_sha256": hashlib.sha256(caso.brief.read_bytes()).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+@pytest.mark.parametrize(
+    "option,causa",
+    [
+        ("--recibo-preflight", "falta --recibo-preflight"),
+        ("--brief", "--brief es obligatorio con --recibo-preflight"),
+        ("--documento", "--documento es obligatorio con --recibo-preflight"),
+        ("--reporta-a", "--reporta-a es obligatorio con --recibo-preflight"),
+    ],
+    ids=["sin-recibo", "sin-brief", "sin-documento", "sin-reporta-a"],
+)
+def test_232r_m502_faltan_opciones_del_recibo(
+    tmp_path, monkeypatch, capsys, role, celda_de, option, causa
+):
+    """Reject each mandatory alta input when a receipt is supplied.
+
+    Before: the valid case is prepared with all four linked options.
+    During: remove one option by its name and run the real parser and validator.
+    After: rc 2 names exactly the missing option and preserves artifacts.
+    """
+    caso = _232r_caso(tmp_path, monkeypatch, role, celda_de=celda_de)
+    _232r_rechaza(caso, capsys, causa, (option, None))
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+def test_232r_m502_identidad_recibo_rechaza_cada_campo(
+    tmp_path, monkeypatch, capsys, role, celda_de
+):
+    """Reject receipt identity mismatches for role, ticket, thread, and coordinator.
+
+    Before: one receipt is issued for the exact alta identity.
+    During: mutate one scalar in the receipt while retaining valid JSON structure.
+    After: rc 2 names the mismatching identity field and performs no write.
+    """
+    for campo, valor in (
+        ("rol", "triaje" if role == "implantacion" else "implantacion"),
+        ("ticket", "WOT-2026-232y"),
+        ("threadId", "thread-otro"),
+        ("reporta_a", "CO-OTRA"),
+    ):
+        caso = _232r_caso(tmp_path / campo, monkeypatch, role, celda_de=celda_de)
+        receipt = json.loads(caso.receipt.read_text(encoding="utf-8"))
+        receipt[campo] = valor
+        caso.receipt.write_text(
+            json.dumps(receipt) + "\n", encoding="utf-8", newline="\n"
+        )
+        _232r_rechaza(caso, capsys, f"recibo-preflight: {campo}")
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+def test_232r_m502_rutas_y_huellas_del_encargo_documento(
+    tmp_path, monkeypatch, capsys, role, celda_de
+):
+    """Reject changed brief bytes and both route identity mismatches.
+
+    Before: a valid receipt and two distinct temporary directories exist.
+    During: alter one byte or use an equivalent file under another path.
+    After: rc 2 names the precise route or digest field and nothing is written.
+    """
+    caso = _232r_caso(tmp_path / "bytes", monkeypatch, role, celda_de=celda_de)
+    caso.brief.write_bytes(caso.brief.read_bytes() + b"x")
+    _232r_rechaza(caso, capsys, "recibo-preflight: encargo.sha256")
+    caso = _232r_caso(tmp_path / "brief-route", monkeypatch, role, celda_de=celda_de)
+    other_dir = caso.brief.parent / "other-folder"
+    other_dir.mkdir()
+    other = other_dir / "brief-copy.md"
+    other.write_bytes(caso.brief.read_bytes())
+    _232r_rechaza(caso, capsys, "recibo-preflight: encargo.ruta", ("--brief", other))
+    caso = _232r_caso(tmp_path / "document-route", monkeypatch, role, celda_de=celda_de)
+    other_dir = caso.document.parent / "other-folder"
+    other_dir.mkdir()
+    other = other_dir / caso.document.name
+    other.write_bytes(caso.document.read_bytes())
+    _232r_rechaza(
+        caso, capsys, "recibo-preflight: documento.ruta", ("--documento", other)
+    )
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize(
+    ("shape_field", "shape_value", "shape_cause"),
+    [
+        ("version", True, "recibo-preflight: version"),
+        ("version", 2, "recibo-preflight: version"),
+        ("threadId", "", "recibo-preflight: threadId"),
+        ("encargo", "texto", "recibo-preflight: encargo"),
+        (None, "[", "recibo-preflight invalido:"),
+        (None, "[]", "recibo-preflight: claves"),
+    ],
+    ids=[
+        "version-bool",
+        "version-2",
+        "thread-vacio",
+        "encargo-texto",
+        "json-roto",
+        "lista",
+    ],
+)
+def test_232r_m502_plantilla_nombre_y_forma(
+    tmp_path, monkeypatch, capsys, role, shape_field, shape_value, shape_cause
+):
+    """Reject template identity and every closed receipt shape mutation.
+
+    Before: one valid receipt is emitted in a temporary fixture.
+    During: change template name, scalar types, container type, JSON bytes, or existence.
+    After: each invocation returns rc 2 with a diagnostic naming the violated field.
+    """
+    caso = _232r_caso(tmp_path / "template", monkeypatch, role)
+    receipt = json.loads(caso.receipt.read_text(encoding="utf-8"))
+    receipt["plantilla"]["nombre"] = (
+        "BRIEF_TR_PLANTILLA.md" if role == "implantacion" else "BRIEF_IM_PLANTILLA.md"
+    )
+    caso.receipt.write_text(json.dumps(receipt) + "\n", encoding="utf-8", newline="\n")
+    _232r_rechaza(caso, capsys, "recibo-preflight: plantilla.nombre")
+    caso = _232r_caso(tmp_path / "forma", monkeypatch, role)
+    if shape_field is None:
+        caso.receipt.write_text(shape_value, encoding="utf-8", newline="\n")
+    else:
+        receipt = json.loads(caso.receipt.read_text(encoding="utf-8"))
+        receipt[shape_field] = shape_value
+        caso.receipt.write_text(
+            json.dumps(receipt) + "\n", encoding="utf-8", newline="\n"
+        )
+    _232r_rechaza(
+        caso,
+        capsys,
+        shape_cause,
+        startswith=shape_field is None and shape_value == "[",
+    )
+    caso = _232r_caso(tmp_path / "uppercase", monkeypatch, role)
+    receipt = json.loads(caso.receipt.read_text(encoding="utf-8"))
+    receipt["encargo"]["sha256"] = receipt["encargo"]["sha256"].upper()
+    caso.receipt.write_text(json.dumps(receipt) + "\n", encoding="utf-8", newline="\n")
+    _232r_rechaza(caso, capsys, "recibo-preflight: encargo.sha256")
+    caso = _232r_caso(tmp_path / "missing", monkeypatch, role)
+    caso.receipt.unlink()
+    _232r_rechaza(
+        caso,
+        capsys,
+        "--recibo-preflight no se puede leer:",
+        startswith=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "parent", "cause"),
+    [
+        ("version", None, "falta version"),
+        ("rol", None, "falta rol"),
+        ("ticket", None, "falta ticket"),
+        ("threadId", None, "falta threadId"),
+        ("reporta_a", None, "falta reporta_a"),
+        ("encargo", None, "falta encargo"),
+        ("documento", None, "falta documento"),
+        ("plantilla", None, "falta plantilla"),
+        ("asignaciones", None, "falta asignaciones"),
+        ("ruta", "encargo", "falta recibo-preflight.encargo.ruta"),
+        ("sha256", "encargo", "falta recibo-preflight.encargo.sha256"),
+        ("ruta", "documento", "falta recibo-preflight.documento.ruta"),
+        ("sha12", "documento", "falta recibo-preflight.documento.sha12"),
+        ("nombre", "plantilla", "falta recibo-preflight.plantilla.nombre"),
+        ("sha12", "plantilla", "falta recibo-preflight.plantilla.sha12"),
+        ("sha12", "asignaciones", "falta recibo-preflight.asignaciones.sha12"),
+        ("sobrante", "__extra__", "sobra sobrante"),
+    ],
+    ids=[
+        "outer-version",
+        "outer-rol",
+        "outer-ticket",
+        "outer-threadId",
+        "outer-reporta_a",
+        "outer-encargo",
+        "outer-documento",
+        "outer-plantilla",
+        "outer-asignaciones",
+        "encargo-ruta",
+        "encargo-sha256",
+        "documento-ruta",
+        "documento-sha12",
+        "plantilla-nombre",
+        "plantilla-sha12",
+        "asignaciones-sha12",
+        "extra-outer",
+    ],
+)
+def test_232r_m502_recibo_claves_externas_e_internas(
+    tmp_path, monkeypatch, capsys, missing_key, parent, cause
+):
+    """Reject each missing receipt key and an unexpected key.
+
+    Before: the receipt has the exact closed nine-key outer schema and four inner schemas.
+    During: remove each key independently, then add one key to the outer object.
+    After: every case is rc 2 and identifies the missing or extra path.
+    """
+    caso = _232r_caso(tmp_path, monkeypatch, "triaje", celda_de=False, ticket=None)
+    receipt = json.loads(caso.receipt.read_text(encoding="utf-8"))
+    outer = {
+        "version",
+        "rol",
+        "ticket",
+        "threadId",
+        "reporta_a",
+        "encargo",
+        "documento",
+        "plantilla",
+        "asignaciones",
+    }
+    assert set(receipt) == outer
+    assert set(receipt["encargo"]) == {"ruta", "sha256"}
+    assert set(receipt["documento"]) == {"ruta", "sha12"}
+    assert set(receipt["plantilla"]) == {"nombre", "sha12"}
+    assert set(receipt["asignaciones"]) == {"sha12"}
+    if parent == "__extra__":
+        receipt[missing_key] = 1
+    elif parent is None:
+        del receipt[missing_key]
+    else:
+        del receipt[parent][missing_key]
+    caso.receipt.write_text(json.dumps(receipt) + "\n", encoding="utf-8", newline="\n")
+    _232r_rechaza(caso, capsys, cause)
+
+
+def test_232r_m502_rutas_relativas_y_tr_sin_ticket(tmp_path, monkeypatch, capsys):
+    """Accept relative CLI paths and a ticketless TR receipt.
+
+    Before: all files live in one temporary directory and the TR receipt has null ticket.
+    During: chdir to the directory and pass relative paths to the in-process alta.
+    After: both valid boundary forms return rc 0 and the TR row keeps ticket null.
+    """
+    caso = _232r_caso(
+        tmp_path / "relative", monkeypatch, "triaje", celda_de=False, ticket=None
+    )
+    with monkeypatch.context() as local:
+        local.chdir(caso.registry.parent)
+        relative = []
+        for option in ("--brief", "--documento", "--recibo-preflight"):
+            relative += [option, Path(caso.args[caso.args.index(option) + 1]).name]
+        args = list(caso.args)
+        for option, name in zip(relative[::2], relative[1::2], strict=True):
+            args[args.index(option) + 1] = name
+        args[args.index("--registry") + 1] = caso.registry.name
+        args[args.index("--ledger") + 1] = caso.ledger.name
+        args[args.index("--roster") + 1] = caso.roster.name
+        assert _REGISTRY_OPS_MODULE.main(args) == 0
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert row.get("ticket") is None
+    caso = _232r_caso(
+        tmp_path / "ticket-in-receipt",
+        monkeypatch,
+        "triaje",
+        celda_de=False,
+        ticket="WOT-2026-232z",
+    )
+    _232r_rechaza(caso, capsys, "recibo-preflight: ticket", ("--ticket", None))
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m503_fotos_vivas_y_rol_no_afectado(tmp_path, monkeypatch, capsys, role):
+    """Recompute document, selected template, and assignments fingerprints.
+
+    Before: an issued receipt is used for a dry-run alta after each live-input mutation.
+    During: change one current input or only the other role's template.
+    After: the three selected mutations reject with their field; the other template passes.
+    """
+    for field, mutate in (
+        (
+            "documento.sha12",
+            lambda c: c.document.write_bytes(c.document.read_bytes() + b"x"),
+        ),
+        (
+            "plantilla.sha12",
+            lambda c: (
+                c.templates
+                / (
+                    "BRIEF_IM_PLANTILLA.md"
+                    if c.role == "implantacion"
+                    else "BRIEF_TR_PLANTILLA.md"
+                )
+            ).write_bytes(b"changed\n"),
+        ),
+        (
+            "asignaciones.sha12",
+            lambda c: c.agents.write_bytes(c.agents.read_bytes() + b"\n"),
+        ),
+    ):
+        caso = _232r_caso(tmp_path / field.replace(".", "-"), monkeypatch, role)
+        mutate(caso)
+        _232r_rechaza(caso, capsys, f"recibo-preflight: {field}")
+    caso = _232r_caso(tmp_path / "other-template", monkeypatch, role)
+    other = (
+        "BRIEF_TR_PLANTILLA.md" if role == "implantacion" else "BRIEF_IM_PLANTILLA.md"
+    )
+    (caso.templates / other).write_bytes(b"other\n")
+    rc, _out, err = _232r_alta(caso, capsys)
+    assert rc == 0, err
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"]
+    assert row and "recibo_preflight" in row[0]
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m504_no_regenera_el_encargo(tmp_path, monkeypatch, capsys, role):
+    """Accept a valid receipt when the generator disappears or raises.
+
+    Before: the receipt is emitted once and remains current.
+    During: remove the generator module or make its checker raise after emission.
+    After: both altas return rc 0, proving alta validates the receipt without regenerating.
+    """
+    import scripts.flight as package
+    import scripts.flight.gen_brief_roles as gen
+
+    for broken in ("missing", "raises"):
+        if broken == "raises":
+            monkeypatch.setitem(sys.modules, "scripts.flight.gen_brief_roles", gen)
+            monkeypatch.setattr(package, "gen_brief_roles", gen, raising=False)
+        caso = _232r_caso(tmp_path / broken, monkeypatch, role)
+        if broken == "missing":
+            monkeypatch.setitem(sys.modules, "scripts.flight.gen_brief_roles", None)
+            monkeypatch.delattr(package, "gen_brief_roles", raising=False)
+        else:
+            monkeypatch.setattr(
+                gen,
+                "_main",
+                lambda argv: (_ for _ in ()).throw(AssertionError("no regenerar")),
+            )
+        rc, _out, err = _232r_alta(caso, capsys)
+        assert rc == 0, err
+        row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"]
+        assert row and "recibo_preflight" in row[0]
+
+
+def test_232r_m502_segunda_validacion_bajo_cerrojo(tmp_path, monkeypatch, capsys):
+    """Reject a brief altered between preflight validations under the lock.
+
+    Before: the first validation has a valid receipt and an empty registry.
+    During: the roster gate changes one brief byte before the locked second validation.
+    After: rc 2 names encargo.sha256 and no registry, backup, or ledger row exists.
+    """
+    caso = _232r_caso(tmp_path, monkeypatch, "triaje")
+    real = _REGISTRY_OPS_MODULE._check_roster_gate
+
+    def alter(path):
+        caso.brief.write_bytes(caso.brief.read_bytes() + b"x")
+        return real(path)
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_check_roster_gate", alter)
+    _232r_rechaza(caso, capsys, "recibo-preflight: encargo.sha256", allow_ledger=True)
+
+
+def _232r_sin_recibo(caso):
+    """Remove the optional receipt from an isolated alta command.
+
+    Before: caso contains the complete generated receipt-backed command.
+    During: remove only the receipt option, preserving all ordinary alta inputs.
+    After: return the command fixture for a cutoff or waiver test.
+    """
+    args = list(caso.args)
+    indice = args.index("--recibo-preflight")
+    del args[indice : indice + 2]
+    return args
+
+
+def _232r_main(caso, capsys, args):
+    """Run an isolated registry command in process.
+
+    Before: args points only to temporary registry artifacts.
+    During: invoke registry_ops.main and capture both output streams.
+    After: return rc, stdout and stderr for an explicit assertion.
+    """
+    rc = _REGISTRY_OPS_MODULE.main(args)
+    salida = capsys.readouterr()
+    return rc, salida.out, salida.err
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m506_vispera_sin_recibo_conserva_fila(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-06: the day before the cutoff keeps receipt-free IM/TR altas valid."""
+    caso = _232r_caso(tmp_path, monkeypatch, role, started=_232r_fecha(-1))
+    args = _232r_sin_recibo(caso)
+    rc, _out, err = _232r_main(caso, capsys, args)
+    assert rc == 0, err
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert "recibo_preflight" not in row
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize(
+    "started",
+    ["cutoff-10", "cutoff-midnight", "cutoff-unreadable"],
+    ids=["10h", "midnight", "unreadable"],
+)
+def test_232r_m506_corte_o_fecha_ilegible_exige_recibo(
+    tmp_path, monkeypatch, capsys, role, started
+):
+    """M5-06: cutoff times and unreadable dates fail closed for both roles."""
+    value = (
+        _232r_fecha(0, "10:00:00+01:00")
+        if started == "cutoff-10"
+        else _232r_fecha(0, "00:00:00+01:00")
+        if started == "cutoff-midnight"
+        else "no-es-fecha"
+    )
+    caso = _232r_caso(tmp_path / f"{role}-{started}", monkeypatch, role, started=value)
+    _232r_rechaza(
+        caso,
+        capsys,
+        "falta --recibo-preflight",
+        ("--recibo-preflight", None),
+    )
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m506_corte_00h30_zona_mas_dos_exige_recibo(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-06: cutoff instant at 00:30 +02:00 is exigible."""
+    caso = _232r_caso(
+        tmp_path, monkeypatch, role, started=_232r_fecha(0, "00:30:00+02:00")
+    )
+    _232r_rechaza(
+        caso,
+        capsys,
+        "falta --recibo-preflight",
+        ("--recibo-preflight", None),
+    )
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m506_vispera_23h30_zona_menos_cinco_no_exige_recibo(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-06: the prior written date at 23:30 -05:00 remains exempt."""
+    caso = _232r_caso(
+        tmp_path, monkeypatch, role, started=_232r_fecha(-1, "23:30:00-05:00")
+    )
+    rc, _out, err = _232r_main(caso, capsys, _232r_sin_recibo(caso))
+    assert rc == 0, err
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize(
+    "previous_role,previous_receipt,previous_started,expected_rc",
+    [
+        ("implantacion", True, 0, 2),
+        ("triaje", True, 0, 2),
+        ("triaje", False, 0, 0),
+        ("orquestadora", True, 0, 0),
+        ("triaje", True, -1, 0),
+    ],
+    ids=[
+        "im-con-recibo",
+        "tr-con-recibo",
+        "tr-sin-recibo",
+        "orq-con-recibo",
+        "tr-recibo-vispera",
+    ],
+)
+def test_232r_m506_fila_previa_parametrizada_activa_regla_b(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    role,
+    previous_role,
+    previous_receipt,
+    previous_started,
+    expected_rc,
+):
+    """M5-06: only a same-role IM/TR receipt from cutoff activates rule b."""
+    caso = _232r_caso(tmp_path, monkeypatch, role, started=_232r_fecha(-1))
+    previous = {
+        "code": "PREVIO-232R",
+        "role": previous_role,
+        "slot": "triaje-slot",
+        "threadId": "thread-previo",
+        "started": _232r_fecha(previous_started),
+        "status": "ACTIVA",
+        "reporta_a": "CO-232R",
+    }
+    if previous_receipt:
+        previous["recibo_preflight"] = {
+            "ruta": str(caso.receipt.resolve()).replace("\\", "/"),
+            "sha256": hashlib.sha256(caso.receipt.read_bytes()).hexdigest(),
+            "encargo_sha256": hashlib.sha256(caso.brief.read_bytes()).hexdigest(),
+        }
+    write_registry(caso.registry, [previous])
+    if expected_rc == 2:
+        _232r_rechaza(
+            caso,
+            capsys,
+            "falta --recibo-preflight",
+            ("--recibo-preflight", None),
+        )
+    else:
+        rc, _out, err = _232r_main(caso, capsys, _232r_sin_recibo(caso))
+        assert rc == 0, err
+        rows = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"]
+        assert "recibo_preflight" not in rows[-1]
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m506_recibo_voluntario_vispera_y_huella_cambiada(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-06: a voluntary pre-cutoff receipt is stored and remains hash-bound."""
+    caso = _232r_caso(tmp_path / "valid", monkeypatch, role, started=_232r_fecha(-1))
+    rc, _out, err = _232r_main(caso, capsys, caso.args)
+    assert rc == 0, err
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert (
+        row["recibo_preflight"]["encargo_sha256"]
+        == hashlib.sha256(caso.brief.read_bytes()).hexdigest()
+    )
+    bad = _232r_caso(tmp_path / "bad", monkeypatch, role, started=_232r_fecha(-1))
+    bad.brief.write_bytes(bad.brief.read_bytes() + b"x")
+    _232r_rechaza(bad, capsys, "recibo-preflight: encargo.sha256")
+
+
+def _232r_rol_no_gobernado(tmp_path, role, started):
+    """Build an isolated alta for a role outside IM/TR.
+
+    Before: the test needs a role that never enters the preflight policy.
+    During: compose only the common alta options and temporary paths.
+    After: return the case and command for a direct main invocation.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry)
+    write_roster(roster)
+    args = [
+        "alta",
+        "--code",
+        role.upper() + "-232R",
+        "--role",
+        role,
+        "--slot",
+        role + "-slot",
+        "--thread-id",
+        "thread-" + role,
+        "--started",
+        started,
+        "--status",
+        "ACTIVA",
+        "--reporta-a",
+        "CO-232R",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--by",
+        "builder-232r",
+        "--reason",
+        "role-no-preflight",
+        "--apply",
+    ]
+    return SimpleNamespace(registry=registry, ledger=ledger, args=args)
+
+
+@pytest.mark.parametrize("role", ["orquestadora", "supervisora"], ids=["orq", "sup"])
+def test_232r_m508_roles_no_gobernados_no_piden_recibo(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-08: coordinator and supervisor altas remain receipt-free."""
+    caso = _232r_rol_no_gobernado(tmp_path, role, _232r_fecha(0))
+    rc, _out, err = _232r_main(caso, capsys, caso.args)
+    assert rc == 0, err
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert row["role"] == role
+    assert "recibo_preflight" not in row
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m508_operaciones_sobre_filas_sin_recibo_no_lo_exigen(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-08: every non-alta operation preserves a receipt-free IM/TR row."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    comms = tmp_path / "comms.jsonl"
+    code = role.upper() + "-232R-OPS"
+    rows = [
+        {
+            "code": code,
+            "role": role,
+            "slot": role + "-slot",
+            "threadId": "thread-1",
+            "started": _232r_fecha(0),
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        },
+        {
+            "code": "TR-RECIBO",
+            "role": "triaje",
+            "slot": "tr-slot",
+            "threadId": "thread-receipt",
+            "started": _232r_fecha(0),
+            "status": "ACTIVA",
+            "reporta_a": "CO-X",
+            "recibo_preflight": {"waiver": "previo"},
+        },
+    ]
+    write_registry(registry, rows)
+    write_roster(roster)
+    comms.write_text("", encoding="utf-8")
+    nota = [
+        "nota",
+        "--code",
+        code,
+        "--nota",
+        "nota-232r",
+        "--by",
+        "b",
+        "--reason",
+        "n",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--apply",
+    ]
+    rc, _out, err = _232r_main(SimpleNamespace(), capsys, nota)
+    assert rc == 0, err
+    pause = [
+        "asiento",
+        "--code",
+        code,
+        "--status",
+        "PAUSADA",
+        "--espera",
+        "espera",
+        "--by",
+        "b",
+        "--reason",
+        "p",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--apply",
+    ]
+    rc, _out, err = _232r_main(SimpleNamespace(), capsys, pause)
+    assert rc == 0, err
+    paused = {
+        row["code"]: row
+        for row in json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    }[code]
+    assert paused["status"] == "PAUSADA"
+    assert paused["pausa"]["espera"] == "espera"
+    resume = [
+        "asiento",
+        "--code",
+        code,
+        "--status",
+        "ACTIVA",
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--apply",
+    ]
+    rc, _out, err = _232r_main(SimpleNamespace(), capsys, resume)
+    assert rc == 0, err
+    transfer = [
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--sin-aviso",
+        code,
+        "--by",
+        "b",
+        "--reason",
+        "t",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--comms-ledger",
+        str(comms),
+        "--apply",
+    ]
+    rc, _out, err = _232r_main(SimpleNamespace(), capsys, transfer)
+    assert rc == 0, err
+    settle = [
+        "asiento",
+        "--code",
+        code,
+        "--status",
+        "ASENTADA",
+        "--lentes",
+        json.dumps(_canonical_lenses()),
+        "--by",
+        "b",
+        "--reason",
+        "s",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--apply",
+    ]
+    rc, _out, err = _232r_main(SimpleNamespace(), capsys, settle)
+    assert rc == 0, err
+    current = {
+        row["code"]: row
+        for row in json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    }
+    expected = dict(rows[0])
+    expected.update(
+        {
+            "nota": "nota-232r",
+            "status": "ASENTADA",
+            "reporta_a": "CO-B",
+            "lentes": _canonical_lenses(),
+        }
+    )
+    assert current[code] == expected
+    assert "recibo_preflight" not in current[code]
+
+
+def test_232r_m508_alta_carga_preflight_solo_con_recibo(tmp_path, monkeypatch, capsys):
+    """M5-08: registry_ops lazy-loads preflight only when a receipt is supplied."""
+    module = _183n_load_module("registry_ops_232r_lazy")
+    seen = []
+    real_spec = importlib.util.spec_from_file_location
+
+    def spy(name, location, *args, **kwargs):
+        seen.append((name, str(location)))
+        return real_spec(name, location, *args, **kwargs)
+
+    monkeypatch.setattr(module.importlib.util, "spec_from_file_location", spy)
+    old = _232r_caso(tmp_path / "old", monkeypatch, "triaje", started=_232r_fecha(-1))
+    old_args = _232r_sin_recibo(old)
+    seen.clear()
+    assert module.main(old_args) == 0
+    assert not any("preflight_brief" in path for _name, path in seen)
+    seen.clear()
+    current = _232r_caso(
+        tmp_path / "current", monkeypatch, "triaje", started=_232r_fecha(-1)
+    )
+    seen.clear()
+    assert module.main(current.args) == 0
+    assert any("preflight_brief" in path for _name, path in seen)
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m509_renuncia_aplicada_guarda_fila_libro_y_aviso(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-09: an explicit waiver records its motive in every required surface."""
+    caso = _232r_caso(tmp_path, monkeypatch, role, started=_232r_fecha(0))
+    args = [
+        *_232r_sin_recibo(caso),
+        "--recibo-preflight-waiver",
+        "  generador caido  ",
+    ]
+    rc, out, err = _232r_main(caso, capsys, args)
+    assert rc == 0
+    assert out == ""
+    avisos = [
+        line for line in err.splitlines() if "AVISO recibo-preflight-waiver" in line
+    ]
+    assert len(avisos) == 1
+    assert "generador caido" in err
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"][0]
+    expected_hash = hashlib.sha256(caso.brief.read_bytes()).hexdigest()
+    assert row["recibo_preflight"] == {
+        "waiver": "generador caido",
+        "encargo_sha256": expected_hash,
+    }
+    ledger_row = json.loads(caso.ledger.read_text(encoding="utf-8").splitlines()[-1])
+    assert ledger_row["recibo_preflight_waiver"] == "generador caido"
+    assert ledger_row["change"] == "alta"
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m509_renuncia_simulacion_no_escribe_y_no_carga_preflight(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-09: dry-run waiver returns the row and has no filesystem effects."""
+    caso = _232r_caso(tmp_path, monkeypatch, role, started=_232r_fecha(0))
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE,
+        "_load_preflight_brief",
+        lambda: (_ for _ in ()).throw(AssertionError("no cargar preflight")),
+    )
+    args = [*_232r_sin_recibo(caso), "--recibo-preflight-waiver", "sin generador"]
+    apply_index = args.index("--apply")
+    del args[apply_index]
+    before = caso.registry.read_bytes()
+    rc, out, err = _232r_main(caso, capsys, args)
+    assert rc == 0
+    assert err.count("AVISO recibo-preflight-waiver") == 1
+    item = json.loads(out)
+    assert item["recibo_preflight"] == {
+        "waiver": "sin generador",
+        "encargo_sha256": hashlib.sha256(caso.brief.read_bytes()).hexdigest(),
+    }
+    assert caso.registry.read_bytes() == before
+    assert not caso.ledger.exists()
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "empty",
+        "spaces",
+        "with-receipt",
+        "pre-cutoff",
+        "no-brief",
+        "missing-brief",
+        "no-reporta-a",
+    ],
+    ids=[
+        "motivo-vacio",
+        "motivo-espacios",
+        "junto-recibo",
+        "antes-corte",
+        "sin-brief",
+        "brief-inexistente",
+        "sin-reporta-a",
+    ],
+)
+def test_232r_m509_renuncia_rechaza_cada_causa(
+    tmp_path, monkeypatch, capsys, role, failure
+):
+    """M5-09: each invalid waiver form rejects for both governed roles."""
+    caso = _232r_caso(
+        tmp_path,
+        monkeypatch,
+        role,
+        started=_232r_fecha(-1) if failure == "pre-cutoff" else _232r_fecha(0),
+    )
+    if failure == "empty":
+        cambios = (("--recibo-preflight", None), ("--recibo-preflight-waiver", ""))
+        causa = "registry_ops: --recibo-preflight-waiver no puede estar vacio"
+    elif failure == "spaces":
+        cambios = (("--recibo-preflight", None), ("--recibo-preflight-waiver", "   "))
+        causa = "registry_ops: --recibo-preflight-waiver no puede estar vacio"
+    elif failure == "with-receipt":
+        cambios = (("--recibo-preflight-waiver", "duplicado"),)
+        causa = "registry_ops: --recibo-preflight-waiver no se puede combinar con --recibo-preflight"
+    elif failure == "pre-cutoff":
+        cambios = (
+            ("--recibo-preflight", None),
+            ("--recibo-preflight-waiver", "no procede"),
+        )
+        causa = "registry_ops: --recibo-preflight-waiver solo procede cuando el recibo es exigible"
+    elif failure == "no-brief":
+        cambios = (
+            ("--recibo-preflight", None),
+            ("--brief", None),
+            ("--recibo-preflight-waiver", "falta encargo"),
+        )
+        causa = "registry_ops: --recibo-preflight-waiver exige --brief"
+    elif failure == "missing-brief":
+        cambios = (
+            ("--recibo-preflight", None),
+            ("--brief", caso.brief.parent / "no-existe.md"),
+            ("--recibo-preflight-waiver", "brief roto"),
+        )
+        causa = "registry_ops: --brief no se puede leer para la renuncia:"
+    else:
+        cambios = (
+            ("--recibo-preflight", None),
+            ("--reporta-a", None),
+            ("--recibo-preflight-waiver", "falta coordinadora"),
+        )
+        causa = "registry_ops: --recibo-preflight-waiver exige --reporta-a"
+    _232r_rechaza(
+        caso,
+        capsys,
+        causa,
+        *cambios,
+        startswith=failure == "missing-brief",
+    )
+
+
+def test_232r_m509_renuncia_rechaza_orquestadora(tmp_path, monkeypatch, capsys):
+    """M5-09: an orchestrator cannot use a preflight waiver."""
+    caso = _232r_rol_no_gobernado(tmp_path, "orquestadora", _232r_fecha(0))
+    _232r_rechaza(
+        caso,
+        capsys,
+        "registry_ops: --recibo-preflight-waiver solo procede cuando el recibo es exigible",
+        ("--recibo-preflight-waiver", "no procede"),
+    )
+
+
+def test_232r_m509_renuncia_no_saltea_ticket_en_im(tmp_path, monkeypatch, capsys):
+    """M5-09: an IM ticket mismatch remains independently enforced."""
+    caso = _232r_caso(tmp_path, monkeypatch, "implantacion", started=_232r_fecha(0))
+    mismatched_brief = caso.brief.parent / "BRIEF_IM232_WOT-2026-232x_v1.md"
+    mismatched_brief.write_bytes(caso.brief.read_bytes())
+    _232r_rechaza(
+        caso,
+        capsys,
+        "registry_ops: --ticket no coincide con el ticket declarado en --brief",
+        ("--brief", mismatched_brief),
+        ("--recibo-preflight", None),
+        ("--recibo-preflight-waiver", "motivo"),
+    )
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m509_renuncia_no_saltea_cupo(tmp_path, monkeypatch, capsys, role):
+    """M5-09: a receipt waiver does not waive quota rc 4 for either role."""
+    caso = _232r_caso(tmp_path, monkeypatch, role, started=_232r_fecha(0))
+    _232r_rechaza(
+        caso,
+        capsys,
+        "registry_ops: alta de IM/TR con quota-gate-rc=4 exige --quota-gate-waiver",
+        ("--quota-gate-rc", "4"),
+        ("--recibo-preflight", None),
+        ("--recibo-preflight-waiver", "motivo"),
+    )
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize(
+    "env_name",
+    ["RECIBO_PREFLIGHT_WAIVER", "recibo_preflight_waiver"],
+    ids=["uppercase", "lowercase"],
+)
+def test_232r_m509_entorno_no_activa_renuncia(
+    tmp_path, monkeypatch, capsys, role, env_name
+):
+    """M5-09: environment variables cannot substitute the explicit option."""
+    monkeypatch.setenv(env_name, "desde-entorno")
+    caso = _232r_caso(tmp_path, monkeypatch, role, started=_232r_fecha(0))
+    _232r_rechaza(
+        caso,
+        capsys,
+        "falta --recibo-preflight",
+        ("--recibo-preflight", None),
+    )
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_232r_m509_fila_renunciada_posterior_no_habilita_vuelve_a_renunciar(
+    tmp_path, monkeypatch, capsys, role
+):
+    """M5-09: a later waived row still requires an explicit waiver before cutoff."""
+    caso = _232r_caso(tmp_path, monkeypatch, role, started=_232r_fecha(-1))
+    previous = {
+        "code": role.upper() + "-RENUNCIADA",
+        "role": role,
+        "slot": "slot",
+        "threadId": "thread-renunciada",
+        "started": _232r_fecha(0),
+        "status": "ACTIVA",
+        "reporta_a": "CO-232R",
+        "recibo_preflight": {
+            "waiver": "motivo",
+            "encargo_sha256": hashlib.sha256(caso.brief.read_bytes()).hexdigest(),
+        },
+    }
+    write_registry(caso.registry, [previous])
+    _232r_rechaza(
+        caso, capsys, "falta --recibo-preflight", ("--recibo-preflight", None)
+    )
+    args = [*_232r_sin_recibo(caso), "--recibo-preflight-waiver", "nuevo motivo"]
+    rc, _out, err = _232r_main(caso, capsys, args)
+    assert rc == 0, err
+    row = json.loads(caso.registry.read_text(encoding="utf-8"))["sessions"][-1]
+    assert row["recibo_preflight"] == {
+        "waiver": "nuevo motivo",
+        "encargo_sha256": hashlib.sha256(caso.brief.read_bytes()).hexdigest(),
+    }
