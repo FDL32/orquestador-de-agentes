@@ -26,6 +26,7 @@ import gzip
 import hashlib
 import inspect
 import io
+import itertools
 import json
 import os
 import shutil
@@ -3738,15 +3739,23 @@ def _no_models_fetcher(names, *, config, timeout):
     return None
 
 
+# Solo evita un cuelgue; no mide nada.
+_079F_TOPE_S = 300
+
+
 def test_086h_smoke_paralelo_entre_proveedores_barrier():
     """M1/D1: N perfiles de PROVEEDORES DISTINTOS corren a la vez, no en serie.
+
+    Before: dos perfiles de proveedores distintos deben alcanzar la barrera.
+    During: el transporte registra ambos proveedores y espera en la barrera.
+    After: el smoke termina correctamente y observa los dos proveedores.
 
     Barrier(2) (no reloj): si el smoke fuera secuencial, el primer `wait()`
     agotaria su timeout y levantaria BrokenBarrierError -> los dos perfiles
     caerian como no vivos -> rc != 0 (rojo).
     """
     config = _smoke_config()
-    barrier = threading.Barrier(2, timeout=5)
+    barrier = threading.Barrier(2, timeout=_079F_TOPE_S)
     seen: list[str] = []
 
     def transport(profile, backend_cfg, messages, timeout):
@@ -3758,7 +3767,7 @@ def test_086h_smoke_paralelo_entre_proveedores_barrier():
         _smoke_args(), config, models_fetcher=_no_models_fetcher, transport=transport
     )
     assert set(seen) == {"provA", "provB"}
-    assert rc == 0
+    assert rc == 0, f"s-06 barrera: {rc}"
 
 
 def test_086h_smoke_timeout_efectivo_gana_al_timeout_s_del_backend():
@@ -4090,6 +4099,10 @@ def test_086h_inspeccionados_cero_exit_uno(tmp_path):
 def test_086h_tope_concurrencia_por_proveedor(tmp_path):
     """M3/D1: nunca mas de 4 pings simultaneos del MISMO proveedor.
 
+    Before: seis perfiles de provA y uno de provB compiten por el smoke.
+    During: los cuatro primeros de provA abren el evento antes de dormir.
+    After: provA alcanza exactamente cuatro y provB conserva una llamada.
+
     Se usan 6 perfiles de provA + 1 de provB para que el pool
     (`max_concurrent * n_proveedores` = 8) NO sea el que impone el tope: lo
     impone el semaforo POR PROVEEDOR. Sin el (mutacion M3), provA llegaria a
@@ -4142,6 +4155,7 @@ def test_086h_tope_concurrencia_por_proveedor(tmp_path):
     lock = threading.Lock()
     active = {"provA": 0, "provB": 0}
     max_active = {"provA": 0, "provB": 0}
+    four_active = threading.Event()
 
     def transport(profile, backend_cfg, messages, timeout):
         backend_name = profile["backend"]
@@ -4150,6 +4164,10 @@ def test_086h_tope_concurrencia_por_proveedor(tmp_path):
             max_active[backend_name] = max(
                 max_active[backend_name], active[backend_name]
             )
+            if backend_name == "provA" and active[backend_name] == 4:
+                four_active.set()
+        if backend_name == "provA":
+            four_active.wait(_079F_TOPE_S)
         time.sleep(0.3)
         with lock:
             active[backend_name] -= 1
@@ -4161,8 +4179,7 @@ def test_086h_tope_concurrencia_por_proveedor(tmp_path):
         models_fetcher=_no_models_fetcher,
         transport=transport,
     )
-    assert max_active["provA"] <= 4, f"tope rebasado: {max_active['provA']}"
-    assert max_active["provA"] >= 2, "no se observo concurrencia real en provA"
+    assert max_active["provA"] == 4, f"s-06 tope: {max_active['provA']}"
     assert max_active["provB"] == 1
 
 
@@ -12405,6 +12422,55 @@ def _archive_ts_lines(archive: Path) -> list[str]:
     ]
 
 
+def _079f_umbral(carpeta: Path, fila: dict, filas: int) -> int:
+    """Calcula el umbral desde una fila real escrita en otra carpeta.
+
+    Before: la carpeta de medida esta separada de la escena concurrente.
+    During: escribe una fila y consulta sus bytes en disco.
+    After: devuelve la cuarta parte escalada por el numero de filas previsto.
+    """
+    ed.append_scorecard(carpeta, fila)
+    tamano = (carpeta / ed.SCORECARD_REL).stat().st_size
+    return tamano * filas // 4
+
+
+def _079f_renombra_con_intruso(carpeta: Path, fila: dict):
+    """Devuelve un rename que inserta una escritura tras renombrar el activo.
+
+    Before: ``os.rename`` conserva su implementacion real y la fila base.
+    During: un hilo daemon escribe una fila intrusa y se espera su terminacion.
+    After: cualquier fallo del intruso se propaga por la llamada que rota.
+    """
+    real_rename = os.rename
+    intrusos = itertools.count()
+    activo = carpeta / ed.SCORECARD_REL
+
+    def renombra(src, dst):
+        real_rename(src, dst)
+        if Path(src) != activo:
+            return
+        numero = next(intrusos)
+        intruso = dict(fila)
+        intruso["ts"] = f"2026-10-01T09:00:{numero:02d}Z"
+        intruso["backend_key"] = "BA9"
+        errores: list[BaseException] = []
+
+        def escribe():
+            try:
+                ed.append_scorecard(carpeta, intruso)
+            except BaseException as exc:
+                errores.append(exc)
+
+        thread = threading.Thread(target=escribe, daemon=True)
+        thread.start()
+        thread.join(_079F_TOPE_S)
+        assert not thread.is_alive(), "el intruso no termino dentro del tope"
+        if errores:
+            raise errores[0]
+
+    return renombra
+
+
 # ---- WOT-2026-079a: D1, umbral de rotacion
 def test_rotation_fires_on_the_append_after_crossing_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -12490,74 +12556,125 @@ def test_two_rotations_in_the_same_second_never_collide(
 def test_concurrent_appends_during_rotation_lose_no_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D3: 3 hilos escribiendo mientras el umbral dispara rotaciones -> 0 perdidas."""
-    monkeypatch.setattr(ed, "SCORECARD_ROTATION_THRESHOLD_BYTES", 2048)
+    """D3: 3 hilos escribiendo mientras el umbral dispara rotaciones -> 0 perdidas.
+
+    Before: tres hilos deben escribir cuarenta filas cada uno.
+    During: cada rename del activo inserta una fila desde un hilo daemon.
+    After: todas las filas base e intrusas quedan contabilizadas por rotacion.
+    """
+    fila_base = _sc_row("2026-10-01T00:00:00Z", backend_key="BA9")
+    umbral = _079f_umbral(tmp_path / "medida", fila_base, 123)
+    monkeypatch.setattr(ed, "SCORECARD_ROTATION_THRESHOLD_BYTES", umbral)
+    real_rename = os.rename
+    monkeypatch.setattr(os, "rename", _079f_renombra_con_intruso(tmp_path, fila_base))
     errors: list[Exception] = []
 
     def writer(worker: int) -> None:
         try:
             for i in range(40):
+                fila = dict(fila_base)
+                fila["ts"] = f"2026-10-01T00:{worker:02d}:{i:02d}Z"
+                fila["backend_key"] = f"BA{worker}"
                 ed.append_scorecard(
                     tmp_path,
-                    _sc_row(
-                        f"2026-10-01T00:{worker:02d}:{i:02d}Z",
-                        backend_key=f"BA{worker}",
-                    ),
+                    fila,
                 )
         except Exception as exc:
             errors.append(exc)
 
-    threads = [threading.Thread(target=writer, args=(w,)) for w in range(3)]
+    threads = [
+        threading.Thread(target=writer, args=(w,), daemon=True) for w in range(3)
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(_079F_TOPE_S)
 
+    assert all(not thread.is_alive() for thread in threads), (
+        f"s-01 hilos vivos: {[thread.is_alive() for thread in threads]}"
+    )
+    rotaciones = len(_archives(tmp_path))
+    assert rotaciones <= 3, f"s-03 rotaciones de mas: {rotaciones}"
     assert errors == [], "excepciones no capturadas durante la concurrencia"
-    archived = sum(len(_archive_ts_lines(a)) for a in _archives(tmp_path))
-    total = archived + len(_rows(tmp_path))
-    assert total == 120, f"filas perdidas durante rotaciones concurrentes: {total}"
-    assert archived > 0, "la rotacion no ocurrio: el test no ejercita el lock"
+    assert rotaciones >= 1, f"s-03 ninguna rotacion: {rotaciones}"
+    total = sum(len(_archive_ts_lines(a)) for a in _archives(tmp_path)) + len(
+        _rows(tmp_path)
+    )
+    assert total == 120 + rotaciones, (
+        f"s-02 filas: {total} esperadas: {120 + rotaciones}"
+    )
 
-    final_path = ed.append_scorecard(tmp_path, _sc_row("2026-10-01T01:00:00Z"))
+    monkeypatch.setattr(os, "rename", real_rename)
+    final_path = ed.append_scorecard(
+        tmp_path, _sc_row("2026-10-01T01:00:00Z", backend_key="BA9")
+    )
     assert final_path.exists() and _rows(tmp_path)[-1]["ts"] == "2026-10-01T01:00:00Z"
 
 
 def test_concurrent_process_appends_during_rotation_lose_no_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """D3 en PROCESOS reales (no mockeados), como exige la resolucion del CG.
+
+    Before: dos procesos independientes deben escribir treinta filas cada uno.
+    During: cada hijo instala su rename intruso y rota con un umbral medido.
+    After: los workers terminan y el total incluye una fila por rotacion.
 
     2 procesos independientes escriben con `append_scorecard` (cada uno abre su
     handle via `_open_append_handle`, con `FILE_SHARE_DELETE` en Windows)
     mientras el umbral bajo dispara rotaciones: el rename de la rotacion de un
     proceso no puede chocar con el handle abierto del otro (probe 1 del CG).
     """
-    monkeypatch.setattr(ed, "SCORECARD_ROTATION_THRESHOLD_BYTES", 2048)
+    fila_base = _sc_row("2026-10-01T00:00:00Z", backend_key="BA9")
+    umbral = _079f_umbral(tmp_path / "medida", fila_base, 63)
     worker = tmp_path / "worker_079a.py"
     worker.write_text(
         "\n".join(
             [
                 "import sys",
+                "import itertools",
+                "import json",
+                "import os",
+                "import threading",
+                "from pathlib import Path",
                 "sys.path.insert(0, sys.argv[1])",
                 "import ensemble_dispatch as ed",
-                "ed.SCORECARD_ROTATION_THRESHOLD_BYTES = 2048",
-                "root, wid, n = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])",
+                "root = Path(sys.argv[2])",
+                "wid, n = int(sys.argv[3]), int(sys.argv[4])",
+                "ed.SCORECARD_ROTATION_THRESHOLD_BYTES = int(sys.argv[5])",
+                "tope = int(sys.argv[6])",
+                "base = json.loads(sys.argv[7])",
+                "active = root / ed.SCORECARD_REL",
+                "real_rename = os.rename",
+                "intrusos = itertools.count()",
+                "def renombra(src, dst):",
+                "    real_rename(src, dst)",
+                "    if Path(src) != active:",
+                "        return",
+                "    numero = next(intrusos)",
+                "    intruso = dict(base)",
+                "    intruso['ts'] = f'2026-10-01T09:{wid:02d}:{numero:02d}Z'",
+                "    intruso['backend_key'] = 'BA9'",
+                "    errores = []",
+                "    def escribe():",
+                "        try:",
+                "            ed.append_scorecard(root, intruso)",
+                "        except BaseException as exc:",
+                "            errores.append(exc)",
+                "    thread = threading.Thread(target=escribe, daemon=True)",
+                "    thread.start()",
+                "    thread.join(tope)",
+                "    assert not thread.is_alive(), 'el intruso no termino dentro del tope'",
+                "    if errores:",
+                "        raise errores[0]",
+                "os.rename = renombra",
                 "for i in range(n):",
+                "    row = dict(base)",
+                "    row['ts'] = f'2026-10-01T00:{wid:02d}:{i:02d}Z'",
+                "    row['backend_key'] = f'BA{wid}'",
                 "    ed.append_scorecard(",
                 "        root,",
-                "        {",
-                '            "ts": f"2026-10-01T00:{wid:02d}:{i:02d}Z",',
-                '            "event": "ronda",',
-                '            "ticket": "WOT-TEST-079a",',
-                '            "task_type": "code-review",',
-                '            "backend": "fake",',
-                '            "model": "m1",',
-                '            "backend_key": f"BA{wid}",',
-                '            "outcome": "ok",',
-                '            "output_chars": 10,',
-                '            "latency_ms": 1000.0,',
-                "        },",
+                "        row,",
                 "    )",
             ]
         ),
@@ -12572,6 +12689,9 @@ def test_concurrent_process_appends_during_rotation_lose_no_rows(
                 str(tmp_path),
                 str(w),
                 "30",
+                str(umbral),
+                str(_079F_TOPE_S),
+                json.dumps(fila_base),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -12579,14 +12699,24 @@ def test_concurrent_process_appends_during_rotation_lose_no_rows(
         )
         for w in range(2)
     ]
-    outs = [proc.communicate() for proc in procs]
-    for proc, (_out, err) in zip(procs, outs, strict=True):
-        assert proc.returncode == 0, f"worker fallo: {err}"
+    results = []
+    try:
+        results = [proc.communicate(timeout=_079F_TOPE_S) for proc in procs]
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=_079F_TOPE_S)
 
-    archived = sum(len(_archive_ts_lines(a)) for a in _archives(tmp_path))
-    total = archived + len(_rows(tmp_path))
-    assert total == 60, f"filas perdidas durante rotaciones entre procesos: {total}"
-    assert archived > 0, "la rotacion no ocurrio entre procesos: codepath no ejercitado"
+    rotaciones = len(_archives(tmp_path))
+    assert rotaciones <= 3, f"s-03 rotaciones de mas: {rotaciones}"
+    for proc, (_out, err) in zip(procs, results, strict=True):
+        assert proc.returncode == 0, f"worker fallo: {err}"
+    assert rotaciones >= 1, f"s-03 ninguna rotacion: {rotaciones}"
+    total = sum(len(_archive_ts_lines(a)) for a in _archives(tmp_path)) + len(
+        _rows(tmp_path)
+    )
+    assert total == 60 + rotaciones, f"s-02 filas: {total} esperadas: {60 + rotaciones}"
 
 
 # ------------------------------------------------------------------ D4 (corte simulado)
@@ -13022,45 +13152,57 @@ def test_rotation_after_reading_the_active_is_not_a_benign_append(
     assert during == quiet
 
 
+@pytest.mark.parametrize("cuando", ["antes", "despues"], ids=["antes", "despues"])
 def test_reader_never_sees_partial_or_duplicated_sets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    cuando: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D12 (lectura concurrente): un hilo rota mientras otro lee."""
+    """D12 (lectura concurrente): una escritura en medio de cada lectura, sin hilos.
+
+    Before: treinta filas ordenadas se escriben una a una en el scorecard.
+    During: cada lectura del activo provoca una escritura antes o despues.
+    After: cada foto es un prefijo estable y la lectura final contiene treinta.
+    """
     monkeypatch.setattr(ed, "SCORECARD_ROTATION_THRESHOLD_BYTES", 1024)
+    monkeypatch.setattr(ed, "_SCORECARD_RETRY_DELAYS_S", (0, 0, 0))
     all_rows = [_sc_row(f"2026-10-01T00:00:{i:02d}Z") for i in range(30)]
-    stop = threading.Event()
-    errors: list[Exception] = []
-    snapshots: list[list[str]] = []
+    activo = tmp_path / ed.SCORECARD_REL
+    ed.append_scorecard(tmp_path, all_rows[0])
+    tamano = activo.stat().st_size
+    assert 0 < tamano <= 1024, f"s-04 umbral: {tamano}"
+    escritas = [all_rows[0]]
+    restantes = iter(all_rows[1:])
+    real_read = ed._read_scorecard_source_bytes
 
-    def writer() -> None:
-        try:
-            for row in all_rows:
-                ed.append_scorecard(tmp_path, row)
-        except Exception as exc:
-            errors.append(exc)
-        finally:
-            stop.set()
+    def escribe_siguiente() -> None:
+        row = next(restantes, None)
+        if row is not None:
+            ed.append_scorecard(tmp_path, row)
+            escritas.append(row)
 
-    def reader() -> None:
-        try:
-            while not stop.is_set():
-                snapshots.append([r["ts"] for r in ed.read_scorecard_unified(tmp_path)])
-        except Exception as exc:
-            errors.append(exc)
+    def lee(source: Path) -> bytes:
+        if source == activo and cuando == "antes":
+            escribe_siguiente()
+        raw = real_read(source)
+        if source == activo and cuando == "despues":
+            escribe_siguiente()
+        return raw
 
-    threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    assert errors == [], f"excepciones en lectura concurrente: {errors}"
-    assert snapshots, "el lector nunca llego a leer"
-    for ts_list in snapshots:
-        assert ts_list == sorted(ts_list), (
-            f"instantanea parcial (fuera de orden) o con duplicados: {ts_list}"
+    monkeypatch.setattr(ed, "_read_scorecard_source_bytes", lee)
+    while len(escritas) < len(all_rows):
+        antes = len(escritas)
+        foto = [row["ts"] for row in ed.read_scorecard_unified(tmp_path)]
+        assert foto == sorted(foto), (
+            f"instantanea parcial (fuera de orden) o con duplicados: {foto}"
         )
-        assert len(ts_list) == len(set(ts_list)), "filas duplicadas en la lectura"
+        assert len(foto) == len(set(foto)), "filas duplicadas en la lectura"
+        esperado = [row["ts"] for row in escritas]
+        assert foto == esperado[: len(foto)] and len(foto) >= antes, (
+            f"s-04 foto: {foto} no es prefijo de {esperado}"
+        )
+        assert len(escritas) > antes, f"s-04 sin escritura: {foto}"
+
+    final = [row["ts"] for row in ed.read_scorecard_unified(tmp_path)]
+    assert final == [row["ts"] for row in all_rows], f"s-04 final: {final}"
 
 
 # ---- WOT-2026-079a: D12, ruta de produccion
