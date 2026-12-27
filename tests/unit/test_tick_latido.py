@@ -705,7 +705,14 @@ def test_599b_b04f_redireccion_no_final(tmp_path, monkeypatch, role) -> None:
     assert good.endswith("quota_last.txt")
     bad = good + " --z9"
     text = path.read_text(encoding="utf-8")
-    assert text.count(good) >= 3
+    assert (
+        sum(
+            good in line
+            for line in text.splitlines()
+            if "Marcadores declarados:" not in line
+        )
+        == 2
+    )
     path.write_text(text.replace(good, bad), encoding="utf-8")
 
     monkeypatch.chdir(tmp_path)
@@ -1528,7 +1535,14 @@ def test_599b_b05z_cupo_ajeno(tmp_path, monkeypatch, role, foreign) -> None:
     good = f"{PYTHON} {ROOT.as_posix()}/scripts/flight/quota_tick.py --flight-dir {tmp_path.as_posix()}"
     path = world.latidos[role]
     text = path.read_text(encoding="utf-8")
-    assert text.count(good) >= 3
+    assert (
+        sum(
+            good in line
+            for line in text.splitlines()
+            if "Marcadores declarados:" not in line
+        )
+        == 2
+    )
     bad = {
         "copia": f"{PYTHON} C:/otro/copia.py --flight-dir {tmp_path.as_posix()}",
         "otro-motor": f"{PYTHON} C:/otro/scripts/flight/quota_tick.py --flight-dir {tmp_path.as_posix()}",

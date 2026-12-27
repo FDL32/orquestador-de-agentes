@@ -373,7 +373,12 @@ def test_from_template_d01_renders_both_roles_and_roster_keys(
 def test_from_template_renders_complete_quota_command_in_both_tick_blocks(
     tmp_path: Path, role: str
 ) -> None:
-    """WOT-2026-507 C-1/C-5: el proveedor completo llega a ambos bloques."""
+    """WOT-2026-399e e-10: el proveedor llega al bloque del puesto solicitado.
+
+    Before: the real template and a complete quota command are available.
+    During: render each role and inspect only its versioned tick section.
+    After: exactly one role tick block remains, with one complete quota order.
+    """
     roster = _from_template_roster(tmp_path)
     out = tmp_path / f"latido-{role}.md"
     command = _complete_quota_command(tmp_path)
@@ -384,20 +389,31 @@ def test_from_template_renders_complete_quota_command_in_both_tick_blocks(
 
     assert result.returncode == 0, result.stdout.decode("utf-8")
     rendered = out.read_text(encoding="utf-8")
-    tick_blocks = re.findall(
-        r"<!-- LATIDO_TICK_BLOCK(?:_SUPERVISORA)?_VERSION: \d+ -->\n(.*?)"
-        r"<!-- END LATIDO_TICK_BLOCK(?:_SUPERVISORA)?_VERSION: \d+ -->",
-        rendered,
-        flags=re.DOTALL,
+    markers = {
+        "coordinadora": (
+            "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->",
+            "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->",
+        ),
+        "supervisora": (
+            "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
+            "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
+        ),
+    }
+    start, end = markers[role]
+    other_start, other_end = markers[
+        "supervisora" if role == "coordinadora" else "coordinadora"
+    ]
+    assert rendered.count(start) == 1
+    assert rendered.count(end) == 1
+    assert rendered.count(other_start) == 0
+    assert rendered.count(other_end) == 0
+    block = rendered.split(start, 1)[1].split(end, 1)[0]
+    quota_lines = [line for line in block.splitlines() if "quota_tick.py" in line]
+    assert len(quota_lines) == 1
+    assert all(
+        flag in quota_lines[0]
+        for flag in ("--flight-dir", "--monitor", "--probe", "--codex-home")
     )
-    assert len(tick_blocks) == 2
-    for block in tick_blocks:
-        quota_lines = [line for line in block.splitlines() if "quota_tick.py" in line]
-        assert len(quota_lines) == 1
-        assert all(
-            flag in quota_lines[0]
-            for flag in ("--flight-dir", "--monitor", "--probe", "--codex-home")
-        )
     assert "ORDEN NO VALIDADA" not in rendered
 
 
@@ -546,31 +562,32 @@ def test_real_flight_start_date_does_not_reject_current_heartbeat_path(
     assert "ORDEN NO VALIDADA" not in rendered
 
 
-def _quota_orders(rendered: str) -> list[str]:
-    """Return the step-7 quota order and one quota order from each tick block.
+def _quota_orders(rendered: str, role: str) -> list[str]:
+    """Return the step-7 quota order and the requested role's tick order.
 
-    Before: ``rendered`` is a complete generated heartbeat.
-    During: extract the backtick command and quota lines from both tick blocks.
-    After: return exactly three stripped quota orders in document order.
+    Before: ``rendered`` is a complete generated heartbeat for ``role``.
+    During: extract the backtick command and the quota line from that role block.
+    After: return exactly two stripped quota orders in document order.
     """
     step7 = next(
         line for line in rendered.splitlines() if line.startswith("7. Mide cupo")
     )
     orders = [re.search(r"`([^`]*quota_tick\.py[^`]*)`", step7).group(1)]
-    for marker, end in (
-        (
+    markers = {
+        "coordinadora": (
             "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->",
             "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->",
         ),
-        (
+        "supervisora": (
             "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
             "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
         ),
-    ):
-        block = rendered.split(marker, 1)[1].split(end, 1)[0]
-        orders.extend(
-            line.strip() for line in re.findall(r"(?m)^.*quota_tick\.py.*$", block)
-        )
+    }
+    marker, end = markers[role]
+    block = rendered.split(marker, 1)[1].split(end, 1)[0]
+    orders.extend(
+        line.strip() for line in re.findall(r"(?m)^.*quota_tick\.py.*$", block)
+    )
     return orders
 
 
@@ -628,20 +645,34 @@ def test_399d_cupo_precede_al_detector(tmp_path: Path, role: str) -> None:
     )
     assert result.returncode == 0, result.stdout.decode("utf-8")
     rendered = out.read_text(encoding="utf-8")
-    block = rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
-        "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
-    )[0]
+    markers = {
+        "coordinadora": (
+            "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->",
+            "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->",
+        ),
+        "supervisora": (
+            "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
+            "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
+        ),
+    }
+    marker, end = markers[role]
+    block = rendered.split(marker, 1)[1].split(end, 1)[0]
     quota = [line for line in block.splitlines() if "quota_tick.py" in line]
     stall = [line for line in block.splitlines() if "flight_stall_check.py" in line]
     assert len(quota) == 1
-    assert block.splitlines().index(quota[0]) < block.splitlines().index(stall[0])
+    if role == "coordinadora":
+        assert len(stall) >= 1
+        assert block.splitlines().index(quota[0]) < block.splitlines().index(stall[0])
+    else:
+        assert stall == []
+        assert "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->" not in rendered
 
 
 @pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
 def test_399d_cupo_escribe_donde_lee_el_detector(tmp_path: Path, role: str) -> None:
-    """Before: both tick blocks and step 7 contain the composed quota order.
+    """Before: step 7 and the requested tick block contain the quota order.
     During: tokenize each order and inspect its final redirection.
-    After: all three orders write the detector's quota file.
+    After: both orders write the detector's quota file.
     """
     roster = _from_template_roster(tmp_path)
     out = tmp_path / f"{role}.md"
@@ -654,8 +685,8 @@ def test_399d_cupo_escribe_donde_lee_el_detector(tmp_path: Path, role: str) -> N
     )
     assert result.returncode == 0, result.stdout.decode("utf-8")
     rendered = out.read_text(encoding="utf-8")
-    orders = _quota_orders(rendered)
-    assert len(orders) == 3
+    orders = _quota_orders(rendered, role)
+    assert len(orders) == 2
     assert len(set(orders)) == 1, repr(orders)
     for order in orders:
         tokens = tokenize(order)
@@ -758,15 +789,20 @@ def test_399d_check_sin_ops_dir_se_marca(tmp_path: Path) -> None:
     )
 
 
-def test_399d_avisos_orden_de_cupo(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399d_avisos_orden_de_cupo(tmp_path: Path, role: str) -> None:
     """Before: the template and operational notice use literal marker values.
-    During: render and extract the three quota orders and the notice legend.
+    During: render and extract the two quota orders and the notice legend.
     After: rendered orders match both documented quota orders and marker names.
     """
     roster = _from_template_roster(tmp_path)
     out = tmp_path / "latido.md"
     value = "<PY> <MOTOR>/scripts/flight/quota_tick.py --flight-dir <VUELO> --monitor <MONITOR> --probe <PROBE> --codex-home <CODEX_HOME>"
-    args = _from_template_args(tmp_path, roster, out, comando_cupo_opcional=value)
+    args = _from_template_args(
+        tmp_path, roster, out, role=role, comando_cupo_opcional=value
+    )
     for marker, replacement in (
         ("--motor-root", "<MOTOR>"),
         ("--flight-dir", "<VUELO>"),
@@ -783,7 +819,7 @@ def test_399d_avisos_orden_de_cupo(tmp_path: Path) -> None:
         check=False,
     )
     assert result.returncode == 0, result.stdout.decode("utf-8")
-    rendered = _quota_orders(out.read_text(encoding="utf-8"))
+    rendered = _quota_orders(out.read_text(encoding="utf-8"), role)
     notices = [
         line
         for line in (ROOT / ".agent/rules/common/avisos_parada_vuelo.md")
@@ -793,7 +829,7 @@ def test_399d_avisos_orden_de_cupo(tmp_path: Path) -> None:
     ]
     assert len(notices) == 2
     assert len(set(notices)) == 1
-    assert rendered == [notices[0], notices[0], notices[0]], repr((rendered, notices))
+    assert rendered == [notices[0], notices[0]], repr((rendered, notices))
     legend = (
         (ROOT / ".agent/rules/common/avisos_parada_vuelo.md")
         .read_text(encoding="utf-8")
@@ -1599,3 +1635,298 @@ def test_m4_06_un_solo_escritor() -> None:
     assert source.count("args.out.write_text") == 1
     assert producer_registry._WRITE.search("x.write_text(") is not None
     assert producer_registry._WRITE.search(generator) is None
+
+
+@pytest.mark.parametrize(
+    ("role", "mutation", "expected_cause"),
+    [
+        (role, mutation, cause)
+        for role in ("coordinadora", "supervisora")
+        for mutation, cause in (
+            ("sin_cerrar", "marca de puesto sin cerrar"),
+            ("anidada", "marca de puesto anidada"),
+            ("cierre_sin_apertura", "cierre de puesto sin apertura"),
+            ("cierre_de_otro", "cierre de otro puesto"),
+            ("puesto_desconocido", "puesto desconocido: coordinador"),
+            ("mal_escrita", "marca de puesto mal escrita"),
+        )
+    ],
+    ids=[
+        f"{role}-{mutation}"
+        for role in ("coordinadora", "supervisora")
+        for mutation in (
+            "sin_cerrar",
+            "anidada",
+            "cierre_sin_apertura",
+            "cierre_de_otro",
+            "puesto_desconocido",
+            "mal_escrita",
+        )
+    ],
+)
+def test_399e_e01_marca_mal_puesta_no_produce_documento(
+    tmp_path: Path,
+    role: str,
+    mutation: str,
+    expected_cause: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WOT-2026-399e e-01: every malformed role mark fails closed.
+
+    Before: the real template is available and the output path contains a sentinel.
+    During: render a guarded mutation through ``_main`` and capture its diagnostic.
+    After: rc 2 reports the exact line and cause while preserving the sentinel.
+    """
+    source = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    control_template = tmp_path / "control-template.md"
+    control_template.write_text(source, encoding="utf-8", newline="\n")
+    control_out = tmp_path / "control.md"
+    control = _main(
+        _from_template_args(
+            tmp_path,
+            _from_template_roster(tmp_path),
+            control_out,
+            role=role,
+            template=control_template,
+        )
+    )
+    capsys.readouterr()
+    assert control == 0
+    assert control_out.exists()
+
+    lines = source.splitlines(keepends=True)
+    if mutation == "sin_cerrar":
+        closing = "<!-- FIN SOLO supervisora -->"
+        closing_indexes = [i for i, line in enumerate(lines) if line.strip() == closing]
+        assert closing_indexes
+        closing_index = closing_indexes[-1]
+        opening = "<!-- SOLO supervisora -->"
+        opening_index = max(
+            i for i in range(closing_index) if lines[i].strip() == opening
+        )
+        expected_line = opening_index + 1
+        del lines[closing_index]
+    elif mutation == "anidada":
+        opening = "<!-- SOLO coordinadora -->"
+        opening_index = next(
+            i for i, line in enumerate(lines) if line.strip() == opening
+        )
+        lines.insert(opening_index + 1, "<!-- SOLO supervisora -->\n")
+        expected_line = opening_index + 2
+    elif mutation == "cierre_sin_apertura":
+        assert lines[1].strip() == ""
+        lines[1] = "<!-- FIN SOLO coordinadora -->\n"
+        expected_line = 2
+    elif mutation == "cierre_de_otro":
+        closing = "<!-- FIN SOLO coordinadora -->"
+        closing_index = next(
+            i for i, line in enumerate(lines) if line.strip() == closing
+        )
+        lines[closing_index] = "<!-- FIN SOLO supervisora -->\n"
+        expected_line = closing_index + 1
+    elif mutation == "puesto_desconocido":
+        opening = "<!-- SOLO coordinadora -->"
+        opening_index = next(
+            i for i, line in enumerate(lines) if line.strip() == opening
+        )
+        lines[opening_index] = "<!-- SOLO coordinador -->\n"
+        expected_line = opening_index + 1
+    else:
+        opening = "<!-- SOLO coordinadora -->"
+        opening_index = next(
+            i for i, line in enumerate(lines) if line.strip() == opening
+        )
+        lines[opening_index] = "<!--SOLO coordinadora-->\n"
+        expected_line = opening_index + 1
+
+    template = tmp_path / f"broken-{role}-{mutation}.md"
+    template.write_text("".join(lines), encoding="utf-8", newline="\n")
+    out = tmp_path / f"broken-{role}-{mutation}.md.out"
+    sentinel = b"sentinel-399e"
+    out.write_bytes(sentinel)
+    rc = _main(
+        _from_template_args(
+            tmp_path, _from_template_roster(tmp_path), out, role=role, template=template
+        )
+    )
+    output = capsys.readouterr().out
+    assert rc == 2
+    assert "DIFERENCIAS:" in output
+    assert f"marcas de puesto: linea {expected_line}: {expected_cause}" in output
+    assert out.read_bytes() == sentinel
+
+
+@pytest.mark.parametrize(
+    "bad_mark",
+    [
+        "<!-- solo coordinadora -->",
+        "<!-- SOLO coordinadora --> texto",
+        "texto <!-- FIN SOLO coordinadora -->",
+        "<!-- SOLO -->",
+        "<!-- FIN SOLO coordinadora",
+        "<!--  SOLO coordinadora -->",
+        "<!-- SOLOsupervisora -->",
+        "<!-- SOLO_supervisora -->",
+        "<!-- FINSOLO supervisora -->",
+    ],
+    ids=[
+        "lowercase",
+        "trailing-text",
+        "leading-text",
+        "missing-role",
+        "missing-end",
+        "double-space",
+        "sin-espacio",
+        "guion-bajo",
+        "fin-pegado",
+    ],
+)
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e01_forma_no_exacta(role: str, bad_mark: str) -> None:
+    """WOT-2026-399e e-01: near-miss marks are rejected identically.
+
+    Before: a short document has two ordinary lines around one malformed mark.
+    During: call the shared role cutter for each requested role.
+    After: both roles raise the exact line-numbered malformed-mark error.
+    """
+    text = f"normal 1\n{bad_mark}\nnormal 2"
+    with pytest.raises(ValueError, match=r"^linea 2: marca de puesto mal escrita$"):
+        render_latido_module.latido_para_rol(text, role)
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e04_ni_secciones_del_otro_ni_marcas(tmp_path: Path, role: str) -> None:
+    """WOT-2026-399e e-04: a rendered heartbeat excludes the other role.
+
+    Before: the real template contains common, coordinator-only, and supervisor-only lines.
+    During: classify template lines with a local marker reader and render one role.
+    After: only common and own lines remain, with both role marker syntaxes removed.
+    """
+    source = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    states: dict[str, list[str]] = {
+        "comunes": [],
+        "coordinadora": [],
+        "supervisora": [],
+    }
+    current: str | None = None
+    role_markers = {
+        "<!-- SOLO coordinadora -->": ("open", "coordinadora"),
+        "<!-- FIN SOLO coordinadora -->": ("close", "coordinadora"),
+        "<!-- SOLO supervisora -->": ("open", "supervisora"),
+        "<!-- FIN SOLO supervisora -->": ("close", "supervisora"),
+    }
+    for raw in source.splitlines():
+        match = role_markers.get(raw.strip())
+        if match:
+            current = None if match[0] == "close" else match[1]
+            continue
+        states[current or "comunes"].append(raw)
+    other = "supervisora" if role == "coordinadora" else "coordinadora"
+    assert len(states[other]) > 0
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / f"{role}.md"
+    assert _main(_from_template_args(tmp_path, roster, out, role=role)) == 0
+    rendered = out.read_text(encoding="utf-8").splitlines()[2:]
+    assert not any("SOLO coordinadora -->" in line for line in rendered)
+    assert not any("SOLO supervisora -->" in line for line in rendered)
+    common_or_own = states["comunes"] + states[role]
+    for line in states[other]:
+        assert "{{" in line or line in common_or_own or line not in rendered
+    assert len(rendered) == len(states["comunes"]) + len(states[role])
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e04_recorte_exacto_con_crlf(role: str) -> None:
+    """WOT-2026-399e e-04: role trimming preserves CRLF and final-newline shape.
+
+    Before: a short CRLF document has one section for each role and common lines.
+    During: call the cutter directly for each role.
+    After: the returned bytes-equivalent text is exactly the hand-written expectation.
+    """
+    text = (
+        "antes\r\n"
+        "  <!-- SOLO coordinadora -->\r\n"
+        "coord\r\n"
+        "  <!-- FIN SOLO coordinadora -->\r\n"
+        "entre\r\n"
+        "  <!-- SOLO supervisora -->\r\n"
+        "sup\r\n"
+        "  <!-- FIN SOLO supervisora -->\r\n"
+        "despues"
+    )
+    expected = {
+        "coordinadora": "antes\r\ncoord\r\nentre\r\ndespues",
+        "supervisora": "antes\r\nentre\r\nsup\r\ndespues",
+    }
+    assert render_latido_module.latido_para_rol(text, role) == expected[role]
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e05_sin_marcas_sale_igual(role: str) -> None:
+    """WOT-2026-399e e-05: un texto sin marcas is identical for both roles.
+
+    Before: the input mixes blank lines, an ordinary HTML comment, CRLF, and LF.
+    During: call the cutter directly without normalizing the input.
+    After: the exact mixed-ending input is returned unchanged.
+    """
+    text = "uno\r\n\r\n<!-- comentario normal -->\n\ncuatro"
+    assert render_latido_module.latido_para_rol(text, role) == text
+
+
+def test_399e_e09_ninguna_linea_se_pierde() -> None:
+    """WOT-2026-399e e-09: every non-marker template line survives in a role.
+
+    Before: every non-marker line of the real template receives a unique number.
+    During: render both roles and collect those numbers from each output.
+    After: the union is complete, common lines occur twice, and role lines once.
+    """
+    source_lines = LATIDO_TEMPLATE.read_text(encoding="utf-8").splitlines(keepends=True)
+    role_markers = {
+        "<!-- SOLO coordinadora -->": ("open", "coordinadora"),
+        "<!-- FIN SOLO coordinadora -->": ("close", "coordinadora"),
+        "<!-- SOLO supervisora -->": ("open", "supervisora"),
+        "<!-- FIN SOLO supervisora -->": ("close", "supervisora"),
+    }
+    numbered: list[str] = []
+    expected_common: list[int] = []
+    expected_role: dict[str, list[int]] = {"coordinadora": [], "supervisora": []}
+    current: str | None = None
+    for number, line in enumerate(source_lines, 1):
+        stripped = line.rstrip("\r\n").strip()
+        marker = role_markers.get(stripped)
+        if marker:
+            numbered.append(line)
+            current = None if marker[0] == "close" else marker[1]
+            continue
+        numbered.append(f"{number}|{line}")
+        if current is None:
+            expected_common.append(number)
+        else:
+            expected_role[current].append(number)
+    outputs: dict[str, list[int]] = {}
+    for requested in ("coordinadora", "supervisora"):
+        rendered = render_latido_module.latido_para_rol("".join(numbered), requested)
+        values = [int(line.split("|", 1)[0]) for line in rendered.splitlines()]
+        assert values == sorted(expected_common + expected_role[requested])
+        outputs[requested] = values
+    expected_all = set(
+        expected_common + expected_role["coordinadora"] + expected_role["supervisora"]
+    )
+    assert set(outputs["coordinadora"]) | set(outputs["supervisora"]) == expected_all
+    assert set(outputs["coordinadora"]) & set(outputs["supervisora"]) == set(
+        expected_common
+    )
+    assert set(outputs["coordinadora"]) - set(outputs["supervisora"]) == set(
+        expected_role["coordinadora"]
+    )
+    assert set(outputs["supervisora"]) - set(outputs["coordinadora"]) == set(
+        expected_role["supervisora"]
+    )

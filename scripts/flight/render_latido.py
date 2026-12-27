@@ -299,6 +299,8 @@ def _failure(text: str, problems: list[str]) -> str:
 
 _TEMPLATE_MARKER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
 _TEMPLATE_ROLES = ("coordinadora", "supervisora")
+_ROLE_MARKER_RE = re.compile(r"^[ \t]*<!-- (SOLO|FIN SOLO) ([^ \t\r\n]+) -->[ \t]*$")
+_ROLE_MARKER_LIKE_RE = re.compile(r"<!--[ \t]*(?:SOLO|FIN[ \t]*SOLO)", re.IGNORECASE)
 _TEMPLATE_FLAG_MARKERS = {
     "VUELO_ID": "vuelo_id",
     "MOTOR_ROOT": "motor_root",
@@ -553,6 +555,53 @@ def _substitute_declared_markers(
     return rendered, []
 
 
+def latido_para_rol(texto: str, rol: str) -> str:  # noqa: C901 - validates all marker states
+    """Recorta las secciones exclusivas del puesto solicitado.
+
+    Before: ``texto`` contiene cero o mas marcas de puesto y ``rol`` debe ser
+        uno de los puestos declarados por la plantilla.
+    During: valida todas las marcas, aunque la salida solicitada sea de otro
+        puesto, y conserva cada linea no marcada con sus finales originales.
+    After: devuelve el texto sin marcas y sin las secciones del otro puesto;
+        una estructura invalida levanta ``ValueError`` con linea y causa.
+    """
+    if rol not in _TEMPLATE_ROLES:
+        raise ValueError(f"puesto desconocido: {rol}")
+
+    output: list[str] = []
+    open_role: str | None = None
+    opening_line: int | None = None
+    for number, line in enumerate(texto.splitlines(keepends=True), 1):
+        content = line.rstrip("\r\n")
+        match = _ROLE_MARKER_RE.fullmatch(content)
+        if match is None:
+            if _ROLE_MARKER_LIKE_RE.search(content):
+                raise ValueError(f"linea {number}: marca de puesto mal escrita")
+            if open_role is None or open_role == rol:
+                output.append(line)
+            continue
+
+        action, marked_role = match.groups()
+        if marked_role not in _TEMPLATE_ROLES:
+            raise ValueError(f"linea {number}: puesto desconocido: {marked_role}")
+        if action == "SOLO":
+            if open_role is not None:
+                raise ValueError(f"linea {number}: marca de puesto anidada")
+            open_role = marked_role
+            opening_line = number
+            continue
+        if open_role is None:
+            raise ValueError(f"linea {number}: cierre de puesto sin apertura")
+        if open_role != marked_role:
+            raise ValueError(f"linea {number}: cierre de otro puesto")
+        open_role = None
+        opening_line = None
+
+    if open_role is not None:
+        raise ValueError(f"linea {opening_line}: marca de puesto sin cerrar")
+    return "".join(output)
+
+
 _HANDOFF_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[2]
     / "prompts"
@@ -702,8 +751,8 @@ def render_handoff_template(
 def _validate_rendered_tick_orders(text: str) -> str:
     """Mark tick commands that cannot be copied and executed safely.
 
-    Before: ``text`` is a fully interpolated heartbeat containing the two
-    versioned tick blocks.
+    Before: ``text`` is a fully interpolated heartbeat containing the selected
+        versioned tick block.
     During: inspect each executable line for required flags and mark orders
     whose mandatory flags are absent.
     After: return the same document with invalid order lines replaced by an
@@ -752,9 +801,9 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
 
     Before: ``args`` contains the new mode's template, full roster, role, and
     explicit D2 flag values; historical mode arguments are already excluded.
-    During: validate template/roster/digest/value completeness, compose the
-        quota command once, substitute only declared markers, and prepend the
-        D4 source header.
+    During: validate template/roster/digest/value completeness, trim the other
+        role's sections, compose the quota command once, substitute only
+        declared markers, and prepend the D4 source header.
     After: return rc 0 and a marker-free document, or rc 2 with DIFERENCIAS
     diagnostics and no write side effect.
     """
@@ -766,6 +815,10 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
         problems.extend(declared_markers)
         return 2, _failure("", problems)
     problems.extend(_validate_reset_blocks(text))
+    try:
+        text = latido_para_rol(text, args.rol)
+    except ValueError as exc:
+        problems.append(f"marcas de puesto: {exc}")
     if args.template_sha12 is not None and args.template_sha12 != template_sha12:
         problems.append(
             "--template-sha12 no coincide: "

@@ -145,34 +145,28 @@ def test_reset_wiring_rejects_missing_or_duplicate_role_block() -> None:
 
 
 def test_reset_wiring_total_absence_remains_declared_limit(tmp_path) -> None:
-    """Ausencia total permanece rc OK como límite declarado.
+    """Before: cada latido generado conserva su bloque de tick versionado.
+    During: quita el bloque de reset propio de cada puesto. After: rc 1 y
+    nombra el puesto ausente (WOT-2026-399e); el limite queda para latidos sin
+    bloques versionados (WOT-2026-394d).
 
-    Limite declarado pendiente de WOT-2026-394d (ID reservado por CO-315,
-    pendiente de admision); no pertenece a WOT-2026-394c.
     """
 
     coordinator, supervisor, roster = _real_template_latidos(tmp_path)
-    reset_blocks = (
-        (
-            "<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->",
-            "<!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
-        ),
-        (
-            "<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
-            "<!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
-        ),
-    )
-    for path in (coordinator, supervisor):
+    for path, role in ((coordinator, "coordinadora"), (supervisor, "supervisora")):
         text = path.read_text(encoding="utf-8")
-        for opening, closing in reset_blocks:
-            start = text.index(opening)
-            end = text.index(closing, start) + len(closing)
-            text = text[:start] + text[end:]
-        path.write_text(text, encoding="utf-8")
+        opening, closing = chk._RESET_BLOCK_MARKERS[role]
+        assert text.count(opening) == 1
+        assert text.count(closing) == 1
+        start = text.index(opening)
+        end = text.index(closing, start) + len(closing)
+        path.write_text(text[:start] + text[end:], encoding="utf-8")
 
     result = _run_real_template_gate(coordinator, supervisor, roster)
 
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "bloque de reset ausente para coordinadora" in result.stdout
+    assert "bloque de reset ausente para supervisora" in result.stdout
 
 
 def test_latido_coordinadora_reset_labels_are_end_to_end_violacion_rc1(
@@ -478,19 +472,43 @@ def run(argv: list[str], capsys) -> tuple[int, str]:
 _PARITY_MARKER_RE = re.compile(r"\{\{[^{}\r\n]+\}\}|<[A-Za-z][A-Za-z0-9_.:-]*>")
 
 
+def _load_renderer():
+    """Before: el renderer real esta en la ruta canonica. During: cargalo por
+    ruta sin registrarlo. After: devuelve el modulo listo para recortar.
+    """
+    renderer_spec = importlib.util.spec_from_file_location(
+        "render_latido_materialized", _RENDERER
+    )
+    if renderer_spec is None or renderer_spec.loader is None:
+        raise RuntimeError("no se pudo crear el cargador de render_latido.py")
+    renderer = importlib.util.module_from_spec(renderer_spec)
+    renderer_spec.loader.exec_module(renderer)
+    return renderer
+
+
 def _materialized_real_template(  # noqa: C901 - marker-value fixture cases are explicit
-    tmp_path: Path, name: str
+    tmp_path: Path, name: str, role: str | None = None, template: Path | None = None
 ) -> tuple[Path, Path, dict[str, str]]:
-    """Copia una plantilla real y materializa sus marcadores en otro fichero temporal."""
-    source = _ROOT / "prompts" / "vuelo_pilares_templates" / name
+    """Before: lee una plantilla real y valida el puesto si es un LATIDO.
+    During: carga latido_para_rol por ruta y materializa solo su parte, salvo
+    ARRANQUE. After: devuelve la plantilla entera y el fichero materializado.
+    """
+    source = template or (_ROOT / "prompts" / "vuelo_pilares_templates" / name)
     original = source.read_text(encoding="utf-8")
     template = tmp_path / f"template-{name}"
     template.write_text(original, encoding="utf-8")
+    if name == "LATIDO_PLANTILLA.md":
+        assert role in {"coordinadora", "supervisora"}
+        renderer = _load_renderer()
+        material_source = renderer.latido_para_rol(original, role)
+    else:
+        assert role is None
+        material_source = original
     values: dict[str, str] = {}
     ops_dir = tmp_path / "ops"
     ops_dir.mkdir(exist_ok=True)
     powershell_value = globals()["_powershell" + "_path"]()
-    for marker in dict.fromkeys(_PARITY_MARKER_RE.findall(original)):
+    for marker in dict.fromkeys(_PARITY_MARKER_RE.findall(material_source)):
         upper = marker.upper()
         if "PYTHON" in upper:
             value = sys.executable
@@ -523,7 +541,7 @@ def _materialized_real_template(  # noqa: C901 - marker-value fixture cases are 
         else:
             value = "VALUE_" + re.sub(r"[^A-Za-z0-9]+", "_", marker).strip("_")
         values[marker] = value
-    materialized = original
+    materialized = material_source
     for marker, value in values.items():
         materialized = materialized.replace(marker, value)
     actual = tmp_path / f"materialized-{name}"
@@ -750,7 +768,10 @@ def test_ruta_canonica_copiada_a_flight_se_rechaza_con_rc1(box, capsys):
 
 
 def _real_template_latidos(
-    tmp_path: Path, *, comando_cupo_opcional: str | None = None
+    tmp_path: Path,
+    *,
+    comando_cupo_opcional: str | None = None,
+    template: Path | None = None,
 ) -> tuple[Path, Path, Path]:
     """Renderiza dos latidos desde la plantilla real para el CLI del gate.
 
@@ -791,7 +812,10 @@ def _real_template_latidos(
                 str(_RENDERER),
                 "--from-template",
                 "--template",
-                str(_ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"),
+                str(
+                    template
+                    or (_ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md")
+                ),
                 "--roster",
                 str(roster),
                 "--rol",
@@ -860,28 +884,32 @@ def _run_real_template_gate(
 
 
 def test_real_template_both_roles_pass_gate_with_roster_keys(tmp_path):
-    """D1/D4: dos copias reales pasan juntas con claves de roster distintas."""
+    """Before: cada latido se renderiza para su puesto.
+    During: comprueba solo su tick, cupo y comentarios versionados. After:
+    ambos pasan el gate y no contienen el bloque del otro puesto.
+    """
     coordinator, supervisor, roster = _real_template_latidos(tmp_path)
 
-    for path in (coordinator, supervisor):
+    for path, role, other in (
+        (coordinator, "coordinadora", "supervisora"),
+        (supervisor, "supervisora", "coordinadora"),
+    ):
         rendered = path.read_text(encoding="utf-8")
-        blocks = (
-            rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
-                "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
-            )[0],
-            rendered.split("<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->", 1)[
-                1
-            ].split("<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->", 1)[0],
+        opening, closing = chk._TICK_BLOCK_MARKERS[role]
+        start = rendered.index(opening) + len(opening)
+        end = rendered.index(closing, start)
+        block = rendered[start:end]
+        quota_lines = [line for line in block.splitlines() if "quota_tick.py" in line]
+        assert len(quota_lines) == 1
+        assert all(
+            flag in quota_lines[0] for flag in ("--monitor", "--probe", "--codex-home")
         )
-        for block in blocks:
-            quota_lines = [
-                line for line in block.splitlines() if "quota_tick.py" in line
-            ]
-            assert len(quota_lines) == 1
-            assert all(
-                flag in quota_lines[0]
-                for flag in ("--monitor", "--probe", "--codex-home")
-            )
+        assert rendered.count(opening) == 1
+        assert rendered.count(closing) == 1
+        for marker in chk._TICK_BLOCK_MARKERS[other] + chk._RESET_BLOCK_MARKERS[other]:
+            assert marker not in rendered
+        for marker in chk._TICK_BLOCK_MARKERS[role] + chk._RESET_BLOCK_MARKERS[role]:
+            assert rendered.count(marker) == 1
         assert "ORDEN NO VALIDADA" not in rendered
 
     result = _run_real_template_gate(coordinator, supervisor, roster)
@@ -5365,7 +5393,9 @@ def test_fila_165_el_envoltorio_reenvia_roster_y_latidos_al_paso(tmp_path, monke
 @pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
 def test_wot_2026_232e_d01_materialized_real_latido_has_parity(tmp_path, capsys, role):
     """d-01: una copia materializada de la plantilla real pasa para cada rol."""
-    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    template, actual, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role=role
+    )
     rc, out = run(_parity_argv(template, actual, role=role), capsys)
     assert rc == 0
     assert "parity-check: OK" in out
@@ -5387,7 +5417,9 @@ def test_wot_2026_387k_tick_duplicado_u_otra_version_falla(
     After: ambos mutantes dan rc 1 con el diagnostico literal de bloque ausente o duplicado.
     """
     monkeypatch.delenv("FLIGHT_ROSTER_PATH", raising=False)
-    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    template, actual, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role=role
+    )
 
     rc, out = run(_parity_argv(template, actual, role=role), capsys)
     assert rc == 0
@@ -5424,11 +5456,15 @@ def test_wot_2026_387k_tick_duplicado_u_otra_version_falla(
 def test_wot_2026_232e_realistic_values_do_not_create_phantom_step(tmp_path, capsys):
     """Los valores con espacios y ``CADENCIA_MIN=15`` no rompen la paridad."""
     template, actual, values = _materialized_real_template(
-        tmp_path, "LATIDO_PLANTILLA.md"
+        tmp_path, "LATIDO_PLANTILLA.md", role="supervisora"
     )
     assert "(" in values["{{CASCADA_CONTEXTO}}"]
     assert values["{{CADENCIA_MIN}}"] == "15"
-    rc, out = run(_parity_argv(template, actual, role="coordinadora"), capsys)
+    assert any(
+        line.lstrip().startswith("15 ni ningun umbral")
+        for line in actual.read_text(encoding="utf-8").splitlines()
+    )
+    rc, out = run(_parity_argv(template, actual, role="supervisora"), capsys)
     assert rc == 0, out
     assert "pasos numerados con paridad rota" not in out
 
@@ -5444,7 +5480,11 @@ def test_wot_2026_232e_unreadable_addendum_is_rc2(
     )
     if kind == "arranque" and heading_count == 0:
         pytest.skip("ARRANQUE canonico no declara addendum y permite cero encabezados")
-    template, actual, _ = _materialized_real_template(tmp_path, template_name)
+    template, actual, _ = _materialized_real_template(
+        tmp_path,
+        template_name,
+        role="coordinadora" if kind == "latido" else None,
+    )
     text = actual.read_text(encoding="utf-8")
     text = re.sub(r"(?mi)^## .*addendum.*$", "", text)
     if heading_count == 2:
@@ -5512,13 +5552,19 @@ def test_wot_2026_232e_d02_parity_violations_are_red(
     tmp_path, capsys, case, mutate, needle
 ):
     """d-02: cada mutación contractual produce rc 1 con una causa accionable."""
+    role = (
+        "supervisora"
+        if case
+        in {"v76_without_12c_12d", "generated_without_12c", "same_marker_two_values"}
+        else "coordinadora"
+    )
     template, actual, values = _materialized_real_template(
-        tmp_path, "LATIDO_PLANTILLA.md"
+        tmp_path, "LATIDO_PLANTILLA.md", role=role
     )
     actual.write_text(
         mutate(actual.read_text(encoding="utf-8"), values), encoding="utf-8"
     )
-    rc, out = run(_parity_argv(template, actual, role="coordinadora"), capsys)
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
     assert rc == 1
     assert needle.lower() in out.lower()
 
@@ -5526,7 +5572,9 @@ def test_wot_2026_232e_d02_parity_violations_are_red(
 @pytest.mark.parametrize("missing", ["missing_template", "missing_marker_header"])
 def test_wot_2026_232e_d03_unreadable_template_is_rc2(tmp_path, capsys, missing):
     """d-03: una plantilla ausente o sin cabecera de marcadores nunca pasa."""
-    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    template, actual, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role="coordinadora"
+    )
     if missing == "missing_template":
         template.unlink()
     else:
@@ -5551,7 +5599,9 @@ def test_wot_2026_232e_d04_real_parity_wrapper_warn_is_nonblocking(
     """d-04: el wrapper real ejecuta el CLI y degrada una violación a WARN no bloqueante."""
     import scripts.session_closeout as sc
 
-    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    template, actual, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role="coordinadora"
+    )
     actual.write_text(
         re.sub(
             r"(?mi)^## .*addendum.*$",
@@ -5702,7 +5752,9 @@ def test_wot_2026_232e_latido_closed_preamble_forms_are_accepted(
     tmp_path, capsys, prefix
 ):
     """Las dos formas cerradas medidas para LATIDO conservan la paridad."""
-    _template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role="supervisora"
+    )
     actual.write_text(prefix + actual.read_text(encoding="utf-8"), encoding="utf-8")
 
     rc, out = run(_parity_argv(_template, actual, role="supervisora"), capsys)
@@ -5869,3 +5921,325 @@ def test_latido_coordinadora_sin_reset_en_su_bloque_es_violacion_rc1(
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "exactamente dos ordenes" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "case", ["con_latido", "sin_latido"], ids=["con_latido", "sin_latido"]
+)
+def test_399e_e02_marcas_mal_puestas_dan_rc2(tmp_path, capsys, case):
+    """Before: la plantilla real y, opcionalmente, un latido coordinador son validos.
+    During: elimina el cierre final de supervisora. After: una sola llamada
+    por caso da rc 2 con la linea de apertura sin cerrar (WOT-2026-399e e-02).
+    """
+    template, actual, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role="coordinadora"
+    )
+    text = template.read_text(encoding="utf-8")
+    closing = "<!-- FIN SOLO supervisora -->"
+    assert text.count(closing) == 4
+    opening = "<!-- SOLO supervisora -->"
+    opening_index = text.rfind(opening)
+    line_number = text[:opening_index].count("\n") + 1
+    closing_index = text.rfind(closing)
+    template.write_text(
+        text[:closing_index] + text[closing_index + len(closing) :], encoding="utf-8"
+    )
+    args = (
+        _parity_argv(template, actual, role="coordinadora")
+        if case == "con_latido"
+        else _parity_argv(template, actual)
+    )
+    rc, out = run(args, capsys)
+    assert rc == 2
+    assert "parity-check: ILEGIBLE" in out
+    assert f"marcas de puesto: linea {line_number}: marca de puesto sin cerrar" in out
+
+
+def test_399e_e02_el_arranque_ni_se_recorta_ni_se_valida(tmp_path, capsys):
+    """Before: un motor de juguete contiene ARRANQUE y su copia materializada.
+    During: anade una marca SOLO desconocida al cuerpo y luego la quita solo
+    del fichero. After: la marca se conserva sin validacion y su ausencia da
+    rc 1 (WOT-2026-399e e-02).
+    """
+    toy = tmp_path / "motor"
+    template_dir = toy / "prompts" / "vuelo_pilares_templates"
+    template_dir.mkdir(parents=True)
+    real = _ROOT / "prompts" / "vuelo_pilares_templates" / "ARRANQUE_PLANTILLA.md"
+    source_text = real.read_text(encoding="utf-8")
+    assert source_text.count("\n## Addendum del vuelo") == 1
+    toy_template = template_dir / "ARRANQUE_PLANTILLA.md"
+    toy_template.write_text(
+        source_text.replace(
+            "\n## Addendum del vuelo",
+            "\n<!-- SOLO nadie -->\n\n## Addendum del vuelo",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md", template=toy_template
+    )
+    args = ["--motor-root", str(toy), "--arranque-file", str(actual)]
+    rc, out = run(args, capsys)
+    assert rc == 0
+    assert "parity-check: OK" in out
+    text = actual.read_text(encoding="utf-8")
+    assert text.count("<!-- SOLO nadie -->") == 1
+    actual.write_text(text.replace("\n<!-- SOLO nadie -->", "", 1), encoding="utf-8")
+    rc, out = run(args, capsys)
+    assert rc == 1
+    assert "parity-check: OK" not in out
+    assert "texto fuera del addendum no coincide con la plantilla" in out
+
+
+def test_399e_e02_sin_render_latido(tmp_path, capsys):
+    """Before: el control y roster_role_key existen en una carpeta vacia.
+    During: falta deliberadamente render_latido.py. After: cargar funciona y
+    la paridad devuelve rc 2 con la causa de carga (WOT-2026-399e e-02).
+    """
+    script_dir = tmp_path / "scripts" / "flight"
+    script_dir.mkdir(parents=True)
+    copied_script = script_dir / "check_latido_alert_wiring.py"
+    shutil.copy2(_SCRIPT, copied_script)
+    shutil.copy2(_ROOT / "scripts" / "flight" / "roster_role_key.py", script_dir)
+    spec = importlib.util.spec_from_file_location("control_copy_399e", copied_script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("no se pudo cargar el control copiado")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    template = tmp_path / "template.md"
+    template.write_text(
+        (_ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    rc = module.main(["--motor-root", str(_ROOT), "--parity", str(template)])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert "no se pudo cargar render_latido.py" in out
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e06_el_latido_recien_hecho_casa(tmp_path, capsys, role):
+    """Before: el render real crea el latido de un solo puesto.
+    During: se compara contra la plantilla real. After: rc 0 y OK
+    (WOT-2026-399e e-06).
+    """
+    coordinator, supervisor, _roster = _real_template_latidos(tmp_path)
+    actual = coordinator if role == "coordinadora" else supervisor
+    template = _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
+    assert rc == 0
+    assert "parity-check: OK" in out
+
+
+@pytest.mark.parametrize(
+    "role, needle",
+    [
+        ("coordinadora", "   del DoD sigue P28"),
+        ("supervisora", "     siempre antes que el resto del latido."),
+    ],
+    ids=["coordinadora", "supervisora"],
+)
+def test_399e_e07_falta_una_linea_suya(tmp_path, capsys, role, needle):
+    """Before: el latido propio pasa. During: quita una linea propia fuera de
+    marcadores. After: rc 1 por texto fuera del addendum (WOT-2026-399e e-07).
+    """
+    coordinator, supervisor, _roster = _real_template_latidos(tmp_path)
+    template = _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    actual = coordinator if role == "coordinadora" else supervisor
+    text = actual.read_text(encoding="utf-8")
+    assert text.count(needle) == 1
+    actual.write_text(
+        "\n".join(line for line in text.splitlines() if not line.startswith(needle))
+        + "\n",
+        encoding="utf-8",
+    )
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
+    assert rc == 1
+    assert "texto fuera del addendum no coincide con la plantilla" in out
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e08_parrafo_del_otro(tmp_path, capsys, role):
+    """Before: ambos textos se recortan por puesto. During: inserta el
+    parrafo del otro puesto. After: la paridad da rc 1 por texto no coincidente
+    (WOT-2026-399e e-08).
+    """
+    coordinator, supervisor, _roster = _real_template_latidos(tmp_path)
+    template = _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    actual = coordinator if role == "coordinadora" else supervisor
+    full = template.read_text(encoding="utf-8")
+    if role == "coordinadora":
+        start = full.index("    Si eres supervisora: aplica P25")
+        end = full.index("    <!-- FIN SOLO supervisora -->", start)
+        paragraph = full[start:end]
+        anchor = "    Asiento de coordinadoras relevadas"
+    else:
+        start = full.index("4. Solo coordinadora:")
+        end = full.index("<!-- FIN SOLO coordinadora -->", start)
+        paragraph = full[start:end]
+        anchor = "5. Comprueba la rama"
+    text = actual.read_text(encoding="utf-8")
+    assert text.count(anchor) == 1
+    actual.write_text(text.replace(anchor, paragraph + anchor, 1), encoding="utf-8")
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
+    assert rc == 1
+    assert "texto fuera del addendum no coincide con la plantilla" in out
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e08_documento_entero_de_hoy(tmp_path, capsys, role):
+    """Before: el documento entero conserva ambos bloques versionados.
+    During: lo compara como latido de un puesto. After: rc 1 por el bloque
+    ajeno (WOT-2026-399e e-08).
+    """
+    real_template = _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    source = real_template.read_text(encoding="utf-8")
+    stripped = re.sub(
+        r"(?m)^[ \t]*<!-- (?:SOLO|FIN SOLO) [^>\n]+-->[ \t]*\n", "", source
+    )
+    expected_lines = [
+        line
+        for line in source.splitlines()
+        if "<!-- SOLO " not in line and "<!-- FIN SOLO " not in line
+    ]
+    assert stripped.splitlines() == expected_lines
+    stripped_template = tmp_path / "LATIDO_PLANTILLA_sin_marcas.md"
+    stripped_template.write_text(stripped, encoding="utf-8")
+    coordinator, supervisor, _roster = _real_template_latidos(
+        tmp_path, template=stripped_template
+    )
+    template = real_template
+    actual = coordinator if role == "coordinadora" else supervisor
+    rendered = actual.read_text(encoding="utf-8")
+    assert rendered.count(chk._TICK_BLOCK_MARKERS["coordinadora"][0]) == 1
+    assert rendered.count(chk._TICK_BLOCK_MARKERS["supervisora"][0]) == 1
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
+    assert rc == 1
+    assert "texto fuera del addendum no coincide con la plantilla" in out
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e10_ordenes_del_puesto(tmp_path, role):
+    """Before: la plantilla entera contiene los dos bloques.
+    During: compara ordenes de tick y reset con la parte del puesto. After:
+    son iguales, no vacias y no contienen el bloque ajeno (WOT-2026-399e e-10).
+    """
+    template, _actual, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role=role
+    )
+    full = template.read_text(encoding="utf-8")
+    renderer = _load_renderer()
+    own = renderer.latido_para_rol(full, role)
+    for extractor in (chk._template_tick_block, chk._template_reset_block):
+        full_orders, full_problems = chk.extract_orders(extractor(full, role))
+        own_orders, own_problems = chk.extract_orders(extractor(own, role))
+        assert not full_problems and not own_problems
+        assert full_orders and own_orders
+        assert [order for _, order in full_orders] == [order for _, order in own_orders]
+    other = "supervisora" if role == "coordinadora" else "coordinadora"
+    for marker in chk._TICK_BLOCK_MARKERS[other] + chk._RESET_BLOCK_MARKERS[other]:
+        assert marker not in own
+
+
+def test_399e_e10_control_sin_parity(tmp_path, capsys):
+    """Before: los dos latidos reales tienen solo su inventario.
+    During: ejecuta el control heredado sin --parity. After: rc 0 y OK
+    (WOT-2026-399e e-10).
+    """
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    rc = chk.main(
+        [
+            "--roster-path",
+            str(roster),
+            "--latido-file",
+            f"coordinadora={coordinator}",
+            "--latido-file",
+            f"supervisora={supervisor}",
+            "--motor-root",
+            str(_ROOT),
+            "--python-exe",
+            sys.executable,
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "latido-check: OK" in out
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e12_reset_propio_perdido(tmp_path, capsys, role):
+    """Before: ambos latidos tienen reset versionado. During: quita solo el
+    propio. After: el control da rc 1 y solo nombra ese puesto (e-12).
+    """
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    path = coordinator if role == "coordinadora" else supervisor
+    text = path.read_text(encoding="utf-8")
+    opening, closing = chk._RESET_BLOCK_MARKERS[role]
+    assert text.count(opening) == 1
+    start = text.index(opening)
+    end = text.index(closing, start) + len(closing)
+    path.write_text(text[:start] + text[end:], encoding="utf-8")
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+    assert result.returncode == 1
+    assert f"bloque de reset ausente para {role}" in result.stdout
+    other = "supervisora" if role == "coordinadora" else "coordinadora"
+    assert f"bloque de reset ausente para {other}" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "role", ["coordinadora", "supervisora"], ids=["coordinadora", "supervisora"]
+)
+def test_399e_e12_latido_a_mano_sigue_igual(tmp_path, role):
+    """Before: toma un latido propio valido. During: quita reset y version.
+    After: la receta manual no diagnostica sin tick, pero si con tick (e-12).
+    """
+    _template, path, _ = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md", role=role
+    )
+    text = path.read_text(encoding="utf-8")
+    opening, closing = chk._RESET_BLOCK_MARKERS[role]
+    start = text.index(opening)
+    end = text.index(closing, start) + len(closing)
+    text = text[:start] + text[end:]
+    tick_opening, tick_closing = chk._TICK_BLOCK_MARKERS[role]
+    assert text.count(tick_opening) == 1
+    assert text.count(tick_closing) == 1
+    no_tick = text.replace(tick_opening, "", 1).replace(tick_closing, "", 1)
+    assert chk._reset_recipe_diagnostics(role, no_tick) == []
+    assert chk._reset_recipe_diagnostics(role, text) == [
+        f"bloque de reset ausente para {role}"
+    ]
+
+
+def test_399e_e14_paso_3_nombra_coordinadora_state(tmp_path, capsys):
+    """Before: renderiza ambos latidos por puesto. During: busca la linea
+    posterior al paso 3. After: solo coordinadora nombra coordinadora_state.py
+    y el control heredado pasa (WOT-2026-399e e-14).
+    """
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    coord_lines = coordinator.read_text(encoding="utf-8").splitlines()
+    sup_lines = supervisor.read_text(encoding="utf-8").splitlines()
+    coord_step = next(
+        i
+        for i, line in enumerate(coord_lines)
+        if line.startswith("3. Solo coordinadora")
+    )
+    state_line = coord_lines[coord_step + 1]
+    assert coordinator.read_text(encoding="utf-8").count("coordinadora_state.py") == 1
+    assert "`scripts/flight/coordinadora_state.py`" in state_line
+    assert sum("coordinadora_state.py" in line for line in sup_lines) == 0
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -12,14 +12,14 @@
 2. Si eres coordinadora, comprueba que tu supervisora está viva. Si eres
    supervisora, comprueba que la coordinadora no se ha dormido con
    `t3_thread_read runLimit=1 limit=1 maxCharsPerItem=1`.
-
+<!-- SOLO coordinadora -->
 3. Solo coordinadora: revisa implantadores vivos.
-   Aplica P2 (RATIFICADA, vinculante).
+   Aplica P2 (RATIFICADA, vinculante). Antes de abrir hilos uno a uno, `scripts/flight/coordinadora_state.py` (sin argumentos; rc 3 es NO MEDIDO) da de una vez peticiones pendientes, resultados sin leer y rondas fallidas, tambien para el paso 4. No da horas: no sirve para ver una sesion dormida.
 
 4. Solo coordinadora: revisa lentes, CONTRACT_AUDIT y Builder en segundo
    plano. El reparto de verificación
    del DoD sigue P28 (RATIFICADA, vinculante) y P29 (RATIFICADA, vinculante).
-
+<!-- FIN SOLO coordinadora -->
 5. Comprueba la rama del vuelo con `git -C {{MOTOR_ROOT}} rev-parse HEAD`.
    El HEAD autorizado es el de la última entrada de OPERACION_EN_CURSO.
 
@@ -49,7 +49,7 @@
 
 12. Ejecuta el bloque de tick de tu rol con `tick_latido.py`, sin otro guion ni filtrar
     su salida. Ante avisos de parada, emite órdenes con rc literal y rutas mediante los marcadores disponibles.
-
+    <!-- SOLO coordinadora -->
     <!-- LATIDO_TICK_BLOCK_VERSION: 2 -->
     ```text
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --scan --ops-dir {{OPS_DIR}}
@@ -65,7 +65,9 @@
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/post_relevo_check.py --flight-dir {{FLIGHT_DIR}} --ops-dir {{OPS_DIR}} --backlog {{BACKLOG}}
     ```
     <!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->
+    <!-- FIN SOLO coordinadora -->
 
+    <!-- SOLO supervisora -->
     <!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
     ```text
     {{POWERSHELL}} {{MOTOR_ROOT}}/scripts/flight/notify_user.ps1 -Title <titulo> -Message <mensaje>
@@ -75,7 +77,9 @@
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}} --role {{ROL_ROSTER}}
     ```
     <!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
+    <!-- FIN SOLO supervisora -->
 
+    <!-- SOLO coordinadora -->
     <!-- LATIDO_RESET_BLOCK_VERSION: 1 -->
     ```text
     # Activacion: mide siempre el reloj y consume las ocho claves JSON sin redefinirlas.
@@ -85,7 +89,9 @@
     # Consume exactamente: medida, reloj_ventana, runAt_utc, elegible_retorno, causa, checked_at, reset_fuente, proxima_comprobacion.
     ```
     <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->
+    <!-- FIN SOLO coordinadora -->
 
+    <!-- SOLO supervisora -->
     <!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->
     ```text
     # Activacion: mide el reloj de la supervisora y conserva las ocho claves JSON.
@@ -95,14 +101,17 @@
     # Consume exactamente: medida, reloj_ventana, runAt_utc, elegible_retorno, causa, checked_at, reset_fuente, proxima_comprobacion.
     ```
     <!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->
+    <!-- FIN SOLO supervisora -->
 
     En la ventana entre el congelado del motor y el push: aplica P43
     (RATIFICADA, vinculante).
 
+    <!-- SOLO supervisora -->
     Si eres supervisora: aplica P25 (RATIFICADA, vinculante). El
     REGISTRY (`session_registry.json`) sigue siendo una petición ESCRITA a
     quien lo mantiene: no lo escribes directamente. Aplica también P24
     (RATIFICADA, vinculante) y P26 (RATIFICADA, vinculante).
+    <!-- FIN SOLO supervisora -->
 
     Asiento de coordinadoras relevadas (paso manual aprobado por el usuario,
     mensaje 9d79ca0c-e8e5-472b-8b1d-1b4536f4dacf). En cada latido la coordinadora
@@ -125,6 +134,7 @@
     .agent/rules/common/arranque_coordinadora_agnostica.md del motor;
     un VP, solo cuando ya esta cerrado.
 
+<!-- SOLO supervisora -->
 12b. Solo supervisora: a los 6-7 minutos desde el ACTIVO, realiza una sola
     comprobacion, sin esperar un tick y sin cambiar la cadencia
     {{CADENCIA_MIN}} ni ningun umbral. Lee la ultima entrada de la OPERACION
@@ -155,6 +165,7 @@
      usuario el informe A13 de WOT-2026-215b: dueno=supervisora, momento=24
      horas, destinatario=usuario.
 
+<!-- FIN SOLO supervisora -->
 12d. Regla de turno: consulta a tu supervisora con t3_thread_send a <threadId de active_roles.supervisor> con CONSULTA_SEGUIR_PARAR: <ultima accion> | <cola>, y lanza un temporizador en segundo plano de 600 s.
      Un mensaje final de cualquier sesion nunca solo anuncia un paso: siempre
      (a) lo ejecuta, (b) declara bloqueo, o (c) pregunta. Si el temporizador de

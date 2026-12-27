@@ -507,12 +507,13 @@ def _reset_block_orders(
 
 
 def _reset_recipe_diagnostics(role: str, text: str) -> list[str]:
-    """Detect the four structural reset-wiring defects without executing orders.
+    """Detect structural reset-wiring defects without executing orders.
 
     Before: ``text`` is one role heartbeat, possibly mutated by a test or a
     stale producer. During: inspect the literal legacy phrase and the exact
-    versioned block using ``extract_orders``. After: return one diagnostic per
-    structural defect; prose-only mentions never count as orders.
+    versioned block using ``extract_orders``; a role tick block without any
+    reset block is also reported. After: return one diagnostic per structural
+    defect; prose-only mentions never count as orders.
     """
     diagnostics: list[str] = []
     if "ultimo reset + 5 h" in text.lower():
@@ -522,6 +523,8 @@ def _reset_recipe_diagnostics(role: str, text: str) -> list[str]:
     if not any(
         marker in text for pair in _RESET_BLOCK_MARKERS.values() for marker in pair
     ):
+        if _TICK_BLOCK_MARKERS[role][0] in text:
+            diagnostics.append(f"bloque de reset ausente para {role}")
         return diagnostics
     try:
         block = _template_reset_block(text, role)
@@ -549,6 +552,33 @@ def _reset_recipe_diagnostics(role: str, text: str) -> list[str]:
     if missing:
         diagnostics.append(f"bloque de reset sin claves JSON: {', '.join(missing)}")
     return diagnostics
+
+
+def _load_render_latido():
+    """Carga el render hermano sin registrar una copia en ``sys.modules``.
+
+    Before: este control se esta ejecutando desde una copia concreta del motor.
+    During: importa el ``render_latido.py`` hermano por ruta y exige
+        ``latido_para_rol``.
+    After: devuelve la funcion de recorte o levanta ``Unreadable`` con el
+        motivo de carga.
+    """
+    render_path = Path(__file__).resolve().with_name("render_latido.py")
+    module_name = "_flt_render_latido_" + str(render_path).replace("\\", "_").replace(
+        ":", "_"
+    )
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, render_path)
+        if spec is None or spec.loader is None:
+            raise ImportError("no se pudo crear el cargador")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        function = getattr(module, "latido_para_rol", None)
+        if not callable(function):
+            raise AttributeError("falta la funcion latido_para_rol")
+    except Exception as exc:
+        raise Unreadable(f"no se pudo cargar render_latido.py: {exc}") from exc
+    return function
 
 
 def _read_parity_file(raw: str, motor_root: Path, what: str) -> tuple[Path, str]:
@@ -943,7 +973,8 @@ def run_parity(  # noqa: C901 - rc aggregation keeps template and artifact cause
     """Ejecuta la comparacion opcional LATIDO/ARRANQUE y agrega sus rc.
 
     Before: las rutas CLI ya fueron parseadas y ``motor_root`` es la raiz autorizada.
-    During: carga las plantillas, exige cabecera de marcadores y compara cada fichero pedido.
+    During: carga las plantillas, exige cabecera de marcadores, recorta por puesto
+        y compara cada fichero pedido.
     After: devuelve ``parity-check`` con rc 0, 1 o 2; no ejecuta el diagnostico heredado.
     """
     findings: list[str] = []
@@ -967,6 +998,13 @@ def run_parity(  # noqa: C901 - rc aggregation keeps template and artifact cause
                     f"plantilla sin cabecera de marcadores: {template_path}"
                 )
             _split_parity_addendum(template_text, "plantilla")
+            latido_para_rol = _load_render_latido()
+            try:
+                role_templates = {
+                    role: latido_para_rol(template_text, role) for role in ROLES
+                }
+            except ValueError as exc:
+                raise Unreadable(f"marcas de puesto: {exc}") from exc
         except Unreadable as exc:
             unreadable = True
             findings.append(f"plantilla de latido ilegible: {exc}")
@@ -983,7 +1021,7 @@ def run_parity(  # noqa: C901 - rc aggregation keeps template and artifact cause
                 try:
                     causes = _parity_compare_artifact(
                         role=role,
-                        template_text=template_text,
+                        template_text=role_templates[role],
                         actual_text=actual_text,
                         bindings={},
                         check_tick=True,
