@@ -69,6 +69,7 @@ _EMPTY_POLICY = {"known_unwired": {}, "extra_guards": {}, "wired_via": {}}
 # The COUNT is not the invariant -- the SAME set is (a classifier that drops a real
 # call-site and picks up a bogus one prints the same number).
 EXPECTED_WIRED_REAL = {
+    "guard_co_agent_tool",  # cableado en .claude/settings.json
     "check_pipeline_close_receipt",
     "render_asignaciones",
     "guard_model_level",

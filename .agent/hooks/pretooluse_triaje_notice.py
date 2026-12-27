@@ -299,6 +299,19 @@ def _should_notice(payload: dict[str, Any]) -> bool:
         return False
     if not _has_pattern(payload.get("tool_input")):
         return False
+    return _is_active_coordinator(payload)
+
+
+def _is_active_coordinator(payload: dict[str, Any]) -> bool:
+    """Return whether the payload comes from the active registry coordinator.
+
+    Before: the payload supplies a project cwd and session identity while the
+        flight registry supplies the active coordinator code and status.
+    During: registry, provider-log thread, role, code, and active status are
+        matched using the same fail-open checks as the triaje notice.
+    After: ``True`` means the caller is the active ``orquestadora`` session;
+        missing, malformed, or unrelated state returns ``False``.
+    """
     cwd_value = payload.get("cwd")
     if not isinstance(cwd_value, str) or not cwd_value:
         return False
