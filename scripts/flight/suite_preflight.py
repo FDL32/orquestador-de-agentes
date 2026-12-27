@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext, suppress
 from pathlib import Path
 
@@ -1381,6 +1382,145 @@ def _run_candidate_with_tree_timeout(
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
+def _run_files_together(  # noqa: C901
+    project_root: Path,
+    candidates: list[str],
+    *,
+    budget_seconds: float | None,
+    env: dict[str, str] | None,
+    kill_process_tree: bool,
+    report_files: bool,
+    processes: int,
+) -> dict:
+    """Run whole files concurrently while isolating red-file repetitions.
+
+    Before: ``candidates`` contains the ordered node-ids for a tranche and
+        ``processes`` is greater than one.
+    During: group complete files, run at most ``processes`` files concurrently
+        under one deadline; after the first non-green result, start no more
+        files and wait for the live files, then repeat each red file alone
+        before launching any later file.
+    After: return the normal execution result, preserving input order for
+        unfinished candidates and reporting only files that launched pytest.
+        A red is always the one seen alone; in a timeout, ``first_red`` is the
+        accompanied red that could not be repeated to completion, or ``None``.
+    """
+    groups = list(_group_candidates_by_file(list(dict.fromkeys(candidates))).items())
+    started = time.monotonic()
+    next_group = 0
+    green_files: set[str] = set()
+    launched_files: set[str] = set()
+
+    def _remaining_budget() -> float | None:
+        if budget_seconds is None:
+            return None
+        return budget_seconds - (time.monotonic() - started)
+
+    def _run_file(entry: tuple[str, list[str]]) -> dict:
+        return _run_candidates(
+            project_root,
+            entry[1],
+            budget_seconds=_remaining_budget(),
+            env=env,
+            kill_process_tree=kill_process_tree,
+            report_files=report_files,
+        )
+
+    def _record_launch(file_path: str, result: dict) -> None:
+        if result.get("status") == "command_too_long":
+            return
+        if result.get("status") != "timeout" or file_path in result.get(
+            "budget_exceeded_after", []
+        ):
+            launched_files.add(file_path)
+
+    def _unfinished(results: dict[str, dict]) -> list[str]:
+        return [
+            nodeid
+            for file_path, nodeids in groups
+            if file_path not in green_files
+            for nodeid in results.get(file_path, {}).get(
+                "unfinished_candidates", nodeids
+            )
+        ]
+
+    with ThreadPoolExecutor(max_workers=processes) as executor:
+        while next_group < len(groups):
+            live = {}
+            round_results: dict[str, dict] = {}
+            stop_starting = False
+            while live or (not stop_starting and next_group < len(groups)):
+                while (
+                    not stop_starting
+                    and next_group < len(groups)
+                    and len(live) < processes
+                ):
+                    entry = groups[next_group]
+                    next_group += 1
+                    live[executor.submit(_run_file, entry)] = entry
+                if not live:
+                    break
+                finished, _ = wait(live, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    file_path, _nodeids = live.pop(future)
+                    result = future.result()
+                    round_results[file_path] = result
+                    _record_launch(file_path, result)
+                    if result.get("status") != "green":
+                        stop_starting = True
+                if stop_starting:
+                    continue
+
+            ordered_results = {
+                file_path: round_results[file_path]
+                for file_path, _nodeids in groups
+                if file_path in round_results
+            }
+            timed_out = False
+            unconfirmed_red: dict | None = None
+            for file_path, nodeids in groups:
+                result = ordered_results.get(file_path)
+                if result is None or result.get("status") == "green":
+                    if result is not None:
+                        green_files.add(file_path)
+                    continue
+                if result.get("status") == "command_too_long":
+                    return result
+                if result.get("status") == "red":
+                    repeated = _run_file((file_path, nodeids))
+                    _record_launch(file_path, repeated)
+                    ordered_results[file_path] = repeated
+                    if repeated.get("status") == "command_too_long":
+                        return repeated
+                    if repeated.get("status") == "red":
+                        return repeated
+                    if repeated.get("status") == "green":
+                        green_files.add(file_path)
+                        print(
+                            "[suite-preflight] AVISO roja acompanada y verde sola: "
+                            f"{file_path}. Queda como ROJA CON CARGA: abre ahora la ficha que la arregla",
+                            file=sys.stderr,
+                        )
+                    else:
+                        timed_out = True
+                        if unconfirmed_red is None:
+                            unconfirmed_red = result.get("first_red")
+                else:
+                    timed_out = True
+            if timed_out:
+                return {
+                    "status": "timeout",
+                    "first_red": unconfirmed_red,
+                    "budget_exceeded_after": [
+                        file_path
+                        for file_path, _nodeids in groups
+                        if file_path in launched_files
+                    ],
+                    "unfinished_candidates": _unfinished(ordered_results),
+                }
+    return {"status": "green", "first_red": None}
+
+
 def _run_candidates(  # noqa: C901
     project_root: Path,
     candidates: list[str],
@@ -1389,6 +1529,7 @@ def _run_candidates(  # noqa: C901
     env: dict[str, str] | None = None,
     kill_process_tree: bool = False,
     report_files: bool = False,
+    processes: int = 1,
 ) -> dict:
     """Run candidates in bounded, contiguous pytest chunks per file.
 
@@ -1404,7 +1545,19 @@ def _run_candidates(  # noqa: C901
         environment unchanged (``run_preflight``'s existing semantics); a
         caller testing a different tree (e.g. a resultant-tree checkout) may
         pass an explicit filtered mapping instead.
+        ``processes`` controls whole-file concurrency; values above one use
+        the shared-deadline file scheduler.
     """
+    if processes > 1 and len(_group_candidates_by_file(candidates)) > 1:
+        return _run_files_together(
+            project_root,
+            candidates,
+            budget_seconds=budget_seconds,
+            env=env,
+            kill_process_tree=kill_process_tree,
+            report_files=report_files,
+            processes=processes,
+        )
     pytest_prefix = [
         sys.executable,
         "-m",
@@ -1648,6 +1801,7 @@ def derive_and_run_ticket_focales(
     budget_seconds: float | None = None,
     env: dict[str, str] | None = None,
     turn: Callable[[], object] | None = None,
+    processes: int = 1,
 ) -> dict:
     """Derive and run prioritized focal candidates with per-file reporting.
 
@@ -1661,9 +1815,12 @@ def derive_and_run_ticket_focales(
         ``derive_ticket_focales``; acquire one shared turn and run the first
         tranche with its existing budget, then run ``second_candidates`` with a
         600-second total budget when the first tranche is green or empty.
+        ``processes`` is forwarded to both execution tranches.
     After: return ``{"status": ..., "candidates": [...],
         "second_candidates": [...], "unfinished_files": [...], ...}``; a
-        timeout in the second tranche becomes ``green`` with unfinished files,
+        timeout in the second tranche becomes ``green`` with unfinished files
+        only when no red file remains pending repetition; otherwise it remains
+        ``timeout``,
         while a first-tranche timeout remains ``timeout``. The shared turn
         context must yield ``None`` before any candidate runs. Empty and
         unverifiable derivations return without requesting the turn or invoking
@@ -1701,6 +1858,7 @@ def derive_and_run_ticket_focales(
                 env=env,
                 kill_process_tree=budget_seconds is not None,
                 report_files=True,
+                processes=processes,
             )
         if execution is not None and execution["status"] != "green":
             return {
@@ -1727,6 +1885,7 @@ def derive_and_run_ticket_focales(
             env=env,
             kill_process_tree=True,
             report_files=True,
+            processes=processes,
         )
     unfinished_candidates = second_execution.get("unfinished_candidates", [])
     unfinished_files = list(
@@ -1734,9 +1893,13 @@ def derive_and_run_ticket_focales(
             candidate.split("::", 1)[0] for candidate in unfinished_candidates
         )
     )
+    # A timeout may leave an accompanied red unconfirmed because its repeat ran out of time.
     status = (
         "green"
-        if second_execution["status"] == "timeout"
+        if (
+            second_execution["status"] == "timeout"
+            and second_execution.get("first_red") is None
+        )
         else second_execution["status"]
     )
     return {

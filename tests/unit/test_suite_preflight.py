@@ -9,6 +9,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -3469,3 +3471,485 @@ def test_428e_d_08b_conftest_has_only_path_second_tranche(tmp_path: Path) -> Non
     assert result["sources"]["path_consumers"]["second"] == [
         "tests/unit/test_conftest_reader.py"
     ]
+
+
+_428J_PRELUDE = """from pathlib import Path
+import sys
+import time
+
+signals = Path(sys.argv[1])
+name = sys.argv[2]
+pasada = sys.argv[3]
+(signals / f"{name}.{pasada}.inicio").write_text("", encoding="ascii")
+
+
+def espera(nombre, tope=10.0):
+    limite = time.monotonic() + tope
+    while time.monotonic() < limite:
+        if (signals / nombre).exists():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def acaba(codigo):
+    (signals / f"{name}.{pasada}.fin").write_text("", encoding="ascii")
+    raise SystemExit(codigo)
+"""
+
+
+def _428j_mundo(
+    monkeypatch, tmp_path: Path, plan: dict[str, str], original=None
+) -> dict:
+    """Build the real-process signal world used by the p-01 through p-07 cases.
+
+    Before: ``plan`` maps complete test files to Python process bodies.
+    During: replace the tree-timeout launcher with a locked wrapper that records
+        live files and delegates every invocation to the original launcher.
+    After: mark each process as returned after removing it from the live set,
+        then return the signal directory, launch log and per-file pass counts.
+    """
+    if original is None:
+        original = sp._run_candidate_with_tree_timeout
+    signals = tmp_path / f"signals-{len(list(tmp_path.glob('signals-*')))}"
+    signals.mkdir()
+    lock = threading.Lock()
+    passes: dict[str, int] = {}
+    alive: set[str] = set()
+    log: list[tuple[str, int, set[str], float | None]] = []
+
+    def _run(command, run_kwargs, timeout):
+        raw_path = next(
+            (argument for argument in command if "tests/unit/test_" in argument),
+            None,
+        )
+        if raw_path is None:
+            raise AssertionError(f"unexpected command: {command!r}")
+        file_path = raw_path[raw_path.index("tests/unit/test_") :].split("::", 1)[0]
+        name = Path(file_path).stem.removeprefix("test_")
+        with lock:
+            pasada = passes.get(file_path, 0) + 1
+            passes[file_path] = pasada
+            alive.add(file_path)
+            log.append((file_path, pasada, set(alive), timeout))
+        synthetic = [
+            sys.executable,
+            "-c",
+            _428J_PRELUDE + "\n" + plan[file_path],
+            str(signals),
+            name,
+            str(pasada),
+        ]
+        try:
+            return original(synthetic, run_kwargs, timeout)
+        finally:
+            with lock:
+                alive.remove(file_path)
+            (signals / f"{name}.{pasada}.vuelto").write_text("", encoding="ascii")
+
+    monkeypatch.setattr(sp, "_run_candidate_with_tree_timeout", _run)
+    return {
+        "signals": signals,
+        "log": log,
+        "passes": passes,
+        "plan": plan,
+    }
+
+
+def _428j_corre(
+    tmp_path: Path, plan: dict[str, str], processes: int, budget: float = 60
+) -> dict:
+    """Run the current signal world through the production candidate runner.
+
+    Before: ``_428j_mundo`` has installed a real-process launcher for ``plan``.
+    During: execute two node-ids per file with the requested whole-file limit.
+    After: return only the production result; the caller retains the world
+        returned by ``_428j_mundo`` for evidence assertions.
+    """
+    candidates = [
+        f"{file_path}::test_{suffix}" for file_path in plan for suffix in ("a", "b")
+    ]
+    result = sp._run_candidates(
+        tmp_path,
+        candidates,
+        budget_seconds=budget,
+        kill_process_tree=True,
+        report_files=True,
+        processes=processes,
+    )
+    return result
+
+
+def _428j_max_vivos(mundo: dict) -> int:
+    """Return the largest live-file set recorded by a p-case.
+
+    Before: ``mundo`` contains the locked real-process launch log.
+    During: inspect each snapshot of files alive at launch.
+    After: return the maximum observed live-file count.
+    """
+    return max((len(entry[2]) for entry in mundo["log"]), default=0)
+
+
+def test_428j_p01_dos_a_la_vez_nunca_tres(tmp_path: Path, monkeypatch, capsys) -> None:
+    """p-01 proves two whole files run together and never three.
+
+    Before: six green files have mutual first-pair signals.
+    During: compare whole-file execution with two processes against serial execution.
+    After: both results match and the observed maxima are two and one.
+    """
+    plan = {
+        f"tests/unit/test_f{i}.py": (
+            f"acaba(0 if espera('f{1 - i}.1.inicio', 10.0) else 1)\n"
+            if i < 2
+            else "acaba(0)\n"
+        )
+        for i in range(6)
+    }
+    original = sp._run_candidate_with_tree_timeout
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan, original=original)
+    result = _428j_corre(tmp_path, plan, 2)
+    assert result == {"status": "green", "first_red": None}
+    assert _428j_max_vivos(mundo) == 2
+    assert mundo["passes"] == {f"tests/unit/test_f{i}.py": 1 for i in range(6)}
+    assert (mundo["signals"] / "f0.1.fin").exists()
+    assert (mundo["signals"] / "f1.1.fin").exists()
+    assert not [
+        line for line in capsys.readouterr().err.splitlines() if "AVISO" in line
+    ]
+
+    serial_plan = {file_path: "acaba(0)\n" for file_path in plan}
+    serial_mundo = _428j_mundo(monkeypatch, tmp_path, serial_plan, original=original)
+    serial_result = _428j_corre(tmp_path, serial_plan, 1)
+    assert serial_result == result
+    assert _428j_max_vivos(serial_mundo) == 1
+
+
+def test_428j_p02_roja_solo_acompanada(tmp_path: Path, monkeypatch, capsys) -> None:
+    """p-02 repeats an accompanied red alone and continues after green.
+
+    Before: f1 fails only while f0 has not finished.
+    During: run the five files with two whole-file processes.
+    After: f1 turns green alone, emits one warning, and later files run.
+    """
+    plan = {
+        "tests/unit/test_f0.py": "espera('f1.1.fin')\nacaba(0)\n",
+        "tests/unit/test_f1.py": (
+            "espera('f0.1.inicio')\n"
+            "acaba(0 if (signals / 'f0.1.fin').exists() else 1)\n"
+        ),
+        **{f"tests/unit/test_f{i}.py": "acaba(0)\n" for i in range(2, 5)},
+    }
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    result = _428j_corre(tmp_path, plan, 2)
+    assert result == {"status": "green", "first_red": None}
+    assert (
+        capsys.readouterr()
+        .err.splitlines()
+        .count(
+            "[suite-preflight] AVISO roja acompanada y verde sola: tests/unit/test_f1.py. "
+            "Queda como ROJA CON CARGA: abre ahora la ficha que la arregla"
+        )
+        == 1
+    )
+    assert mundo["passes"]["tests/unit/test_f1.py"] == 2
+    f1_log = [entry for entry in mundo["log"] if entry[0].endswith("test_f1.py")]
+    assert mundo["log"][1][2] == {
+        "tests/unit/test_f0.py",
+        "tests/unit/test_f1.py",
+    }
+    assert f1_log[-1][2] == {"tests/unit/test_f1.py"}
+    assert all(
+        mundo["passes"][f"tests/unit/test_f{i}.py"] == 1 for i in range(5) if i != 1
+    )
+
+
+def test_428j_p03_roja_de_verdad_se_repite_sola(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """p-03 confirms a persistent red only after its isolated repetition.
+
+    Before: f1 always exits red and f0 waits for the isolated launch signal.
+    During: run the pair and inspect both f1 launch snapshots.
+    After: the second isolated red is returned with its output.
+    """
+    plan = {
+        "tests/unit/test_f0.py": (
+            "espera('f1.1.vuelto', 30.0)\nespera('f1.2.inicio', 1.5)\nacaba(0)\n"
+        ),
+        "tests/unit/test_f1.py": "print(f'pasada {pasada}', flush=True)\nespera('f0.1.inicio')\nacaba(1)\n",
+    }
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    result = _428j_corre(tmp_path, plan, 2)
+    assert result["status"] == "red"
+    assert result["first_red"]["candidate"] == "tests/unit/test_f1.py"
+    assert result["first_red"]["exit_code"] == 1
+    assert "pasada 2" in result["first_red"]["output_tail"]
+    assert mundo["passes"]["tests/unit/test_f1.py"] == 2
+    f1_log = [entry for entry in mundo["log"] if entry[0].endswith("test_f1.py")]
+    assert mundo["log"][1][2] == {
+        "tests/unit/test_f0.py",
+        "tests/unit/test_f1.py",
+    }
+    assert f1_log[1][2] == {"tests/unit/test_f1.py"}
+    assert "AVISO" not in capsys.readouterr().err
+
+
+def test_428j_p04_nada_nuevo_tras_un_rojo(tmp_path: Path, monkeypatch) -> None:
+    """p-04 proves files behind a persistent red are never launched.
+
+    Before: f1 is persistently red and f2 through f5 are green.
+    During: run the ordered tranche with two whole-file processes.
+    After: only the initial pair and the isolated red repeat are launched.
+    """
+    plan = {
+        "tests/unit/test_f0.py": "espera('f1.1.vuelto', 30.0)\nespera('f1.2.inicio', 1.5)\nacaba(0)\n",
+        "tests/unit/test_f1.py": "espera('f0.1.inicio')\nacaba(1)\n",
+        **{f"tests/unit/test_f{i}.py": "acaba(0)\n" for i in range(2, 6)},
+    }
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    result = _428j_corre(tmp_path, plan, 2)
+    assert result["status"] == "red"
+    assert all(f"tests/unit/test_f{i}.py" not in mundo["passes"] for i in range(2, 6))
+
+
+def test_428j_p05_plazo_agotado_nombra_lo_que_falta(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """p-05 names timed-out and never-started candidates in input order.
+
+    Before: two long files and three short files share a ten-second budget.
+    During: run with two whole-file processes and record launch evidence.
+    After: unfinished and launched files match the original input order.
+    """
+    plan = {
+        "tests/unit/test_f0.py": "acaba(0)\n",
+        "tests/unit/test_f1.py": "time.sleep(60)\nacaba(0)\n",
+        "tests/unit/test_f2.py": "acaba(0)\n",
+        "tests/unit/test_f3.py": "time.sleep(60)\nacaba(0)\n",
+        "tests/unit/test_f4.py": "acaba(0)\n",
+    }
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    result = _428j_corre(tmp_path, plan, 2, budget=10)
+    assert result["status"] == "timeout"
+    assert result["first_red"] is None
+    assert result["unfinished_candidates"] == [
+        "tests/unit/test_f1.py::test_a",
+        "tests/unit/test_f1.py::test_b",
+        "tests/unit/test_f3.py::test_a",
+        "tests/unit/test_f3.py::test_b",
+        "tests/unit/test_f4.py::test_a",
+        "tests/unit/test_f4.py::test_b",
+    ]
+    assert result["budget_exceeded_after"] == [
+        "tests/unit/test_f0.py",
+        "tests/unit/test_f1.py",
+        "tests/unit/test_f2.py",
+        "tests/unit/test_f3.py",
+    ]
+    assert "tests/unit/test_f4.py" not in mundo["passes"]
+
+
+def test_428j_p06_el_plazo_es_uno(tmp_path: Path, monkeypatch) -> None:
+    """p-06 proves later launches receive only the shared remaining budget.
+
+    Before: six files each need 2.5 seconds and the tranche has four seconds.
+    During: launch pairs and inspect the timeout passed to the later pair.
+    After: later files are cut by the remaining shared budget and the run is short.
+    """
+    plan = {f"tests/unit/test_f{i}.py": "time.sleep(2.5)\nacaba(0)\n" for i in range(6)}
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    started = time.monotonic()
+    result = _428j_corre(tmp_path, plan, 2, budget=4)
+    assert result["status"] == "timeout"
+    assert "tests/unit/test_f4.py" not in mundo["passes"]
+    assert "tests/unit/test_f5.py" not in mundo["passes"]
+    assert all(
+        timeout is not None and timeout < 2
+        for _file, _pass, _alive, timeout in mundo["log"][2:]
+    )
+    assert time.monotonic() - started < 30
+
+
+@pytest.mark.parametrize(
+    "variante",
+    ["repeticion_larga", "vecino_largo"],
+    ids=["repeticion_larga", "vecino_largo"],
+)
+def test_428j_p06_rojo_sin_aclarar_es_timeout(
+    tmp_path: Path, monkeypatch, capsys, variante: str
+) -> None:
+    """p-06 keeps an unconfirmed red as timeout when its repeat cannot finish.
+
+    Before: f1 is red initially and its repeat either sleeps or loses its slot.
+    During: run each timing variant with the specified shared budget.
+    After: timeout preserves the first red and leaves later files unstarted.
+    """
+    if variante == "repeticion_larga":
+        plan = {
+            "tests/unit/test_f0.py": "espera('f1.1.vuelto', 30.0)\nespera('f1.2.inicio', 1.5)\nacaba(0)\n",
+            "tests/unit/test_f1.py": (
+                "if pasada == '1':\n"
+                "    espera('f0.1.inicio')\n"
+                "    acaba(1)\n"
+                "time.sleep(60)\nacaba(0)\n"
+            ),
+            "tests/unit/test_f2.py": "acaba(0)\n",
+            "tests/unit/test_f3.py": "acaba(0)\n",
+        }
+        budget = 10
+        expected_unfinished = [
+            "tests/unit/test_f1.py::test_a",
+            "tests/unit/test_f1.py::test_b",
+            "tests/unit/test_f2.py::test_a",
+            "tests/unit/test_f2.py::test_b",
+            "tests/unit/test_f3.py::test_a",
+            "tests/unit/test_f3.py::test_b",
+        ]
+        expected_after = ["tests/unit/test_f0.py", "tests/unit/test_f1.py"]
+    else:
+        plan = {
+            "tests/unit/test_f0.py": "time.sleep(60)\nacaba(0)\n",
+            "tests/unit/test_f1.py": "espera('f0.1.inicio')\nacaba(1)\n",
+            "tests/unit/test_f2.py": "acaba(0)\n",
+            "tests/unit/test_f3.py": "acaba(0)\n",
+        }
+        budget = 8
+        expected_unfinished = [
+            f"tests/unit/test_f{i}.py::{suffix}"
+            for i in range(4)
+            for suffix in ("test_a", "test_b")
+        ]
+        expected_after = ["tests/unit/test_f0.py", "tests/unit/test_f1.py"]
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    result = _428j_corre(tmp_path, plan, 2, budget=budget)
+    assert result["status"] == "timeout"
+    assert result["first_red"]["candidate"] == "tests/unit/test_f1.py"
+    assert result["first_red"]["exit_code"] == 1
+    assert result["unfinished_candidates"] == expected_unfinished
+    assert result["budget_exceeded_after"] == expected_after
+    assert mundo["passes"].get("tests/unit/test_f1.py") == (
+        2 if variante == "repeticion_larga" else 1
+    )
+    assert "tests/unit/test_f2.py" not in mundo["passes"]
+    assert "tests/unit/test_f3.py" not in mundo["passes"]
+    assert "AVISO" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "modo", ["un_fichero", "un_proceso"], ids=["un_fichero", "un_proceso"]
+)
+def test_428j_p07_como_hoy_sin_repetir(
+    tmp_path: Path, monkeypatch, capsys, modo: str
+) -> None:
+    """p-07 preserves serial and single-file behavior without repetition.
+
+    Before: f0 is red, with f1 present only in the serial variant.
+    During: run once with one file or one process.
+    After: f0 launches exactly once and no red is repeated.
+    """
+    plan = {"tests/unit/test_f0.py": "acaba(1)\n"}
+    if modo == "un_proceso":
+        plan["tests/unit/test_f1.py"] = "acaba(0)\n"
+        processes = 1
+    else:
+        processes = 2
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    result = _428j_corre(tmp_path, plan, processes)
+    assert result["status"] == "red"
+    assert result["first_red"]["candidate"] == "tests/unit/test_f0.py"
+    assert mundo["passes"]["tests/unit/test_f0.py"] == 1
+    assert "tests/unit/test_f1.py" not in mundo["passes"]
+    assert "AVISO" not in capsys.readouterr().err
+
+
+def test_428j_comando_largo_no_se_repite(tmp_path: Path, monkeypatch) -> None:
+    """p-07 returns command-too-long without a repetition.
+
+    Before: f0 is a real green process and f1 has an oversized node-id.
+    During: compare parallel and serial candidate scheduling while spying calls.
+    After: the long f1 call occurs once and f1 never launches.
+    """
+    plan = {
+        "tests/unit/test_f0.py": "acaba(0)\n",
+        "tests/unit/test_f1.py": "acaba(0)\n",
+    }
+    mundo = _428j_mundo(monkeypatch, tmp_path, plan)
+    long_id = "tests/unit/test_f1.py::" + ("x" * (sp.CMDLINE_BUDGET + 100))
+    calls: list[list[str]] = []
+    original = sp._run_candidates
+
+    def _spy(root, candidates, **kwargs):
+        calls.append(list(candidates))
+        return original(root, candidates, **kwargs)
+
+    monkeypatch.setattr(sp, "_run_candidates", _spy)
+    candidates = [
+        "tests/unit/test_f0.py::test_a",
+        "tests/unit/test_f0.py::test_b",
+        long_id,
+    ]
+    result_parallel = sp._run_candidates(
+        tmp_path,
+        candidates,
+        budget_seconds=60,
+        kill_process_tree=True,
+        report_files=True,
+        processes=2,
+    )
+    result_serial = original(
+        tmp_path,
+        ["tests/unit/test_f0.py::test_a", "tests/unit/test_f0.py::test_b", long_id],
+        budget_seconds=60,
+        kill_process_tree=True,
+        report_files=True,
+        processes=1,
+    )
+    assert result_parallel == result_serial
+    assert result_parallel["status"] == "command_too_long"
+    assert [call for call in calls if call == [long_id]] == [[long_id]]
+    assert "tests/unit/test_f1.py" not in mundo["passes"]
+
+
+@pytest.mark.parametrize("con_rojo", [True, False], ids=["con_rojo", "sin_rojo"])
+def test_428j_segundo_tramo_en_timeout(
+    monkeypatch, tmp_path: Path, con_rojo: bool
+) -> None:
+    """p-06 keeps a second-tranche timeout blocked only with a pending red.
+
+    Before: derivation supplies one first-tranche candidate and one reader.
+    During: return green for the first tranche and timeout for the second.
+    After: only the red-bearing timeout remains blocked; a clean timeout is green.
+    """
+    monkeypatch.setattr(
+        sp,
+        "derive_ticket_focales",
+        lambda *_args: {
+            "status": "derived",
+            "candidates": ["tests/a.py::test_a"],
+            "sources": {"path_consumers": {"second": ["tests/b.py"]}},
+        },
+    )
+    monkeypatch.setattr(
+        sp, "_nodeids_for_file", lambda _root, path: [f"{path}::test_b"]
+    )
+    calls = []
+
+    def _run(_root, candidates, **_kwargs):
+        calls.append(list(candidates))
+        if len(calls) == 1:
+            return {"status": "green", "first_red": None}
+        return {
+            "status": "timeout",
+            "first_red": (
+                {"candidate": "tests/b.py", "exit_code": 1} if con_rojo else None
+            ),
+            "unfinished_candidates": ["tests/b.py::test_b"],
+        }
+
+    monkeypatch.setattr(sp, "_run_candidates", _run)
+    result = sp.derive_and_run_ticket_focales(tmp_path, [], [])
+    assert result["status"] == ("timeout" if con_rojo else "green")
+    assert result["execution"]["first_red"] == (
+        {"candidate": "tests/b.py", "exit_code": 1} if con_rojo else None
+    )
+    assert result["unfinished_files"] == ["tests/b.py"]

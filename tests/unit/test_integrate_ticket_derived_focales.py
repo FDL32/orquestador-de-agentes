@@ -1526,6 +1526,7 @@ def test_428d_gate_runs_the_diff_test_first_and_stops_on_red(
         return subprocess.CompletedProcess(command, exit_code, "", "")
 
     monkeypatch.setattr(sp, "_run_candidate_with_tree_timeout", _run_tree)
+    monkeypatch.setattr(it, "FOCAL_PROCESSES", 1)
     monkeypatch.setattr(sp.time, "monotonic", lambda: 0.0)
     rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
     stderr = capsys.readouterr().err
@@ -1556,6 +1557,7 @@ def _428e_refresh_tip(world) -> None:
 
 def _428e_reloj(monkeypatch, duraciones: dict[str, float], rojos=()):
     """Inject the bounded focal clock and record every production launch."""
+    monkeypatch.setattr(it, "FOCAL_PROCESSES", 1)
     reloj = [0.0]
     llamadas = []
     rojos = set(rojos)
@@ -2056,4 +2058,83 @@ def test_428e_d_10_invalid_syntax_falls_back_to_text(tmp_path: Path) -> None:
     rc, lines = result
     assert rc == 1
     assert "test_broken_428e.py" in lines[0]
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428j_p08_la_puerta_pide_dos_en_los_dos_tramos(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """p-08 proves the integration gate requests two processes per tranche.
+
+    Before: the fixture has one first-tranche test and one second-tranche reader.
+    During: integrate through one shared turn while spying both runner calls.
+    After: candidates, process count, and turn enclosure match the gate contract.
+    """
+    world = _428e_reader_world(
+        tmp_path,
+        "docs/y.md",
+        "tests/unit/test_reader_428j.py",
+        extra={
+            "tests/unit/test_first_428j.py": "def test_first():\n    assert False\n"
+        },
+    )
+    _commit(
+        world.cand,
+        "tests/unit/test_first_428j.py",
+        "def test_first():\n    assert True\n",
+        f"{TICKET}: first",
+    )
+    _428e_refresh_tip(world)
+    events = []
+
+    @contextmanager
+    def turn():
+        events.append("enter")
+        yield None
+        events.append("exit")
+
+    monkeypatch.setattr(it, "_pytest_turn", lambda *_args: turn())
+
+    def _run(_root, candidates, **kwargs):
+        events.append((list(candidates), kwargs))
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", _run)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0, lines
+    assert events[0] == "enter"
+    assert events[-1] == "exit"
+    assert events[1][0] == ["tests/unit/test_first_428j.py::test_first"]
+    assert events[2][0] == ["tests/unit/test_reader_428j.py::test_reader_428e"]
+    assert events[1][1]["processes"] == 2
+    assert events[2][1]["processes"] == 2
+
+
+def test_428j_rojo_sin_aclarar_no_integra(tmp_path: Path, monkeypatch) -> None:
+    """Section 2.3: a second-tranche red left unconfirmed by the deadline never integrates.
+
+    Before: the real reader world derives its reader as a second-tranche focal.
+    During: return a timeout carrying that reader's first red through integration.
+    After: integration returns rc 2 and leaves Git and receipts unchanged.
+    """
+    world = _428e_reader_world(tmp_path, "docs/y.md", "tests/unit/test_reader_428j.py")
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda *_args, **_kwargs: {
+            "status": "timeout",
+            "first_red": {
+                "candidate": "tests/unit/test_reader_428j.py",
+                "exit_code": 1,
+            },
+            "unfinished_candidates": [
+                "tests/unit/test_reader_428j.py::test_reader_428e"
+            ],
+        },
+    )
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2
+    assert lines[0].startswith("NO VERIFICABLE")
+    assert any("test_reader_428j.py" in line for line in lines)
     _assert_nothing_integrated(world, head_before)

@@ -69,6 +69,7 @@ from scripts.flight.verify_user_authorization import (  # noqa: E402
 
 _RESULTANT_TREE_CHECKOUT_MAX_CHARS = 53
 DERIVED_FOCALES_TIMEOUT_SECONDS = 3600
+FOCAL_PROCESSES = 2
 # Tope de ESPERA del turno, distinto del techo de EJECUCION.
 DERIVED_FOCALES_TURN_WAIT_SECONDS = 3600
 
@@ -862,6 +863,7 @@ def _ticket_window_focales_gate(  # noqa: C901
         tranche for tests that consume changed paths, with project and pytest
         selection variables stripped from the subprocess environment and the
         resultant tree's ``.agent`` first on ``PYTHONPATH``,
+        requesting ``FOCAL_PROCESSES`` whole files concurrently in each tranche,
         acquiring the shared pytest turn with a separate 3600-second wait
         ceiling. All output inside the gate goes to stderr.
     After: rc 0 ("0 focales derivados" or all green); rc 1 FAIL naming the red
@@ -903,6 +905,7 @@ def _ticket_window_focales_gate(  # noqa: C901
                 budget_seconds=DERIVED_FOCALES_TIMEOUT_SECONDS,
                 env=env,
                 turn=lambda: _pytest_turn(motor_root, tmp_path),
+                processes=FOCAL_PROCESSES,
             )
         status = result["status"]
         candidates = result.get("candidates", [])

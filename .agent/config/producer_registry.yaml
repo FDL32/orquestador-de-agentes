@@ -194,7 +194,7 @@ productores:
     clase: rotacion
     rotacion:
       herramienta_linea: "scripts/flight/suite_preflight.py:1789"
-      herramienta_contiene: "last-run.json"
+      herramienta_contiene: 'resolved_output.name in {"last-run.json"'
       parametro: "sobrescritura completa por ejecucion (1 fichero vigente, sin acumulacion; el guard impide escribir los artefactos canonicos del runner)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/tests_manifest.json"
