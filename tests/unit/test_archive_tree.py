@@ -3139,3 +3139,372 @@ def test_negativas_positive_controls(tmp_path: Path) -> None:
     )
     assert ret_res.returncode == 0
     assert not (origin / "clone-a").exists()
+
+
+def _retire_main_189d(
+    origin: Path,
+    archive: Path,
+    approved: Path,
+    digest: str,
+    thread: str,
+    message: str,
+) -> int:
+    """Before: a prepared retirement authorization targets a temporary archive.
+    During: invoke the production main function in the current process.
+    After: return its fail-closed status for the 189d process-order tests.
+    """
+    return archive_tree.main(
+        list(_retire_args(origin, archive, approved, digest, thread, message))
+    )
+
+
+def _retire_rows_189d(
+    archive: Path,
+) -> list[dict[str, Any]]:
+    """Before: the archive index may contain an archival and retirement row.
+    During: load its JSONL records through the shared index reader.
+    After: return the records for explicit status assertions in 189d tests.
+    """
+    return p7_common.load_jsonl_index(archive / "index.jsonl")
+
+
+def test_189d_d01_process_listing_failure_keeps_phrase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: 189d d-01 has a valid archive and one-use phrase.
+    During: fail process listing, then retry with an empty process list.
+    After: the first call preserves authorization and the second retires.
+    """
+    origin, archive, approved, digest = _archive_fixture(tmp_path)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    thread, message = _seed_retire_auth(tmp_path, tmp_path)
+    before_hash = archive_tree.tree_hash(origin)
+    calls = 0
+
+    def fail() -> list[tuple[int, str, str | None, int | None]]:
+        nonlocal calls
+        calls += 1
+        raise archive_tree.ArchiveTreeError(
+            "cannot list processes (10 s: timed out; 30 s: rc 1)"
+        )
+
+    monkeypatch.setattr(archive_tree, "_process_rows", fail)
+    assert _retire_main_189d(origin, archive, approved, digest, thread, message) == 1
+    captured = capsys.readouterr()
+    assert "ERROR: cannot list processes" in captured.err
+    assert not (archive / "chain_authority_ledger.jsonl").exists()
+    assert archive_tree.tree_hash(origin) == before_hash
+    assert calls == 1
+
+    monkeypatch.setattr(archive_tree, "_process_rows", lambda: [])
+    assert _retire_main_189d(origin, archive, approved, digest, thread, message) == 0
+    assert not origin.exists()
+    assert (
+        sum(row.get("status") == "RETIRADO" for row in _retire_rows_189d(archive)) == 1
+    )
+    assert message in (archive / "chain_authority_ledger.jsonl").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_189d_d02_live_process_keeps_phrase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: 189d d-02 has a valid authorization and intact origin.
+    During: report a process command line inside the origin, then clear it.
+    After: the live reference is rejected before consumption and retry retires.
+    """
+    origin, archive, approved, digest = _archive_fixture(tmp_path)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    thread, message = _seed_retire_auth(tmp_path, tmp_path)
+    before_hash = archive_tree.tree_hash(origin)
+    rows = [(987654321, str(origin / "clone-a"), None, 0)]
+    calls = 0
+
+    def counted_rows() -> list[tuple[int, str, str | None, int | None]]:
+        nonlocal calls
+        calls += 1
+        return rows
+
+    monkeypatch.setattr(archive_tree, "_process_rows", counted_rows)
+    assert _retire_main_189d(origin, archive, approved, digest, thread, message) == 1
+    assert "ERROR: live process references origin" in capsys.readouterr().err
+    assert calls == 1
+    assert not (archive / "chain_authority_ledger.jsonl").exists()
+    assert archive_tree.tree_hash(origin) == before_hash
+    monkeypatch.setattr(archive_tree, "_process_rows", lambda: [])
+    assert _retire_main_189d(origin, archive, approved, digest, thread, message) == 0
+    assert not origin.exists()
+    assert any(row.get("status") == "RETIRADO" for row in _retire_rows_189d(archive))
+    assert message in (archive / "chain_authority_ledger.jsonl").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("llamada", [2, 3], ids=["segunda_llamada", "tercera_llamada"])
+def test_189d_d03_process_appears_between_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    llamada: int,
+) -> None:
+    """Before: 189d d-03 selects the second or third process check.
+    During: return clean rows until the selected check, then a live reference.
+    After: the second call stops in run before the preflight, while the third
+    call stops in preflight; both consume the phrase exactly once.
+    """
+    origin, archive, approved, digest = _archive_fixture(tmp_path)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    thread, message = _seed_retire_auth(tmp_path, tmp_path)
+    before_hash = archive_tree.tree_hash(origin)
+    calls = 0
+    preflight_entries = 0
+    original_preflight = archive_tree._preflight_retirement
+
+    def rows() -> list[tuple[int, str, str | None, int | None]]:
+        nonlocal calls
+        calls += 1
+        if calls == llamada:
+            return [(987654321, str(origin / "clone-a"), None, 0)]
+        return []
+
+    def counted_preflight(
+        preflight_origin: Path, manifest: list[dict[str, Any]]
+    ) -> None:
+        nonlocal preflight_entries
+        preflight_entries += 1
+        original_preflight(preflight_origin, manifest)
+
+    monkeypatch.setattr(archive_tree, "_process_rows", rows)
+    monkeypatch.setattr(archive_tree, "_preflight_retirement", counted_preflight)
+    assert _retire_main_189d(origin, archive, approved, digest, thread, message) == 1
+    assert "ERROR: live process references origin" in capsys.readouterr().err
+    assert calls == llamada
+    assert preflight_entries == (0 if llamada == 2 else 1)
+    assert archive_tree.tree_hash(origin) == before_hash
+    assert message in (archive / "chain_authority_ledger.jsonl").read_text(
+        encoding="utf-8"
+    )
+    assert not any(
+        row.get("status") == "RETIRADO" for row in _retire_rows_189d(archive)
+    )
+    monkeypatch.setattr(archive_tree, "_process_rows", lambda: [])
+    assert _retire_main_189d(origin, archive, approved, digest, thread, message) == 1
+    assert "ERROR: retire-consumed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["texto_no_casa", "mensaje_gastado", "origen_ausente"],
+    ids=["texto_no_casa", "mensaje_gastado", "origen_ausente"],
+)
+def test_189d_d04_rejects_before_process_listing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caso: str,
+) -> None:
+    """Before: 189d d-04 has an invalid phrase, consumed message, or absent origin.
+    During: invoke the same retire order while counting process-list requests.
+    After: the earlier rejection wins and process listing is never called.
+    """
+    origin, archive, approved, digest = _archive_fixture(tmp_path)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    text = "not the authorization" if caso == "texto_no_casa" else None
+    thread, message = _seed_retire_auth(tmp_path, tmp_path, text=text)
+    before_hash = archive_tree.tree_hash(origin)
+    ledger = archive / "chain_authority_ledger.jsonl"
+    if caso == "mensaje_gastado":
+        ledger.write_text(
+            json.dumps(
+                {
+                    "messageId": message,
+                    "step": 2,
+                    "outCode": "X",
+                    "inCode": "Y",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    if caso == "origen_ausente":
+        shutil.rmtree(origin)
+    calls = 0
+
+    def forbidden() -> list[tuple[int, str, str | None, int | None]]:
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(archive_tree, "_process_rows", forbidden)
+    before_ledger = ledger.read_bytes() if ledger.exists() else None
+    result = _retire_main_189d(origin, archive, approved, digest, thread, message)
+    expected = {
+        "texto_no_casa": "text-mismatch",
+        "mensaje_gastado": "retire-consumed",
+        "origen_ausente": None,
+    }[caso]
+    assert result == (4 if caso == "origen_ausente" else 1)
+    captured = capsys.readouterr()
+    if expected is not None:
+        assert f"ERROR: {expected}" in captured.err
+    else:
+        assert "live process" not in captured.err
+        assert "cannot list processes" not in captured.err
+    assert calls == 0
+    assert (ledger.read_bytes() if ledger.exists() else None) == before_ledger
+    if caso != "origen_ausente":
+        assert archive_tree.tree_hash(origin) == before_hash
+
+
+@pytest.mark.parametrize(
+    "attempts,expected",
+    [
+        (
+            ["timeout", "timeout"],
+            "cannot list processes (10 s: timed out; 30 s: timed out)",
+        ),
+        (
+            ["oserror", "oserror"],
+            "cannot list processes (10 s: could not start: powershell unavailable; 30 s: could not start: powershell unavailable)",
+        ),
+        (
+            ["rc1", "rc1"],
+            "cannot list processes (10 s: rc 1: failed; 30 s: rc 1: failed)",
+        ),
+        (
+            ["timeout", "oserror"],
+            "cannot list processes (10 s: timed out; 30 s: could not start: powershell unavailable)",
+        ),
+        (
+            ["timeout", "rc7"],
+            "cannot list processes (10 s: timed out; 30 s: rc 7: bad line)",
+        ),
+        (
+            ["rc1", "oserror"],
+            "cannot list processes (10 s: rc 1: failed; 30 s: could not start: powershell unavailable)",
+        ),
+    ],
+    ids=[
+        "tope_tope",
+        "oserror_oserror",
+        "rc_rc",
+        "timeout_oserror",
+        "timeout_then_rc",
+        "rc_then_oserror",
+    ],
+)
+def test_189d_d05_process_failure_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: list[str],
+    expected: str,
+) -> None:
+    """Before: 189d d-05 provides two failing Windows process attempts.
+    During: return the requested timeout, startup, and return-code failures.
+    After: the complete ordered diagnostic names both configured limits.
+    """
+    monkeypatch.setattr(archive_tree.os, "name", "nt")
+    calls: list[int] = []
+
+    def fake_run(*_args: object, **kwargs: object) -> object:
+        calls.append(int(kwargs["timeout"]))
+        outcome = attempts[len(calls) - 1]
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired("powershell", kwargs["timeout"])
+        if outcome == "oserror":
+            raise OSError("powershell unavailable")
+        return type(
+            "Result",
+            (),
+            {
+                "returncode": int(outcome[2:]),
+                "stdout": "",
+                "stderr": "bad\nline" if outcome == "rc7" else "failed",
+            },
+        )()
+
+    monkeypatch.setattr(archive_tree.subprocess, "run", fake_run)
+    with pytest.raises(archive_tree.ArchiveTreeError) as excinfo:
+        archive_tree._process_rows()
+    assert str(excinfo.value) == expected
+    assert calls == [10, 30]
+
+
+def test_189d_d05_process_stderr_is_flattened_then_trimmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: 189d d-05 receives multiline stderr longer than 300 characters.
+    During: fail both Windows attempts with the same noisy diagnostic.
+    After: whitespace is flattened first and only the final 300 characters remain.
+    """
+    monkeypatch.setattr(archive_tree.os, "name", "nt")
+    stderr = "BEGIN " + "x" * 400 + "\r\n\t  END"
+    monkeypatch.setattr(
+        archive_tree.subprocess,
+        "run",
+        lambda *_args, **kwargs: type(
+            "Result", (), {"returncode": 1, "stdout": "", "stderr": stderr}
+        )(),
+    )
+    with pytest.raises(archive_tree.ArchiveTreeError) as excinfo:
+        archive_tree._process_rows()
+    expected = "x" * 296 + " END"
+    assert len(expected) == 300
+    assert (
+        str(excinfo.value)
+        == f"cannot list processes (10 s: rc 1: {expected}; 30 s: rc 1: {expected})"
+    )
+    assert "BEGIN" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "stderr", ["missing", None, ""], ids=["missing", "none", "empty"]
+)
+def test_189d_d05_process_missing_stderr_is_plain_rc(
+    monkeypatch: pytest.MonkeyPatch, stderr: str | None
+) -> None:
+    """Before: 189d d-05 gets absent, None, or empty stderr attributes.
+    During: fail both Windows process attempts with the selected result shape.
+    After: each attempt reports only its return code without a traceback.
+    """
+    monkeypatch.setattr(archive_tree.os, "name", "nt")
+    if stderr == "missing":
+        result_type = type("Result", (), {"returncode": 1, "stdout": ""})
+    else:
+        result_type = type(
+            "Result", (), {"returncode": 1, "stdout": "", "stderr": stderr}
+        )
+    monkeypatch.setattr(
+        archive_tree.subprocess, "run", lambda *_args, **kwargs: result_type()
+    )
+    with pytest.raises(archive_tree.ArchiveTreeError) as excinfo:
+        archive_tree._process_rows()
+    assert str(excinfo.value) == "cannot list processes (10 s: rc 1; 30 s: rc 1)"
+
+
+def test_189d_d05_process_retry_can_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: 189d d-05 has one failed query followed by a valid row.
+    During: retry process listing and replace cwd lookup with a deterministic double.
+    After: the row is returned and no error is raised.
+    """
+    monkeypatch.setattr(archive_tree.os, "name", "nt")
+    calls: list[int] = []
+
+    def fake_run(*_args: object, **kwargs: object) -> object:
+        calls.append(int(kwargs["timeout"]))
+        if len(calls) == 1:
+            return type(
+                "Result", (), {"returncode": 1, "stdout": "", "stderr": "busy"}
+            )()
+        return type(
+            "Result", (), {"returncode": 0, "stdout": "987654321|0|powershell"}
+        )()
+
+    monkeypatch.setattr(archive_tree.subprocess, "run", fake_run)
+    monkeypatch.setattr(archive_tree, "_windows_cwd", lambda _pid: "C:/tmp")
+    assert archive_tree._process_rows() == [(987654321, "powershell", "C:/tmp", 0)]
+    assert calls == [10, 30]

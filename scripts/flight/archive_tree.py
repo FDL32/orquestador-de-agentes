@@ -340,16 +340,28 @@ def _approved_entries(  # noqa: C901
     return entries
 
 
+def _process_detail(value: object | None) -> str:
+    """Before: process stderr or an exception detail may be absent or multiline.
+    During: convert it to one whitespace-normalized line and keep its final 300 characters.
+    After: return the bounded diagnostic detail, with None represented as empty text.
+    """
+    if value is None:
+        return ""
+    return " ".join(str(value).split())[-300:]
+
+
 def _process_rows() -> list[tuple[int, str, str | None, int | None]]:
     """Before: the platform may expose process metadata.
     During: query command lines and best-effort Windows current directories.
     After: return pid, command line, and cwd; Windows query failures abort closed
-    after one retry, while non-Windows keeps its documented empty result.
+    with both attempt limits and reasons, while non-Windows keeps its documented
+    empty result.
     """
     if os.name != "nt":
         return []
     script = "Get-CimInstance Win32_Process | ForEach-Object { $c=$_.CommandLine; Write-Output ($_.ProcessId.ToString()+'|'+$_.ParentProcessId.ToString()+'|'+$c) }"
     command = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+    failures: list[str] = []
     for timeout in (10, 30):
         try:
             proc = subprocess.run(  # noqa: S603
@@ -363,12 +375,18 @@ def _process_rows() -> list[tuple[int, str, str | None, int | None]]:
             )
             if proc.returncode == 0:
                 break
-        except (OSError, subprocess.SubprocessError):
-            proc = None
-        if timeout == 30:
-            raise ArchiveTreeError("cannot list processes")
+            stderr = _process_detail(getattr(proc, "stderr", None))
+            reason = f"rc {proc.returncode}"
+            if stderr:
+                reason += f": {stderr}"
+            failures.append(f"{timeout} s: {reason}")
+        except subprocess.TimeoutExpired:
+            failures.append(f"{timeout} s: timed out")
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = _process_detail(exc)
+            failures.append(f"{timeout} s: could not start: {detail}")
     else:
-        raise ArchiveTreeError("cannot list processes")
+        raise ArchiveTreeError(f"cannot list processes ({'; '.join(failures)})")
     result = []
     for line in proc.stdout.splitlines():
         if line.count("|") < 2:
@@ -1007,8 +1025,10 @@ def _authorization_spent(ledger: vua.ChainAuthorityLedger, message_id: str) -> b
 
 def _authorize_retire(args: argparse.Namespace) -> tuple[int, str | None] | None:  # noqa: C901
     """Before: retire arguments identify an archived family and user message.
-    During: validate store provenance, exact phrase, origin identity, and ledger state.
-    After: consume one authority step or return a fail-closed cause/rc.
+    During: validate store provenance, exact phrase, origin identity, process state,
+            and ledger state.
+    After: consume one authority step or return a fail-closed cause/rc; process
+           failures leave the one-use phrase available for retry.
     """
     if not args.archive_root.is_dir():
         return 4, None
@@ -1051,6 +1071,9 @@ def _authorize_retire(args: argparse.Namespace) -> tuple[int, str | None] | None
             return 1, "retire-consumed"
         if not args.origin.is_dir() or p7_common.is_reparse_or_link(args.origin):
             return 4, None
+        # The phrase is single-use, so inspect live processes before consuming it.
+        if active_processes(args.origin):
+            raise ArchiveTreeError("live process references origin")
         if not ledger.consume(args.message_id, RETIRE_STEP, "ARCHIVADO", "RETIRADO"):
             return 1, "retire-consumed"
         return None
