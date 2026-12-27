@@ -684,7 +684,7 @@ def _analyze_script(root: Path, script: Path) -> tuple[list[Finding], int, int]:
                 Finding(
                     "MODULO_ROTO", relative, record.module, record.line, module_error
                 )
-                for record in module_records
+                for record in (module_records or function_records)
             ],
             scripts_sites,
             motor_sites,

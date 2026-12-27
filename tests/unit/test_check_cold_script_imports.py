@@ -1151,3 +1151,210 @@ def test_143k_i05b_empty_scripts_tree_does_not_create_executor(
     )
     assert captured.err == ""
     assert calls == []
+
+
+def test_143m_f01_load_error_reports_each_deferred_import(tmp_path: Path) -> None:
+    """Before: a script fails during loading and has two deferred imports.
+    During: run the cold guard against the fixture and derive source line numbers.
+    After: both deferred imports are reported as module-load failures.
+    """
+    source = """raise RuntimeError("roto")
+
+def first():
+    import scripts.no_a
+
+def second():
+    import scripts.no_b
+
+if __name__ == "__main__":
+    pass
+"""
+    repo = _fixture_repo(tmp_path, {"scripts/a.py": source})
+    result = _run_guard(repo, "--staged", "scripts/a.py")
+    lines = [line for line in result.stdout.splitlines() if "MODULO_ROTO" in line]
+    line_a = source.splitlines().index("    import scripts.no_a") + 1
+    line_b = source.splitlines().index("    import scripts.no_b") + 1
+    assert result.returncode == 1, (
+        f"f-01: rc={result.returncode} salida={result.stdout}"
+    )
+    assert len(lines) == 2, f"f-01: filas={lines} salida={result.stdout}"
+    assert f"scripts/a.py:{line_a} scripts.no_a" in lines[0] and "roto" in lines[0], (
+        f"f-01: linea_a={line_a} filas={lines}"
+    )
+    assert f"scripts/a.py:{line_b} scripts.no_b" in lines[1] and "roto" in lines[1], (
+        f"f-01: linea_b={line_b} filas={lines}"
+    )
+
+
+def test_143m_f02_timeout_reports_deferred_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: a script has one deferred import and its cold probe times out.
+    During: replace subprocess.run inside the production module and call main.
+    After: the timeout is reported as one MODULO_ROTO finding.
+    """
+    source = """def load():
+    import scripts.no_a
+
+if __name__ == "__main__":
+    pass
+"""
+    repo = _fixture_repo(tmp_path, {"scripts/a.py": source})
+
+    def timeout(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd="cold-probe", timeout=60)
+
+    monkeypatch.setattr(cold.subprocess, "run", timeout)
+    result = cold.main(["--motor-root", str(repo), "--staged", "scripts/a.py"])
+    captured = capsys.readouterr()
+    lines = [line for line in captured.out.splitlines() if "MODULO_ROTO" in line]
+    line_a = source.splitlines().index("    import scripts.no_a") + 1
+    assert result == 1, f"f-02: rc={result} salida={captured.out}"
+    assert len(lines) == 1, f"f-02: filas={lines} salida={captured.out}"
+    assert (
+        f"scripts/a.py:{line_a} scripts.no_a" in lines[0]
+        and "TimeoutExpired" in lines[0]
+    ), f"f-02: linea={line_a} filas={lines}"
+
+
+def test_143m_f03_module_import_wins_over_deferred(tmp_path: Path) -> None:
+    """Before: a load error coexists with one module and two deferred imports.
+    During: analyze the fixture through the real subprocess guard.
+    After: only the module-level import is reported and no deferred cascade leaks.
+    """
+    source = """import scripts.no_m
+
+raise RuntimeError("roto")
+
+def first():
+    import scripts.no_a
+
+def second():
+    import scripts.no_b
+
+if __name__ == "__main__":
+    pass
+"""
+    repo = _fixture_repo(tmp_path, {"scripts/a.py": source})
+    result = _run_guard(repo, "--staged", "scripts/a.py")
+    lines = [
+        line
+        for line in result.stdout.splitlines()
+        if "MODULO_ROTO" in line or "NO_RESUELVE" in line
+    ]
+    line_m = source.splitlines().index("import scripts.no_m") + 1
+    assert result.returncode == 1, (
+        f"f-03: rc={result.returncode} salida={result.stdout}"
+    )
+    assert len(lines) == 1, f"f-03: hallazgos={lines} salida={result.stdout}"
+    assert "MODULO_ROTO" in lines[0], f"f-03: fila={lines[0]}"
+    assert f"scripts/a.py:{line_m} scripts.no_m" in lines[0], (
+        f"f-03: linea={line_m} fila={lines[0]}"
+    )
+    assert "NO_RESUELVE" not in result.stdout, f"f-03: salida={result.stdout}"
+    assert "scripts.no_a" not in lines[0], f"f-03: fila={lines[0]}"
+    assert "scripts.no_b" not in lines[0], f"f-03: fila={lines[0]}"
+
+
+def test_143m_f04_load_error_without_watched_imports_is_silent(tmp_path: Path) -> None:
+    """Before: a script raises while loading but has no watched imports.
+    During: run the production guard on the minimal fixture.
+    After: the load error remains silent with zero findings.
+    """
+    source = """raise RuntimeError("roto")
+
+if __name__ == "__main__":
+    pass
+"""
+    repo = _fixture_repo(tmp_path, {"scripts/a.py": source})
+    result = _run_guard(repo, "--staged", "scripts/a.py")
+    assert result.returncode == 0, (
+        f"f-04: rc={result.returncode} salida={result.stdout}"
+    )
+    assert "hallazgos=0" in result.stdout, f"f-04: salida={result.stdout}"
+    assert "MODULO_ROTO" not in result.stdout, f"f-04: salida={result.stdout}"
+
+
+def test_143m_f04_bootstrapped_deferred_import_is_silent(tmp_path: Path) -> None:
+    """Before: a failing script bootstraps the motor root before its deferred import.
+    During: scan the prepared fixture through the production guard.
+    After: the bootstrapped import is excluded and no finding is emitted.
+    """
+    source = """raise RuntimeError("roto")
+
+def load():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import scripts.no_a
+
+if __name__ == "__main__":
+    pass
+"""
+    repo = _fixture_repo(tmp_path, {"scripts/a.py": source})
+    result = _run_guard(repo, "--staged", "scripts/a.py")
+    assert result.returncode == 0, (
+        f"f-04: rc={result.returncode} salida={result.stdout}"
+    )
+    assert "hallazgos=0" in result.stdout, f"f-04: salida={result.stdout}"
+    assert "MODULO_ROTO" not in result.stdout, f"f-04: salida={result.stdout}"
+
+
+def test_143m_f05_declared_debt_covers_deferred_rows(tmp_path: Path) -> None:
+    """Before: a load error exposes two deferred import findings.
+    During: suppress first both debt rows, then rerun with only one declaration.
+    After: complete debt is clean and partial debt leaves the other row active.
+    """
+    source = """raise RuntimeError("roto")
+
+def first():
+    import scripts.no_a
+
+def second():
+    import scripts.no_b
+
+if __name__ == "__main__":
+    pass
+"""
+    repo = _fixture_repo(tmp_path, {"scripts/a.py": source})
+    debt = repo / "debt.json"
+    rows = [
+        {
+            "script": "scripts/a.py",
+            "module": "scripts.no_a",
+            "kind": "MODULO_ROTO",
+            "owner": "WOT-2026-143m",
+        },
+        {
+            "script": "scripts/a.py",
+            "module": "scripts.no_b",
+            "kind": "MODULO_ROTO",
+            "owner": "WOT-2026-143m",
+        },
+    ]
+    debt.write_text(json.dumps(rows), encoding="utf-8")
+    complete = _run_guard(repo, "--staged", "scripts/a.py", "--debt-file", str(debt))
+    assert complete.returncode == 0, (
+        f"f-05: rc_completo={complete.returncode} salida={complete.stdout}"
+    )
+    assert complete.stdout.count("DEUDA suprimida") == 2, (
+        f"f-05: deuda={complete.stdout}"
+    )
+    assert "scripts.no_a" in complete.stdout, f"f-05: salida={complete.stdout}"
+    assert "scripts.no_b" in complete.stdout, f"f-05: salida={complete.stdout}"
+    assert "MODULO_ROTO" not in complete.stdout, f"f-05: salida={complete.stdout}"
+
+    debt.write_text(json.dumps(rows[:1]), encoding="utf-8")
+    partial = _run_guard(repo, "--staged", "scripts/a.py", "--debt-file", str(debt))
+    lines = partial.stdout.splitlines()
+    findings = [line for line in lines if "MODULO_ROTO" in line]
+    suppressed = [line for line in lines if "DEUDA suprimida" in line]
+    assert partial.returncode == 1, (
+        f"f-05: rc_parcial={partial.returncode} salida={partial.stdout}"
+    )
+    assert len(suppressed) == 1, f"f-05: deuda_parcial={suppressed}"
+    assert len(findings) == 1, f"f-05: hallazgos_parcial={findings}"
+    assert "scripts.no_a" in suppressed[0], f"f-05: deuda={suppressed[0]}"
+    assert "scripts.no_b" in findings[0], f"f-05: hallazgo={findings[0]}"
