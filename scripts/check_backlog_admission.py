@@ -67,8 +67,8 @@ After (Post-condiciones y Errores):
       evadible por omision de la ruta en la ficha commiteada; no se amplia a
       toda alta sin `DECISION DE PROCESO:` ni FLT normativo.
     - `--check-ficha` valida el contrato estructural de `redactada_por` y
-      `carril`; c-14 en el closeout lee la ficha desde el commit de alta, no
-      desde el arbol.
+      `carril`, y censa tambien las carpetas de diseno; c-14 en el closeout
+      lee la ficha desde el commit de alta, no desde el arbol.
     - LIMIT declarado (contrato T-054M-001 D3): las superficies FUERA del
       repo del alta (`repo: externo`) se DECLARAN en `corpus`, cuentan en la
       coherencia interna, pero NO se re-cuentan ni se pinean mecanicamente.
@@ -1800,15 +1800,195 @@ def _ficha_paths_without_pruned_dirs(worktree: Path) -> list[Path]:
     return paths
 
 
+def _read_design_admission_surfaces(
+    destination: Path, ticket: str
+) -> tuple[bool, list[str]]:
+    """Decide si la cola o archive ya contienen una fila para ``ticket``.
+
+    Before: ``destination`` es un D medible y ``ticket`` es el ID de la ficha.
+    During: lee todas las superficies existentes en UTF-8 estricto antes de
+        decidir; un fallo de lectura hace que el censo no sea medible.
+    After: devuelve ``(True, [])`` si todas se leyeron y alguna tiene la fila;
+        ``(False, [])`` si se leyeron y ninguna la tiene; ``(False, avisos)``
+        si alguna no se pudo leer, aunque otra tenga la fila.
+    """
+    contents: list[bytes] = []
+    warnings: list[str] = []
+    failed = False
+    for relative in (DEFAULT_BACKLOG, *DEFAULT_ARCHIVES):
+        path = destination / relative
+        try:
+            if not path.exists():
+                continue
+            content = path.read_bytes()
+            content.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            failed = True
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer D {path}: {exc}"
+            )
+            continue
+        contents.append(content)
+    if failed:
+        return False, warnings
+    return any(ticket in _row_ids_of_content(content) for content in contents), []
+
+
+def _design_ficha_name_matches(name: str, ticket: str) -> bool:
+    """Comprueba la forma exacta de nombre de ficha usada por el censo.
+
+    Before: ``name`` es el nombre de una entrada bajo una carpeta de diseno.
+    During: exige el ID completo y permite solo un sufijo separado por ``_``
+        o ``.`` antes de ``.md``.
+    After: devuelve ``True`` para las tres formas canonicas y ``False`` para
+        prefijos parciales o nombres ajenos.
+    """
+    return (
+        re.fullmatch(rf"FICHA_{re.escape(ticket)}(?:_.+|\..+)?\.md", name) is not None
+    )
+
+
+def _design_ficha_groups(
+    destination: Path, ticket: str
+) -> tuple[dict[tuple[Path, Path | None], list[Path]], list[str]]:
+    """Lista grupos de fichas de diseno por vuelo y carpeta de primer nivel.
+
+    Before: ``destination`` es D y ``ticket`` es el ID que se esta censando.
+    During: lista vuelos, recorre cada ``diseno`` con el caminador compartido
+        y conserva una entrada por grupo de triaje, aunque un vuelo sea
+        ilegible.
+    After: devuelve grupos y avisos; un vuelo ilegible no impide los demas y
+        un D sin carpetas de diseno produce el aviso correspondiente.
+    """
+    flight_root = destination / ".agent" / "runtime" / "flight"
+    try:
+        flights = sorted(flight_root.iterdir(), key=lambda path: str(path))
+    except FileNotFoundError:
+        flights = []
+    except OSError as exc:
+        return {}, [
+            f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo listar flight "
+            f"{flight_root}: {exc}"
+        ]
+
+    groups: dict[tuple[Path, Path | None], list[Path]] = {}
+    warnings: list[str] = []
+    had_design_dir = False
+    for flight in flights:
+        diseno = flight / "diseno"
+        try:
+            if not diseno.is_dir():
+                continue
+            had_design_dir = True
+            paths = sorted(_ficha_paths_without_pruned_dirs(diseno))
+        except OSError as exc:
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo recorrer {diseno}: {exc}"
+            )
+            continue
+        flight = diseno.parent.resolve()
+        for candidate in paths:
+            if not _design_ficha_name_matches(candidate.name, ticket):
+                continue
+            relative = candidate.relative_to(diseno)
+            group_folder = (
+                None if len(relative.parts) == 1 else diseno / relative.parts[0]
+            )
+            groups.setdefault((flight, group_folder), []).append(candidate)
+    if not had_design_dir and not warnings:
+        warnings.append(
+            f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no hay carpetas de diseno en "
+            f"{flight_root}"
+        )
+    return groups, warnings
+
+
+def _design_group_hash_status(
+    candidates: list[Path], evaluated_hash: str
+) -> tuple[bool, bool, list[str]]:
+    """Lee un grupo y determina si contiene una copia de igual huella.
+
+    Before: ``candidates`` son fichas del mismo ID y ``evaluated_hash`` es la
+        huella de la ficha evaluada.
+    During: lee todas las candidatas en UTF-8 y calcula sus huellas de admision.
+    After: devuelve ``(legible, misma_huella, avisos)``; una candidata
+        ilegible mantiene el grupo como colisionable.
+    """
+    readable = True
+    same_hash = False
+    warnings: list[str] = []
+    for candidate in sorted(candidates):
+        try:
+            candidate_text = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            readable = False
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer {candidate}: {exc}"
+            )
+            continue
+        if calcular_huella_admision(candidate_text) == evaluated_hash:
+            same_hash = True
+    return readable, same_hash, warnings
+
+
+def _scan_design_ficha_collisions(
+    ficha: Path, ticket: str, destination: Path, ficha_text: str
+) -> tuple[list[Path], list[str]]:
+    """Censa fichas del mismo ID agrupadas por vuelo y carpeta de triaje.
+
+    Before: ``destination`` es D, ``ficha_text`` es la ficha evaluada y las
+        carpetas de vuelo pueden contener borradores sin versionar.
+    During: recorre cada ``diseno`` sin entrar en directorios podados, aplica
+        las exenciones de grupo y devuelve solo una ruta por grupo restante.
+    After: devuelve colisiones y avisos fail-open; un candidato ilegible deja
+        a su grupo como colisionable.
+    """
+    groups, warnings = _design_ficha_groups(destination, ticket)
+    if not groups and warnings:
+        return [], warnings
+
+    prior_names = {
+        value.strip().casefold()
+        for raw_value in _header_values(ficha_text).get("borrador_previo", [])
+        for value in raw_value.split(",")
+        if value.strip()
+    }
+    evaluated_hash = calcular_huella_admision(ficha_text)
+    collisions: list[Path] = []
+    for (_flight, group_folder), candidates in sorted(
+        groups.items(), key=lambda item: str(item[0])
+    ):
+        diseno = candidates[0].parent if group_folder is None else group_folder.parent
+        if group_folder is None:
+            if _same_canonical_path(ficha.parent, diseno):
+                continue
+        elif _path_is_inside(ficha, group_folder):
+            continue
+        if group_folder is not None and group_folder.name.casefold() in prior_names:
+            continue
+
+        readable, same_hash, group_warnings = _design_group_hash_status(
+            candidates, evaluated_hash
+        )
+        warnings.extend(group_warnings)
+        if readable and same_hash:
+            continue
+        collisions.append(sorted(candidates)[0].resolve())
+    return collisions, warnings
+
+
 def _check_ficha_id_collisions(  # noqa: C901
     ficha: Path, root: Path
 ) -> tuple[int, list[str]]:
-    """Detecta copias activas del mismo ID en worktrees hermanos o en D.
+    """Detecta copias activas del mismo ID en worktrees hermanos, D o diseno.
 
     Before: ``ficha`` es la ficha evaluada, ``root`` es el repo motor y D se
         localiza mediante ``AGENT_PROJECT_ROOT`` cuando está disponible.
     During: excluye la ficha evaluada por ruta canónica, escanea solo ramas
-        ``triaje/*``/``implantador/*`` y aplica la exclusión histórica estricta.
+        ``triaje/*``/``implantador/*`` y aplica la exclusión histórica estricta;
+        tras las ramas, si D existe y el ID no tiene fila en cola ni archivo,
+        mira las carpetas ``diseno`` de los vuelos de D con sus exenciones de
+        grupo.
     After: devuelve rc 1 con veredictos mecánicos y rutas para colisiones; los
         fallos de medición producen avisos fail-open sin borrar colisiones.
     """
@@ -1901,11 +2081,29 @@ def _check_ficha_id_collisions(  # noqa: C901
             if not excluded:
                 collisions.append(candidate.resolve())
 
-    unique_collisions = sorted({path for path in collisions})
+    design_collisions: list[Path] = []
+    if destination is not None:
+        admitted, admission_warnings = _read_design_admission_surfaces(
+            destination, ticket
+        )
+        warnings.extend(admission_warnings)
+        if not admitted and not admission_warnings:
+            ficha_text = ficha.read_text(encoding="utf-8")
+            design_collisions, design_warnings = _scan_design_ficha_collisions(
+                ficha, ticket, destination, ficha_text
+            )
+            warnings.extend(design_warnings)
+
+    unique_collisions = sorted({*collisions, *design_collisions})
     collision_lines = [
         f"VEREDICTO: FICHA_ID_COLISION: {ticket} aparece en {path}"
         for path in unique_collisions
     ]
+    if design_collisions:
+        collision_lines.append(
+            "SALIDA: usa otro numero, o, si es el mismo ticket rehecho, "
+            "declara borrador_previo: <carpeta> en la cabecera de la ficha."
+        )
     return (1 if unique_collisions else 0), [*warnings, *collision_lines]
 
 
