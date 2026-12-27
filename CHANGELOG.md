@@ -1,3 +1,12 @@
+# 2026-12-25 - WOT-2026-120c: minimo declarado de pruebas recogidas
+
+### Added
+- `--level all` comprueba el numero de node-ids distintos recogidos en JUnit.
+- El minimo se declara en `.agent/config/suite_floor.json`.
+- Las corridas insuficientes quedan `below-minimum-collected`; una declaracion invalida sale con 78 y `suite_floor_invalid`.
+- Sin fichero, la conducta existente no cambia.
+- Un destino sin `delivery_authority: repo_destino` pasa a rojo y muestra el remedio en pantalla.
+
 # 2026-12-23 - WOT-2026-074b: retirada del sistema de hooks interno
 
 ### Removed

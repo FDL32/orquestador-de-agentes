@@ -703,6 +703,10 @@ EX_ROLE_NOT_PERMITTED = 77
 # sysexits(3) EX_CONFIG: configuration inherited from the parent blocks the
 # canonical pre-suite stage (WOT-2026-191a).
 EX_PRE_SUITE_BLOCKED = 78
+SUITE_FLOOR_RELATIVE = ".agent/config/suite_floor.json"
+SUITE_FLOOR_KEY = "min_collected_all"
+SUITE_FLOOR_BLOCKED_STATUS = "pre_suite_blocked"
+SUITE_FLOOR_INVALID_REASON = "suite_floor_invalid"
 # Dedicated fail-closed signal for an in-progress coordinator handoff. 76 is
 # unused by this runner and stays distinct from the existing suite conflict
 # (75), role (77), and pre-suite configuration (78) exits.
@@ -829,6 +833,42 @@ DEFAULT_PYTEST_ARGS = [
 LEVEL_CHOICES = {"unit", "integration", "all"}
 DEFAULT_ARGS_MODE = "default_discovery"
 EXPLICIT_ARGS_MODE = "explicit_args"
+
+
+class SuiteFloorInvalidError(ValueError):
+    """Indicate that the declared canonical-suite collection floor is invalid."""
+
+
+def load_suite_floor(delivery_root: Path) -> int | None:
+    """Load the positive integer collection floor from the delivery repository.
+
+    Before: *delivery_root* identifies the repository whose configuration governs
+        this run.
+    During: read and validate ``.agent/config/suite_floor.json`` as UTF-8 JSON.
+    After: return the declared positive integer, ``None`` when the file is absent,
+        or raise ``SuiteFloorInvalidError`` with a short path-free reason.
+    """
+    path = Path(delivery_root) / SUITE_FLOOR_RELATIVE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeError as exc:
+        raise SuiteFloorInvalidError("UTF-8 invalido") from exc
+    except OSError as exc:
+        raise SuiteFloorInvalidError("no se puede leer") from exc
+    try:
+        payload = json.loads(text)
+    except (ValueError, UnicodeError) as exc:
+        raise SuiteFloorInvalidError("JSON invalido") from exc
+    if not isinstance(payload, dict):
+        raise SuiteFloorInvalidError("el documento no es un objeto")
+    if SUITE_FLOOR_KEY not in payload:
+        raise SuiteFloorInvalidError("falta min_collected_all")
+    value = payload[SUITE_FLOOR_KEY]
+    if type(value) is not int or value <= 0:
+        raise SuiteFloorInvalidError("min_collected_all debe ser un entero positivo")
+    return value
 
 
 def iso_now() -> str:
@@ -4283,6 +4323,83 @@ def _canonical_suite_gate_applies(args) -> bool:
     )
 
 
+def _write_suite_floor_invalid_block(args, args_mode: str, detail: str) -> int:
+    """Persist the fail-closed seal for an invalid suite-floor declaration.
+
+    Before: the effective invocation is known to be canonical and its delivery
+        configuration failed validation before locks or pytest were started.
+    During: write the same no-execution sentinel shape as the pre-suite gate,
+        tolerating an unavailable runtime filesystem.
+    After: return ``EX_PRE_SUITE_BLOCKED`` without creating run-history data.
+    """
+    stamp = {
+        "status": SUITE_FLOOR_BLOCKED_STATUS,
+        "exit_code": EX_PRE_SUITE_BLOCKED,
+        "level": args.level,
+        "args_mode": args_mode,
+        "started_at": iso_now(),
+        "finished_at": iso_now(),
+        "pre_suite": {
+            "blocked": True,
+            "reason": SUITE_FLOOR_INVALID_REASON,
+            "detail": detail,
+            "allow_env": bool(args.allow_env),
+        },
+    }
+    try:
+        write_json(LAST_RUN_JSON, stamp, fsync=True)
+    except OSError as exc:
+        print(f"[pytest-safe] AVISO: no se pudo escribir el bloqueo: {exc}")
+    return EX_PRE_SUITE_BLOCKED
+
+
+def _apply_suite_floor(
+    suite_floor: int | None,
+    run_dir: Path,
+    summary: dict,
+    exit_code: int,
+    delivery_root: Path | None,
+) -> int:
+    """Apply the declared collection floor to a completed canonical run.
+
+    Before: the runner has marked no-tests and parsed telemetry, and *summary*
+        describes the current run.
+    During: count distinct sanitized JUnit node-ids and downgrade only a
+        finished run below the declared floor.
+    After: return the possibly adjusted exit code and add collection evidence
+        only when a floor was active.
+    """
+    if suite_floor is None or summary.get("status") != "finished":
+        return exit_code
+    payload, nodeids, _statuses = _sanitized_junit_payload(
+        run_dir / "junit.xml", Path(PROJECT_ROOT)
+    )
+    collected = len(set(nodeids)) if payload is not None else None
+    met = collected is not None and collected >= suite_floor
+    summary["collection_floor"] = {
+        "declared": suite_floor,
+        "collected": collected,
+        "source": SUITE_FLOOR_RELATIVE,
+        "met": met,
+    }
+    if met:
+        return exit_code
+    summary["status"] = "below-minimum-collected"
+    if exit_code == 0:
+        exit_code = 1
+    summary["exit_code"] = exit_code
+    collected_text = str(collected) if collected is not None else "desconocidas"
+    print(
+        "[pytest-safe] AVISO: la suite recogio "
+        f"{collected_text} pruebas; minimo declarado {suite_floor}. "
+        f"Arbol medido: {PROJECT_ROOT}; arbol de entrega: {delivery_root}. "
+        "Remedio: quitar AGENT_PROJECT_ROOT o declarar "
+        "delivery_authority: repo_destino si la entrega es de ese repo.",
+        file=sys.stderr,
+    )
+    return exit_code
+
+
 def _write_pre_suite_consumer_block(args, report: dict) -> int:
     """Persist a no-execution sentinel for a blocked consumer gate."""
     stamp = {
@@ -6307,6 +6424,23 @@ def main() -> int:  # noqa: C901
     # and append to run_history so the telemetry is complete.
     _reconcile_dead_run()
 
+    suite_floor = None
+    suite_floor_delivery_root = None
+    if _runs_suite(args) and pytest_args_mode(raw_pytest_args) == DEFAULT_ARGS_MODE:
+        try:
+            suite_floor_delivery_root = _delivery_repo_root()
+            suite_floor = load_suite_floor(suite_floor_delivery_root)
+        except SuiteFloorInvalidError as exc:
+            print(
+                "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): fichero "
+                f"{SUITE_FLOOR_RELATIVE} invalido ({exc}). Corrige el fichero "
+                "y declara un entero positivo en min_collected_all.",
+                file=sys.stderr,
+            )
+            return _write_suite_floor_invalid_block(
+                args, pytest_args_mode(raw_pytest_args), str(exc)
+            )
+
     cross_exit, _cross_lock_result = ensure_cross_worktree_slot(
         force_parallel=args.force_parallel,
         wait_lock=args.wait_lock,
@@ -6710,6 +6844,13 @@ def main() -> int:  # noqa: C901
                 )
         except Exception:  # noqa: S110 - telemetry enrichment must not abort
             pass
+        exit_code = _apply_suite_floor(
+            suite_floor,
+            run_dir,
+            summary,
+            exit_code,
+            suite_floor_delivery_root,
+        )
         # WOT-2026-017a: persist node-ids of failed tests so pre_handoff_guard
         # can compare them against the baseline (D2/D3). Always a list; empty
         # when exit_code==0 or when no FAILED lines appeared in the stream.
