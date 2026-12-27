@@ -27,6 +27,7 @@ PLANTILLAS = {
     "implantacion": "BRIEF_IM_PLANTILLA.md",
     "triaje": "BRIEF_TR_PLANTILLA.md",
 }
+MANIFIESTO = "MANIFIESTO_ARRANQUE_ROLES.md"
 TIPOS_BRIEF = {"implantacion": "brief-im", "triaje": "brief-tr"}
 RECIBO_VERSION = 1
 LANZADORES = {
@@ -163,9 +164,32 @@ def _header(text):
     return payload["tipo"], payload["entradas"]
 
 
-def comprobar_encargo(rol, brief, documento, ticket):
+def _comprobar_fuentes(rol, entries, agents_json):
+    """Before: ``entries`` es la cabecera de un encargo ya conforme.
+    During: compara por bytes plantilla y manifiesto vigentes y las asignaciones
+        de ``--agents-json`` de esta orden; una fuente ausente se salta.
+    After: retorna sin valor o eleva rc 1 con el nombre y la ruta vigente.
+    """
+    sources = {
+        "plantilla": TEMPLATES_DIR / PLANTILLAS[rol],
+        "manifiesto": TEMPLATES_DIR / MANIFIESTO,
+        "asignaciones": agents_json,
+    }
+    for name, path in sources.items():
+        if name not in entries:
+            continue
+        if entries[name]["sha12"] != _sha256(_read_input(path, name))[:12]:
+            raise PreflightError(
+                f"la fuente {name} del encargo no es la vigente "
+                f"({_resolved(path)}): genera el encargo de nuevo con ella",
+                1,
+            )
+
+
+def comprobar_encargo(rol, brief, documento, ticket, agents_json):
     """Before: las rutas requeridas existen y el ticket ya tiene forma valida.
-    During: congela la huella, ejecuta ``--comprobar`` y coteja ficha y tipo.
+    During: congela la huella, ejecuta ``--comprobar``, coteja ficha y tipo,
+        y compara por contenido las fuentes vigentes; las ausentes se saltan.
     After: devuelve solo la huella SHA-256 del encargo o un error rc 1/2 sin
         escribir; no devuelve los bytes.
     """
@@ -204,6 +228,7 @@ def comprobar_encargo(rol, brief, documento, ticket):
         or ficha.get("sha12") != _sha256(document_bytes)[:12]
     ):
         raise PreflightError("entrada ficha no corresponde a --documento", 1)
+    _comprobar_fuentes(rol, entries, agents_json)
     return _sha256(brief_bytes)
 
 
@@ -502,8 +527,8 @@ def _prepare(args):
         from scripts.flight import resolver_asignacion as resolver
 
         agents_json = resolver.DEFAULT_AGENTS_JSON
-    brief_hash = comprobar_encargo(rol, brief, documento, ticket)
     author_family = _resolver_familias(rol, agents_json)
+    brief_hash = comprobar_encargo(rol, brief, documento, ticket, agents_json)
     if thread_id is None:
         puesto = "im.revisor" if rol == "implantacion" else "tr.triador"
         print(f"CELDA puesto={puesto} familia_autor={author_family}")
