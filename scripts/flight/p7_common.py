@@ -29,6 +29,9 @@ class ArchiveError(RuntimeError):
 MIN_AGE_DAYS = 7
 MIN_AGE_SECONDS = MIN_AGE_DAYS * 86400
 TTL_DIAS_DEFAULT = 7
+# Timeout ceiling prevents a loaded host from hanging lock acquisition;
+# it is not a performance measurement.
+PID_QUERY_TIMEOUT_S = 60
 
 
 def sha256_file(path: Path) -> str:
@@ -397,6 +400,10 @@ def reconcile_index(
 
 
 def _pid_alive(pid: int) -> bool:
+    """Before: ``pid`` identifies the process owning a possible lock.
+    During: query the platform process table with a bounded timeout.
+    After: return alive on uncertainty, including timeout or query failure.
+    """
     if pid <= 0:
         return False
     if os.name == "nt":
@@ -410,11 +417,11 @@ def _pid_alive(pid: int) -> bool:
                     encoding="utf-8",
                     errors="replace",
                     check=False,
-                    timeout=5,
+                    timeout=PID_QUERY_TIMEOUT_S,
                 )
             except (OSError, subprocess.SubprocessError):
                 return True
-            return probe.returncode == 0 and str(pid) in (probe.stdout or "")
+            return probe.returncode != 0 or str(pid) in (probe.stdout or "")
         return True
     try:
         os.kill(pid, 0)

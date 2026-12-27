@@ -731,3 +731,106 @@ def test_480c_d08_close_pipeline_surfaces_only_l2_warnings(
         == 0
     )
     assert capsys.readouterr().err == ""
+
+
+def test_624a_a01_lista_lenta_devuelve_los_arboles(tmp_path: Path, monkeypatch):
+    """Before: Git needs 100 seconds and returns two porcelain worktrees.
+    During: probe discovery with the production subprocess seam.
+    After: return only the approved builder branch and prove one probe call.
+    """
+    import types
+
+    first = tmp_path / "builder"
+    second = tmp_path / "main"
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        timeout = kwargs.get("timeout")
+        if timeout is None:
+            raise AssertionError("a-01 falta timeout")
+        if timeout < 100:
+            raise subprocess.TimeoutExpired(args[0], timeout)
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            stdout=(
+                f"worktree {first}\nbranch refs/heads/builder/x\n"
+                f"worktree {second}\nbranch refs/heads/main\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(
+        guard,
+        "shutil",
+        types.SimpleNamespace(which=lambda _name: "git"),
+    )
+    monkeypatch.setattr(
+        guard,
+        "subprocess",
+        types.SimpleNamespace(
+            run=fake_run,
+            TimeoutExpired=subprocess.TimeoutExpired,
+            SubprocessError=subprocess.SubprocessError,
+        ),
+    )
+
+    result = guard._git_worktrees(tmp_path)
+
+    assert result == [(first, "builder/x")], f"a-01 resultado visto: {result!r}"
+    assert len(calls) == 1, f"a-01 llamadas vistas: {len(calls)}"
+
+
+def test_624a_a02_git_sin_respuesta_no_verificable(tmp_path: Path, monkeypatch, capsys):
+    """Before: Git needs 1000 seconds for an otherwise valid close state.
+    During: run the real guard entry point with a timeout-aware subprocess seam.
+    After: report NO_VERIFICABLE and prove one Git probe call.
+    """
+    import types
+
+    _write_pipeline_state(tmp_path, "a-02", datetime.now(timezone.utc))
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        timeout = kwargs.get("timeout")
+        if timeout is None:
+            raise AssertionError("a-02 falta timeout")
+        if timeout < 1000:
+            raise subprocess.TimeoutExpired(args[0], timeout)
+        return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        guard,
+        "shutil",
+        types.SimpleNamespace(which=lambda _name: "git"),
+    )
+    monkeypatch.setattr(
+        guard,
+        "subprocess",
+        types.SimpleNamespace(
+            run=fake_run,
+            TimeoutExpired=subprocess.TimeoutExpired,
+            SubprocessError=subprocess.SubprocessError,
+        ),
+    )
+
+    rc = guard.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--motor-root",
+            str(tmp_path),
+            "--pipeline",
+            "a-02",
+            "--barridos",
+            str(tmp_path / "missing-barridos.jsonl"),
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert rc != 0, f"a-02 rc visto: {rc}"
+    assert "VERDICT: NO_VERIFICABLE" in output, f"a-02 salida vista: {output!r}"
+    assert "VERDICT: GREEN" not in output, f"a-02 salida vista: {output!r}"
+    assert len(calls) == 1, f"a-02 llamadas vistas: {len(calls)}"

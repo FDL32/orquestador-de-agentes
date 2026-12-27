@@ -6941,7 +6941,11 @@ def test_is_supervisor_lock_stale_tasklist_miss_old_lock(tmp_path, monkeypatch):
 
     def fake_run(cmd, **kw):
         called["n"] += 1
-        return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout="INFO: No tasks are running which match the specified criteria.\n",
+            stderr="",
+        )
 
     monkeypatch.setattr(
         "bus.builder_locks.subprocess",
@@ -7005,7 +7009,11 @@ def test_is_supervisor_lock_stale_mtime_fallback_keeps_fresh_lock(
 
     def fake_run(cmd, **kw):
         called["n"] += 1
-        return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout="INFO: No tasks are running which match the specified criteria.\n",
+            stderr="",
+        )
 
     monkeypatch.setattr(
         "bus.builder_locks.subprocess",
@@ -7177,3 +7185,205 @@ def test_is_supervisor_lock_stale_posix_pid_alive(tmp_path, monkeypatch):
     assert called["n"] >= 1, (
         "la rama live-PID no goberno el veredicto (aislamiento roto)"
     )
+
+
+def _624a_doble(ident, tarda, returncode, stdout, stderr=""):
+    """Before: receive one identified synthetic subprocess response.
+    During: build a timeout-aware run double and record every invocation.
+    After: return ``(run, calls)`` with failures prefixed by ``ident``.
+    """
+    import subprocess as real_subprocess
+    import types
+
+    calls = []
+
+    def run(*args, **kwargs):
+        timeout = kwargs.get("timeout")
+        calls.append((args, kwargs))
+        if timeout is None:
+            raise AssertionError(f"{ident} falta timeout")
+        if timeout < tarda:
+            raise real_subprocess.TimeoutExpired(args[0], timeout)
+        return types.SimpleNamespace(
+            returncode=returncode, stdout=stdout, stderr=stderr
+        )
+
+    return run, calls
+
+
+def _624a_supervisora(tmp_path):
+    """Before: ``tmp_path`` is an isolated supervisor test directory.
+    During: create the supervisor and age its PID 4242 lock by 1000 seconds.
+    After: return the configured supervisor for stale-lock assertions.
+    """
+    import json
+    import os
+    import time
+
+    from bus.supervisor import SequentialTicketSupervisor
+
+    collaboration_dir = tmp_path / ".agent" / "collaboration"
+    runtime_dir = tmp_path / ".agent" / "runtime"
+    collaboration_dir.mkdir(parents=True)
+    runtime_dir.mkdir(parents=True)
+    supervisor = SequentialTicketSupervisor(
+        project_root=tmp_path,
+        collaboration_dir=collaboration_dir,
+        runtime_dir=runtime_dir,
+        auto_sync=False,
+    )
+    supervisor.supervisor_lock_path.write_text(
+        json.dumps({"pid": 4242}), encoding="utf-8"
+    )
+    old_time = time.time() - 1000
+    os.utime(supervisor.supervisor_lock_path, (old_time, old_time))
+    return supervisor
+
+
+def _624a_pon_tasklist(monkeypatch, run) -> None:
+    """Before: ``run`` is a timeout-aware tasklist double.
+    During: force Windows and replace builder_locks' subprocess binding.
+    After: supervisor tasklist probes use the supplied double only.
+    """
+    import subprocess as real_subprocess
+    import types
+
+    import bus.builder_locks as builder_locks
+
+    from tests._seam_helpers import force_os_name
+
+    force_os_name(monkeypatch, "nt")
+    monkeypatch.setattr(
+        builder_locks,
+        "subprocess",
+        types.SimpleNamespace(
+            run=run,
+            TimeoutExpired=real_subprocess.TimeoutExpired,
+            SubprocessError=real_subprocess.SubprocessError,
+        ),
+    )
+
+
+def test_624a_a05_supervisora_viva_con_consulta_lenta(tmp_path, monkeypatch):
+    """Before: an old supervisor lock belongs to PID 4242.
+    During: tasklist takes 50 seconds and reports that PID as alive.
+    After: the stale check is False and the probe ran once.
+    """
+    supervisor = _624a_supervisora(tmp_path)
+    run, calls = _624a_doble("a-05", 50, 0, "4242\n")
+    _624a_pon_tasklist(monkeypatch, run)
+
+    result = supervisor._is_supervisor_lock_stale()
+
+    assert result is False, f"a-05 resultado visto: {result!r}"
+    assert len(calls) == 1, f"a-05 llamadas vistas: {len(calls)}"
+
+
+def test_624a_a06_supervisora_sin_respuesta(tmp_path, monkeypatch):
+    """Before: an old supervisor lock cannot be classified within 1000 seconds.
+    During: tasklist times out through the Windows process-table seam.
+    After: keep the lock live and prove one probe call.
+    """
+    supervisor = _624a_supervisora(tmp_path)
+    run, calls = _624a_doble("a-06", 1000, 0, "")
+    _624a_pon_tasklist(monkeypatch, run)
+
+    result = supervisor._is_supervisor_lock_stale()
+
+    assert result is False, f"a-06 resultado visto: {result!r}"
+    assert len(calls) == 1, f"a-06 llamadas vistas: {len(calls)}"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["no_esta", "falta", "no_encontrado"],
+    ids=["no_esta", "falta", "no_encontrado"],
+)
+def test_624a_a07_muerto_como_hoy(monkeypatch, scenario):
+    """Before: Windows reports a missing task, tool, or executable.
+    During: force each existing builder-lock tasklist branch.
+    After: report PID 4242 dead and verify the expected call count.
+    """
+    import subprocess as real_subprocess
+    import types
+
+    import bus.builder_locks as builder_locks
+
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        timeout = kwargs.get("timeout")
+        calls.append((args, kwargs))
+        if timeout is None:
+            raise AssertionError("a-07 falta timeout")
+        if timeout < 0.1:
+            raise real_subprocess.TimeoutExpired(args[0], timeout)
+        if scenario == "no_encontrado":
+            raise FileNotFoundError("tasklist")
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout="INFO: No tasks are running which match the specified criteria.\n",
+            stderr="",
+        )
+
+    _624a_pon_tasklist(monkeypatch, fake_run)
+    which = (lambda _name: None) if scenario == "falta" else (lambda _name: "tasklist")
+    monkeypatch.setattr(
+        builder_locks,
+        "shutil",
+        types.SimpleNamespace(which=which),
+    )
+
+    result = builder_locks._is_pid_alive(4242)
+
+    assert result is False, f"a-07 resultado visto: {result!r}"
+    expected_calls = 0 if scenario == "falta" else 1
+    assert len(calls) == expected_calls, f"a-07 llamadas vistas: {len(calls)}"
+
+
+@pytest.mark.parametrize("with_text", [False, True], ids=["sin_texto", "con_texto"])
+def test_624a_a08_error_no_es_muerto(tmp_path, monkeypatch, with_text):
+    """Before: tasklist returns rc 1, with or without error text.
+    During: inspect an old supervisor lock through the Windows seam.
+    After: keep it non-stale and prove one process-table call.
+    """
+    supervisor = _624a_supervisora(tmp_path)
+    text = "tasklist error" if with_text else ""
+    run, calls = _624a_doble("a-08", 0, 1, text, text)
+    _624a_pon_tasklist(monkeypatch, run)
+
+    result = supervisor._is_supervisor_lock_stale()
+
+    assert result is False, f"a-08 resultado visto: {result!r}"
+    assert len(calls) == 1, f"a-08 llamadas vistas: {len(calls)}"
+
+
+@pytest.mark.parametrize("with_pid", [True, False], ids=["con_pid", "sin_pid"])
+def test_624a_a09_byte_ilegible(with_pid, monkeypatch):
+    """Before: a real child emits byte 0x81 with or without PID 4242.
+    During: replace only the tasklist command and preserve subprocess options.
+    After: decode with replacement and return the matching liveness result.
+    """
+    import subprocess as real_subprocess
+    import sys as real_sys
+
+    import bus.builder_locks as builder_locks
+
+    calls = []
+    code = (
+        "import sys; sys.stdout.buffer.write(b'\\x81' + "
+        "(b'4242' if sys.argv[1] == 'yes' else b''))"
+    )
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        replacement = [real_sys.executable, "-c", code, "yes" if with_pid else "no"]
+        return real_subprocess.run(replacement, **kwargs)
+
+    _624a_pon_tasklist(monkeypatch, fake_run)
+
+    result = builder_locks._is_pid_alive(4242)
+
+    expected = with_pid
+    assert result is expected, f"a-09 resultado visto: {result!r}"
+    assert len(calls) == 1, f"a-09 llamadas vistas: {len(calls)}"

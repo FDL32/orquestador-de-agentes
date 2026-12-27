@@ -37,6 +37,9 @@ CLASSES = frozenset({"BORRAR", "ARCHIVAR", "CONSERVAR", "DECISION_USUARIO"})
 ALLOWED_BRANCH_PREFIXES = ("triaje/", "builder/", "implantador/")
 CO_NAME_PREFIX = "co"
 DEFAULT_BARRIDOS = Path("D:/flight_archive/worktrees/barridos.jsonl")
+# Timeout ceiling prevents a loaded host from hanging the close indefinitely;
+# it is not a performance measurement.
+WORKTREE_LIST_TIMEOUT_S = 300
 
 
 class NoVerifiableError(ValueError):
@@ -420,7 +423,7 @@ def _git_worktrees(motor_root: Path) -> list[tuple[Path, str]]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=WORKTREE_LIST_TIMEOUT_S,
         )
     except GitWorktreeDiscoveryError:
         raise

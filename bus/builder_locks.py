@@ -40,6 +40,9 @@ RELAUNCH_BLOCKED_STATES = (
 )
 
 MANAGER_STALE_TIMEOUT = 600
+# Timeout ceiling prevents a loaded host from hanging supervisor lock checks;
+# it is not a performance measurement.
+PID_QUERY_TIMEOUT_S = 60
 
 
 def bus_cleanup_builder_session(runtime_dir: Path) -> None:
@@ -65,6 +68,10 @@ def _parse_iso_datetime(iso_str: str) -> datetime:
 
 
 def _is_pid_alive(pid: int) -> bool:
+    """Before: ``pid`` identifies the process owning a supervisor lock.
+    During: query Windows with a bounded process-table probe when applicable.
+    After: return alive on timeout or query error, except for absent tools/files.
+    """
     if os.name != "nt":
         # WOT-2026-023d: POSIX must PROBE, not fail-closed-to-dead. The old
         # `return False` made this a no-op on Linux, so _is_supervisor_lock_stale
@@ -93,10 +100,14 @@ def _is_pid_alive(pid: int) -> bool:
             [tasklist, "/FI", f"PID eq {pid}"],
             capture_output=True,
             text=True,
-            timeout=5,
+            encoding="utf-8",
+            errors="replace",
+            timeout=PID_QUERY_TIMEOUT_S,
         )
-        return check_result.returncode == 0 and str(pid) in check_result.stdout
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return check_result.returncode != 0 or str(pid) in check_result.stdout
+    except subprocess.TimeoutExpired:
+        return True
+    except FileNotFoundError:
         return False
 
 

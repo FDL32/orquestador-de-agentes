@@ -649,3 +649,134 @@ def test_archive_arranques_reusa_p7_common_sin_retirada_duplicada() -> None:
         and __import__("re").match(r"^(retire|apply_|remove_|purge_)", node.name)
         for node in tree.body
     )
+
+
+def _624a_try_acquire_lock(path: Path, cwd: Path) -> str:
+    """Before: ``path`` contains a competing P7 lock.
+    During: try acquisition and capture only the expected ArchiveError.
+    After: return ``tomado`` or the rejection text for the caller to assert.
+    """
+    try:
+        p7_common.acquire_lock(path, pid=os.getpid(), cwd=str(cwd))
+    except p7_common.ArchiveError as exc:
+        return str(exc)
+    return "tomado"
+
+
+def _624a_doble(ident, tarda, returncode, stdout, stderr=""):
+    """Before: receive one identified synthetic subprocess response.
+    During: build a timeout-aware run double and record every invocation.
+    After: return ``(run, calls)`` with failures prefixed by ``ident``.
+    """
+    import subprocess as real_subprocess
+    import types
+
+    calls = []
+
+    def run(*args, **kwargs):
+        timeout = kwargs.get("timeout")
+        calls.append((args, kwargs))
+        if timeout is None:
+            raise AssertionError(f"{ident} falta timeout")
+        if timeout < tarda:
+            raise real_subprocess.TimeoutExpired(args[0], timeout)
+        return types.SimpleNamespace(
+            returncode=returncode, stdout=stdout, stderr=stderr
+        )
+
+    return run, calls
+
+
+def _624a_cerrojo(tmp_path: Path) -> Path:
+    """Before: ``tmp_path`` is an isolated P7 test directory.
+    During: write the competing lock owned by PID 4242.
+    After: return the lock path for the acquisition scenario.
+    """
+    lock = tmp_path / "p7.lock"
+    lock.write_text(json.dumps({"pid": 4242, "cwd": str(tmp_path)}), encoding="utf-8")
+    return lock
+
+
+def _624a_pon_tasklist(monkeypatch, run) -> None:
+    """Before: ``run`` is a timeout-aware tasklist double.
+    During: replace only p7_common's OS, shutil, and subprocess bindings.
+    After: the Windows tasklist branch is ready without changing process globals.
+    """
+    import subprocess as real_subprocess
+    import types
+
+    from tests._seam_helpers import _OsNameShim
+
+    monkeypatch.setattr(p7_common, "os", _OsNameShim("nt"))
+    monkeypatch.setattr(
+        p7_common,
+        "shutil",
+        types.SimpleNamespace(which=lambda _name: "tasklist"),
+    )
+    monkeypatch.setattr(
+        p7_common,
+        "subprocess",
+        types.SimpleNamespace(
+            run=run,
+            TimeoutExpired=real_subprocess.TimeoutExpired,
+            SubprocessError=real_subprocess.SubprocessError,
+        ),
+    )
+
+
+def test_624a_a03_muerto_con_consulta_lenta_se_recupera(tmp_path: Path, monkeypatch):
+    """Before: PID 4242 is absent after a 50-second tasklist probe.
+    During: acquire the existing lock through a timeout-aware Windows seam.
+    After: replace it with the current PID and prove one probe call.
+    """
+    lock = _624a_cerrojo(tmp_path)
+    run, calls = _624a_doble(
+        "a-03",
+        50,
+        0,
+        "INFO: No tasks are running which match the specified criteria.\n",
+    )
+    _624a_pon_tasklist(monkeypatch, run)
+
+    result = _624a_try_acquire_lock(lock, tmp_path)
+    payload = json.loads(lock.read_text(encoding="utf-8"))
+
+    assert result == "tomado", f"a-03 resultado visto: {result!r}"
+    assert payload["pid"] == os.getpid(), f"a-03 pid visto: {payload['pid']}"
+    assert len(calls) == 1, f"a-03 llamadas vistas: {len(calls)}"
+
+
+def test_624a_a04_sin_respuesta_no_se_roba(tmp_path: Path, monkeypatch):
+    """Before: PID 4242 cannot be classified after a 1000-second probe.
+    During: attempt acquisition with a timeout-aware Windows tasklist seam.
+    After: reject the takeover, preserve 4242, and prove one probe call.
+    """
+    lock = _624a_cerrojo(tmp_path)
+    run, calls = _624a_doble("a-04", 1000, 0, "")
+    _624a_pon_tasklist(monkeypatch, run)
+
+    result = _624a_try_acquire_lock(lock, tmp_path)
+    payload = json.loads(lock.read_text(encoding="utf-8"))
+
+    assert "lock retenido por PID 4242" in result, f"a-04 resultado visto: {result!r}"
+    assert payload["pid"] == 4242, f"a-04 pid visto: {payload['pid']}"
+    assert len(calls) == 1, f"a-04 llamadas vistas: {len(calls)}"
+
+
+@pytest.mark.parametrize("with_text", [False, True], ids=["sin_texto", "con_texto"])
+def test_624a_a08_error_no_es_muerto(tmp_path: Path, monkeypatch, with_text: bool):
+    """Before: tasklist returns rc 1 with either empty or error text.
+    During: attempt acquisition through the Windows process-table seam.
+    After: reject the lock owner and prove one probe call in each variant.
+    """
+    lock = _624a_cerrojo(tmp_path)
+    text = "tasklist error" if with_text else ""
+    run, calls = _624a_doble("a-08", 0, 1, text, text)
+    _624a_pon_tasklist(monkeypatch, run)
+
+    result = _624a_try_acquire_lock(lock, tmp_path)
+    payload = json.loads(lock.read_text(encoding="utf-8"))
+
+    assert "lock retenido por PID 4242" in result, f"a-08 resultado visto: {result!r}"
+    assert payload["pid"] == 4242, f"a-08 pid visto: {payload['pid']}"
+    assert len(calls) == 1, f"a-08 llamadas vistas: {len(calls)}"
