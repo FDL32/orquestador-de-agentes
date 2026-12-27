@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ from typing import Any
 HITO = 500_000
 RETRY_DELAY_S = 5.0
 CACHE_TTL_S = 30 * 60
+IO_ATTEMPTS = 10
+IO_DELAY_S = 0.1
 _sleep = time.sleep
 
 
@@ -41,6 +44,10 @@ def _load_sibling(name: str) -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+# Se carga una vez al importar y aporta el cerrojo.
+_registry_ops = _load_sibling("registry_ops.py")
 
 
 def _read_json(path: Path) -> tuple[Any, str]:
@@ -224,18 +231,70 @@ def _now_bucket(value: str | None) -> str:
     ).isoformat()
 
 
+def _retry_permission(operation: Callable[[], Any]) -> Any:
+    """Before: ``operation`` lee o sustituye el estado y no recibe argumentos.
+
+    During: reintenta solo ``PermissionError``: otro proceso tiene abierto el fichero.
+    After: devuelve su resultado o propaga el ultimo error.
+    """
+    for attempt in range(IO_ATTEMPTS):
+        try:
+            return operation()
+        except PermissionError:  # noqa: PERF203 - el contrato cuenta intentos
+            if attempt + 1 == IO_ATTEMPTS:
+                raise
+            time.sleep(IO_DELAY_S)
+
+
 def _atomic_state(path: Path, data: dict[str, Any]) -> None:
     """Before: `path` está bajo ops-dir y `data` es JSON serializable.
 
-    During: escribe un temporal en el mismo directorio y lo reemplaza atomicamente.
-    After: el estado queda durable sin modificar otros ficheros del vuelo.
+    During: con el cerrojo del estado tomado, escribe un temporal y lo reemplaza.
+    After: el estado queda durable; si falla, queda el anterior.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(
         json.dumps(data, ensure_ascii=False, sort_keys=True), encoding="utf-8"
     )
-    os.replace(temporary, path)
+    _retry_permission(lambda: os.replace(temporary, path))
+
+
+def _read_state(path: Path) -> dict[str, Any]:
+    """Before: quien llama tiene el cerrojo del estado.
+
+    During: distingue un fichero que no existe o no es valido de uno que no se deja leer.
+    After: devuelve el estado, uno vacio en los dos primeros casos, o propaga el error.
+    """
+    try:
+        data = json.loads(_retry_permission(lambda: path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {"sessions": {}}
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        print("ERROR: estado invalido: se empieza uno vacio", file=sys.stderr)
+        return {"sessions": {}}
+    return data
+
+
+def _update_state(path: Path, mutate: Callable[[dict[str, Any]], None]) -> bool:
+    """Before: ``mutate`` cambia solo lo de su sesion en el estado recibido.
+
+    During: lee, cambia y escribe con el cerrojo tomado, sin avisos dentro.
+    After: True si quedo guardado; si no, False, el estado anterior intacto y el motivo
+        en stderr.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _registry_ops._RegistryLock(path.with_name(f"{path.name}.lock")):
+            data = _read_state(path)
+            mutate(data)
+            _atomic_state(path, data)
+    except (OSError, _registry_ops.RegistryError) as exc:
+        print(f"ERROR: estado no guardado: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 def _alert(
@@ -452,23 +511,25 @@ def _identity_cache_entry(
 def _persist_identity_cache(
     state_path: Path, session_code: str, identity: dict[str, Any], now: datetime
 ) -> None:
-    """Persiste la identidad T3 solo en el estado atomico del tick."""
-    try:
-        data = (
-            json.loads(state_path.read_text(encoding="utf-8"))
-            if state_path.exists()
-            else {"sessions": {}}
-        )
-    except (OSError, ValueError, json.JSONDecodeError):
-        data = {"sessions": {}}
-    cache = data.setdefault("identity_cache", {})
-    cache[session_code] = {
-        "native_id": identity.get("native_id"),
-        "transcript_path": identity.get("transcript_path"),
-        "project_dir": identity.get("project_dir"),
-        "verified_at": now.isoformat(),
-    }
-    _atomic_state(state_path, data)
+    """Before: identity contiene la identidad resuelta de la sesion.
+
+    During: persiste la identidad bajo el cerrojo del estado.
+    After: si no se puede guardar, lo dice en stderr y no lanza.
+    """
+
+    def mutate(data: dict[str, Any]) -> None:
+        """Before: data es el estado leido bajo el cerrojo.
+        During: actualiza la cache de identidad de la sesion.
+        After: data conserva las demas sesiones y caches.
+        """
+        data.setdefault("identity_cache", {})[session_code] = {
+            "native_id": identity.get("native_id"),
+            "transcript_path": identity.get("transcript_path"),
+            "project_dir": identity.get("project_dir"),
+            "verified_at": now.isoformat(),
+        }
+
+    _update_state(state_path, mutate)
 
 
 def _line(
@@ -768,27 +829,22 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         state = "DEGRADADO"
     elif state in {"OK", "PREPARA", "HITO"} and identity_source == "cache":
         state, reason = "DEGRADADO", "cache_degradada"
-    if relevo:
-        try:
-            state_data = (
-                json.loads(state_path.read_text(encoding="utf-8"))
-                if state_path.exists()
-                else {"sessions": {}}
-            )
-        except (OSError, ValueError):
-            state_data = {"sessions": {}}
-        state_data.setdefault("sessions", {}).pop(args.session_code, None)
-        _atomic_state(state_path, state_data)
-    elif state in {"NO_MEDIDO", "DEGRADADO"}:
-        try:
-            state_data = (
-                json.loads(state_path.read_text(encoding="utf-8"))
-                if state_path.exists()
-                else {"sessions": {}}
-            )
-        except (OSError, ValueError):
-            state_data = {"sessions": {}}
-        sessions = state_data.setdefault("sessions", {})
+    consult = False
+
+    def forget(data: dict[str, Any]) -> None:
+        """Before: data es el estado leido bajo el cerrojo.
+        During: elimina solo la sesion que esta en relevo o estable.
+        After: las demas sesiones permanecen intactas.
+        """
+        data.setdefault("sessions", {}).pop(args.session_code, None)
+
+    def record_unmeasured(data: dict[str, Any]) -> None:
+        """Before: data contiene el estado persistido de las sesiones.
+        During: solo marca la consulta; el aviso sale despues de soltar el cerrojo.
+        After: guarda la medicion y deja consult a True cuando corresponde.
+        """
+        nonlocal consult
+        sessions = data.setdefault("sessions", {})
         key = args.session_code
         entry = sessions.get(key, {})
         entry.setdefault("session_id", args.session_code)
@@ -801,11 +857,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             entry["count"] = int(entry.get("count", 0)) + 1
             entry["bucket"] = bucket
         if entry["count"] >= 3:
-            _alert(
-                args,
-                f"ctx_tick_consulta:{args.session_code}",
-                f"CONSULTA URGENTE {args.session_code}",
-            )
+            consult = True
             entry["count"] = 0
         previous_limit = entry.get("limite_persistido", {})
         generation = (
@@ -819,42 +871,47 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             "motivo": reason,
         }
         sessions[key] = entry
-        _atomic_state(state_path, state_data)
-    elif state in {"OK", "PREPARA", "HITO"}:
-        try:
-            state_data = (
-                json.loads(state_path.read_text(encoding="utf-8"))
-                if state_path.exists()
-                else {"sessions": {}}
-            )
-        except (OSError, ValueError):
-            state_data = {"sessions": {}}
-        if state != "HITO":
-            state_data.setdefault("sessions", {}).pop(args.session_code, None)
-        else:
-            sessions = state_data.setdefault("sessions", {})
-            entry = sessions.get(args.session_code, {})
-            entry.update(
-                {
-                    "session_id": args.session_code,
-                    "pico": max(int(entry.get("pico", 0)), segment),
-                    "compactaciones_vistas": compactations,
-                    "limite_persistido": {
-                        "generacion": (
-                            entry.get("limite_persistido", {}).get(
-                                "generacion", _now_bucket(args.now)
-                            )
-                            if isinstance(entry.get("limite_persistido", {}), dict)
-                            else _now_bucket(args.now)
-                        ),
-                        "ts": now.isoformat(),
-                        "motivo": reason,
-                    },
-                    "entrega_confirmada": alert_status in {"ok", "limitado"},
-                }
-            )
-            sessions[args.session_code] = entry
-        _atomic_state(state_path, state_data)
+
+    def record_limit(data: dict[str, Any]) -> None:
+        """Before: data contiene el estado persistido de las sesiones.
+        During: registra el limite de la sesion medida.
+        After: conserva las sesiones ajenas y actualiza la propia.
+        """
+        sessions = data.setdefault("sessions", {})
+        entry = sessions.get(args.session_code, {})
+        entry.update(
+            {
+                "session_id": args.session_code,
+                "pico": max(int(entry.get("pico", 0)), segment),
+                "compactaciones_vistas": compactations,
+                "limite_persistido": {
+                    "generacion": (
+                        entry.get("limite_persistido", {}).get(
+                            "generacion", _now_bucket(args.now)
+                        )
+                        if isinstance(entry.get("limite_persistido", {}), dict)
+                        else _now_bucket(args.now)
+                    ),
+                    "ts": now.isoformat(),
+                    "motivo": reason,
+                },
+                "entrega_confirmada": alert_status in {"ok", "limitado"},
+            }
+        )
+        sessions[args.session_code] = entry
+
+    if relevo or state in {"OK", "PREPARA"}:
+        _update_state(state_path, forget)
+    elif state in {"NO_MEDIDO", "DEGRADADO"}:
+        _update_state(state_path, record_unmeasured)
+    elif state == "HITO":
+        _update_state(state_path, record_limit)
+    if consult:
+        _alert(
+            args,
+            f"ctx_tick_consulta:{args.session_code}",
+            f"CONSULTA URGENTE {args.session_code}",
+        )
     if identity_source == "identidad" and identity_for_cache is not None:
         _persist_identity_cache(state_path, args.session_code, identity_for_cache, now)
     print(

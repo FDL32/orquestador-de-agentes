@@ -6,9 +6,13 @@ import importlib.util
 import json
 import os
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
+from scripts.flight import registry_ops
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "scripts" / "flight" / "ctx_tick.py"
@@ -531,7 +535,7 @@ def test_estado_atomico_unico_bajo_ops_dir(tmp_path: Path, capsys, monkeypatch) 
         p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()
     }
     created = after - before
-    assert created == {"ops/ctx_tick_state.json"}
+    assert created == {"ops/ctx_tick_state.json", "ops/ctx_tick_state.json.lock"}
     assert not any(name.endswith(".tmp") for name in after)
     assert (tmp_path / "a.jsonl").read_bytes() == transcript_before
 
@@ -973,3 +977,332 @@ def test_identity_cache_is_degraded_and_native_change_replaces_it(
     output = capsys.readouterr().out
     assert "fuente=identidad" in output
     assert f"native_id={new_native_id}" in output
+
+
+_226L_INITIAL_STATE = {
+    "sessions": {
+        "OTRA": {
+            "pico": 512345,
+            "limite_persistido": {"motivo": "umbral_hito"},
+        }
+    },
+    "identity_cache": {
+        "OTRA": {
+            "native_id": "otra-native",
+            "transcript_path": "otra.jsonl",
+            "project_dir": "otra",
+            "verified_at": "2026-12-27T10:00:00+00:00",
+        }
+    },
+}
+
+
+def _226l_case(
+    tmp_path: Path, monkeypatch, *, previous: bool = True
+) -> tuple[Path, Path, Path]:
+    """Before: tmp_path es una carpeta temporal vacia para un tick.
+    During: prepara ops-dir, fuentes y opcionalmente el estado de otra sesion.
+    After: devuelve roster, registry y estado del caso aislado.
+    """
+    roster, registry = _setup(tmp_path)
+    _write_transcript(tmp_path / "a.jsonl", "sesion CO-27 lista", 600_000)
+    state = tmp_path / "ops" / "ctx_tick_state.json"
+    if previous:
+        state.write_text(json.dumps(_226L_INITIAL_STATE), encoding="utf-8")
+    monkeypatch.setattr(ctx_tick, "IO_DELAY_S", 0, raising=False)
+    monkeypatch.setattr(ctx_tick, "_sleep", lambda *_: None, raising=False)
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args, **kwargs: 0)
+    return roster, registry, state
+
+
+def _226l_read_state_only(path: Path, count: int):
+    """Before: path es el unico estado que debe fallar al leerse.
+    During: devuelve PermissionError las primeras count lecturas de ese estado.
+    After: permite leer cualquier otra ruta y las lecturas agotadas.
+    """
+    real = Path.read_text
+    calls = [0]
+
+    def read(self: Path, *args, **kwargs):
+        if self == path and calls[0] < count:
+            calls[0] += 1
+            raise PermissionError(13, "doblado")
+        return real(self, *args, **kwargs)
+
+    return read, calls
+
+
+def _226l_replace_state_only(module, path: Path, count: int):
+    """Before: path es el fichero de estado que se reemplaza atomicamente.
+    During: falla count veces solo cuando os.replace apunta a ese estado.
+    After: devuelve el doble y su contador para retirarlos con monkeypatch.
+    """
+    real = module.os.replace
+    calls = [0]
+
+    def replace(source: Path, target: Path):
+        if target == path and calls[0] < count:
+            calls[0] += 1
+            raise PermissionError(5, "doblado")
+        return real(source, target)
+
+    return replace, calls
+
+
+def test_226l_a01_lo_que_guarda_otra_sesion_no_se_pierde(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: s1 mide 600000 y OTRA ya tiene limite e identidad guardados.
+    During: otro hilo persiste la identidad B mientras main toma su cerrojo.
+    After: ambas escrituras sobreviven y el hilo termina antes de entregar.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch)
+    operations = getattr(ctx_tick, "_registry_ops", None)
+    if operations is not None:
+        monkeypatch.setattr(operations, "LOCK_ATTEMPTS", 400, raising=False)
+    original = ctx_tick._atomic_state
+    threads: list[threading.Thread] = []
+
+    def atomic_with_competitor(path: Path, data: dict) -> None:
+        if not threads:
+            thread = threading.Thread(
+                target=ctx_tick._persist_identity_cache,
+                args=(
+                    state,
+                    "B",
+                    {"native_id": "b-native", "transcript_path": "b.jsonl"},
+                    datetime.now(timezone.utc),
+                ),
+                daemon=True,
+            )
+            threads.append(thread)
+            thread.start()
+            thread.join(0.3)
+        original(path, data)
+
+    monkeypatch.setattr(ctx_tick, "_atomic_state", atomic_with_competitor)
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+    assert len(threads) == 1, f"a-01 hilos={len(threads)}"
+    threads[0].join(30)
+    captured = capsys.readouterr()
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert not threads[0].is_alive(), f"a-01 hilo activo={threads[0].is_alive()}"
+    assert rc == 0, f"a-01 rc={rc}"
+    assert "s1" in data["sessions"], f"a-01 sessions={data['sessions']}"
+    assert data["sessions"].get("OTRA") == _226L_INITIAL_STATE["sessions"]["OTRA"], (
+        f"a-01 OTRA={data['sessions'].get('OTRA')}"
+    )
+    assert "B" in data["identity_cache"], f"a-01 cache={data['identity_cache']}"
+    assert (
+        data["identity_cache"].get("OTRA")
+        == _226L_INITIAL_STATE["identity_cache"]["OTRA"]
+    ), f"a-01 identidad OTRA={data['identity_cache'].get('OTRA')}"
+    assert captured.out.startswith("CTX_LECTURA code=s1 "), (
+        f"a-01 stdout={captured.out}"
+    )
+
+
+def test_226l_a02_sin_cerrojo_no_se_escribe(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: otro actor mantiene tomado el cerrojo del estado.
+    During: main intenta guardar una medicion de s1 bajo ese cerrojo.
+    After: el tick termina y conserva el fichero original con un aviso.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch)
+    before = state.read_bytes()
+    lock = state.with_name(f"{state.name}.lock")
+    with registry_ops._RegistryLock(lock):
+        rc = ctx_tick.main(_args(tmp_path, roster, registry))
+    captured = capsys.readouterr()
+    assert rc == 0, f"a-02 rc={rc}"
+    assert captured.out.startswith("CTX_LECTURA code=s1 "), (
+        f"a-02 stdout={captured.out}"
+    )
+    assert "estado no guardado" in captured.err, f"a-02 stderr={captured.err}"
+    assert state.read_bytes() == before, f"a-02 bytes={state.read_bytes()!r}"
+
+
+def test_226l_a03_lectura_fallida_no_borra_en_main(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: todas las lecturas del fichero de estado fallan.
+    During: main mide s1 y trata de actualizar el estado compartido.
+    After: no propaga el error ni cambia los bytes del estado anterior.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch)
+    before = state.read_bytes()
+    read, _calls = _226l_read_state_only(state, 10_000)
+    monkeypatch.setattr(Path, "read_text", read)
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+    captured = capsys.readouterr()
+    assert rc == 0, f"a-03 rc={rc}"
+    assert captured.out.startswith("CTX_LECTURA code=s1 "), (
+        f"a-03 stdout={captured.out}"
+    )
+    assert "estado no guardado" in captured.err, f"a-03 main stderr={captured.err}"
+    assert state.read_bytes() == before, f"a-03 bytes={state.read_bytes()!r}"
+
+
+def test_226l_a03_lectura_fallida_no_borra_en_identidad(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: el estado compartido contiene datos de OTRA y su lectura falla.
+    During: la persistencia de identidad B intenta actualizarlo.
+    After: informa el fallo y mantiene el fichero byte a byte.
+    """
+    _roster, _registry, state = _226l_case(tmp_path, monkeypatch)
+    before = state.read_bytes()
+    read, _calls = _226l_read_state_only(state, 10_000)
+    monkeypatch.setattr(Path, "read_text", read)
+    ctx_tick._persist_identity_cache(
+        state,
+        "B",
+        {"native_id": "b-native", "transcript_path": "b.jsonl"},
+        datetime.now(timezone.utc),
+    )
+    captured = capsys.readouterr()
+    assert "estado no guardado" in captured.err, f"a-03 stderr={captured.err}"
+    assert state.read_bytes() == before, f"a-03 bytes={state.read_bytes()!r}"
+
+
+def test_226l_a04_fallo_breve_al_leer(tmp_path: Path, capsys, monkeypatch) -> None:
+    """Before: las dos primeras lecturas del estado fallan y luego funcionan.
+    During: se dobla _identity_cache_entry y los dos errores caen en el estado.
+    After: s1 y OTRA quedan guardadas y no se informa estado no guardado.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch)
+    read, calls = _226l_read_state_only(state, 2)
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(
+        ctx_tick, "_identity_cache_entry", lambda *args: None, raising=False
+    )
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+    captured = capsys.readouterr()
+    monkeypatch.undo()
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert rc == 0, f"a-04 rc={rc}"
+    assert "s1" in data["sessions"], f"a-04 sessions={data['sessions']}"
+    assert data["sessions"].get("OTRA") == _226L_INITIAL_STATE["sessions"]["OTRA"], (
+        f"a-04 OTRA={data['sessions'].get('OTRA')}"
+    )
+    assert (
+        data["identity_cache"].get("OTRA")
+        == _226L_INITIAL_STATE["identity_cache"]["OTRA"]
+    ), f"a-04 identidad OTRA={data['identity_cache'].get('OTRA')}"
+    assert calls[0] == 2, f"a-04 lecturas_consumidas={calls[0]}"
+    assert "estado no guardado" not in captured.err, f"a-04 stderr={captured.err}"
+
+
+def test_226l_a04_fallo_breve_al_reemplazar(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: los dos primeros reemplazos del estado fallan y luego funcionan.
+    During: main repite el reemplazo atomico sin abandonar la medicion.
+    After: s1 y OTRA quedan guardadas y se consumen dos fallos.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch)
+    replace, calls = _226l_replace_state_only(ctx_tick, state, 2)
+    monkeypatch.setattr(ctx_tick.os, "replace", replace)
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+    captured = capsys.readouterr()
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert rc == 0, f"a-04 rc={rc}"
+    assert "s1" in data["sessions"], f"a-04 sessions={data['sessions']}"
+    assert data["sessions"].get("OTRA") == _226L_INITIAL_STATE["sessions"]["OTRA"], (
+        f"a-04 OTRA={data['sessions'].get('OTRA')}"
+    )
+    assert (
+        data["identity_cache"].get("OTRA")
+        == _226L_INITIAL_STATE["identity_cache"]["OTRA"]
+    ), f"a-04 identidad OTRA={data['identity_cache'].get('OTRA')}"
+    assert calls[0] == 2, f"a-04 reemplazos_consumidos={calls[0]}"
+    assert "estado no guardado" not in captured.err, f"a-04 stderr={captured.err}"
+
+
+def test_226l_a05_no_poder_reemplazar_no_tumba_el_tick(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: cada reemplazo del fichero de estado falla con PermissionError.
+    During: main agota los reintentos mientras completa la medicion de s1.
+    After: devuelve rc 0, avisa y conserva el estado anterior.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch)
+    before = state.read_bytes()
+    replace, calls = _226l_replace_state_only(ctx_tick, state, 10_000)
+    monkeypatch.setattr(ctx_tick.os, "replace", replace)
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+    captured = capsys.readouterr()
+    assert rc == 0, f"a-05 rc={rc}"
+    assert "tramo=600000" in captured.out, f"a-05 stdout={captured.out}"
+    assert "estado no guardado" in captured.err, f"a-05 stderr={captured.err}"
+    assert state.read_bytes() == before, f"a-05 bytes={state.read_bytes()!r}"
+    assert calls[0] == 10, f"a-05 reemplazos_consumidos={calls[0]}"
+
+
+@pytest.mark.parametrize(
+    ("initial", "invalid"),
+    ((None, False), ("{a medias", True), ("[1]", True)),
+    ids=["sin_fichero", "cortado", "lista"],
+)
+def test_226l_a06_vacio_solo_si_no_hay_o_no_vale(
+    tmp_path: Path, capsys, monkeypatch, initial: str | None, invalid: bool
+) -> None:
+    """Before: el estado falta o contiene JSON invalido/no objeto.
+    During: main mide s1 y crea un estado inicial cuando procede.
+    After: solo s1 queda guardada y el aviso coincide; sin_fichero es control verde en BASE.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch, previous=False)
+    if initial is not None:
+        state.write_text(initial, encoding="utf-8")
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+    captured = capsys.readouterr()
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert rc == 0, f"a-06 rc={rc}"
+    assert list(data["sessions"]) == ["s1"], f"a-06 sessions={data['sessions']}"
+    assert ("estado invalido" in captured.err) is invalid, f"a-06 stderr={captured.err}"
+
+
+def test_226l_a07_consulta_urgente_con_el_cerrojo_libre(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: hay tres lecturas sin asistente en cubos de diez minutos.
+    During: el aviso intenta tomar el cerrojo y leer la cuenta de s1.
+    After: el aviso observa cuenta cero porque el cambio ya solto el cerrojo.
+    """
+    roster, registry, state = _226l_case(tmp_path, monkeypatch)
+    (tmp_path / "a.jsonl").write_text(
+        json.dumps({"type": "user", "message": {"content": "CO-27"}}) + "\n",
+        encoding="utf-8",
+    )
+    alerts: list[int | str] = []
+
+    def alert(args, key, message, level="URGENTE"):
+        if key == "ctx_tick_consulta:s1":
+            try:
+                with registry_ops._RegistryLock(state.with_name(f"{state.name}.lock")):
+                    alerts.append(
+                        json.loads(state.read_text(encoding="utf-8"))["sessions"]["s1"][
+                            "count"
+                        ]
+                    )
+            except Exception as exc:
+                alerts.append(type(exc).__name__)
+        return 0
+
+    monkeypatch.setattr(ctx_tick, "_alert", alert)
+    for now in ("10:00", "10:10", "10:20"):
+        rc = ctx_tick.main(
+            _args(tmp_path, roster, registry, "--now", f"2026-12-07T{now}:00")
+        )
+        assert rc == 0, f"a-07 rc={rc} now={now}"
+    capsys.readouterr()
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert alerts == [0], f"a-07 alertas={alerts}"
+    assert data["sessions"].get("OTRA") == _226L_INITIAL_STATE["sessions"]["OTRA"], (
+        f"a-07 OTRA={data['sessions'].get('OTRA')}"
+    )
+    assert (
+        data["identity_cache"].get("OTRA")
+        == _226L_INITIAL_STATE["identity_cache"]["OTRA"]
+    ), f"a-07 identidad OTRA={data['identity_cache'].get('OTRA')}"
