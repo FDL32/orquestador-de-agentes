@@ -38,6 +38,7 @@ from scripts.flight import (  # noqa: E402
     review_level,
     verify_user_authorization as vua,
 )
+from scripts.prefix_resolver import _git_env_without_repo_identity  # noqa: E402
 from scripts.session_closeout import StepResult  # noqa: E402
 
 from tests.unit.test_resolver_asignacion import panel_con_sonnet_200b  # noqa: E402
@@ -3581,3 +3582,329 @@ def test_440g_q22_commit_between_reread_and_apply(
     else:
         assert current == foreign_heads[0]
     assert not list((world.destino / it.RECEIPTS_REL).glob("*.json"))
+
+
+def _201e_local_identity(repo: Path, key: str, value: str) -> None:
+    """Before: repo is a toy repository.
+    During: write one local identity value with Git scoped by -C.
+    After: the toy repository has exactly that local value.
+    """
+    result = subprocess.run(
+        ["git", "-C", str(repo), "config", "--local", key, value],
+        capture_output=True,
+        text=True,
+        env=_git_env_without_repo_identity(),
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _201e_commit_identity(
+    repo: Path,
+    rel: str,
+    content: str,
+    message: str,
+    *,
+    author: tuple[str, str] = ("T", "t@e.com"),
+    committer: tuple[str, str] | None = None,
+) -> str:
+    """Before: repo is a candidate toy with a local identity.
+    During: commit one ticket file with explicit author and committer variables.
+    After: return the new candidate tip.
+    """
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    env = _git_env_without_repo_identity()
+    commit_identity = committer or author
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": author[0],
+            "GIT_AUTHOR_EMAIL": author[1],
+            "GIT_COMMITTER_NAME": commit_identity[0],
+            "GIT_COMMITTER_EMAIL": commit_identity[1],
+        }
+    )
+    add_result = subprocess.run(
+        ["git", "-C", str(repo), "add", "--", rel],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert add_result.returncode == 0, add_result.stderr
+    result = subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", message],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    head_result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert head_result.returncode == 0, head_result.stderr
+    return head_result.stdout.strip()
+
+
+def _201e_world(tmp_path: Path, cherry: bool) -> World:
+    """Before: tmp_path is empty.
+    During: build the requested real integration world with a motor marker.
+    After: return a world whose base and candidate have usable evidence.
+    """
+    if cherry:
+        return _non_ff_world(
+            tmp_path,
+            flight_change=("flight.txt", "flight\n", f"{TICKET}: flight"),
+            extra_base_files={"MANIFEST.distribute": "x\n"},
+        )
+    return _world(tmp_path, extra_base_files={"MANIFEST.distribute": "x\n"})
+
+
+def _201e_append_foreign_then_good(w: World, role: str) -> tuple[str, str]:
+    """Before: w has a good candidate window.
+    During: append one foreign commit in the selected role and one good tip commit.
+    After: refresh evidence and return both SHAs.
+    """
+    foreign = ("Bad", "bad@example.invalid")
+    if role == "autor":
+        bad = _201e_commit_identity(
+            w.cand,
+            "src/foreign.txt",
+            "bad\n",
+            f"{TICKET}: foreign",
+            author=foreign,
+            committer=("T", "t@e.com"),
+        )
+    else:
+        bad = _201e_commit_identity(
+            w.cand,
+            "src/foreign.txt",
+            "bad\n",
+            f"{TICKET}: foreign",
+            author=("T", "t@e.com"),
+            committer=foreign,
+        )
+    good = _201e_commit_identity(
+        w.cand, "src/good-after.txt", "good\n", f"{TICKET}: good after"
+    )
+    _545_set_tip(w, good)
+    return bad, good
+
+
+def _201e_rejected(w: World, head: str, rc: int, lines: list[str], first: str) -> None:
+    """Before: integration was expected to reject.
+    During: inspect its public refusal and persistent state.
+    After: rc, HEAD, and receipts prove that no integration occurred.
+    """
+    assert rc == 1, lines
+    assert lines[0].startswith(first)
+    assert _git(w.motor, "rev-parse", "HEAD") == head
+    receipts = w.destino / it.RECEIPTS_REL
+    assert not receipts.exists() or not list(receipts.glob("*.json"))
+
+
+def _201e_named_shas(lines: list[str]) -> set[str]:
+    """Before: lines contains the public refusal followed by diagnostics.
+    During: take the token before the first colon from each diagnostic line.
+    After: return exactly the short SHAs named by the refusal.
+    """
+    return {line.strip().partition(":")[0] for line in lines[1:] if ":" in line}
+
+
+@pytest.mark.parametrize("role", ["autor", "confirmador"])
+@pytest.mark.parametrize("cherry", [False, True])
+def test_201e_i06_integrador_rechaza_identidad_ajena(
+    tmp_path: Path, role: str, cherry: bool
+) -> None:
+    """Before: the candidate window has one foreign author or committer.
+    During: integrate through the real direct or cherry-pick world.
+    After: the foreign SHA is the only window identity named and HEAD is unchanged.
+    """
+    w = _201e_world(tmp_path, cherry)
+    bad, _ = _201e_append_foreign_then_good(w, role)
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(
+        TICKET,
+        "candidate",
+        w.destino,
+        w.motor,
+        cherry_pick=cherry,
+    )
+    _201e_rejected(w, head, rc, lines, "FAIL commits con una identidad")
+    assert _201e_named_shas(lines) == {_git(w.motor, "rev-parse", "--short", bad)}
+
+
+@pytest.mark.parametrize("cherry", [False, True])
+def test_201e_i07_la_ventana_no_fija_la_referencia(
+    tmp_path: Path, cherry: bool
+) -> None:
+    """Before: the base has a fixed good identity and the window gets many bad commits.
+    During: integrate after adding two more bad commits than the base commit count.
+    After: every bad SHA is named while the good base commits are not.
+    """
+    w = _201e_world(tmp_path, cherry)
+    count = int(_git(w.motor, "rev-list", "--count", w.base))
+    bad_shas = [
+        _201e_commit_identity(
+            w.cand,
+            f"src/bad-{index}.txt",
+            f"bad {index}\n",
+            f"{TICKET}: bad {index}",
+            author=("Bad", "bad@example.invalid"),
+            committer=("Bad", "bad@example.invalid"),
+        )
+        for index in range(count + 2)
+    ]
+    _545_set_tip(w, bad_shas[-1])
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=cherry
+    )
+    _201e_rejected(w, head, rc, lines, "FAIL commits con una identidad")
+    assert _201e_named_shas(lines) == {
+        _git(w.motor, "rev-parse", "--short", sha) for sha in bad_shas
+    }
+
+
+def test_201e_i07_la_referencia_sale_del_merge_base(tmp_path: Path) -> None:
+    """Before: the motor diverges with an extra identity after the merge-base.
+    During: integrate a good cherry-pick candidate whose window is based at that merge-base.
+    After: the candidate advances HEAD and leaves its receipt.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        flight_change=("flight.txt", "flight\n", f"{TICKET}: flight"),
+    )
+    motor_head = _git(w.motor, "rev-parse", "HEAD")
+    merge_base = _git(w.motor, "merge-base", motor_head, "candidate")
+    count = int(_git(w.motor, "rev-list", "--count", merge_base))
+    for index in range(count + 2):
+        _201e_commit_identity(
+            w.motor,
+            f"foreign-flight-{index}.txt",
+            f"foreign {index}\n",
+            f"foreign flight {index}",
+            author=("Other", "other@example.invalid"),
+            committer=("Other", "other@example.invalid"),
+        )
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor, cherry_pick=True)
+    assert rc == 0, lines
+    new_head = _git(w.motor, "rev-parse", "HEAD")
+    assert new_head != head
+    assert it.receipt_path(w.destino, new_head).is_file()
+
+
+@pytest.mark.parametrize("case", ["autor", "local"])
+def test_201e_i08_se_rechaza_antes_de_la_puerta(
+    tmp_path: Path, monkeypatch, case: str
+) -> None:
+    """Before: either the window or the motor local identity is foreign.
+    During: spy on the focales gate while integrating the real world.
+    After: identity refusal happens before focales and leaves no state change.
+    """
+    w = _201e_world(tmp_path, cherry=False)
+    if case == "autor":
+        _201e_append_foreign_then_good(w, "autor")
+    else:
+        _201e_local_identity(w.motor, "user.email", "a@b")
+    calls: list[tuple[object, ...]] = []
+
+    def focales(*args: object) -> tuple[int, list[str]]:
+        calls.append(args)
+        return 0, ["OK 0 focales derivados"]
+
+    monkeypatch.setattr(it, "_ticket_window_focales_gate", focales)
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    first = (
+        "FAIL commits con una identidad"
+        if case == "autor"
+        else "FAIL identidad de git del motor"
+    )
+    _201e_rejected(w, head, rc, lines, first)
+    assert calls == []
+
+
+@pytest.mark.parametrize("cherry", [False, True])
+def test_201e_i09_se_vuelve_a_mirar_antes_de_aplicar(
+    tmp_path: Path, monkeypatch, cherry: bool
+) -> None:
+    """Before: the real world starts with good identity and evidence.
+    During: change the motor email inside the focales gate.
+    After: the second identity check rejects before merge or cherry-pick.
+    """
+    w = _201e_world(tmp_path, cherry)
+    calls: list[tuple[object, ...]] = []
+
+    def focales(*args: object) -> tuple[int, list[str]]:
+        calls.append(args)
+        _201e_local_identity(w.motor, "user.email", "a@b")
+        return 0, ["OK 0 focales derivados"]
+
+    monkeypatch.setattr(it, "_ticket_window_focales_gate", focales)
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=cherry
+    )
+    _201e_rejected(w, head, rc, lines, "FAIL identidad de git del motor")
+    assert len(calls) == 1
+    assert lines[0].startswith("FAIL identidad de git del motor")
+
+
+def test_201e_i04_ventana_ilegible_se_rechaza(tmp_path: Path) -> None:
+    """Before: the motor HEAD is real but the supplied integration base is not.
+    During: call _finish with an unreadable base SHA.
+    After: rc 2, no application, and no receipt are returned.
+    """
+    w = _201e_world(tmp_path, cherry=False)
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it._finish(
+        TICKET, w.tip, "integrate", w.destino, w.motor, head, None, "0" * 40
+    )
+    assert rc == 2
+    assert lines[0].startswith("NO VERIFICABLE identidad")
+    assert _git(w.motor, "rev-parse", "HEAD") == head
+    receipts = w.destino / it.RECEIPTS_REL
+    assert not list(receipts.glob("*.json"))
+
+
+def test_201e_i10_attest_no_mira_identidades(tmp_path: Path, monkeypatch) -> None:
+    """Before: a foreign-identity candidate is integrated manually with ff-only.
+    During: attest it while spying on all identity helpers.
+    After: attest succeeds, writes a receipt, and calls none of those helpers.
+    """
+    w = _201e_world(tmp_path, cherry=False)
+    _201e_commit_identity(
+        w.cand,
+        "src/foreign.txt",
+        "bad\n",
+        f"{TICKET}: foreign",
+        author=("Bad", "bad@example.invalid"),
+        committer=("Bad", "bad@example.invalid"),
+    )
+    foreign_tip = _git(w.cand, "rev-parse", "HEAD")
+    _545_set_tip(w, foreign_tip)
+    _git(w.motor, "merge", "--ff-only", "candidate")
+    from scripts import check_commit_worktree as ccw
+
+    calls: list[str] = []
+    for name in ("check_local_identity", "foreign_identities", "reference_identity"):
+        original = getattr(ccw, name)
+
+        def spy(*args: object, _name=name, _original=original, **kwargs: object):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(ccw, name, spy)
+    rc, lines = it.integrate(TICKET, w.tip, w.destino, w.motor, attest=True)
+    assert rc == 0, lines
+    assert lines[0].startswith("OK attest")
+    assert it.receipt_path(w.destino, w.tip).is_file()
+    assert calls == []

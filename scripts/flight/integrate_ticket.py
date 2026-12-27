@@ -501,9 +501,10 @@ def _finish(  # noqa: C901
     Before: ``classification`` is the result of the review-level subprocess for
         an integration, or ``None`` for attest mode. `merge_base` is required
         only by cherry-pick mode.
-    During: blocks fail-closed classifications before any Git mutation; then
-        applies either ff-only or the audited cherry-pick and atomically records
-        the level, reasons and blob evidence.
+    During: blocks fail-closed classifications before any Git mutation, rechecks
+        the motor identity and commit identities, then applies either ff-only or
+        the audited cherry-pick and atomically records the level, reasons and blob
+        evidence. Attest mode never checks identities.
     After: returns the wrapper contract without leaving a receipt on a block.
     """
     if mode in {"integrate", "cherry-pick"} and classification is not None:
@@ -530,6 +531,9 @@ def _finish(  # noqa: C901
         head_change = _head_moved(motor_root, base)
         if head_change is not None:
             return 2, [head_change]
+        identity = _identity_refusal(motor_root, merge_base or base, tip)
+        if identity is not None:
+            return identity
     if mode == "integrate":
         rc, out = _git(motor_root, "merge", "--ff-only", tip)
         if rc != 0:
@@ -1104,6 +1108,35 @@ def _candidate_citations_gate(
     return result
 
 
+def _identity_refusal(
+    motor_root: Path, base: str, tip: str
+) -> tuple[int, list[str]] | None:
+    """Refuse a window or motor config with an identity that is not ours.
+
+    Before: ``motor_root`` is the motor and ``base..tip`` is the integration window.
+    During: imports the identity checks lazily to preserve the receipt writer's
+        source-line contract and evaluates local config before commit identities.
+    After: returns a fail-closed refusal, or ``None`` when both checks pass.
+    """
+    from scripts.check_commit_worktree import check_local_identity, foreign_identities
+
+    code, message = check_local_identity(motor_root)
+    if code != 0:
+        return code, [
+            f"{'FAIL' if code == 1 else 'NO VERIFICABLE'} identidad de git del motor",
+            *message.splitlines(),
+        ]
+    wrong = foreign_identities(motor_root, base, tip)
+    if wrong is None:
+        return 2, ["NO VERIFICABLE identidad de los commits de la ventana"]
+    if wrong:
+        return 1, [
+            "FAIL commits con una identidad que no es la del repositorio",
+            *(f"  {line}" for line in wrong),
+        ]
+    return None
+
+
 def integrate(  # noqa: C901
     ticket: str,
     candidate: str,
@@ -1117,9 +1150,10 @@ def integrate(  # noqa: C901
     """Audita el ultimo commit de `ticket` y, solo con OK, lo integra y deja el recibo.
 
     Before: ver el docstring del modulo. `candidate` es un ref/SHA que resuelve en `motor_root`.
-    During: preflight -> linea de objetivo (ventana `HEAD..candidato`, la ventana
-        `merge-base..candidato` en cherry-pick, o la historia del candidato en
-        `--attest`) -> tip == candidato -> audit -> citas -> vistas -> focales -> aplicacion.
+    During: preflight -> identidad local y de la ventana -> linea de objetivo
+        (ventana `HEAD..candidato`, la ventana `merge-base..candidato` en
+        cherry-pick, o la historia del candidato en `--attest`) -> tip == candidato
+        -> audit -> citas -> vistas -> focales -> aplicacion.
         En `--attest`, las citas solo anaden avisos y no bloquean.
     After: `(rc, lineas)`; la primera linea es el contrato. rc 0/1/2 como el modulo.
     """
@@ -1161,6 +1195,10 @@ def integrate(  # noqa: C901
             )
             return 1, [f"FAIL el candidato {cand[:12]} {sentido} {head[:12]}"]
         since = cand if attest else f"{head}..{cand}"
+    if not attest:
+        identity = _identity_refusal(motor_root, merge_base or head, cand)
+        if identity is not None:
+            return identity
     line, rc_t, why = _target_line(ticket, project_root, motor_root, since)
     if line is None:
         return rc_t, [f"{'NO VERIFICABLE' if rc_t == 2 else 'FAIL'} {why}"]

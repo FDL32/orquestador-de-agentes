@@ -45,14 +45,24 @@ checkout of an old SHA. The guard used to see "motor + detached + a _dev exists"
 and block, even when the checkout it was blocking WAS `_dev`, with a message that
 told the user to go commit in the very directory they were standing in.
 
+The guard also checks the motor's local Git identity and the recent commit history:
+the local `user.name`/`user.email` must match the most frequent author pair in the
+last 200 commits, and a local config change cannot alter that history. This catches
+identity drift before a commit or integration, even when the detached override is set.
+
 Before: run from a git worktree (pre-commit sets cwd to the repo root).
-During: no-ops unless ALL of these hold -- this is the motor (MANIFEST.distribute),
-        HEAD is detached, the worktree list is READABLE, a sibling `*_dev` worktree
-        exists, and this checkout is NOT that `_dev`. Any other shape (a destination
-        repo, a branch checkout, a single-worktree motor, `_dev` mid-rebase) passes.
-After:  exit 0 = safe to commit. exit 1 = committing here would strand the work
-        on a detached HEAD; commit from the `_dev` worktree instead.
-        exit 2 = the topology could not be determined; refusing to judge.
+During: (1) the detached-checkout check no-ops unless ALL of these hold -- this is
+        the motor (MANIFEST.distribute), HEAD is detached, the worktree list is
+        READABLE, a sibling `*_dev` worktree exists, and this checkout is NOT that
+        `_dev`. Any other shape (a destination repo, a branch checkout, a
+        single-worktree motor, `_dev` mid-rebase) passes. (2) The identity check,
+        on any motor branch, compares `--local` with the most frequent author pair
+        in the last 200 commits; absent local identity or no commits passes, and
+        ALLOW_DETACHED_MOTOR_COMMIT does not skip it.
+After:  exit 0 = safe to commit. exit 1 = the detached HEAD check OR a foreign
+        local identity failed (the message gives the command to restore it).
+        exit 2 = the topology, identity or history could not be determined; refusing
+        to judge.
 
 Escape hatch: set ALLOW_DETACHED_MOTOR_COMMIT=1 for a deliberate, declared
 exception (e.g. a rescue operation on a temporary worktree). It is loud on
@@ -62,7 +72,9 @@ purpose: an override that is silent is an override that becomes a habit.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -73,9 +85,11 @@ from scripts.check_worktree_topology import (
     _git_current_branch,
     _git_worktree_list,
 )
+from scripts.prefix_resolver import _git_env_without_repo_identity
 
 
 ESCAPE_ENV = "ALLOW_DETACHED_MOTOR_COMMIT"
+IDENTITY_SAMPLE = 200
 
 
 def is_motor(root: Path) -> bool:
@@ -141,9 +155,122 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[int, str]:
     )
 
 
+def _git(root: Path, *args: str) -> tuple[int, str]:
+    """Run one read-only git query with inherited repository identity removed.
+
+    Before: ``root`` identifies the repository and ``args`` is a git query.
+    During: runs git without repository identity environment overrides.
+    After: returns git's rc and stdout without only its final newline.
+    """
+    try:
+        done = subprocess.run(  # noqa: S603
+            ["git", "-C", str(root), *args],  # noqa: S607
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_git_env_without_repo_identity(),
+        )
+    except OSError:
+        return 127, ""
+    output = done.stdout
+    if output.endswith("\n"):
+        output = output[:-1]
+    return done.returncode, output
+
+
+def reference_identity(root: Path, rev: str = "HEAD") -> tuple[str, str] | None:
+    """Return the most frequent author pair in the recent history.
+
+    Before: ``rev`` resolves to a commit in ``root``.
+    During: reads at most ``IDENTITY_SAMPLE`` commits from history.
+    After: returns ``(name, email)`` or ``None`` when history is unreadable.
+    """
+    rc, output = _git(
+        root, "log", f"-{IDENTITY_SAMPLE}", "--format=%an%x09%ae", rev, "--"
+    )
+    if rc != 0 or not output:
+        return None
+    records = output.split("\n")
+    name, _, email = Counter(records).most_common(1)[0][0].partition("\t")
+    return name, email
+
+
+def check_local_identity(root: Path) -> tuple[int, str]:
+    """Reject a motor-local identity that differs from its history.
+
+    Before: ``root`` is a checkout whose local Git config may be shared.
+    During: compares local ``user.name`` and ``user.email`` with the reference.
+    After: returns 0 for a match or absent values, 1 for a foreign value, or 2
+        when Git, the identity, or the history cannot be read.
+    """
+    if not is_motor(root):
+        return 0, ""
+    if _git(root, "rev-parse", "--git-dir")[0] != 0:
+        return 2, f"[commit-identity] ERROR: git no responde en {root}."
+    if _git(root, "rev-parse", "--verify", "-q", "HEAD")[0] != 0:
+        return 0, ""
+    expected = reference_identity(root)
+    if expected is None:
+        return 2, f"[commit-identity] ERROR: no se puede leer el historial de {root}."
+    lines: list[str] = []
+    for key, good in zip(("user.name", "user.email"), expected, strict=True):
+        rc, value = _git(root, "config", "--local", "--get", key)
+        if rc not in (0, 1):
+            return 2, f"[commit-identity] ERROR: no se puede leer {key} en {root}."
+        if rc == 0 and value != good:
+            lines.append(f"  {key} = {value!r}; en el historial, {good!r}")
+            lines.append(f'  arreglo: git -C "{root}" config --local {key} "{good}"')
+    if not lines:
+        return 0, ""
+    return 1, "\n".join(
+        [
+            "[commit-identity] ERROR: la identidad del .git/config comun no es la del repositorio.",
+            *lines,
+            "  La comparten todos los worktrees: algun proceso hizo `git config` sin -C.",
+            "  Si es la tuya, ponla con `git config --global` y quita la local.",
+        ]
+    )
+
+
+def foreign_identities(root: Path, base: str, tip: str) -> list[str] | None:
+    """List commits whose author or committer differs from the base reference.
+
+    Before: ``base`` and ``tip`` resolve in ``root``.
+    During: derives the expected identity from ``base``, never from the window.
+    After: returns one diagnostic per foreign commit, or ``None`` if unreadable.
+    """
+    expected = reference_identity(root, base)
+    rc, output = _git(
+        root, "log", "--format=%h%x09%an%x09%ae%x09%cn%x09%ce", f"{base}..{tip}", "--"
+    )
+    if rc != 0 or expected is None:
+        return None
+    wrong: list[str] = []
+    for line in output.split("\n") if output else []:
+        fields = line.split("\t")
+        if len(fields) != 5:
+            return None
+        sha, author_name, author_email, committer_name, committer_email = fields
+        if (author_name, author_email) != expected or (
+            committer_name,
+            committer_email,
+        ) != expected:
+            wrong.append(
+                f"{sha}: autor {author_name} <{author_email}>, confirmado por "
+                f"{committer_name} <{committer_email}>; se espera "
+                f"{expected[0]} <{expected[1]}>"
+            )
+    return wrong
+
+
 def main(argv: list[str] | None = None) -> int:
     root = Path.cwd().resolve()
     code, message = check(root)
+    if code == 0:
+        if message:
+            print(message)
+        code, message = check_local_identity(root)
     if message:
         print(message, file=sys.stderr if code else sys.stdout)
     return code
