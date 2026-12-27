@@ -423,6 +423,9 @@ def activity_anchor_index(root: Path) -> dict[str, dict[str, str]]:  # noqa: C90
                 "nombre": name.strip(),
                 "estado": state,
                 "dueno": resolved_owner,
+                "cita": f"{relative}#ACTIVIDAD: {identifier}"
+                if owner_reference == "aqui"
+                else owner_reference,
                 "deuda": debt,
                 "programa": program,
                 "control": control,
@@ -431,6 +434,11 @@ def activity_anchor_index(root: Path) -> dict[str, dict[str, str]]:  # noqa: C90
     if mode not in {"git ls-files", "filesystem"}:
         raise ValueError("unknown activity universe mode")
     return records
+
+
+_ACTIVITY_HEADER = (
+    "<!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->"
+)
 
 
 def _activity_records_and_sources(
@@ -457,7 +465,7 @@ def _render_activity_map(
 ) -> str:
     """Render the deterministic seven-cell activity projection."""
     lines = [
-        "<!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->",
+        _ACTIVITY_HEADER,
         f"<!-- ACTIVITY_UNIVERSE: mode={mode}; files={len(universe)} -->",
         "<!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->",
     ]
@@ -480,6 +488,28 @@ def _render_activity_map(
     )
     lines.extend(
         f"| {identifier} | {record['nombre']} | {record['dueno']} | {record['estado']} | {record['programa']} | {record['control']} | {record['deuda']} |"
+        for identifier, record in sorted(records.items())
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _render_stable_activity_map(records: dict[str, dict[str, str]]) -> str:
+    """Before: receive records from activity_anchor_index, already validated.
+    During: cite by route and text (key ``cita``), without line numbers, counts or hashes.
+    After: return the new-format map, admitted by the checker but not written by the generator.
+    """
+    typed = [record for record in records.values() if record["estado"] == "TIPIFICADA"]
+    controlled = [record for record in typed if record["control"] != "ninguno"]
+    lines = [
+        _ACTIVITY_HEADER,
+        "<!-- la etiqueta la declara el ancla; la semantica no se comprueba -->",
+        f"<!-- TIPIFICADAS: {len(typed)}; con control: {len(controlled)} -->",
+        "",
+        "| id | nombre | dueno | estado | programa | control | deuda |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    lines.extend(
+        f"| {identifier} | {record['nombre']} | {record['cita']} | {record['estado']} | {record['programa']} | {record['control']} | {record['deuda']} |"
         for identifier, record in sorted(records.items())
     )
     return "\n".join(lines) + "\n"
@@ -853,7 +883,10 @@ def _named_freshness_checks(  # noqa: C901
         path = output / "ACTIVITY_MAP.md"
         if not path.is_file():
             raise FileNotFoundError(path)
-        if path.read_text(encoding="utf-8") != expected_activity:
+        if path.read_text(encoding="utf-8") not in (
+            expected_activity,
+            _render_stable_activity_map(activity_records),
+        ):
             raise ValueError("content mismatch")
 
     return [

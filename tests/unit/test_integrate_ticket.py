@@ -2945,6 +2945,20 @@ def _545_regenerate(repo: Path, message: str | None = None, amend: bool = False)
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _619a_anchored(owner: str) -> str:
+    """Before: receive the textual owner citation for one activity anchor.
+    During: compose the split activity marker and its following procedure line.
+    After: return an anchored activity document with the requested owner.
+    """
+    return (
+        "<"
+        + "!-- ACTIVIDAD: A-01 | uno | TIPIFICADA | dueno="
+        + owner
+        + " | programa=ninguno | control=ninguno | deuda=ninguna -->\n"
+        + "pasos\n"
+    )
+
+
 def _545_freshness(repo: Path) -> int:
     """Before: ``repo`` has a canon or not; During: run the freshness checker; After: return only its rc."""
     from scripts.flight.check_pilares_views_fresh import run_pilares_views_fresh_check
@@ -2971,13 +2985,16 @@ def _545_assert_rejection(
 def test_545_ff_rejects_document_without_regenerated_views(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Before: the candidate adds an activity document without new views.
+    """Before: the candidate adds an anchored activity document without new views.
 
     During: reject it, then regenerate on the candidate and integrate again.
     After: only the regenerated candidate runs focales and receives a receipt.
     """
     w = _world(tmp_path)
-    _545_set_tip(w, _545_commit_document(w.cand, "docs/protocol/nuevo.md", "# nuevo\n"))
+    _545_set_tip(
+        w,
+        _545_commit_document(w.cand, "docs/protocol/nuevo.md", _619a_anchored("aqui")),
+    )
     focal_calls: list[object] = []
     real_focales = it.derive_and_run_ticket_focales
 
@@ -3004,20 +3021,30 @@ def test_545_ff_rejects_document_without_regenerated_views(
 def test_545_cherry_pick_rejects_when_only_the_resultant_tree_is_stale(
     tmp_path: Path,
 ) -> None:
-    """Before: each branch has fresh views for its own activity universe.
-
-    During: preview their cherry-pick result, which contains both documents.
+    """Before: the base has a cited one-line document and each branch is fresh on its own
+    (the candidate cites that line; the flight adds another line with the same beginning).
+    During: preview their cherry-pick result, where the cited text starts two lines.
     After: the resultant tree is rejected before focales or application.
     """
-    w = _non_ff_world(tmp_path)
+    w = _non_ff_world(
+        tmp_path, extra_base_files={"docs/protocol/texto.md": "Texto citado\n"}
+    )
+    old_base = w.base
+    base = _545_regenerate(w.motor, amend=True)
+    _git(w.cand, "rebase", "-q", "--onto", base, old_base)
+    w.base = base
     _545_commit_document(
         w.motor,
-        "docs/protocol/vuelo.md",
-        "# vuelo\n",
+        "docs/protocol/texto.md",
+        "Texto citado\nTexto citado otra vez\n",
         message="vuelo: documento",
     )
-    _545_regenerate(w.motor, message="vuelo: regenera vistas", amend=True)
-    _545_commit_document(w.cand, "docs/protocol/nuevo.md", "# nuevo\n")
+    _545_regenerate(w.motor, amend=True)
+    _545_commit_document(
+        w.cand,
+        "docs/protocol/nuevo.md",
+        _619a_anchored("docs/protocol/texto.md#Texto citado"),
+    )
     _545_set_tip(w, _545_regenerate(w.cand, amend=True))
     assert _545_freshness(w.cand) == 0
     assert _545_freshness(w.motor) == 0
@@ -3030,14 +3057,16 @@ def test_545_cherry_pick_rejects_when_only_the_resultant_tree_is_stale(
 def test_545_cherry_pick_accepts_stale_tip_when_the_resultant_tree_is_fresh(
     tmp_path: Path,
 ) -> None:
-    """Before: the candidate starts stale because the base has an activity document.
+    """Before: the candidate starts stale because the base has an anchored activity document.
 
     During: regenerate views only on the flight branch and preview the cherry-pick.
     After: the resultant tree stays fresh and integrates successfully.
     """
     w = _non_ff_world(
         tmp_path,
-        extra_base_files={"docs/protocol/base.md": "# base\n"},
+        extra_base_files={
+            "docs/protocol/base.md": _619a_anchored("aqui"),
+        },
         candidate_change=("src/c.py", "x = 3\n", f"{TICKET}: src change"),
     )
     _545_regenerate(w.motor, message="vuelo: regenera vistas")

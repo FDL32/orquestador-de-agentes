@@ -89,6 +89,7 @@ def test_activity_anchor_index_resolves_local_owner_and_contract_shape(
             "nombre": "derivar el latido",
             "estado": "TIPIFICADA",
             "dueno": ".agent/rules/common/activity.md:2",
+            "cita": ".agent/rules/common/activity.md#ACTIVIDAD: A-01",
             "programa": "ninguno",
             "control": "ninguno",
             "deuda": "ninguna",
@@ -523,6 +524,119 @@ def _generate(root: Path) -> tuple[Path, Path, dict[str, object]]:
     output = root / "views"
     result = generate_views_and_indices(canon_path=canon, output_dir=output)
     return canon, output, result
+
+
+def _619a_tree(root: Path) -> tuple[Path, Path]:
+    """Before: receive an empty temporary root.
+    During: generate fixtures, then write the five-line activity universe and remote owner.
+    After: return the generated canon and output without regenerating them.
+    """
+    canon, output, _ = _generate(root)
+    _write_activity_tree(
+        root,
+        "# actividades",
+        _activity_line(identifier="A-01", name="uno"),
+        "procedimiento uno",
+        _activity_line(
+            identifier="A-02",
+            name="dos",
+            owner=".agent/rules/common/remoto.md#paso remoto",
+        ),
+        _activity_line(
+            identifier="A-03",
+            name="tres",
+            state="NO_TIPIFICADA",
+            owner="ninguno",
+            debt="pendiente",
+        ),
+    )
+    (root / ".agent" / "rules" / "common" / "remoto.md").write_text(
+        "cabecera\npaso remoto\n", encoding="utf-8", newline="\n"
+    )
+    return canon, output
+
+
+_619A_MAPA_HOY = (
+    "<!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->\n"
+    "<!-- ACTIVITY_UNIVERSE: mode=filesystem; files=2 -->\n"
+    "<!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->\n"
+    "<!-- SOURCE_SHA256: .agent/rules/common/activity.md fa993ba36f2afdac1fd9f4f316c628ee80616574d09135bc3341857c9ac26bbd -->\n"
+    "<!-- la etiqueta la declara el ancla; la semantica no se comprueba -->\n"
+    "<!-- TIPIFICADAS: 2; con control: 0 -->\n"
+    "\n"
+    "| id | nombre | dueno resuelto | estado | programa | control | deuda |\n"
+    "|---|---|---|---|---|---|---|\n"
+    "| A-01 | uno | .agent/rules/common/activity.md:3 | TIPIFICADA | ninguno | ninguno | ninguna |\n"
+    "| A-02 | dos | .agent/rules/common/remoto.md:2 | TIPIFICADA | ninguno | ninguno | ninguna |\n"
+    "| A-03 | tres | ninguno | NO_TIPIFICADA | ninguno | ninguno | pendiente |\n"
+)
+
+_619A_MAPA_NUEVO = (
+    "<!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->\n"
+    "<!-- la etiqueta la declara el ancla; la semantica no se comprueba -->\n"
+    "<!-- TIPIFICADAS: 2; con control: 0 -->\n"
+    "\n"
+    "| id | nombre | dueno | estado | programa | control | deuda |\n"
+    "|---|---|---|---|---|---|---|\n"
+    "| A-01 | uno | .agent/rules/common/activity.md#ACTIVIDAD: A-01 | TIPIFICADA | ninguno | ninguno | ninguna |\n"
+    "| A-02 | dos | .agent/rules/common/remoto.md#paso remoto | TIPIFICADA | ninguno | ninguno | ninguna |\n"
+    "| A-03 | tres | ninguno | NO_TIPIFICADA | ninguno | ninguno | pendiente |\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("caso", "mapa", "esperado"),
+    [
+        ("hoy", _619A_MAPA_HOY, (0, ["pilares views are fresh"])),
+        ("nuevo", _619A_MAPA_NUEVO, (0, ["pilares views are fresh"])),
+        (
+            "hoy_editado",
+            _619A_MAPA_HOY.replace("| uno |", "| uno editado |"),
+            (1, ["activity map: content mismatch"]),
+        ),
+        (
+            "nuevo_editado",
+            _619A_MAPA_NUEVO.replace("| uno |", "| uno editado |"),
+            (1, ["activity map: content mismatch"]),
+        ),
+    ],
+    ids=["hoy", "nuevo", "hoy_editado", "nuevo_editado"],
+)
+def test_619a_m08_bridge_accepts_both_formats(
+    tmp_path: Path, caso: str, mapa: str, esperado: tuple[int, list[str]]
+) -> None:
+    """Before: build the activity fixture and choose an old or new map.
+    During: write that map and run the production freshness check.
+    After: verify the bridge accepts both formats and rejects either edited map.
+    """
+    canon, output = _619a_tree(tmp_path)
+    (output / "ACTIVITY_MAP.md").write_text(mapa, encoding="utf-8", newline="\n")
+    resultado = run_pilares_views_fresh_check(tmp_path, canon, output)
+    assert resultado == esperado, f"m-08 {caso}: {resultado!r}"
+
+
+def test_619a_m10_index_keeps_dueno_and_adds_cita(tmp_path: Path) -> None:
+    """Before: build local, remote and untyped activity anchors.
+    During: read the production activity index and project owner fields.
+    After: verify line owners remain and textual citations are added.
+    """
+    _619a_tree(tmp_path)
+    indice = activity_anchor_index(tmp_path)
+    resultado = {
+        clave: (registro["dueno"], registro.get("cita"))
+        for clave, registro in indice.items()
+    }
+    assert resultado == {
+        "A-01": (
+            ".agent/rules/common/activity.md:3",
+            ".agent/rules/common/activity.md#ACTIVIDAD: A-01",
+        ),
+        "A-02": (
+            ".agent/rules/common/remoto.md:2",
+            ".agent/rules/common/remoto.md#paso remoto",
+        ),
+        "A-03": ("ninguno", "ninguno"),
+    }, f"m-10: {resultado!r}"
 
 
 def test_m02_generates_only_co_im_tr_views(tmp_path: Path) -> None:
