@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -498,6 +500,13 @@ def test_038f_census_policy_declaration_discriminates_mutation(
             "wired_via:\n",
             1,
         )
+    policy_text, wired_removed = re.subn(
+        r"(?ms)^wired_via:\n(?:^(?:[ \t]+.*|[ \t]*#.*)\n?)*",
+        "wired_via: {}\n",
+        policy_text,
+        count=1,
+    )
+    assert wired_removed == 1, "la mutacion debe quitar el bloque wired_via una vez"
     policy_path.write_text(policy_text, encoding="utf-8")
     baseline_path = motor / "baseline.yaml"
     baseline_path.write_text("wired_baseline: {}\n", encoding="utf-8")
@@ -1263,6 +1272,7 @@ def test_guard_birth_date_reads_real_git_history(tmp_path):
         "GIT_AUTHOR_DATE": "2026-01-15T00:00:00",
         "GIT_COMMITTER_DATE": "2026-01-15T00:00:00",
     }
+
     full_env = {**os.environ, **env}
     subprocess.run([cgw._git(), "init", "-q"], cwd=repo, check=True)
     subprocess.run([cgw._git(), "add", "scripts/check_new.py"], cwd=repo, check=True)
@@ -1621,3 +1631,734 @@ subprocess.run("python scripts/check_rep.py")
             ("scripts/prepush_check.py", 4),
         ],
     }
+
+
+def _049l_anchor(text):
+    """Before: receive one anchor literal.
+    During: surround it with backtick delimiters.
+    After: return the Ancla fragment.
+    """
+    return f"Ancla: {chr(96)}{text}{chr(96)}"
+
+
+def _049l_run(tmp_path, monkeypatch, capsys, files, wired_via):
+    """Before: receive toy files and wired-via declarations.
+    During: write motor, JSON-YAML policy, and empty baseline, then invoke main.
+    After: return rc and stdout without a traceback.
+    """
+    motor = tmp_path / "motor"
+    motor.mkdir(exist_ok=True)
+    for rel, body in files.items():
+        path = motor / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body.encode("utf-8") if isinstance(body, str) else body)
+    policy = motor / "scripts" / "guard_wiring_policy.yaml"
+    policy.parent.mkdir(parents=True, exist_ok=True)
+    policy.write_bytes(
+        json.dumps({"wired_via": wired_via}, ensure_ascii=False).encode("utf-8")
+    )
+    baseline = motor / "baseline.yaml"
+    baseline.write_bytes(b"wired_baseline: {}\n")
+    monkeypatch.setattr(cgw, "POLICY_PATH", policy)
+    monkeypatch.setattr(cgw, "BASELINE_PATH", baseline)
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    rc = cgw.main(["--motor-root", str(motor)])
+    output = capsys.readouterr().out
+    assert "Traceback" not in output
+    return rc, output
+
+
+def _049l_red_green(
+    tmp_path, monkeypatch, capsys, files, name, bad, cause, good, good_files=None
+):
+    """Before: receive one bad citation and a healthy control.
+    During: execute both through main.
+    After: the bad cause is exact and the control has no diagnostics.
+    """
+    rc, output = _049l_run(tmp_path, monkeypatch, capsys, files, {name: bad})
+    assert rc == 1
+    assert f"[guard-wiring] ERROR: {name}: {cause}" in output
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        good_files or {"scripts/source.py": "value = needle\n"},
+        {name: good},
+    )
+    assert rc == 0 and "ERROR" not in output and "AVISO" not in output
+
+
+@pytest.mark.parametrize(
+    "name, citation, cause",
+    [
+        ("missing", "scripts/nope.py:1", "el fichero no existe o no es un fichero"),
+        ("parent", "../fuera.py:1", "la ruta queda fuera de la raiz del motor"),
+        ("absolute", "ABSOLUTE:1", "la ruta es absoluta o lleva unidad"),
+        (
+            "drive_relative",
+            "C:scripts/source.py:1",
+            "la ruta es absoluta o lleva unidad",
+        ),
+        ("rooted", "/scripts/source.py:1", "la ruta es absoluta o lleva unidad"),
+    ],
+)
+def test_049l_w01_paths_are_rejected_without_reading_outside(
+    tmp_path, monkeypatch, capsys, name, citation, cause
+):
+    """Before: exercise five path forms.
+    During: reject outside paths before read/is_file.
+    After: each red case has its healthy control.
+    """
+    outside = tmp_path / "fuera.py"
+    outside.write_bytes(b"value = needle\n")
+    reads = []
+    old_read, old_file = Path.read_text, Path.is_file
+
+    def read_spy(path, *args, **kwargs):
+        if path == outside:
+            reads.append("read")
+        return old_read(path, *args, **kwargs)
+
+    def file_spy(path, *args, **kwargs):
+        if path == outside:
+            reads.append("is_file")
+        return old_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_spy)
+    monkeypatch.setattr(Path, "is_file", file_spy)
+    if name == "absolute":
+        citation = f"{outside}:1"
+    bad = f"{citation} {_049l_anchor('value = needle')}"
+    good = f"scripts/source.py:1 {_049l_anchor('value = needle')}"
+    _049l_red_green(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {"scripts/source.py": "value = needle\n"},
+        name,
+        bad,
+        cause,
+        good,
+    )
+    if name in {"parent", "absolute"}:
+        assert reads == []
+
+
+@pytest.mark.parametrize(
+    "name, path, source, citation, anchor, expected",
+    [
+        (
+            "too_far",
+            "scripts/source.py",
+            "uno = 1\nneedle = 2\ntres = 3\n",
+            "scripts/source.py:1-4",
+            "needle",
+            "[guard-wiring] ERROR: too_far: rango imposible 1-4 (lineas: 3)",
+        ),
+        (
+            "zero",
+            "scripts/source.py",
+            "uno = 1\nneedle = 2\ntres = 3\n",
+            "scripts/source.py:0",
+            "needle",
+            "[guard-wiring] ERROR: zero: rango imposible 0-0 (lineas: 3)",
+        ),
+        (
+            "reverse",
+            "scripts/source.py",
+            "uno = 1\nneedle = 2\ntres = 3\n",
+            "scripts/source.py:3-2",
+            "needle",
+            "[guard-wiring] ERROR: reverse: rango imposible 3-2 (lineas: 3)",
+        ),
+    ],
+)
+def test_049l_w02_impossible_ranges(
+    tmp_path, monkeypatch, capsys, name, path, source, citation, anchor, expected
+):
+    """Before: receive one impossible range case.
+    During: run the cited anchor against the three-line source.
+    After: emit the exact range diagnostic and accept the healthy range.
+    """
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: source},
+        {name: f"{citation} {_049l_anchor(anchor)}"},
+    )
+    assert rc == 1
+    assert expected in output.splitlines()
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: source},
+        {name: f"scripts/source.py:1-3 {_049l_anchor('needle')}"},
+    )
+    assert rc == 0 and "ERROR" not in output and "AVISO" not in output
+
+
+@pytest.mark.parametrize(
+    "name, path, source, citation, anchor, expected, control_body, control_anchor",
+    [
+        (
+            "absent",
+            "scripts/source.py",
+            "value = 1\n",
+            "scripts/source.py:1",
+            "needle",
+            "[guard-wiring] ERROR: absent: el ancla no esta en ninguna linea de codigo",
+            "value = needle\n",
+            "value = needle",
+        ),
+        (
+            "comment",
+            "scripts/source.py",
+            "# needle\nvalue = 1\n",
+            "scripts/source.py:1",
+            "needle",
+            "[guard-wiring] ERROR: comment: el ancla no esta en ninguna linea de codigo",
+            "value = needle\n",
+            "value = needle",
+        ),
+        (
+            "trailing_comment",
+            "scripts/source.py",
+            "value = 1  # needle\n",
+            "scripts/source.py:1",
+            "needle",
+            "[guard-wiring] ERROR: trailing_comment: el ancla no esta en ninguna linea de codigo",
+            "value = needle\n",
+            "value = needle",
+        ),
+        (
+            "module_docstring",
+            "scripts/source.py",
+            '"""needle"""\nvalue = 1\n',
+            "scripts/source.py:1",
+            "needle",
+            "[guard-wiring] ERROR: module_docstring: el ancla no esta en ninguna linea de codigo",
+            "value = needle\n",
+            "value = needle",
+        ),
+        (
+            "function_docstring",
+            "scripts/source.py",
+            'def f():\n    """needle"""\n    return 1\n',
+            "scripts/source.py:2",
+            "needle",
+            "[guard-wiring] ERROR: function_docstring: el ancla no esta en ninguna linea de codigo",
+            "value = needle\n",
+            "value = needle",
+        ),
+        (
+            "body_string",
+            "scripts/source.py",
+            'def f():\n    x = 1\n    """needle"""\n    return x\n',
+            "scripts/source.py:3",
+            "needle",
+            "[guard-wiring] ERROR: body_string: el ancla no esta en ninguna linea de codigo",
+            "value = needle\n",
+            "value = needle",
+        ),
+        (
+            "ps1_comment",
+            "scripts/source.ps1",
+            "# needle\nWrite-Host ok\n",
+            "scripts/source.ps1:1",
+            "needle",
+            "[guard-wiring] ERROR: ps1_comment: el ancla no esta en ninguna linea de codigo",
+            "Write-Host needle\n",
+            "needle",
+        ),
+        (
+            "docstring_glue",
+            "scripts/source.py",
+            'x = 1; """doc"""; y = 2\n',
+            "scripts/source.py:1",
+            "x = 1;          ; y = 2",
+            "[guard-wiring] ERROR: docstring_glue: el ancla no esta en ninguna linea de codigo",
+            "value = needle\n",
+            "value = needle",
+        ),
+    ],
+)
+def test_049l_w03_anchor_must_be_code(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    name,
+    path,
+    source,
+    citation,
+    anchor,
+    expected,
+    control_body,
+    control_anchor,
+):
+    """Before: receive one non-code anchor case.
+    During: run it and then its executable control through the guard.
+    After: the exact error line is present and the control is clean.
+    """
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: source},
+        {name: f"{citation} {_049l_anchor(anchor)}"},
+    )
+    assert rc == 1
+    assert expected in output.splitlines()
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: control_body},
+        {name: f"{path}:1 {_049l_anchor(control_anchor)}"},
+    )
+    assert rc == 0 and "ERROR" not in output and "AVISO" not in output
+
+
+@pytest.mark.parametrize(
+    "name, path, source, citation, anchor",
+    [
+        (
+            "repeated_in_prose",
+            "scripts/source.py",
+            '"""needle"""\n# needle\nvalue = needle\n',
+            "scripts/source.py:3",
+            "needle",
+        ),
+        (
+            "argument_with_hash",
+            "scripts/source.py",
+            'result = call("needle # argument")\n',
+            "scripts/source.py:1",
+            "needle # argument",
+        ),
+        (
+            "after_non_ascii_docstring",
+            "scripts/source.py",
+            '"""\xf1\xf1\xf1\xf1\xf1\xf1\xf1\xf1\xf1\xf1"""; value = needle\n',
+            "scripts/source.py:1",
+            "value = needle",
+        ),
+        (
+            "odd_separators",
+            "scripts/source.py",
+            'text = "a\x0cb\u2028c"\nvalue = needle\n',
+            "scripts/source.py:2",
+            "value = needle",
+        ),
+        (
+            "py_bom",
+            "scripts/source.py",
+            "\ufeffvalue = needle\n",
+            "scripts/source.py:1",
+            "value = needle",
+        ),
+        (
+            "ps1_bom",
+            "scripts/source.ps1",
+            "\ufeffWrite-Host needle\n# needle\n",
+            "scripts/source.ps1:1",
+            "Write-Host needle",
+        ),
+        (
+            "crlf",
+            "scripts/source.py",
+            "uno = 1\r\nvalue = needle\r\n",
+            "scripts/source.py:2",
+            "value = needle",
+        ),
+    ],
+)
+def test_049l_w03b_healthy_cases(
+    tmp_path, monkeypatch, capsys, name, path, source, citation, anchor
+):
+    """Before: receive one healthy source and citation.
+    During: execute the citation through the guard.
+    After: rc is zero without ERROR or AVISO.
+    """
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: source},
+        {name: f"{citation} {_049l_anchor(anchor)}"},
+    )
+    assert rc == 0 and "ERROR" not in output and "AVISO" not in output
+
+
+def test_049l_w03b_yaml_a_mano(tmp_path, monkeypatch, capsys):
+    """Before: use a folded scalar written by hand.
+    During: keep the complete citation on one YAML line.
+    After: the hand-written policy is valid and green.
+    """
+    motor = tmp_path / "motor"
+    motor.mkdir(exist_ok=True)
+    (motor / "scripts").mkdir()
+    (motor / "scripts" / "source.py").write_text("value = needle\n", encoding="utf-8")
+    q = chr(96)
+    policy = motor / "scripts" / "guard_wiring_policy.yaml"
+    policy.write_text(
+        f"wired_via:\n  hand: >-\n    scripts/source.py:1 Ancla: {q}value = needle{q}\n"
+        "    description on the next folded line\n",
+        encoding="utf-8",
+    )
+    baseline = motor / "baseline.yaml"
+    baseline.write_text("wired_baseline: {}\n", encoding="utf-8")
+    monkeypatch.setattr(cgw, "POLICY_PATH", policy)
+    monkeypatch.setattr(cgw, "BASELINE_PATH", baseline)
+    assert cgw.main(["--motor-root", str(motor)]) == 0
+    output = capsys.readouterr().out
+    assert "ERROR" not in output and "AVISO" not in output
+
+
+@pytest.mark.parametrize(
+    "name, path, source, citation, anchor, expected",
+    [
+        (
+            "first",
+            "scripts/source.py",
+            "needle = 1\notra = 2\nneedle = 3\n",
+            "scripts/source.py:1",
+            "needle",
+            "[guard-wiring] ERROR: first: el ancla esta en mas de una linea de codigo (1, 3)",
+        ),
+        (
+            "second",
+            "scripts/source.py",
+            "needle = 1\notra = 2\nneedle = 3\n",
+            "scripts/source.py:3",
+            "needle",
+            "[guard-wiring] ERROR: second: el ancla esta en mas de una linea de codigo (1, 3)",
+        ),
+    ],
+)
+def test_049l_w04_duplicate_code_lines_listed(
+    tmp_path, monkeypatch, capsys, name, path, source, citation, anchor, expected
+):
+    """Before: receive one citation for a duplicated code anchor.
+    During: run the duplicate source and its two-line control.
+    After: list both code lines exactly, then accept the control.
+    """
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: source},
+        {name: f"{citation} {_049l_anchor(anchor)}"},
+    )
+    assert rc == 1
+    assert expected in output.splitlines()
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: "needle = 1\notra = 2\n"},
+        {name: f"scripts/source.py:1 {_049l_anchor('needle = 1')}"},
+    )
+    assert rc == 0 and "ERROR" not in output and "AVISO" not in output
+
+
+@pytest.mark.parametrize(
+    "name, bad, cause",
+    [
+        ("no_quote", "description without citation", "no tiene cita ruta:N o ruta:N-M"),
+        (
+            "no_number",
+            "scripts/source.py:x Ancla: x",
+            "no tiene cita ruta:N o ruta:N-M",
+        ),
+        ("no_anchor", "scripts/source.py:1", "no tiene Ancla: con literal no vacio"),
+        (
+            "blank_anchor",
+            "scripts/source.py:1 Ancla:    ",
+            "no tiene Ancla: con literal no vacio",
+        ),
+        ("list_value", ["x"], "el valor no es una cadena"),
+        ("null_value", None, "el valor no es una cadena"),
+    ],
+)
+def test_049l_w05_malformed_values_are_red(
+    tmp_path, monkeypatch, capsys, name, bad, cause
+):
+    """Before: one form element is malformed.
+    During: validate one bad value.
+    After: the exact red cause is emitted and the control is green.
+    """
+    if name == "no_number":
+        bad = f"scripts/source.py:x {_049l_anchor('x')}"
+    if name == "blank_anchor":
+        bad = "scripts/source.py:1 Ancla: " + chr(96) + "   " + chr(96)
+    _049l_red_green(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {"scripts/source.py": "value = needle\n"},
+        name,
+        bad,
+        cause,
+        f"scripts/source.py:1 {_049l_anchor('value = needle')}",
+    )
+
+
+@pytest.mark.parametrize(
+    "name, path, body, bad, cause",
+    [
+        (
+            "syntax",
+            "scripts/syntax.py",
+            "if True print('x')\n",
+            "scripts/syntax.py:1 Ancla: print",
+            "no se puede analizar",
+        ),
+        (
+            "quote",
+            "scripts/quote.py",
+            "value = 'unterminated\n",
+            "scripts/quote.py:1 Ancla: value",
+            "no se puede analizar",
+        ),
+        (
+            "encoding",
+            "scripts/encoding.py",
+            b"value = '\xff'\n",
+            "scripts/encoding.py:1 Ancla: value",
+            "no es UTF-8",
+        ),
+    ],
+)
+def test_049l_w06_parse_and_encoding_errors_are_red(
+    tmp_path, monkeypatch, capsys, name, path, body, bad, cause
+):
+    """Before: one source has a parser or encoding failure.
+    During: validate it and then a healthy source.
+    After: the exact red cause is emitted without a traceback.
+    """
+    if name == "syntax":
+        bad = bad.replace("print", _049l_anchor("print"))
+    else:
+        bad = bad.replace("value", _049l_anchor("value"))
+    _049l_red_green(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: body, "scripts/source.py": "value = needle\n"},
+        name,
+        bad,
+        cause,
+        f"scripts/source.py:1 {_049l_anchor('value = needle')}",
+    )
+
+
+@pytest.mark.parametrize(
+    "name, path, source, citation, anchor, expected",
+    [
+        (
+            "single",
+            "scripts/source.py",
+            "uno = 1\ndos = 2\nneedle = 3\n",
+            "scripts/source.py:1",
+            "needle",
+            "[guard-wiring] AVISO: single: el ancla esta en la linea 3, fuera del rango; sustituye scripts/source.py:1 por scripts/source.py:3",
+        ),
+        (
+            "ranged",
+            "scripts/source.py",
+            "uno = 1\ndos = 2\nneedle = 3\n",
+            "scripts/source.py:1-2",
+            "needle",
+            "[guard-wiring] AVISO: ranged: el ancla esta en la linea 3, fuera del rango; sustituye scripts/source.py:1-2 por scripts/source.py:3",
+        ),
+    ],
+)
+def test_049l_w07_out_of_range_is_an_aviso(
+    tmp_path, monkeypatch, capsys, name, path, source, citation, anchor, expected
+):
+    """Before: receive one citation whose anchor is out of range.
+    During: run it and then the corrected citation through the guard.
+    After: emit the exact AVISO and accept the corrected citation.
+    """
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: source},
+        {name: f"{citation} {_049l_anchor(anchor)}"},
+    )
+    assert rc == 0
+    assert expected in output.splitlines()
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: source},
+        {name: f"scripts/source.py:3 {_049l_anchor('needle = 3')}"},
+    )
+    assert rc == 0 and "ERROR" not in output and "AVISO" not in output
+
+
+@pytest.mark.parametrize("order", [("invalid", "shifted"), ("shifted", "invalid")])
+def test_049l_w08_mixed_order(tmp_path, monkeypatch, capsys, order):
+    """Before: one red and one displaced declaration coexist.
+    During: reverse their policy order.
+    After: both diagnostics are emitted and rc is one.
+    """
+    values = {}
+    for name in order:
+        values[name] = (
+            f"scripts/nope.py:1 {_049l_anchor('x')}"
+            if name == "invalid"
+            else f"scripts/source.py:1 {_049l_anchor('needle')}"
+        )
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {"scripts/source.py": "one\nneedle = 1\n"},
+        values,
+    )
+    assert rc == 1
+    assert "[guard-wiring] ERROR: invalid:" in output
+    assert "[guard-wiring] AVISO: shifted:" in output
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {"scripts/source.py": "needle = 1\n"},
+        {"healthy": f"scripts/source.py:1 {_049l_anchor('needle = 1')}"},
+    )
+    assert rc == 0 and "ERROR" not in output and "AVISO" not in output
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        f"scripts/nope.py:1 {_049l_anchor('x')}",
+        f"scripts/source.py:1 {_049l_anchor('needle')}",
+    ],
+)
+def test_049l_w08_undeclared(tmp_path, monkeypatch, capsys, bad):
+    """Before: a bad or displaced citation accompanies an undeclared guard.
+    During: run it with check_new.py.
+    After: citation and UNDECLARED diagnostics are both visible.
+    """
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {"scripts/check_new.py": "# guard\n", "scripts/source.py": "one\nneedle = 1\n"},
+        {"entry": bad},
+    )
+    assert rc == 1 and "entry" in output and "check_new" in output
+
+
+def test_049l_w09_process_without_flags_rejects_then_accepts(tmp_path, monkeypatch):
+    """Before: run the copied guard without flags or project environment.
+    During: declare the copied guard BY-DESIGN in the toy policy.
+    After: the false citation is red and the corrected one is green.
+    """
+    motor = tmp_path / "motor"
+    motor.mkdir(exist_ok=True)
+    (motor / "scripts").mkdir()
+    (motor / "scripts" / "source.py").write_text("value = needle\n", encoding="utf-8")
+    shutil.copy2(
+        _ROOT / "scripts" / "check_guard_wiring.py",
+        motor / "scripts" / "check_guard_wiring.py",
+    )
+    shutil.copy2(
+        _ROOT / "scripts" / "prefix_resolver.py",
+        motor / "scripts" / "prefix_resolver.py",
+    )
+    policy = motor / "scripts" / "guard_wiring_policy.yaml"
+    policy.write_text(
+        json.dumps(
+            {
+                "known_unwired": {"check_guard_wiring": "BY-DESIGN: juguete"},
+                "wired_via": {
+                    "false_call": f"scripts/source.py:1 {_049l_anchor('absent')}"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env.pop("AGENT_PROJECT_ROOT", None)
+    command = [sys.executable, "-B", "scripts/check_guard_wiring.py"]
+    bad = subprocess.run(command, cwd=motor, env=env, capture_output=True, text=True)
+    assert bad.returncode == 1 and "false_call" in bad.stdout
+    policy.write_text(
+        json.dumps(
+            {
+                "known_unwired": {"check_guard_wiring": "BY-DESIGN: juguete"},
+                "wired_via": {
+                    "false_call": f"scripts/source.py:1 {_049l_anchor('value = needle')}"
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    good = subprocess.run(command, cwd=motor, env=env, capture_output=True, text=True)
+    assert (
+        good.returncode == 0
+        and "ERROR" not in good.stdout
+        and "AVISO" not in good.stdout
+    )
+
+
+def test_049l_w10_real_policy_has_no_red_citations():
+    """Before: validate the production wired-via policy.
+    During: allow warnings but reject red citations.
+    After: no red citation is returned.
+    """
+    policy = cgw._load_policy(_ROOT / "scripts" / "guard_wiring_policy.yaml")
+    errors, _warnings = cgw._wired_via_findings(_ROOT, policy["wired_via"])
+    assert errors == []
+
+
+def test_049l_cache_reads_a_shared_source_once(tmp_path, monkeypatch, capsys):
+    """Before: two entries cite one source.
+    During: spy on the production read method.
+    After: the source is read exactly once and stays green.
+    """
+    reads = 0
+    original = Path.read_text
+
+    def spy(path, *args, **kwargs):
+        nonlocal reads
+        if path == tmp_path / "motor" / "scripts" / "source.py":
+            reads += 1
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", spy)
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {"scripts/source.py": "value = needle\n"},
+        {
+            "first": f"scripts/source.py:1 {_049l_anchor('value = needle')}",
+            "second": f"scripts/source.py:1 {_049l_anchor('value = needle')}",
+        },
+    )
+    assert rc == 0 and "ERROR" not in output and reads == 1
+
+
+def test_049l_salida_ascii(tmp_path, monkeypatch, capsys):
+    """Before: a non-ASCII path and name appear in an AVISO.
+    During: escape citation diagnostics for a non-UTF-8 console.
+    After: the complete output is ASCII.
+    """
+    name, path = chr(0x00F1), f"scripts/{chr(0x00F1)}.py"
+    rc, output = _049l_run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        {path: "one\nneedle = 1\n"},
+        {name: f"{path}:1 {_049l_anchor('needle = 1')}"},
+    )
+    assert rc == 0 and "AVISO" in output
+    assert all(ord(char) < 128 for char in output)

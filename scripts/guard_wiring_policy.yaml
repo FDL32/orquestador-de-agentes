@@ -11,8 +11,12 @@
 #                   guard_). No se adivinan por heuristica: se declaran.
 #   wired_via     : cableados que el AST no puede deducir (Makefile, shell,
 #                   callable a >1 salto, glob-discovery). Cada entrada exige
-#                   fichero:linea + probe reproducible; una entrada cuyo destino
-#                   ya no existe es STALE y FALLA.
+#                   ruta:N o ruta:N-M, Ancla: `literal` y probe reproducible.
+#                   ROJO falla por cita/ancla ausente, ruta absoluta/con unidad o
+#                   fuera de la raiz, fichero ausente/ilegible/no UTF-8, analisis
+#                   fallido, rango imposible o ancla no unica en codigo. AVISO
+#                   es un ancla unica fuera del rango. La comprobacion no decide
+#                   si la linea es una llamada: solo comprueba literal y codigo.
 
 # CENSO DE CABLEADO (WOT-2026-044w), snapshot 2026-10-31 medido con
 #   python scripts/check_guard_wiring.py --motor-root <motor> --project-root <workspace>
@@ -417,28 +421,34 @@ extra_guards:
 
 wired_via:
   check_retro_p13: >-
-    scripts/flight/close_pipeline.py:905 (call-site del guard del cierre).
+    scripts/flight/close_pipeline.py:905 Ancla: `name="check_retro_p13.py"`
+    (call-site del guard del cierre).
     Probe: borrar el veredicto K del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_producer_registry: >-
-    scripts/flight/close_pipeline.py:914 (call-site del guard del cierre).
+    scripts/flight/close_pipeline.py:914 Ancla: `name="check_producer_registry.py"`
+    (call-site del guard del cierre).
     Probe: borrar el veredicto L1 del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_pipeline_residues: >-
-    scripts/flight/close_pipeline.py:918 (call-site del guard del cierre).
+    scripts/flight/close_pipeline.py:918 Ancla: `name="check_pipeline_residues.py"`
+    (call-site del guard del cierre).
     Probe: borrar el veredicto L2 del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_presuite: >-
-    scripts/flight/close_pipeline.py:573 (call-site de _invoke_presuite).
+    scripts/flight/close_pipeline.py:573 Ancla: `script_name = "check_presuite.py"`
+    (call-site de _invoke_presuite).
     Probe: rg -n "script_name = \"check_presuite.py\"" scripts/flight/close_pipeline.py
   # WOT-2026-175e: el detector de latido carga check_l6 por ruta dinamica;
   # el AST de frontera no alcanza la resolucion del hermano.
   check_l6: >-
-    scripts/flight/flight_stall_check.py:648-665 (_load_l6 y check_l6,
+    scripts/flight/flight_stall_check.py:1641 Ancla: `return _load_l6().check_l6(`
+    (_load_l6 y check_l6,
     despacho del detector l6). Probe: rg -n "def _load_l6|def check_l6|\"l6\""
     scripts/flight/flight_stall_check.py
   check_obligaciones_diferidas: >-
-    scripts/flight/flight_stall_check.py (check_obligaciones_citadas) y
+    scripts/flight/flight_stall_check.py:6083 Ancla: `schema_findings = od.validate_rows(rows)`
+    (check_obligaciones_citadas) y
     scripts/flight/close_pipeline.py (_run_obligations_barrier).
     Probe: rg -n "validate_rows|measure_conditions" scripts/flight/flight_stall_check.py
     scripts/flight/close_pipeline.py
@@ -465,9 +475,9 @@ wired_via:
   # desde la frontera. Sin AST no hay des-cableado automatico para esta via; el
   # probe de abajo es el verificador.
   builder_agent: >-
-    scripts/builder_agent.py:136-144 (main() paso 0:
-    check_flight_launch_prerequisites(Path(args.flight_launch_context)) ->
-    exit 1 si devuelve hallazgos; la definicion vive en :53). Probe:
+    scripts/builder_agent.py:124 Ancla: `check_flight_launch_prerequisites(Path(args.flight_launch_context))`
+    (main() paso 0: check_flight_launch_prerequisites(Path(args.flight_launch_context)) ->
+    exit 1 si devuelve hallazgos; la definicion vive en el modulo). Probe:
     python scripts/builder_agent.py --flight-launch-context <ctx-sin-dag.json>
     -> exit 1 con "[LAUNCH-GUARD] ERROR" y el nombre del plan; con el DAG
     persistido bajo flight_plans/ -> "[OK] Launch guard" y el arranque sigue.
@@ -487,20 +497,23 @@ wired_via:
   #   pathlib.Path('.agent/agent_controller.py').read_text()" -> el literal existe y el
   #   controller (frontera) lo ejecuta via _run_pre_handoff_guard.
   pre_handoff_guard: >-
-    .agent/agent_controller.py:2926 (guard_script = SCRIPT_DIR.parent/"scripts"/
-    "pre_handoff_guard.py") -> cmd=[...] :2931 -> subprocess.run(cmd) en
-    _run_pre_handoff_guard, llamado desde :3357. Probe: grep pre_handoff_guard.py
+    .agent/agent_controller.py:3076 Ancla: `"scripts" / "pre_handoff_guard.py"`
+    (guard_script = SCRIPT_DIR.parent/"scripts"/"pre_handoff_guard.py") ->
+    cmd=[...] -> subprocess.run(cmd) en _run_pre_handoff_guard, llamado desde
+    el controller. Probe: grep pre_handoff_guard.py
     .agent/agent_controller.py (2 saltos, fuera del alcance de 1-hop del AST)
   # check_motor_pristine (movido desde known_unwired, cierre 2026-07-22): el
   # recolector de salud lo EJECUTA como subprocess en cada auditoria de cierre
   # (camino que corre solo). String-en-lista = 2 saltos, el AST de 1-hop no lo ve.
   check_motor_pristine: >-
-    scripts/collect_system_health.py:449-460 (checks["motor_pristine_snapshot"] =
+    scripts/collect_system_health.py:454 Ancla: `"scripts/check_motor_pristine.py"`
+    (checks["motor_pristine_snapshot"] =
     _run([sys.executable, "scripts/check_motor_pristine.py", "--snapshot", ...])).
-    Probe: grep -n "check_motor_pristine.py" scripts/collect_system_health.py
-    -> :452; el recolector corre en cada system-health audit del cierre.
+    Probe: grep -n "check_motor_pristine.py" scripts/collect_system_health.py. El
+    recolector corre en cada system-health audit del cierre.
   flight_stall_check: >-
-    scripts/flight/register_stall_task.ps1:276-304 (la tarea genera y valida el
+    scripts/flight/register_stall_task.ps1:293 Ancla: `"flight_stall_check.py" }`
+    (la tarea genera y valida el
     XML que ejecuta scripts/flight/flight_stall_check.py). Probe: powershell
     -File scripts/flight/register_stall_task.ps1 -WhatIf -OpsDir <dir> -FlightDir <dir>
     -> REGISTER_STALL_WHATIF.

@@ -78,17 +78,32 @@ clasificador.
 Lo que el AST no decide se DECLARA, no se adivina
 -------------------------------------------------
 Makefile / shell / callable a >1 salto / glob-discovery / wiring-via-test:
-`wired_via` (fichero:linea + probe), con la misma asimetria y deteccion de stale
-que `known_unwired`. Guards reales SIN prefijo (`pre_handoff_guard`): `extra_guards`.
+`wired_via` (ruta:N o ruta:N-M, Ancla: `literal`, y probe), con la misma
+asimetria y deteccion de stale que `known_unwired`. Guards reales SIN prefijo
+(`pre_handoff_guard`): `extra_guards`.
+Cada valor debe citar primero una ruta relativa al motor y despues un ancla
+entre comillas invertidas. La cita se comprueba contra el fichero, su rango y
+el codigo que contiene; la comprobacion no decide si la linea es una llamada.
+Un ancla fuera del rango produce un aviso con la sustitucion lista para copiar.
+Las rutas absolutas, con unidad o fuera de la raiz, los ficheros ilegibles y
+los anclas ausentes o ambiguos son errores.
 Los tres bloques viven en `scripts/guard_wiring_policy.yaml` -- NO en este .py: la
 deuda dentro de un fichero de la frontera se auto-DoSea (un paso que la imprima
 para reportarla cablearia a los declarados; medido: 2/3).
 
+Cada valor `wired_via` se valida contra el motor. Un ROJO (rc 1) cubre valores
+no cadena, cita o ancla ausentes, rutas absolutas/con unidad/fuera de la raiz,
+ficheros inexistentes, ilegibles o no UTF-8, errores de analisis, rangos
+imposibles, anclas ausentes o solo en comentarios/docstrings, y anclas en mas
+de una linea de codigo. Un AVISO (rc 0) indica un ancla unica en codigo fuera
+del rango y ofrece la sustitucion. La comprobacion no decide si la linea es una
+llamada: solo comprueba que el literal aparece una vez y en codigo.
+
 Antes: se corre desde cualquier sitio; resuelve el motor desde la ruta del fichero.
 Despues: exit 0 = cada guard sin cablear es una excepcion declarada y con dueno, y
          cada guard del baseline sigue cableado desde su fichero. exit 1 = un guard
-         corre en ningun sitio y no esta declarado, una entrada esta stale, o un
-         guard se ha des-cableado.
+         corre en ningun sitio y no esta declarado, una entrada esta stale, una
+         cita ROJA, o un guard se ha des-cableado.
 
 La TERCERA asimetria: la deuda HUERFANA (WOT-2026-026v)
 -------------------------------------------------------
@@ -123,6 +138,7 @@ import ast
 import contextlib
 import contextvars
 import datetime
+import io
 import json
 import os
 import re
@@ -130,6 +146,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tokenize
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -283,6 +300,194 @@ def _load_baseline(path: Path | None = None) -> dict[str, list[str]]:
         return {}
     data = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace")) or {}
     return data.get("wired_baseline") or {}
+
+
+def _byte_column(line: str, column: int) -> int:
+    """Before: receive a source line and an AST UTF-8 byte column.
+
+    During: convert the byte offset to a Python character offset.
+    After: return the character offset, preserving non-ASCII source handling.
+    """
+    return len(line.encode("utf-8")[:column].decode("utf-8", errors="ignore"))
+
+
+def _code_lines(path: Path, text: str) -> list[str]:  # noqa: C901
+    """Before: receive one decoded source file.
+
+    During: parse Python docstrings and tokenize comments, or filter comment-only
+    lines for other file types.
+    After: return lines whose remaining text is executable/code text.
+    """
+    lines = re.split(r"\r\n|\r|\n", text)
+    if lines and lines[-1] == "":
+        lines.pop()
+    if path.suffix.lower() != ".py":
+        return ["" if line.lstrip().startswith("#") else line for line in lines]
+
+    tree = ast.parse(text, filename=str(path))
+    masked = [list(line) for line in lines]
+
+    def mask_span(
+        start_line: int,
+        start_col: int,
+        end_line: int,
+        end_col: int,
+        *,
+        byte_columns: bool = True,
+    ) -> None:
+        for line_no in range(start_line, end_line + 1):
+            if not 1 <= line_no <= len(masked):
+                continue
+            line = lines[line_no - 1]
+            left = start_col if line_no == start_line else 0
+            right = end_col if line_no == end_line else len(line)
+            if line_no == start_line and byte_columns:
+                left = _byte_column(line, start_col)
+            if line_no == end_line and byte_columns:
+                right = _byte_column(line, end_col)
+            for index in range(max(0, left), min(len(masked[line_no - 1]), right)):
+                masked[line_no - 1][index] = "\0"
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and getattr(node, "end_lineno", None) is not None
+        ):
+            mask_span(
+                node.lineno, node.col_offset, node.end_lineno, node.end_col_offset
+            )
+
+    tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+    for token in tokens:
+        if token.type == tokenize.COMMENT:
+            start_line, start_col = token.start
+            end_line, end_col = token.end
+            mask_span(
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+                byte_columns=False,
+            )
+    return ["".join(line) for line in masked]
+
+
+def _wired_via_findings(  # noqa: C901
+    root: Path, wired_via: dict
+) -> tuple[list[str], list[str]]:
+    """Before: receive the resolved motor root and policy wired-via mapping.
+
+    During: validate each citation, anchor, source file, range, and code location;
+    cache each source read once and collect errors and out-of-range warnings.
+    After: return ordered error and warning messages ready for console output.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    cache: dict[Path, tuple[str, list[str]] | Exception] = {}
+    citation_re = re.compile(
+        r"(?P<path>\S+?):(?P<start>\d+)(?!\w)(?:-(?P<end>\d+)(?!\w))?"
+    )
+    anchor_re = re.compile(r"Ancla:\s*`([^`]*)`")
+
+    def escaped(value: object) -> str:
+        return str(value).encode("ascii", errors="backslashreplace").decode("ascii")
+
+    for name, value in wired_via.items():
+        label = escaped(name)
+        if not isinstance(value, str):
+            errors.append(f"{label}: el valor no es una cadena")
+            continue
+        citation = citation_re.search(value)
+        anchor_match = anchor_re.search(value)
+        if citation is None:
+            errors.append(f"{label}: no tiene cita ruta:N o ruta:N-M")
+            continue
+        if anchor_match is None or not anchor_match.group(1).strip():
+            errors.append(f"{label}: no tiene Ancla: con literal no vacio")
+            continue
+        relative = citation.group("path")
+        start = int(citation.group("start"))
+        end = int(citation.group("end") or start)
+        if re.match(r"^[A-Za-z]:", relative) or relative.startswith(("/", "\\")):
+            errors.append(f"{label}: la ruta es absoluta o lleva unidad")
+            continue
+        try:
+            resolved_root = root.resolve()
+            target = (resolved_root / Path(relative.replace("\\", "/"))).resolve()
+        except (OSError, ValueError, RuntimeError):
+            errors.append(f"{label}: no se puede resolver la ruta")
+            continue
+        try:
+            target.relative_to(resolved_root)
+        except ValueError:
+            errors.append(f"{label}: la ruta queda fuera de la raiz del motor")
+            continue
+        if target not in cache:
+            try:
+                if not target.is_file():
+                    raise FileNotFoundError(str(target))
+                source = target.read_text(encoding="utf-8-sig")
+                cache[target] = (source, _code_lines(target, source))
+            except (
+                OSError,
+                UnicodeError,
+                SyntaxError,
+                tokenize.TokenError,
+                ValueError,
+                RecursionError,
+                MemoryError,
+            ) as exc:
+                cache[target] = exc
+        cached = cache[target]
+        if isinstance(cached, Exception):
+            if isinstance(cached, UnicodeError):
+                cause = "no es UTF-8"
+            elif isinstance(
+                cached,
+                (
+                    SyntaxError,
+                    tokenize.TokenError,
+                    ValueError,
+                    RecursionError,
+                    MemoryError,
+                ),
+            ):
+                cause = "no se puede analizar"
+            elif isinstance(cached, OSError) and not isinstance(
+                cached, FileNotFoundError
+            ):
+                cause = "no se puede leer"
+            else:
+                cause = "el fichero no existe o no es un fichero"
+            errors.append(f"{label}: {cause} ({escaped(cached)})")
+            continue
+        source, code_lines = cached
+        line_count = len(code_lines)
+        if start < 1 or end < start or end > line_count:
+            errors.append(
+                f"{label}: rango imposible {start}-{end} (lineas: {line_count})"
+            )
+            continue
+        anchor = anchor_match.group(1)
+        hits = [index + 1 for index, line in enumerate(code_lines) if anchor in line]
+        if not hits:
+            errors.append(f"{label}: el ancla no esta en ninguna linea de codigo")
+        elif len(hits) > 1:
+            joined = ", ".join(str(line) for line in hits)
+            errors.append(
+                f"{label}: el ancla esta en mas de una linea de codigo ({joined})"
+            )
+        elif hits[0] < start or hits[0] > end:
+            citation_text = (
+                f"{relative}:{start}" if start == end else f"{relative}:{start}-{end}"
+            )
+            warnings.append(
+                f"{label}: el ancla esta en la linea {hits[0]}, fuera del rango; "
+                f"sustituye {escaped(citation_text)} por {escaped(relative)}:{hits[0]}"
+            )
+    return errors, warnings
 
 
 # --------------------------------------------------------------- form of a token
@@ -1533,6 +1738,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI: format-chec
     known = policy["known_unwired"]
     wired_via = policy["wired_via"]
 
+    citation_errors, citation_warnings = _wired_via_findings(root, wired_via)
+    for message in citation_errors:
+        print(f"[guard-wiring] ERROR: {message}")
+    for message in citation_warnings:
+        print(f"[guard-wiring] AVISO: {message}")
+
     bad = _bad_owners(known)
     if bad:
         print("[guard-wiring] ERROR: allowlist entries with an unusable owner:")
@@ -1579,7 +1790,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI: format-chec
         print(
             "\n  A guard nobody invokes is a norm, not a barrier. WIRE IT into a\n"
             "  self-running path, or declare it in scripts/guard_wiring_policy.yaml\n"
-            "  (known_unwired with a ticket, or wired_via with file:line + probe)."
+            "  (known_unwired with a ticket, or wired_via with ruta:N + Ancla: `literal` + probe).\n"
+            "  El ancla solo comprueba que el literal aparece una vez en codigo;\n"
+            "  no comprueba que la linea sea una llamada."
         )
         return 1
 
@@ -1672,6 +1885,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI: format-chec
     if args.strict and old_debt:
         print(
             f"\n[guard-wiring] --strict: {len(old_debt)} guard(s) of grandfathered debt count as failure."
+        )
+        return 1
+
+    if citation_errors:
+        print(
+            f"\n[guard-wiring] ERROR: {len(citation_errors)} cita(s) de wired_via "
+            "en rojo (ver arriba)."
         )
         return 1
 
