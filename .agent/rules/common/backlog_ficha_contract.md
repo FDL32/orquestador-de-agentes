@@ -95,6 +95,10 @@ veredicto no conforme o huella distinta implican ficha no admitida. En
 consecuencia, toda ficha admitida sin recibo vigente deja de contar en la
 medición IM.
 
+La medición IM cuenta solo filas cuyo título lleva
+`ENCOLADA por orden del usuario`: quien encola escribe ese texto tal cual.
+No cuenta la que ya tiene una implantación que no acabó sin entregar.
+
 ## 7. Residuo de hook de push (m-06)
 
 NORMA: un rc distinto de cero conocido de un hook de push no se difiere como residual sin ticket y dueno.

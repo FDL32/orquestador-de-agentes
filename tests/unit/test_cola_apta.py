@@ -19,6 +19,7 @@ from scripts import check_backlog_admission as cba
 MODULE_PATH = (
     Path(__file__).resolve().parents[2] / "scripts" / "flight" / "cola_apta.py"
 )
+ENCOLADA_TITLE = "Clean == ENCOLADA por orden del usuario"
 
 
 def _load_cola():
@@ -868,6 +869,7 @@ def test_146p_p01_medida_im_y_no_medido(tmp_path):
     module = _load_cola()
     backlog, registry, fichas = _fixture(
         tmp_path,
+        rows=[_row("WOT-2026-100a", title=ENCOLADA_TITLE)],
         sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
         ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
     )
@@ -888,6 +890,7 @@ def test_146p_p01_ficha_sin_anotacion_no_admite(tmp_path):
     module = _load_cola()
     backlog, registry, fichas = _fixture(
         tmp_path,
+        rows=[_row("WOT-2026-100a", title=ENCOLADA_TITLE)],
         sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
         ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
     )
@@ -905,6 +908,7 @@ def test_146s_p02_cabecera_conforme_recibo_no_conforme(tmp_path):
     )
     backlog, registry, fichas = _fixture(
         tmp_path,
+        rows=[_row("WOT-2026-100a", title=ENCOLADA_TITLE)],
         sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
         ficha_text=ficha_text,
     )
@@ -922,6 +926,7 @@ def test_146s_p03_huella_obsoleta_no_admite(tmp_path):
     module = _load_cola()
     backlog, registry, fichas = _fixture(
         tmp_path,
+        rows=[_row("WOT-2026-100a", title=ENCOLADA_TITLE)],
         sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
         ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
     )
@@ -945,6 +950,7 @@ def test_146s_p04_anotacion_manual_no_pasa(tmp_path):
     )
     backlog, registry, fichas = _fixture(
         tmp_path,
+        rows=[_row("WOT-2026-100a", title=ENCOLADA_TITLE)],
         sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
         ficha_text=ficha_text,
     )
@@ -993,3 +999,150 @@ def test_146p_p05_cache_por_sha(tmp_path, monkeypatch):
     fourth = module._IM_MEASURE_CACHE[key]
     assert len(calls) == 4
     assert third[2] != fourth[2]
+
+
+def _medir_184m(tmp_path, title, sessions):
+    """Build and measure one admitted 184m row with a current receipt."""
+    module = _load_cola()
+    backlog, registry, fichas = _fixture(
+        tmp_path,
+        rows=[_row("WOT-2026-100a", title=title)],
+        sessions=sessions,
+        ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
+    )
+    cba.persistir_admision_recibo(fichas / "FICHA_WOT-2026-100a.md", "conforme", 0)
+    module._IM_MEASURE_CACHE.clear()
+    return module.medir_im(backlog, registry, fichas)
+
+
+def _sesion_184m(status, ticket="WOT-2026-100a", role="implantacion"):
+    """Build a registry session carrying the required implementation brief."""
+    return {"ticket": ticket, "role": role, "status": status, "brief": "brief.md"}
+
+
+def test_184m_m01_encolada_nunca_lanzada_cuenta(tmp_path):
+    """m-01 Before: an enqueued row has no sessions.
+
+    During: measure the row with its current admission receipt.
+    After: the never-launched row counts exactly once.
+    """
+    assert _medir_184m(tmp_path, ENCOLADA_TITLE, []) == 1
+
+
+@pytest.mark.parametrize(
+    "title, sessions, expected",
+    [
+        (
+            "Admitida SIN encolar",
+            [_sesion_184m("ASENTADA", role="triaje")],
+            0,
+        ),
+        ("APLAZADA Y NO ENCOLADA por orden del usuario", [], 0),
+    ],
+    ids=["sin_encolar", "no_encolada"],
+)
+def test_184m_m02_sin_la_marca_no_cuenta(tmp_path, title, sessions, expected):
+    """m-02 Before: the row lacks the exact enqueue marker.
+
+    During: measure it with the supplied registry sessions.
+    After: the unmarked row counts exactly as expected.
+    """
+    assert _medir_184m(tmp_path, title, sessions) == expected
+
+
+@pytest.mark.parametrize(
+    "status, extra, expected",
+    [
+        ("PAUSADA", {}, 0),
+        ("ASENTADA: integrada", {}, 0),
+        ("TERMINADA", {}, 0),
+        (None, {"omit_status": True}, 0),
+        ("PAUSADA", {"slot_only": True}, 0),
+    ],
+    ids=["pausada", "asentada", "terminada", "sin_estado", "por_slot"],
+)
+def test_184m_m03_con_implantacion_no_cuenta(tmp_path, status, extra, expected):
+    """m-03 Before: an enqueued row has an implantation in the registry.
+
+    During: measure each open, missing, or slot-derived implantation case.
+    After: every existing implantation occupies the row and yields the expected count.
+    """
+    if extra.get("omit_status"):
+        session = _sesion_184m("PAUSADA")
+        del session["status"]
+    elif extra.get("slot_only"):
+        session = {"role": "implantacion", "slot": "100a", "status": status}
+    else:
+        session = _sesion_184m(status)
+    assert _medir_184m(tmp_path, ENCOLADA_TITLE, [session]) == expected
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["CANCELADA", "Fallida: cupo", "FAILED", "PARADA", "RELEVADA"],
+    ids=["cancelada", "fallida", "failed", "parada", "relevada"],
+)
+def test_184m_m04_acabada_sin_entregar_vuelve_a_contar(tmp_path, status):
+    """m-04 Before: an enqueued row has a finished-without-delivery session.
+
+    During: measure the row after its implantation status is classified.
+    After: all permitted non-delivery endings let the row count once.
+    """
+    assert _medir_184m(tmp_path, ENCOLADA_TITLE, [_sesion_184m(status)]) == 1
+
+
+@pytest.mark.parametrize(
+    "sessions",
+    [
+        [_sesion_184m("PAUSADA"), _sesion_184m("CANCELADA")],
+        [_sesion_184m("CANCELADA"), _sesion_184m("PAUSADA")],
+    ],
+    ids=["abierta_primero", "abierta_despues"],
+)
+def test_184m_m05_basta_una_abierta(tmp_path, sessions):
+    """m-05 Before: the same ticket has one open and one ended implantation.
+
+    During: measure both registry orders through the real queue path.
+    After: the single open implantation keeps the count at zero.
+    """
+    assert _medir_184m(tmp_path, ENCOLADA_TITLE, sessions) == 0
+
+
+@pytest.mark.parametrize(
+    "sessions",
+    [
+        [_sesion_184m("PAUSADA", ticket="WOT-2026-200a")],
+        [_sesion_184m("PAUSADA", role="triaje")],
+    ],
+    ids=["otro_ticket", "triaje_mismo"],
+)
+def test_184m_m06_solo_ese_ticket_y_ese_puesto(tmp_path, sessions):
+    """m-06 Before: the open session differs by ticket or by role.
+
+    During: measure the enqueued candidate against both registry variants.
+    After: neither unrelated session blocks the candidate from counting.
+    """
+    assert _medir_184m(tmp_path, ENCOLADA_TITLE, sessions) == 1
+
+
+def test_184m_m07_el_contrato_dice_la_marca():
+    """m-07 Before: the real contract contains sections 6 and 7.
+
+    During: search only section 6 with the implementation regular expression.
+    After: exactly the contractual enqueue marker is found.
+    """
+    module = _load_cola()
+    contract = (
+        Path(__file__).resolve().parents[2]
+        / ".agent"
+        / "rules"
+        / "common"
+        / "backlog_ficha_contract.md"
+    )
+    text = contract.read_text(encoding="utf-8")
+    assert text.count("\n## 6. ") == 1
+    assert text.count("\n## 7. ") == 1
+    section = text.split("\n## 6. ", 1)[1].split("\n## 7. ", 1)[0]
+    match = module.ENCOLADA_RE.search(section)
+    assert match is not None
+    assert match.group(0) == "ENCOLADA por orden del usuario"

@@ -25,6 +25,10 @@ SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z]{0,2})(?![a-z0-9])")
 BRIEF_TICKET_RE = re.compile(
     r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z]{0,2})_", re.IGNORECASE
 )
+# ENCOLADA_RE follows the exact user-enqueue wording from section 6 of the contract.
+ENCOLADA_RE = re.compile(r"(?<!NO )ENCOLADA por orden del usuario")
+# SIN_ENTREGA is lowercase because status is compared after casefold; empty or unknown occupies.
+SIN_ENTREGA = ("cancelada", "fallida", "failed", "parada", "relevada")
 _IM_MEASURE_CACHE = {}
 
 
@@ -171,6 +175,27 @@ def _session_name(session):
     return str(session.get("code") or session.get("slot") or "")
 
 
+def _implantacion_abierta(ticket, sessions):
+    """Return whether an implementation session still holds the ticket.
+
+    Before: ``sessions`` is the registry list and ``ticket`` is a full identifier;
+        row order is irrelevant.
+    During: inspect every matching ``implantacion`` row and treat an absent,
+        ``None``, empty, or unknown status as an open implantation.
+    After: return ``False`` only when none exists or all ended without delivery
+        (``SIN_ENTREGA``); otherwise return ``True``.
+    """
+    return any(
+        session.get("role") == "implantacion"
+        and _session_ticket(session) == _short_ticket(ticket)
+        and not str(session.get("status") or "")
+        .strip()
+        .casefold()
+        .startswith(SIN_ENTREGA)
+        for session in sessions
+    )
+
+
 def _flt_reasons(ficha_flt, flt_known, live_info):
     """Return FLT exclusion reasons for one candidate."""
     reasons = []
@@ -246,6 +271,8 @@ def _decision(row, sessions, open_tickets, fichas_dir, live_info):
         "dependencias_abiertas": open_dependencies,
         "flt_conflicto": flt_conflicto,
         "im_vivos": live_info["names"],
+        "encolada": bool(ENCOLADA_RE.search(row["title"])),
+        "implantacion_abierta": _implantacion_abierta(ticket, sessions),
         "tiene_brief": brief,
         "ready_con_brief": ready_con_brief,
         "lanzable": apta and flt_known and not flt_conflicto,
@@ -264,7 +291,9 @@ def cola_apta(backlog_path, registry_path, fichas_dir=None):
     During: read backlog and registry once, derive live IM FLTs, then evaluate
         every row in source order; no clock, network, global mutable state, or
         write operation is used.
-    After: return one dictionary with exactly the contract fields per row.
+    After: return one dictionary with exactly the contract fields per row. The
+        informative ``encolada`` and ``implantacion_abierta`` fields do not
+        change ``apta`` or ``motivos_no_apta``.
     """
     backlog = Path(backlog_path)
     registry = Path(registry_path)
@@ -303,12 +332,14 @@ def cola_apta(backlog_path, registry_path, fichas_dir=None):
 
 
 def medir_im(backlog_path, registry_path, fichas_dir=None):
-    """Measure IM-ready rows whose ficha header records conforming admission.
+    """Measure apt, enqueued rows without open implantation and with valid receipt.
 
     Before: ``backlog_path`` and ``registry_path`` identify readable sources,
         and ``fichas_dir`` contains the ficha files.
     During: fingerprint the sources, reuse a matching cached measurement, or
-        evaluate the queue and each candidate's admission annotation.
+        evaluate rows whose title is enqueued, have no open implantation, have
+        a known FLT, no conflict, and a current admission receipt; no brief is
+        required.
     After: return the admitted-row count, or ``None`` when a source cannot be
         measured safely.
     """
@@ -336,7 +367,8 @@ def medir_im(backlog_path, registry_path, fichas_dir=None):
             1
             for row in rows
             if row["apta"]
-            and row["tiene_brief"]
+            and row["encolada"]
+            and not row["implantacion_abierta"]
             and row["flt_conocido"]
             and not row["flt_conflicto"]
             and _ficha_admission_conforme(
