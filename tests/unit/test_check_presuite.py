@@ -1481,9 +1481,8 @@ def _run_ps11(root: Path) -> tuple[int, str, float]:
 
 
 def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
-    """m4-01: PS11 remains the final blocking step and is N/A for the motor."""
-    assert len(check_presuite.STEP_NAMES) == 17
-    assert check_presuite.STEP_NAMES[-1] == "PS11"
+    """m4-01: PS11 remains blocking and is N/A for the motor beside PS13."""
+    assert "PS11" in check_presuite.STEP_NAMES
     assert "PS11" in check_presuite.BLOCKING_STEPS
 
     monkeypatch.setattr(
@@ -1501,6 +1500,9 @@ def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
     )
     monkeypatch.setattr(
         check_presuite, "_ps10_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps13_observation", lambda *args: (0, "ok", 0.0)
     )
     monkeypatch.setattr(
         check_presuite,
@@ -6309,3 +6311,1107 @@ def test_582e_v10_receipt_without_state_path_suppresses_phrase(
     assert "hoja-memoria:" in first_output.out
     assert "PUSH " not in first_output.out
     assert "PUSH " in second_output.out
+
+
+def _370q_measurement(
+    root: Path,
+    sha: str,
+    *,
+    nodeids: list[str] | None = None,
+    statuses: dict[str, str] | None = None,
+    failed_test_ids: list[str] | None = None,
+    error_test_ids: list[str] | None = None,
+    status: str = "finished",
+    exit_code: object = 0,
+    leaks: list[object] | object | None = None,
+    suffix: str = "20261225T000000.000000Z-370q",
+) -> Path:
+    """Before: a PS13 rehearsal result is described by its measured fields.
+    During: write one realistic measurement artifact below the temporary root.
+    After: return the run directory used by the observation tests.
+    """
+    values = nodeids if nodeids is not None else ["tests/test_a.py::test_a"]
+    run_dir = root / ".agent" / "runtime" / "pytest-rehearsal" / f"run-{suffix}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    failed_ids = failed_test_ids if failed_test_ids is not None else []
+    error_ids = error_test_ids if error_test_ids is not None else []
+    if statuses is None:
+        failed_set = set(failed_ids)
+        error_set = set(error_ids)
+        actual_statuses = {
+            nodeid: (
+                "failed"
+                if nodeid in failed_set
+                else "error"
+                if nodeid in error_set
+                else "passed"
+            )
+            for nodeid in values
+        }
+    else:
+        actual_statuses = statuses
+    data = {
+        "tested_commit_sha": sha,
+        "interpreter_kind": "venv",
+        "collection_hash": "0" * 64,
+        "nodeids": values,
+        "statuses": actual_statuses,
+        "test_statuses": actual_statuses,
+        "status": status,
+        "exit_code": exit_code,
+        "passed": len(values),
+        "skipped": 0,
+        "failed_count": len(failed_ids),
+        "errors": len(error_ids),
+        "failed_test_ids": failed_ids,
+        "error_test_ids": error_ids,
+        "xdist": {"workers": 4},
+        "leaks": [] if leaks is None else leaks,
+        "xdist_inherit_attempts": [],
+        "sys_path_restored_total": 0,
+        "sys_path_restored": [],
+    }
+    (run_dir / "measurement.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8"
+    )
+    return run_dir
+
+
+def _370q_collect_output(nodeids: list[str]) -> str:
+    """Before: collection nodeids are known.
+    During: render the quiet pytest output consumed by the canonical parser.
+    After: return one nodeid per line plus the collection summary.
+    """
+    return "\n".join([*nodeids, f"{len(nodeids)} tests collected in 0.01s"]) + "\n"
+
+
+def _370q_declaration(
+    root: Path,
+    pipeline_id: str,
+    sha: str,
+    failed_test_ids: list[str],
+    *,
+    mutate: dict[str, object] | None = None,
+) -> Path:
+    """Before: PS-ensayo has red nodeids and an authority identity.
+    During: write a declaration with the production canonical SHA-256 recipe.
+    After: return the declaration JSON path for optional mutation.
+    """
+    path = (
+        root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline_id
+        / "declarations"
+        / "PS-ensayo.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, object] = {
+        "schema": "pipeline-phase-declaration-v1",
+        "pipeline_id": pipeline_id,
+        "phase": "PS-ensayo",
+        "verdict": "DECLARADO",
+        "target_guard": "check_presuite.py",
+        "target_sha": sha,
+        "reason": "usuario autoriza ensayo rojo",
+        "user_message_id": "4d00825b-04bb-41b1-a450-50f428d579e2",
+        "expires_at": "2099-12-31T00:00:00+00:00",
+        "failed_test_ids": failed_test_ids,
+    }
+    if mutate:
+        data.update(mutate)
+    canonical = dict(data)
+    data["sha256"] = hashlib.sha256(
+        json.dumps(
+            canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _370q_state(tmp_path: Path, pipeline_id: str = "p370q") -> dict[str, str]:
+    """Before: PS13 needs declaration routing from pipeline state.
+    During: point the declaration project root at a temporary destination.
+    After: return the minimal valid state projection.
+    """
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    return {"project_root": str(destination), "pipeline_id": pipeline_id}
+
+
+def _370q_patch_fake_collection(
+    monkeypatch, nodeids: list[str], *, rc: int = 0, output: str | None = None
+) -> None:
+    """Before: a PS13 test wants a deterministic collector boundary.
+    During: replace only the production subprocess seam with canned output.
+    After: future PS13 collection calls return the requested result.
+    """
+    collected = output if output is not None else _370q_collect_output(nodeids)
+    monkeypatch.setattr(
+        check_presuite,
+        "_run",
+        lambda argv, cwd, env: (rc, collected, 0.0),
+    )
+
+
+def test_370q_green_rehearsal_checks_same_sha_and_names_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """PS13 accepts a complete green rehearsal and names its run directory."""
+    sha = "a" * 40
+    run_dir = _370q_measurement(tmp_path, sha)
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 0
+    assert text.startswith("GREEN")
+    assert run_dir.name in text
+    assert "pruebas=1" in text
+
+
+@pytest.mark.parametrize("make_run", [False, True])
+def test_370q_missing_run_or_measurement_is_fail_closed(
+    tmp_path: Path, monkeypatch, make_run: bool
+) -> None:
+    """PS13 reports the exact recovery command when evidence is absent."""
+    sha = "a" * 40
+    if make_run:
+        (tmp_path / ".agent" / "runtime" / "pytest-rehearsal" / "run-empty").mkdir(
+            parents=True
+        )
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 1
+    assert "cd " + str(tmp_path) in text
+    assert (
+        f"{sys.executable} scripts/run_pytest_safe.py --level all --parallel-rehearsal"
+        in text.splitlines()
+    )
+    assert f"cd {tmp_path}" in text.splitlines()
+    assert sha in text
+    assert str(tmp_path / ".agent" / "runtime" / "pytest-rehearsal") in text
+
+
+def test_370q_other_sha_does_not_collect(tmp_path: Path, monkeypatch) -> None:
+    """An otherwise valid rehearsal for another commit cannot satisfy PS13."""
+    _370q_measurement(tmp_path, "b" * 40)
+    called = False
+
+    def fail_collect(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("no se debe recolectar")
+
+    monkeypatch.setattr(check_presuite, "_ps13_collect", fail_collect)
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, "a" * 40, None)
+
+    assert rc == 1
+    assert not called
+    assert "otro sha" in text
+    assert "run-20261225T000000.000000Z-370q" in text
+
+
+def test_370q_collection_missing_nodeid_blocks(tmp_path: Path, monkeypatch) -> None:
+    """A fresh collection nodeid absent from the rehearsal blocks PS13."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha, nodeids=["tests/test_a.py::test_a"])
+    _370q_patch_fake_collection(
+        monkeypatch, ["tests/test_a.py::test_a", "tests/test_b.py::test_b"]
+    )
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 1
+    assert "faltan 1 nodeids" in text
+    assert "tests/test_b.py::test_b" in text
+
+
+def _370q_real_project(tmp_path: Path) -> Path:
+    """Before: a temporary project must have an isolated pytest root.
+    During: create pytest.ini and two independent tests for real collection.
+    After: return the project root without touching the repository under test.
+    """
+    project = tmp_path / "real-project"
+    (project / "tests").mkdir(parents=True)
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (project / "tests" / "test_a.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8"
+    )
+    (project / "tests" / "test_b.py").write_text(
+        "def test_b():\n    assert True\n", encoding="utf-8"
+    )
+    return project
+
+
+def test_370q_real_collection_requires_all_nodeids(tmp_path: Path) -> None:
+    """Real collect-only output rejects a rehearsal that omitted test_b."""
+    project = _370q_real_project(tmp_path)
+    sha = "a" * 40
+    _370q_measurement(project, sha, nodeids=["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(project, ROOT, sha, None)
+
+    assert rc == 1
+    assert "tests/test_b.py::test_b" in text
+
+    _370q_measurement(
+        project,
+        sha,
+        nodeids=["tests/test_a.py::test_a", "tests/test_b.py::test_b"],
+        suffix="20261225T000001.000000Z-370q",
+    )
+    rc, text, _ = check_presuite._ps13_observation(project, ROOT, sha, None)
+
+    assert rc == 0
+    assert text.startswith("GREEN")
+
+
+def test_370q_real_collection_ignores_pytest_addopts_and_plugins(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Real collection removes inherited pytest options before measuring."""
+    project = _370q_real_project(tmp_path)
+    sha = "a" * 40
+    _370q_measurement(project, sha, nodeids=["tests/test_a.py::test_a"])
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--ignore=tests/test_b.py")
+    monkeypatch.setenv("PYTEST_PLUGINS", "missing_plugin_370q")
+
+    rc, text, _ = check_presuite._ps13_observation(project, ROOT, sha, None)
+
+    assert rc == 1
+    assert "tests/test_b.py::test_b" in text
+
+
+@pytest.mark.parametrize(
+    ("statuses", "nodeids", "expected"),
+    [
+        (
+            {"tests/test_a.py::test_a": "unknown"},
+            ["tests/test_a.py::test_a"],
+            "estado valido",
+        ),
+        (
+            {"tests/test_a.py::test_a": "failed"},
+            ["tests/test_a.py::test_a"],
+            "exit_code 0 con rojas",
+        ),
+        (
+            {"tests/test_a.py::test_a": "error"},
+            ["tests/test_a.py::test_a"],
+            "exit_code 0 con rojas",
+        ),
+        (
+            {"tests/test_a.py::test_a": "passed"},
+            ["tests/test_a.py::test_a", "tests/test_b.py::test_b"],
+            "nodeids sin estado valido",
+        ),
+        (
+            {"tests/test_a.py::test_a": ["passed"]},
+            ["tests/test_a.py::test_a"],
+            "nodeids sin estado valido",
+        ),
+    ],
+)
+def test_370q_statuses_are_checked_and_red_statuses_are_unioned(
+    tmp_path: Path,
+    monkeypatch,
+    statuses: dict[str, str],
+    nodeids: list[str],
+    expected: str,
+) -> None:
+    """PS13 rejects missing states and derives reds from failed/error statuses."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha, nodeids=nodeids, statuses=statuses)
+    _370q_patch_fake_collection(monkeypatch, nodeids)
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 1
+    assert expected in text
+
+
+def test_370q_leaks_are_named(tmp_path: Path, monkeypatch) -> None:
+    """Any rehearsal leak remains blocking and is included in evidence."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha, leaks=["runtime leak 370q"])
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 1
+    assert "runtime leak 370q" in text
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code", "expected"),
+    [
+        ("aborted", 0, "status no es finished"),
+        ("finished", 2, "exit_code invalido"),
+        ("finished", 1, "exit_code 1 sin rojas"),
+        ("finished", False, "exit_code invalido"),
+    ],
+)
+def test_370q_invalid_finish_and_exit_states_block(
+    tmp_path: Path,
+    monkeypatch,
+    status: str,
+    exit_code: object,
+    expected: str,
+) -> None:
+    """PS13 rejects aborted, invalid, and redless nonzero rehearsal states."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha, status=status, exit_code=exit_code)
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 1
+    assert expected in text
+
+
+def test_370q_red_without_declaration_explains_authority_and_hash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Undeclared reds expose all declaration fields and the canonical hash recipe."""
+    sha = "a" * 40
+    first = "tests/test_a.py::test_a"
+    second = "tests/test_b.py::test_b"
+    _370q_measurement(
+        tmp_path,
+        sha,
+        nodeids=[first, second],
+        failed_test_ids=[first],
+        error_test_ids=[second],
+        exit_code=1,
+    )
+    _370q_patch_fake_collection(monkeypatch, [first, second])
+    state = _370q_state(tmp_path)
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, state)
+
+    assert rc == 1
+    assert first in text
+    assert second in text
+    assert (
+        str(
+            tmp_path
+            / "destination"
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / "p370q"
+            / "declarations"
+            / "PS-ensayo.json"
+        )
+        in text
+    )
+    assert "json=" in text
+    assert '"schema": "pipeline-phase-declaration-v1"' in text
+    assert '"pipeline_id": "p370q"' in text
+    assert '"phase": "PS-ensayo"' in text
+    assert '"verdict": "DECLARADO"' in text
+    assert '"target_guard": "check_presuite.py"' in text
+    assert f'"target_sha": "{sha}"' in text
+    assert '"reason": "texto no vacio"' in text
+    assert '"user_message_id": "UUID autorizado por usuario"' in text
+    assert '"expires_at": "ISO-8601 en UTC y futura"' in text
+    assert '"sha256": "SHA-256 canonico del JSON sin sha256"' in text
+    assert f'"failed_test_ids": ["{first}", "{second}"]' in text
+    assert "SHA-256 del JSON" in text
+    assert "messageId" in text
+
+
+def test_370q_red_with_covering_declaration_is_declared(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A valid declaration covers every red and preserves the green census gate."""
+    sha = "a" * 40
+    red = "tests/test_a.py::test_a"
+    _370q_measurement(tmp_path, sha, failed_test_ids=[red], exit_code=1)
+    state = _370q_state(tmp_path)
+    _370q_declaration(tmp_path / "destination", "p370q", sha, [red])
+    _370q_patch_fake_collection(monkeypatch, [red])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, state)
+
+    assert rc == 0
+    assert text.startswith("DECLARADO")
+    assert red in text
+    assert "usuario autoriza ensayo rojo" in text
+    assert "4d00825b-04bb-41b1-a450-50f428d579e2" in text
+
+
+def test_370q_declaration_must_cover_every_red(tmp_path: Path, monkeypatch) -> None:
+    """A declaration that omits one red names only that uncovered red."""
+    sha = "a" * 40
+    first = "tests/test_a.py::test_a"
+    second = "tests/test_b.py::test_b"
+    _370q_measurement(
+        tmp_path,
+        sha,
+        nodeids=[first, second],
+        statuses={first: "failed", second: "failed"},
+        failed_test_ids=[first, second],
+        exit_code=1,
+    )
+    state = _370q_state(tmp_path)
+    _370q_declaration(tmp_path / "destination", "p370q", sha, [first])
+    _370q_patch_fake_collection(monkeypatch, [first, second])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, state)
+
+    assert rc == 1
+    assert "rojas no cubiertas: ['tests/test_b.py::test_b']" in text
+    assert "tests/test_a.py::test_a']" not in text.split("rojas no cubiertas:", 1)[1]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        ({"target_sha": "b" * 40}, "sha objetivo distinto"),
+        ({"expires_at": "2000-01-01T00:00:00+00:00"}, "expiry expirado"),
+        ({"user_message_id": ""}, "uuid invalido"),
+        ({"_remove_user_message": True}, "user_message_id ausente"),
+        ({"failed_test_ids": []}, "failed_test_ids debe"),
+        ({"_remove_failed": True}, "failed_test_ids ausente"),
+        ({"_bad_hash": True}, "hash no coincide"),
+    ],
+)
+def test_370q_invalid_declarations_are_reported(
+    tmp_path: Path, monkeypatch, mutate: dict[str, object], expected: str
+) -> None:
+    """Each declaration boundary fails for its own reason."""
+    sha = "a" * 40
+    red = "tests/test_a.py::test_a"
+    _370q_measurement(tmp_path, sha, failed_test_ids=[red], exit_code=1)
+    state = _370q_state(tmp_path)
+    path = _370q_declaration(tmp_path / "destination", "p370q", sha, [red])
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mutation = dict(mutate)
+    if mutation.pop("_remove_failed", False):
+        data.pop("failed_test_ids")
+    if mutation.pop("_remove_user_message", False):
+        data.pop("user_message_id")
+    if mutation.pop("_bad_hash", False):
+        data["sha256"] = "b" * 64
+    else:
+        data.update(mutation)
+        if "sha256" not in mutation:
+            canonical = dict(data)
+            canonical.pop("sha256", None)
+            data["sha256"] = hashlib.sha256(
+                json.dumps(
+                    canonical,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _370q_patch_fake_collection(monkeypatch, [red])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, state)
+
+    assert rc == 1
+    assert expected in text
+
+
+@pytest.mark.parametrize(
+    ("bad_kind", "expected"),
+    [
+        ("leaks", "leak-370q"),
+        ("partial", "faltan 1 nodeids"),
+        ("aborted", "status no es finished"),
+        ("exit2", "exit_code invalido"),
+        ("missing_status", "nodeids sin estado valido"),
+        ("status_red", "rojas no cubiertas"),
+    ],
+)
+def test_370q_declaration_never_forgives_measurement_contract(
+    tmp_path: Path, monkeypatch, bad_kind: str, expected: str
+) -> None:
+    """A valid authority declaration cannot forgive a non-green measurement."""
+    sha = "a" * 40
+    red = "tests/test_a.py::test_a"
+    nodeids = (
+        [red, "tests/test_b.py::test_b"]
+        if bad_kind in {"partial", "missing_status", "status_red"}
+        else [red]
+    )
+    kwargs: dict[str, object] = {"failed_test_ids": [red], "exit_code": 1}
+    if bad_kind == "leaks":
+        kwargs.update(leaks=["leak-370q"])
+    elif bad_kind == "partial":
+        nodeids = [red]
+    elif bad_kind == "aborted":
+        kwargs.update(status="aborted")
+    elif bad_kind == "exit2":
+        kwargs["exit_code"] = 2
+    elif bad_kind == "missing_status":
+        kwargs["statuses"] = {red: "passed"}
+    elif bad_kind == "status_red":
+        kwargs.update(
+            exit_code=1,
+            statuses={red: "passed", "tests/test_b.py::test_b": "failed"},
+        )
+    _370q_measurement(tmp_path, sha, nodeids=nodeids, **kwargs)
+    state = _370q_state(tmp_path)
+    _370q_declaration(tmp_path / "destination", "p370q", sha, [red])
+    collection_nodeids = [red, "tests/test_b.py::test_b"]
+    if bad_kind == "partial":
+        collection_nodeids = [red, "tests/test_b.py::test_b"]
+    else:
+        collection_nodeids = nodeids
+    _370q_patch_fake_collection(monkeypatch, collection_nodeids)
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, state)
+
+    assert rc == 1
+    assert not text.startswith("DECLARADO")
+    assert expected in text
+
+
+@pytest.mark.parametrize(
+    ("older_red", "newer_red", "expected"),
+    [(False, True, 1), (True, False, 0), (False, False, 0)],
+)
+def test_370q_newest_same_sha_run_wins(
+    tmp_path: Path, monkeypatch, older_red: bool, newer_red: bool, expected: int
+) -> None:
+    """PS13 uses the newest same-SHA run and ignores a newer other-SHA run."""
+    sha = "a" * 40
+    red = "tests/test_a.py::test_a"
+    _370q_measurement(
+        tmp_path,
+        sha,
+        failed_test_ids=[red] if older_red else [],
+        exit_code=1 if older_red else 0,
+        suffix="20261225T000001.000000Z-370q",
+    )
+    _370q_measurement(
+        tmp_path,
+        sha,
+        failed_test_ids=[red] if newer_red else [],
+        exit_code=1 if newer_red else 0,
+        suffix="20261225T000002.000000Z-370q",
+    )
+    if not newer_red and not older_red:
+        _370q_measurement(
+            tmp_path,
+            "b" * 40,
+            suffix="20261225T000003.000000Z-other",
+        )
+    _370q_patch_fake_collection(monkeypatch, [red])
+
+    rc, _, _ = check_presuite._ps13_observation(
+        tmp_path, ROOT, sha, _370q_state(tmp_path)
+    )
+
+    assert rc == expected
+
+
+@pytest.mark.parametrize("corrupt", ["json", "list"])
+def test_370q_newer_unreadable_measurement_is_no_verificable(
+    tmp_path: Path, monkeypatch, corrupt: str
+) -> None:
+    """A newer corrupt measurement blocks before any older run can satisfy PS13."""
+    sha = "a" * 40
+    green = _370q_measurement(tmp_path, sha, suffix="20261225T000001.000000Z-370q")
+    newer = (
+        tmp_path
+        / ".agent"
+        / "runtime"
+        / "pytest-rehearsal"
+        / "run-20261225T000002.000000Z-370q"
+    )
+    newer.mkdir()
+    (newer / "measurement.json").write_text(
+        "{" if corrupt == "json" else "[]", encoding="utf-8"
+    )
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 3
+    assert str(newer / "measurement.json") in text
+    assert green.name not in text
+
+
+def test_370q_unreadable_only_measurement_is_no_verificable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A corrupt sole measurement is never treated as missing or green."""
+    run_dir = tmp_path / ".agent" / "runtime" / "pytest-rehearsal" / "run-only"
+    run_dir.mkdir(parents=True)
+    path = run_dir / "measurement.json"
+    path.write_text("{", encoding="utf-8")
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, "a" * 40, None)
+
+    assert rc == 3
+    assert str(path) in text
+
+
+def test_370q_older_unreadable_measurement_is_ignored_after_match(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An older corrupt run cannot poison a newer matching run."""
+    sha = "a" * 40
+    green = _370q_measurement(tmp_path, sha, suffix="20261225T000002.000000Z-370q")
+    older = (
+        tmp_path
+        / ".agent"
+        / "runtime"
+        / "pytest-rehearsal"
+        / "run-20261225T000001.000000Z-370q"
+    )
+    older.mkdir()
+    (older / "measurement.json").write_text("{", encoding="utf-8")
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 0
+    assert green.name in text
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("rc1", "recoleccion fallo rc=1"),
+        ("rc124", "recoleccion fallo rc=124"),
+        ("empty", "recoleccion sin nodeids"),
+        ("load", "no se puede medir"),
+        ("parser", "parser de recoleccion rechazo"),
+    ],
+)
+def test_370q_collection_failures_are_no_verificable(
+    tmp_path: Path, monkeypatch, mode: str, expected: str
+) -> None:
+    """Every collection failure mode returns rc 3 with bounded evidence."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha)
+    if mode == "load":
+        monkeypatch.setattr(
+            check_presuite,
+            "_load_script",
+            lambda *args: (_ for _ in ()).throw(ImportError("fallo 370q")),
+        )
+    elif mode == "parser":
+        nodeid = "tests/test_a.py::test_a"
+        _370q_patch_fake_collection(
+            monkeypatch,
+            [],
+            output=f"{nodeid}\n{nodeid}\n2 tests collected in 0.01s\n",
+        )
+    else:
+        rc = {"rc1": 1, "rc124": 124, "empty": 0}[mode]
+        output = "sin nodeids" if mode == "empty" else "detalle de salida"
+        _370q_patch_fake_collection(monkeypatch, [], rc=rc, output=output)
+
+    actual, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert actual == 3
+    assert expected in text
+
+
+def test_370q_empty_sha_is_no_verificable_without_collecting(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An empty target SHA stops PS13 before filesystem selection or collection."""
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps13_collect",
+        lambda *args: (_ for _ in ()).throw(AssertionError("no collect")),
+    )
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, "", None)
+
+    assert rc == 3
+    assert "sha vacio" in text
+
+
+@pytest.mark.parametrize("project_root", ["", "   ", "."])
+def test_370q_invalid_state_root_never_uses_current_directory(
+    tmp_path: Path, monkeypatch, project_root: str
+) -> None:
+    """Red rehearsals reject empty or relative declaration roots fail-closed."""
+    sha = "a" * 40
+    red = "tests/test_a.py::test_a"
+    _370q_measurement(tmp_path, sha, failed_test_ids=[red], exit_code=1)
+    _370q_patch_fake_collection(monkeypatch, [red])
+    state = {"project_root": project_root, "pipeline_id": "p370q"}
+    current = tmp_path / "current-declaration"
+    current.mkdir()
+    _370q_declaration(current, "p370q", sha, [red])
+    monkeypatch.chdir(current)
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, state)
+
+    assert rc == 3
+    assert "project_root" in text
+
+
+def test_370q_none_state_is_no_verificable(tmp_path: Path, monkeypatch) -> None:
+    """A red rehearsal without state cannot consult the current directory."""
+    sha = "a" * 40
+    red = "tests/test_a.py::test_a"
+    _370q_measurement(tmp_path, sha, failed_test_ids=[red], exit_code=1)
+    _370q_patch_fake_collection(monkeypatch, [red])
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 3
+    assert "state no es un objeto" in text
+
+
+def test_370q_step_exists_blocks_and_writes_ps13_log(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """PS13 is blocking and a motor run without rehearsal fails only at PS13."""
+    assert "PS13" in check_presuite.STEP_NAMES
+    assert "PS13" in check_presuite.BLOCKING_STEPS
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_run", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_run_precommit_prepush",
+        lambda *args: (0, "ok", 0.0),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps6a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps6b_observation",
+        lambda *args, **kwargs: (0, "ok", 0.0),
+    )
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps10_observation",
+        lambda *args: (0, "ok", 0.0),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    evidence = tmp_path / "presuite" / "motor"
+
+    rc = check_presuite.run_ps("motor", tmp_path, ROOT, "a" * 40, evidence, {})
+
+    output = capsys.readouterr().out
+    assert rc == 1
+    assert "VERDICT: FAIL" in output
+    assert (evidence / "PS13.log").exists()
+    sidecar = json.loads((evidence / "ps-result-v1.json").read_text(encoding="utf-8"))
+    assert [
+        step["name"] for step in sidecar["steps"] if step["verdict"] != "GREEN"
+    ] == ["PS13"]
+    assert f"cd {tmp_path}" in (evidence / "PS13.log").read_text(encoding="utf-8")
+
+
+def test_370q_destination_does_not_call_ps13(tmp_path: Path, monkeypatch) -> None:
+    """PS13 is not applicable in the destination step map."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("PS13 no aplica al destino")
+
+    monkeypatch.setattr(check_presuite, "_ps13_observation", fail)
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps0a_observation",
+        lambda *args: (0, "ok", 0.0),
+    )
+
+    result = check_presuite._step_commands(
+        "destino", tmp_path, ROOT, "a" * 40, {"pipeline_id": "p370q"}
+    )
+
+    assert result["PS13"] == (0, "not-applicable", 0.0)
+
+
+def test_370q_observation_does_not_write_runtime(tmp_path: Path, monkeypatch) -> None:
+    """Simulated collection leaves the project runtime byte-for-byte unchanged."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha)
+    _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+    runtime = tmp_path / ".agent" / "runtime"
+    before = {
+        path.relative_to(tmp_path).as_posix(): path.read_bytes()
+        for path in runtime.rglob("*")
+        if path.is_file()
+    }
+
+    rc, _, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    after = {
+        path.relative_to(tmp_path).as_posix(): path.read_bytes()
+        for path in runtime.rglob("*")
+        if path.is_file()
+    }
+    assert rc == 0
+    assert before == after
+
+
+def test_370q_real_collection_uses_external_safe_runtime(tmp_path: Path) -> None:
+    """Real collection keeps a conftest runtime write in the temporary sandbox."""
+    project = _370q_real_project(tmp_path)
+    (project / "tests" / "conftest.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "if 'PYTEST_SAFE_REHEARSAL_ROOT' not in os.environ:\n"
+        "    path = Path('.agent/runtime/pytest-safe/unsafe')\n"
+        "    path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    path.write_text('bad')\n",
+        encoding="utf-8",
+    )
+    sha = "a" * 40
+    _370q_measurement(
+        project,
+        sha,
+        nodeids=["tests/test_a.py::test_a", "tests/test_b.py::test_b"],
+    )
+    runtime = project / ".agent" / "runtime"
+    before = {
+        path.relative_to(project).as_posix(): path.read_bytes()
+        for path in runtime.rglob("*")
+        if path.is_file()
+    }
+
+    rc, _, _ = check_presuite._ps13_observation(project, ROOT, sha, None)
+
+    after = {
+        path.relative_to(project).as_posix(): path.read_bytes()
+        for path in runtime.rglob("*")
+        if path.is_file()
+    }
+    assert rc == 0
+    assert before == after
+
+
+def test_370q_collection_environment_is_sanitized(tmp_path: Path, monkeypatch) -> None:
+    """PS13 strips routing and pytest options while preserving os.environ."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha)
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path / "other"))
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--ignore=bad")
+    monkeypatch.setenv("PYTEST_PLUGINS", "bad_plugin")
+    seen: dict[str, object] = {}
+    output = _370q_collect_output(["tests/test_a.py::test_a"])
+
+    def capture(argv, cwd, env):
+        seen["argv"] = argv
+        seen["env"] = env
+        return 0, output, 0.0
+
+    before = dict(os.environ)
+    monkeypatch.setattr(check_presuite, "_run", capture)
+    rc, _, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    argv = seen["argv"]
+    env = seen["env"]
+    assert rc == 0
+    assert argv[2:5] == ["pytest", "--collect-only", "-q"]
+    assert argv.count("-q") == 1
+    assert "AGENT_PROJECT_ROOT" not in env
+    assert "PYTEST_ADDOPTS" not in env
+    assert "PYTEST_PLUGINS" not in env
+    assert argv[0] == sys.executable
+    for name in (
+        "PYTEST_SAFE_REHEARSAL_ROOT",
+        "PYTEST_SAFE_HEARTBEAT_DIR",
+        "PYTEST_SAFE_LIVE_STATE_GUARD_DIR",
+    ):
+        safe_path = Path(env[name])
+        assert safe_path.is_absolute()
+        assert tmp_path not in safe_path.parents
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("probe_result", [True, False])
+def test_370q_collection_uses_root_venv_probe_without_resolve_interpreter(
+    tmp_path: Path, monkeypatch, probe_result: bool
+) -> None:
+    """PS13 selects the root venv only after its probe, never the resolver."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha)
+    venv_python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("double", encoding="utf-8")
+    other_python = str(tmp_path / "resolver-python.exe")
+    seen: dict[str, object] = {}
+    resolve_calls = 0
+    real_load_script = check_presuite._load_script
+
+    def resolve_test_interpreter():
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return other_python
+
+    class RunnerDouble:
+        @staticmethod
+        def _venv_python(root):
+            return venv_python
+
+        @staticmethod
+        def probe_pytest(interpreter):
+            return probe_result
+
+        @staticmethod
+        def normalize_pytest_args(raw_args, level):
+            return []
+
+        @staticmethod
+        def _without_verbosity(args):
+            return args
+
+        @staticmethod
+        def resolve_test_interpreter():
+            return resolve_test_interpreter()
+
+    def load_script(script_root, relative, name):
+        if relative == "scripts/run_pytest_safe.py":
+            return RunnerDouble()
+        return real_load_script(script_root, relative, name)
+
+    def capture(argv, cwd, env):
+        seen["argv"] = argv
+        return 0, _370q_collect_output(["tests/test_a.py::test_a"]), 0.0
+
+    monkeypatch.setattr(check_presuite, "_load_script", load_script)
+    monkeypatch.setattr(check_presuite, "_run", capture)
+
+    rc, _, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 0
+    assert seen["argv"][0] == (str(venv_python) if probe_result else sys.executable)
+    assert seen["argv"][0] != other_python
+    assert resolve_calls == 0
+
+
+def test_370q_measurement_directory_and_null_declaration_root_are_no_verificable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A measurement directory and a NUL declaration root both fail safely."""
+    sha = "a" * 40
+    _370q_measurement(tmp_path, sha, suffix="20261225T000001.000000Z-370q")
+    newer = (
+        tmp_path
+        / ".agent"
+        / "runtime"
+        / "pytest-rehearsal"
+        / "run-20261225T000002.000000Z-370q"
+    )
+    (newer / "measurement.json").mkdir(parents=True)
+
+    rc, text, _ = check_presuite._ps13_observation(tmp_path, ROOT, sha, None)
+
+    assert rc == 3
+    assert str(newer / "measurement.json") in text
+
+    red = "tests/test_a.py::test_a"
+    null_root = tmp_path / "null-root"
+    _370q_measurement(
+        null_root,
+        sha,
+        failed_test_ids=[red],
+        exit_code=1,
+        suffix="20261225T000003.000000Z-370q",
+    )
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    state = {
+        "project_root": str(destination) + "\x00bad",
+        "pipeline_id": "p370q",
+    }
+
+    rc, text, _ = check_presuite._ps13_observation(null_root, ROOT, sha, state)
+
+    assert rc == 3
+    assert "ValueError" in text
+
+
+@pytest.mark.parametrize("phase", ["K", "L2", "PS0b-role"])
+def test_370q_other_declaration_phases_keep_existing_contract(
+    tmp_path: Path, phase: str
+) -> None:
+    """Existing declaration phases remain valid without failed_test_ids."""
+    sha = "a" * 40
+    path = (
+        tmp_path
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / "p370q"
+        / "declarations"
+        / f"{phase}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, object] = {
+        "schema": "pipeline-phase-declaration-v1",
+        "pipeline_id": "p370q",
+        "phase": phase,
+        "verdict": "DECLARADO",
+        "target_guard": {
+            "K": "check_retro_p13.py",
+            "L2": "check_pipeline_residues.py",
+            "PS0b-role": "check_manager_role_for_suite.py",
+        }[phase],
+        "target_sha": sha,
+        "reason": "motivo 370q",
+        "user_message_id": "6f9da5e3-455c-41de-a4f2-09317e3ef1d7",
+        "expires_at": "2099-12-31T00:00:00+00:00",
+    }
+    if phase == "PS0b-role":
+        data.update(repo="destino", scope="PS0b-role")
+    data["sha256"] = hashlib.sha256(
+        json.dumps(
+            data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = check_presuite.declared_phase.load_and_validate(
+        tmp_path, "p370q", phase, sha
+    )
+
+    assert result.ok
+
+
+def test_370q_failed_test_ids_is_required_only_for_ensayo(tmp_path: Path) -> None:
+    """PS-ensayo requires nonempty failed_test_ids while other phases do not."""
+    sha = "a" * 40
+    path = _370q_declaration(tmp_path, "p370q", sha, [])
+
+    result = check_presuite.declared_phase.load_and_validate(
+        tmp_path, "p370q", "PS-ensayo", sha
+    )
+
+    assert not result.ok
+    assert "failed_test_ids" in result.reason
+    assert path.exists()

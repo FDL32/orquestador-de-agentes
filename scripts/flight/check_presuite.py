@@ -2,8 +2,9 @@
 
 Before: the caller supplies a repository, the tested SHA and a read-only state
 file using the interface documented by the pipeline runner.
-During: execute every PS step, persist complete step output beside the state,
-or compose a PP receipt from the existing state and repository observations.
+During: execute every PS step, including the motor-only PS13 rehearsal check,
+    persist complete step output beside the state, or compose a PP receipt from
+    the existing state and repository observations.
 After: print one aggregate verdict and one STEP line per PS step without
 modifying the supplied state file.
 """
@@ -60,6 +61,7 @@ STEP_NAMES = (
     "PS9",
     "PS10",
     "PS11",
+    "PS13",
 )
 BLOCKING_STEPS = set(STEP_NAMES) - {"PS6a", "PS6b", "PS10"}
 BINARY_VERDICT_STEPS = frozenset({"PS2"})
@@ -836,6 +838,434 @@ def _ps11_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
     return 0, "GREEN: PS11 riesgo rojo de suite sin violaciones", duration
 
 
+def _ps13_command_help(root: Path) -> str:
+    """Before: PS13 has a repository root and needs a reproducible recovery hint.
+    During: render the exact rehearsal command and its environment constraints.
+    After: return the same self-service instructions for every relevant failure.
+    """
+    return (
+        f"cd {root}\n"
+        f"{sys.executable} scripts/run_pytest_safe.py --level all --parallel-rehearsal\n"
+        "sin AGENT_PROJECT_ROOT, PYTHONIOENCODING ni PYTHONUTF8 en el entorno\n"
+        "resume del cierre\n"
+        "un ensayo del mismo commit hecho en otro clon vale copiando su carpeta "
+        "run-* entera a la carpeta mirada"
+    )
+
+
+def _ps13_failure(root: Path, reason: str) -> str:
+    """Before: PS13 has a fail-closed reason.
+    During: append the exact operator recovery instructions.
+    After: return a Spanish evidence string suitable for PS13.log.
+    """
+    return f"{reason}\n{_ps13_command_help(root)}"
+
+
+def _ps13_tail(output: object, limit: int = 20) -> str:
+    """Before: a collector produced arbitrary combined output.
+    During: keep only a bounded suffix for evidence and diagnostics.
+    After: return a non-empty, bounded textual tail without raising.
+    """
+    text = output if isinstance(output, str) else str(output)
+    lines = text.splitlines()
+    tail = " | ".join(lines[-limit:])
+    return tail[-3000:] or "sin salida"
+
+
+def _ps13_find_measurement(  # noqa: C901
+    root: Path, sha: str
+) -> tuple[int, str, Path | None, dict[str, Any] | None]:
+    """Before: root and the candidate SHA identify the rehearsal evidence area.
+    During: inspect run directories newest-first and stop at the first matching
+        readable measurement, ignoring older runs after that match.
+    After: return the selected measurement or a typed absence/corruption reason.
+    """
+    rehearsal_root = root / ".agent" / "runtime" / "pytest-rehearsal"
+    if not sha:
+        return 3, "NO_VERIFICABLE: sha vacio", None, None
+    try:
+        runs = sorted(
+            (path for path in rehearsal_root.glob("run-*") if path.is_dir()),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+    except OSError as exc:
+        return (
+            3,
+            f"NO_VERIFICABLE: no se pudo mirar {rehearsal_root}: {exc}",
+            None,
+            None,
+        )
+    if not runs:
+        return (
+            1,
+            f"no hay carpetas de ensayo en {rehearsal_root} para sha {sha}",
+            None,
+            None,
+        )
+
+    measurements: list[tuple[Path, Path, object]] = []
+    other_shas: list[str] = []
+    for run_dir in runs:
+        measurement_path = run_dir / "measurement.json"
+        if not measurement_path.exists():
+            continue
+        try:
+            raw = json.loads(measurement_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            return (
+                3,
+                f"NO_VERIFICABLE: measurement ilegible {measurement_path}: "
+                f"{type(exc).__name__}: {exc}",
+                None,
+                None,
+            )
+        if not isinstance(raw, dict):
+            return (
+                3,
+                f"NO_VERIFICABLE: measurement invalido {measurement_path}: "
+                "la raiz no es un objeto",
+                None,
+                None,
+            )
+        measurements.append((run_dir, measurement_path, raw))
+        tested_sha = raw.get("tested_commit_sha")
+        if tested_sha == sha:
+            return 0, "", run_dir, raw
+        other_shas.append(f"{run_dir.name}={tested_sha!r}")
+
+    if not measurements:
+        reason = f"no hay measurement.json legibles en {rehearsal_root} para sha {sha}"
+    elif other_shas:
+        reason = "solo hay ensayos de otro sha: " + ", ".join(other_shas)
+    else:
+        reason = f"no hay medicion para sha {sha} en {rehearsal_root}"
+    return 1, f"{reason}; carpeta mirada={rehearsal_root}; sha={sha}", None, None
+
+
+def _ps13_measurement_errors(measurement: dict[str, Any]) -> list[str]:  # noqa: C901
+    """Before: measurement is a decoded JSON object.
+    During: evaluate every PS13 structural condition without trusting types.
+    After: return all invalid conditions as Spanish evidence labels.
+    """
+    errors: list[str] = []
+    if measurement.get("status") != "finished":
+        errors.append(f"status no es finished: {measurement.get('status')!r}")
+    exit_code = measurement.get("exit_code")
+    if type(exit_code) is not int or exit_code not in (0, 1):
+        errors.append(f"exit_code invalido: {exit_code!r}")
+    leaks = measurement.get("leaks")
+    if not isinstance(leaks, list):
+        errors.append("leaks no es una lista")
+    elif leaks:
+        errors.append(f"leaks no vacias: {leaks!r}")
+    for field in ("failed_test_ids", "error_test_ids"):
+        value = measurement.get(field)
+        if not isinstance(value, list) or any(
+            not isinstance(item, str) for item in value
+        ):
+            errors.append(f"{field} no es una lista de cadenas")
+    nodeids = measurement.get("nodeids")
+    if (
+        not isinstance(nodeids, list)
+        or not nodeids
+        or any(not isinstance(nodeid, str) for nodeid in nodeids)
+    ):
+        errors.append("nodeids no es una lista no vacia de cadenas")
+    statuses = measurement.get("statuses")
+    if not isinstance(statuses, dict):
+        errors.append("statuses no es un objeto")
+    elif isinstance(nodeids, list) and all(
+        isinstance(nodeid, str) for nodeid in nodeids
+    ):
+        invalid = [
+            nodeid
+            for nodeid in nodeids
+            if statuses.get(nodeid) not in ("passed", "skipped", "failed", "error")
+        ]
+        if invalid:
+            errors.append(
+                f"nodeids sin estado valido: {len(invalid)}; ejemplo={invalid[0]}"
+            )
+    return errors
+
+
+def _ps13_reds(measurement: dict[str, Any]) -> list[str]:
+    """Before: PS13 structural validation has already succeeded.
+    During: merge explicit and status-derived failures in stable order.
+    After: return each red nodeid once.
+    """
+    reds: list[str] = []
+    seen: set[str] = set()
+    for field in ("failed_test_ids", "error_test_ids"):
+        for nodeid in measurement[field]:
+            if nodeid not in seen:
+                reds.append(nodeid)
+                seen.add(nodeid)
+    for nodeid, status in measurement["statuses"].items():
+        if status in ("failed", "error") and nodeid not in seen:
+            reds.append(nodeid)
+            seen.add(nodeid)
+    return reds
+
+
+def _ps13_state_context(
+    state: dict[str, Any] | None, reds: list[str]
+) -> tuple[Path | None, str | None, str | None]:
+    """Before: red rehearsal results may require a human declaration.
+    During: validate the state-carried absolute project root and pipeline id.
+    After: return trusted declaration inputs or a fail-closed reason.
+    """
+    if not isinstance(state, dict):
+        return (
+            None,
+            None,
+            f"state no es un objeto; faltan project_root y pipeline_id; rojas={reds}",
+        )
+    project_root = state.get("project_root")
+    pipeline_id = state.get("pipeline_id")
+    if not isinstance(project_root, str) or not project_root.strip():
+        return None, None, f"project_root falta o no es una ruta absoluta; rojas={reds}"
+    try:
+        project_path = Path(project_root)
+        absolute = project_path.is_absolute()
+    except (OSError, ValueError) as exc:
+        return (
+            None,
+            None,
+            f"project_root no es una ruta valida: {type(exc).__name__}: {exc}; "
+            f"rojas={reds}",
+        )
+    if not absolute:
+        return None, None, f"project_root falta o no es una ruta absoluta; rojas={reds}"
+    if not isinstance(pipeline_id, str) or not pipeline_id.strip():
+        return None, None, f"pipeline_id falta o esta vacio; rojas={reds}"
+    return project_path, pipeline_id, None
+
+
+def _ps13_declaration_detail(
+    reds: list[str],
+    declaration: Any,
+    reason: str,
+    pipeline_id: str,
+    sha: str,
+) -> str:
+    """Before: a declaration result and rehearsal reds need an auditable reason.
+    During: render the exact artifact path, canonical fields, hash recipe, and
+        user authority without accepting the declaration.
+    After: return a complete explanation for a red PS13 result.
+    """
+    values = {
+        "schema": declared_phase.SCHEMA,
+        "pipeline_id": pipeline_id,
+        "phase": declared_phase.PS_ENSAYO_PHASE,
+        "verdict": "DECLARADO",
+        "target_guard": declared_phase.PHASE_GUARDS[declared_phase.PS_ENSAYO_PHASE],
+        "target_sha": sha,
+        "reason": "texto no vacio",
+        "user_message_id": "UUID autorizado por usuario",
+        "expires_at": "ISO-8601 en UTC y futura",
+        "sha256": "SHA-256 canonico del JSON sin sha256",
+        "failed_test_ids": reds,
+    }
+    path = getattr(declaration, "path", "<ruta no disponible>")
+    return (
+        f"{reason}; rojas={reds}; json={path}; campos="
+        f"{json.dumps(values, ensure_ascii=False, sort_keys=True)}; "
+        "sha256=SHA-256 del JSON sin el campo sha256, UTF-8, claves ordenadas, "
+        "separadores , y : sin espacios, ensure_ascii=False; "
+        "debe autorizarlo el usuario con su messageId"
+    )
+
+
+def _ps13_collect(root: Path, motor_root: Path) -> tuple[int, str, list[str]]:
+    """Before: all prior PS13 checks passed and collection may be measured.
+    During: load the canonical runner and parser, collect in a temporary safe
+        environment, and never inherit destination routing or pytest options.
+    After: return collection status, bounded evidence, and collected nodeids.
+    """
+    try:
+        runner = _load_script(
+            motor_root,
+            _script_path("scripts", "run_pytest_safe.py"),
+            "run_pytest_safe_ps13",
+        )
+        shard_plan = _load_script(
+            motor_root,
+            _script_path("scripts", "suite_shard_plan.py"),
+            "suite_shard_plan_ps13",
+        )
+        pytest_args = runner._without_verbosity(runner.normalize_pytest_args([], "all"))
+        candidate = runner._venv_python(root)
+        interpreter = (
+            str(candidate)
+            if candidate is not None and runner.probe_pytest(str(candidate))
+            else sys.executable
+        )
+        argv = [
+            interpreter,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            *pytest_args,
+        ]
+        env = os.environ.copy()
+        for name in list(env):
+            if name == "AGENT_PROJECT_ROOT" or name.startswith("PYTEST_"):
+                env.pop(name, None)
+        with tempfile.TemporaryDirectory(
+            prefix="ps13-", ignore_cleanup_errors=True
+        ) as temporary:
+            sandbox_root = Path(temporary).resolve()
+            env.update(
+                {
+                    "PYTEST_SAFE_REHEARSAL_ROOT": str(sandbox_root),
+                    "PYTEST_SAFE_HEARTBEAT_DIR": str(
+                        (sandbox_root / "heartbeats").resolve()
+                    ),
+                    "PYTEST_SAFE_LIVE_STATE_GUARD_DIR": str(
+                        (sandbox_root / "live-state-guard").resolve()
+                    ),
+                    "PYTEST_SAFE_PROCESS_ROLE": "controller",
+                }
+            )
+            rc, output, _ = _run(argv, root, env)
+        if rc != 0:
+            return rc, f"recoleccion fallo rc={rc}: {_ps13_tail(output)}", []
+        try:
+            nodeids = shard_plan._parse_collect_only(output)
+        except (Exception, SystemExit) as exc:
+            return (
+                3,
+                f"parser de recoleccion rechazo la salida: {type(exc).__name__}: "
+                f"{exc}; cola={_ps13_tail(output)}",
+                [],
+            )
+        if not nodeids:
+            return 3, f"recoleccion sin nodeids; cola={_ps13_tail(output)}", []
+        return 0, "", nodeids
+    except (Exception, SystemExit) as exc:
+        return (
+            3,
+            f"NO_VERIFICABLE: no se puede medir: {type(exc).__name__}: {exc}",
+            [],
+        )
+
+
+def _ps13_observation(  # noqa: C901
+    root: Path,
+    motor_root: Path,
+    sha: str,
+    state: dict[str, Any] | None,
+) -> tuple[int, str, float]:
+    """Before: root is the motor checkout and sha identifies the candidate.
+    During: validate the newest same-SHA parallel rehearsal, its declarations,
+        and a fresh collect-only census in a temporary isolated environment.
+    After: return GREEN, DECLARADO, FAIL, or NO_VERIFICABLE without writing root.
+    """
+    started = time.monotonic()
+    find_rc, find_text, run_dir, measurement = _ps13_find_measurement(root, sha)
+    if find_rc != 0 or measurement is None or run_dir is None:
+        text = _ps13_failure(root, find_text)
+        return find_rc, text, time.monotonic() - started
+
+    errors = _ps13_measurement_errors(measurement)
+    if errors:
+        text = _ps13_failure(
+            root,
+            f"FAIL: measurement invalida en {run_dir}: " + "; ".join(errors),
+        )
+        return 1, text, time.monotonic() - started
+
+    reds = _ps13_reds(measurement)
+    exit_code = measurement["exit_code"]
+    if not reds and exit_code == 1:
+        text = _ps13_failure(root, f"corrida={run_dir}; FAIL: exit_code 1 sin rojas")
+        return 1, text, time.monotonic() - started
+    if reds and exit_code == 0:
+        text = _ps13_failure(
+            root, f"corrida={run_dir}; FAIL: exit_code 0 con rojas: {reds}"
+        )
+        return 1, text, time.monotonic() - started
+
+    declaration = None
+    if reds:
+        project_root, pipeline_id, state_error = _ps13_state_context(state, reds)
+        if state_error:
+            return (
+                3,
+                f"corrida={run_dir}; {state_error}",
+                time.monotonic() - started,
+            )
+        try:
+            declaration = declared_phase.load_and_validate(
+                project_root,
+                pipeline_id,
+                declared_phase.PS_ENSAYO_PHASE,
+                sha,
+            )
+        except (OSError, ValueError) as exc:
+            return (
+                3,
+                f"corrida={run_dir}; no se puede validar declaracion: "
+                f"{type(exc).__name__}: {exc}",
+                time.monotonic() - started,
+            )
+        if not declaration.ok:
+            text = _ps13_failure(
+                root,
+                _ps13_declaration_detail(
+                    reds,
+                    declaration,
+                    f"corrida={run_dir}; declaracion invalida: {declaration.reason}",
+                    pipeline_id,
+                    sha,
+                ),
+            )
+            return 1, text, time.monotonic() - started
+        declared_reds = declaration.data["failed_test_ids"]
+        declared_red_set = set(declared_reds)
+        uncovered = [nodeid for nodeid in reds if nodeid not in declared_red_set]
+        if uncovered:
+            text = _ps13_failure(
+                root,
+                _ps13_declaration_detail(
+                    reds,
+                    declaration,
+                    f"corrida={run_dir}; rojas no cubiertas: {uncovered}",
+                    pipeline_id,
+                    sha,
+                ),
+            )
+            return 1, text, time.monotonic() - started
+
+    collect_rc, collect_text, collected = _ps13_collect(root, motor_root)
+    if collect_rc != 0:
+        text = _ps13_failure(root, f"corrida={run_dir}; {collect_text}")
+        return 3, text, time.monotonic() - started
+    measured_nodeids = set(measurement["nodeids"])
+    missing = [nodeid for nodeid in collected if nodeid not in measured_nodeids]
+    if missing:
+        text = _ps13_failure(
+            root,
+            f"corrida={run_dir}; FAIL: faltan {len(missing)} nodeids en measurement; "
+            f"ejemplo={missing[0]}",
+        )
+        return 1, text, time.monotonic() - started
+
+    if declaration is None:
+        text = f"GREEN: ensayo {run_dir.name}; pruebas={len(measurement['nodeids'])}"
+    else:
+        reason = declaration.data["reason"]
+        message_id = declaration.data["user_message_id"]
+        text = (
+            f"DECLARADO: ensayo {run_dir.name}; rojas={reds}; "
+            f"motivo={reason}; user_message_id={message_id}"
+        )
+    return 0, text, time.monotonic() - started
+
+
 def _ps3_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
     """Before: PS3 must validate the destination backlog from a linked motor.
     During: invoke the motor-owned checker as a real subprocess with the
@@ -923,7 +1353,8 @@ def _step_commands(  # noqa: C901
         PS2-clean gates destination execution on complete porcelain, and PS4
         invokes the destination hook wrapper. PS8 remains the push-wrapper
         measurement.
-    After: return all step observations, including non-blocking warnings.
+    After: return all step observations, including the motor-only PS13 rehearsal
+        observation and non-blocking warnings.
     """
     result: dict[str, tuple[int, str, float]] = {}
     result["PS0a"] = _ps0a_observation(repo, root, sha, state)
@@ -1052,6 +1483,10 @@ def _step_commands(  # noqa: C901
         result["PS11"] = _ps11_observation(root, motor_root)
     else:
         result["PS11"] = (0, "not-applicable", 0.0)
+    if repo == "motor":
+        result["PS13"] = _ps13_observation(root, motor_root, sha, state)
+    else:
+        result["PS13"] = (0, "not-applicable", 0.0)
     return result
 
 

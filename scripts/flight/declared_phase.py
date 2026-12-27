@@ -1,11 +1,12 @@
 """Load and validate temporary human declarations for closeout phases.
 
-Before: a destination pipeline may contain one canonical declaration artifact
-for phase K or L2 when its automatic guard is unavailable.
+Before: a pipeline may contain one canonical declaration artifact for a guarded
+    phase when its automatic guard is unavailable.
 During: resolve the artifact below that pipeline, validate every authority
-field, and verify the canonical SHA-256 without mutating the repository.
+    field, phase-specific fields, and the canonical SHA-256 without mutating the
+    repository.
 After: return an explicit result whose metadata can be copied into a receipt;
-an invalid or missing artifact never represents a satisfied phase.
+    an invalid or missing artifact never represents a satisfied phase.
 """
 
 from __future__ import annotations
@@ -25,11 +26,13 @@ PHASE_GUARDS = {
     "K": "check_retro_p13.py",
     "L2": "check_pipeline_residues.py",
     "PS0b-role": "check_manager_role_for_suite.py",
+    "PS-ensayo": "check_presuite.py",
 }
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 MARKER_IDS = {"tbd", "todo", "unknown", "none", "null"}
 PS0B_ROLE_PHASE = "PS0b-role"
+PS_ENSAYO_PHASE = "PS-ensayo"
 PS0B_ROLE_REPO = "destino"
 PS0B_ROLE_SCOPE = "PS0b-role"
 PS0B_ROLE_MESSAGE_IDS = frozenset(
@@ -197,6 +200,8 @@ def load_and_validate(  # noqa: C901
     )
     if phase == PS0B_ROLE_PHASE:
         required += ("repo", "scope")
+    if phase == PS_ENSAYO_PHASE:
+        required += ("failed_test_ids",)
     for field in required:
         if field not in raw:
             label = "hash" if field == "sha256" else field
@@ -227,6 +232,22 @@ def load_and_validate(  # noqa: C901
             return DeclarationResult(False, "scope incorrecto", path, raw)
         if raw["user_message_id"] not in PS0B_ROLE_MESSAGE_IDS:
             return DeclarationResult(False, "user_message_id no autorizado", path, raw)
+    if phase == PS_ENSAYO_PHASE:
+        failed_test_ids = raw["failed_test_ids"]
+        if (
+            not isinstance(failed_test_ids, list)
+            or not failed_test_ids
+            or any(
+                not isinstance(test_id, str) or not test_id.strip()
+                for test_id in failed_test_ids
+            )
+        ):
+            return DeclarationResult(
+                False,
+                "failed_test_ids debe ser una lista no vacia de cadenas no vacias",
+                path,
+                raw,
+            )
     expiry_error = _parse_expiry(raw["expires_at"], now or datetime.now(timezone.utc))
     if expiry_error:
         return DeclarationResult(False, expiry_error, path, raw)
