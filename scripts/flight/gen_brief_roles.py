@@ -1061,30 +1061,76 @@ def _input_entries(tipo: str, routes: dict[str, Path]) -> dict[str, dict[str, st
     }
 
 
-def _assignment_roles(path: Path) -> dict[str, Any]:
+def _ficha_pairs(text: str) -> list[tuple[str, str]]:
+    """Return the (family, model) pairs the ficha declares as author and reviewer.
+
+    Before: ``text`` is the whole ficha.
+    During: reuse the parser and the family table of ``check_family``.
+    After: return both pairs, or raise ``ValueError`` if they cannot be read.
+    """
+    from scripts.check_loop_execution import model_family
+    from scripts.ensemble_dispatch import MODEL_FAMILY_MAP
+    from scripts.flight.integrate_ticket import parse_ficha_models
+
+    declared = parse_ficha_models(text)
+    return [
+        (model_family(backend, model, MODEL_FAMILY_MAP), model)
+        for backend, model in (declared["autor"], declared["revisor"])
+    ]
+
+
+def _assignment_roles(path: Path, ficha: str) -> dict[str, Any]:
     """Resolve the IM author, reviewer and P34 panel once.
 
-    Before: ``path`` names a valid agents declaration.
-    During: load the declaration and resolve the two IM roles and their panel.
-    After: return shared assignment data for all composers.
+    Before: ``path`` names a valid agents declaration; ``ficha`` is the text of the ficha.
+    During: resolve the two IM roles and their panel; the models the ficha
+        declares are excluded too, because ``check_family`` judges by them.
+    After: return shared assignment data and ``notices`` for the coordinator.
     """
     document, assignments = load_declaration(path)
     backends = document.get("ensemble_registry", {}).get("backend_keys", {})
     author = resolve(assignments, "im.builder", backends)["info"]
     reviewer = resolve(assignments, "im.revisor", backends)["info"]
-    panel = resolve_panel_lentes_p34(
-        assignments,
-        backends,
-        author["familia"],
-        reviewer["familia"],
-        celda="im",
-        autor_modelo=author["model"],
-        revisor_modelo=reviewer["model"],
-    )
+
+    def panel_for(others: list[tuple[str, str]]) -> dict[str, Any]:
+        """Resolve the panel excluding the (family, model) pairs in ``others``."""
+        return resolve_panel_lentes_p34(
+            assignments,
+            backends,
+            author["familia"],
+            reviewer["familia"],
+            celda="im",
+            autor_modelo=author["model"],
+            revisor_modelo=reviewer["model"],
+            otros_revisores=others,
+        )
+
+    panel = panel_for([])
+    lens_notice = ""
+    notices = []
+    try:
+        declared = _ficha_pairs(ficha)
+    except ValueError as exc:
+        notices.append(f"AVISO lentes: no comparadas con la ficha ({exc})")
+    else:
+        usual = [item["info"]["model"] for item in panel.values()]
+        panel = panel_for(declared)
+        chosen = [item["info"]["model"] for item in panel.values()]
+        dropped = [model for model in usual if model not in chosen]
+        if dropped:
+            lens_notice = (
+                f"AVISO lentes: {', '.join(dropped)} no vale para esta ficha, que "
+                f"declara autor {declared[0][1]} y revisor {declared[1][1]}; "
+                f"usa {', '.join(chosen)} (alta: --lentes-previstas-motivo "
+                "familia_autor; lanzamiento: recibo de reserva)"
+            )
+            notices.append(lens_notice)
     return {
         "author": author,
         "reviewer": reviewer,
         "panel": panel,
+        "lens_notice": lens_notice,
+        "notices": notices,
     }
 
 
@@ -1115,7 +1161,9 @@ def _compose_brief_im(
     source = source.replace("\r\n", "\n")
     if not source:
         raise BriefError(declared)
-    roles = _assignment_roles(rutas["asignaciones"])
+    roles = _assignment_roles(
+        rutas["asignaciones"], _read(rutas["ficha"], "ficha ilegible")
+    )
     marker_values = {
         "TICKET": valores["ticket"],
         "BASE_MOTOR": valores["base"],
@@ -1125,7 +1173,8 @@ def _compose_brief_im(
         "LENTES": "; ".join(
             f"{item['info']['familia']} {item['info']['model']} ({item['info'].get('backend_key')})"
             for item in roles["panel"].values()
-        ),
+        )
+        + (f". {roles['lens_notice']}" if roles["lens_notice"] else ""),
     }
     body, problems = _substitute_declared_markers(source, declared, marker_values)
     if problems:
@@ -1138,6 +1187,7 @@ def _compose_brief_im(
         Path(valores["motor_root"]),
         Path(valores["flight_dir"]),
     )
+    warnings = [*roles["notices"], *warnings]
     program, program_entries = _programs("brief-im")
     entries.update(program_entries)
     parts = [reading, body.rstrip()]

@@ -17,13 +17,20 @@ import shutil
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from scripts.flight import gen_brief_roles as gen, rotate_coordinator_real as rot
 from scripts.flight.check_latido_alert_wiring import _parity_addendum_entry
+from scripts.flight.registry_ops import (
+    RegistryError,
+    _validate_lentes_against_assignment,
+)
 from scripts.flight.resolver_asignacion import (
+    AsignacionError,
+    laboratorio,
     load_declaration,
     resolve,
     resolve_panel_lentes_p34,
@@ -143,10 +150,19 @@ def _fixture(tmp_path: Path) -> dict[str, Path]:
         ),
         encoding="utf-8",
     )
-    ficha = tmp_path / "FICHA.md"
-    ficha.write_text("# Titulo de prueba\n\n## Uno\n\nTexto\n", encoding="utf-8")
     agents = tmp_path / "agents.json"
     agents.write_bytes((ROOT / ".agent/config/agents.json").read_bytes())
+    document, assignments = load_declaration(agents)
+    backends = document["ensemble_registry"]["backend_keys"]
+    author = resolve(assignments, "im.builder", backends)["info"]
+    reviewer = resolve(assignments, "im.revisor", backends)["info"]
+    ficha = tmp_path / "FICHA.md"
+    ficha.write_text(
+        f"autor_modelo: {author['backend']}|{author['model']}\n"
+        f"revisor_modelo: {reviewer['backend']}|{reviewer['model']}\n\n"
+        "# Titulo de prueba\n\n## Uno\n\nTexto\n",
+        encoding="utf-8",
+    )
     manifest = tmp_path / "MANIFIESTO.md"
     manifest.write_bytes(
         (
@@ -2941,3 +2957,413 @@ def test_t_20_declaracion_no_lectura(tmp_path: Path, monkeypatch) -> None:
         "y la obligacion de abrirlos ENTEROS antes de producir algo que se mida contra ellos valen igual para estos dos."
     )
     assert audit.rstrip("\n") == normal.rstrip("\n") + added
+
+
+def _200d_mundo(tmp_path: Path, monkeypatch) -> dict:
+    """Build the dynamic panel and four independent lens candidates.
+
+    Before: ``tmp_path`` is an empty test directory and the fixture is the
+        repository declaration copied by ``_fixture``.
+    During: resolve the panel roles and candidate lenses from that declaration.
+    After: return the files, panel roles, and four usable candidate infos.
+    """
+    _program_patch(monkeypatch, tmp_path)
+    args = _args(tmp_path, "brief-im")
+    files = {
+        "agents": Path(args[args.index("--asignaciones") + 1]),
+        "ficha": Path(args[args.index("--ficha") + 1]),
+    }
+    document, assignments = load_declaration(files["agents"])
+    backends = document["ensemble_registry"]["backend_keys"]
+    author = resolve(assignments, "im.builder", backends)["info"]
+    reviewer = resolve(assignments, "im.revisor", backends)["info"]
+    author_lab = laboratorio(author["familia"], backends)
+    reviewer_lab = laboratorio(reviewer["familia"], backends)
+    selected = []
+    used_labs = set()
+    for candidate in assignments["lentes_p34"]["candidatos"]:
+        isolated = deepcopy(assignments)
+        isolated["lentes_p34"]["candidatos"] = [candidate]
+        try:
+            resolved = resolve(isolated, "lentes_p34", backends)
+        except AsignacionError:
+            continue
+        info = resolved["info"]
+        lab = laboratorio(info["familia"], backends)
+        if lab is None or lab in {author_lab, reviewer_lab} or lab in used_labs:
+            continue
+        selected.append(info)
+        used_labs.add(lab)
+        if len(selected) == 4:
+            break
+    if len(selected) < 4:
+        pytest.fail(f"faltan cuatro candidatos de laboratorio: {len(selected)}")
+    data = json.loads(files["agents"].read_text(encoding="utf-8"))
+    data["asignaciones"]["lentes_p34"]["papeles"]["lector"] = [
+        selected[0]["backend_key"],
+        selected[1]["backend_key"],
+    ]
+    data["asignaciones"]["lentes_p34"]["papeles"]["verificador"]["im"] = [
+        selected[2]["backend_key"],
+        selected[3]["backend_key"],
+    ]
+    files["agents"].write_text(
+        json.dumps(data, ensure_ascii=True), encoding="utf-8", newline="\n"
+    )
+    return {
+        "args": args,
+        "files": files,
+        "author": author,
+        "reviewer": reviewer,
+        "a": selected[0],
+        "b": selected[1],
+        "c": selected[2],
+        "d": selected[3],
+    }
+
+
+def _200d_ficha(
+    files: dict, author_model: str | None = None, reviewer_model: str | None = None
+) -> None:
+    """Write a ficha with optional model declarations after argument setup.
+
+    Before: ``files`` points to the fixture ficha created by ``_args``.
+    During: write only the requested declaration lines and the test title.
+    After: leave a deterministic ficha ready for the real generator entrypoint.
+    """
+    lines = []
+    if author_model is not None:
+        lines.append(f"autor_modelo: {author_model}")
+    if reviewer_model is not None:
+        lines.append(f"revisor_modelo: {reviewer_model}")
+    prefix = "\n".join(lines)
+    if prefix:
+        prefix += "\n\n"
+    files["ficha"].write_text(
+        f"{prefix}# Titulo de prueba\n\n## Uno\n\nTexto\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _200d_generar(world: dict) -> tuple[int, str | None, str, str, Path]:
+    """Run brief-im and return its rc, lens line, and captured streams.
+
+    Before: ``world`` contains valid brief-im arguments and fixture files.
+    During: invoke ``_main`` with the real generation options.
+    After: return rc, the declared-lenses line when written, both streams, and output.
+    """
+    out = world["files"]["ficha"].with_name("brief-im-200d.md")
+    rc, stdout, stderr = _run(["--tipo", "brief-im", "--out", str(out), *world["args"]])
+    line = None
+    if out.exists():
+        line = next(
+            (
+                item
+                for item in out.read_text(encoding="utf-8").splitlines()
+                if item.startswith("- Lentes declaradas")
+            ),
+            None,
+        )
+    return rc, line, stdout, stderr, out
+
+
+def _200d_pair(*infos: dict) -> str:
+    """Compose the brief spelling for a dynamic lens pair.
+
+    Before: ``infos`` are resolved backend records from the test declaration.
+    During: format family, model, and backend key in declaration order.
+    After: return the pair joined by the brief separator.
+    """
+    return "; ".join(
+        f"{info['familia']} {info['model']} ({info['backend_key']})" for info in infos
+    )
+
+
+def _200d_aviso(
+    removed: dict, replacement: list[dict], author: dict, reviewer: dict
+) -> str:
+    """Compose the complete stable lens replacement notice.
+
+    Before: ``removed`` and ``replacement`` are dynamic panel records.
+    During: use the ficha models and the fixed operational instructions.
+    After: return the literal notice expected in brief and stderr.
+    """
+    return (
+        f"AVISO lentes: {removed['model']} no vale para esta ficha, que declara "
+        f"autor {author['model']} y revisor {reviewer['model']}; usa "
+        f"{', '.join(info['model'] for info in replacement)} (alta: "
+        "--lentes-previstas-motivo familia_autor; lanzamiento: recibo de reserva)"
+    )
+
+
+def _200d_model(info: dict) -> str:
+    """b-200d-model: build a ficha model declaration.
+
+    Before: ``info`` is a resolved backend record.
+    During: combine its backend and model with the ficha separator.
+    After: return one declaration value without hard-coded model names.
+    """
+    return f"{info['backend']}|{info['model']}"
+
+
+def test_200d_b01_pareja(tmp_path: Path, monkeypatch) -> None:
+    """b-01 pareja: replace the ficha reviewer lens in the pair.
+
+    Before: the ficha reviewer is the second lens of the current panel.
+    During: generate the brief through the real entrypoint.
+    After: the declared pair excludes that reviewer lens.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(world["files"], _200d_model(world["author"]), _200d_model(world["c"]))
+    rc, line, _, _, _ = _200d_generar(world)
+    assert rc == 0, f"b-01 pareja: rc {rc}"
+    expected = "- Lentes declaradas: " + _200d_pair(world["a"], world["d"])
+    assert (line or "").split(". AVISO", 1)[0] == expected, f"b-01 pareja: linea {line}"
+
+
+def test_200d_b01_aviso_en_el_brief(tmp_path: Path, monkeypatch) -> None:
+    """b-01 brief: include the replacement notice in the brief.
+
+    Before: the ficha reviewer collides with the current panel.
+    During: generate the brief and read its declared-lenses line.
+    After: the line contains the replacement pair and complete notice.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(world["files"], _200d_model(world["author"]), _200d_model(world["c"]))
+    rc, line, _, _, _ = _200d_generar(world)
+    assert rc == 0, f"b-01 brief: rc {rc}"
+    expected = "- Lentes declaradas: " + _200d_pair(world["a"], world["d"])
+    expected += ". " + _200d_aviso(
+        world["c"], [world["a"], world["d"]], world["author"], world["c"]
+    )
+    assert line == expected + ".", f"b-01 brief: linea {line}"
+
+
+def test_200d_b01_aviso_en_la_salida(tmp_path: Path, monkeypatch) -> None:
+    """b-01 salida: emit the same stable notice on stderr.
+
+    Before: the ficha reviewer invalidates one current lens.
+    During: generate the brief while capturing stderr.
+    After: stderr contains exactly the stable replacement notice.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(world["files"], _200d_model(world["author"]), _200d_model(world["c"]))
+    rc, _, _, stderr, _ = _200d_generar(world)
+    expected = _200d_aviso(
+        world["c"], [world["a"], world["d"]], world["author"], world["c"]
+    )
+    assert rc == 0, f"b-01 salida: rc {rc}"
+    assert stderr == expected + "\n", f"b-01 salida: stderr {stderr}"
+
+
+def test_200d_b02_sin_choque_como_hoy(tmp_path: Path, monkeypatch) -> None:
+    """b-02: preserve the panel when ficha and panel agree.
+
+    Before: ficha author and reviewer match the panel roles.
+    During: generate the brief with those declarations.
+    After: the current pair remains and stderr is empty.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(
+        world["files"], _200d_model(world["author"]), _200d_model(world["reviewer"])
+    )
+    rc, line, _, stderr, _ = _200d_generar(world)
+    expected = "- Lentes declaradas: " + _200d_pair(world["a"], world["c"]) + "."
+    assert rc == 0, f"b-02: rc {rc}"
+    assert line == expected, f"b-02: linea {line}"
+    assert stderr == "", f"b-02: stderr {stderr}"
+
+
+def test_200d_b03_autor_de_la_ficha(tmp_path: Path, monkeypatch) -> None:
+    """b-03: exclude the ficha author as well.
+
+    Before: the ficha author is the first lens of the current panel.
+    During: generate the brief with the panel reviewer unchanged.
+    After: the first lens is replaced and the notice names the author.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(world["files"], _200d_model(world["a"]), _200d_model(world["reviewer"]))
+    rc, line, _, stderr, _ = _200d_generar(world)
+    aviso = _200d_aviso(
+        world["a"], [world["b"], world["c"]], world["a"], world["reviewer"]
+    )
+    expected = (
+        "- Lentes declaradas: "
+        + _200d_pair(world["b"], world["c"])
+        + ". "
+        + aviso
+        + "."
+    )
+    assert rc == 0, f"b-03: rc {rc}"
+    assert line == expected, f"b-03: linea {line}"
+    assert stderr == aviso + "\n", f"b-03: stderr {stderr}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["faltan_claves", "sin_barra", "modelo_desconocido"],
+    ids=["faltan_claves", "sin_barra", "modelo_desconocido"],
+)
+def test_200d_b04_sin_dato_legible(tmp_path: Path, monkeypatch, case: str) -> None:
+    """b-04: continue with a single diagnostic for unreadable data.
+
+    Before: the ficha model declarations are missing or unreadable.
+    During: generate the brief while capturing the diagnostic stream.
+    After: the current pair remains and stderr has one diagnostic line.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    if case == "faltan_claves":
+        _200d_ficha(world["files"])
+        fragment = "falta la clave autor_modelo"
+    elif case == "sin_barra":
+        _200d_ficha(world["files"], _200d_model(world["author"]), "pendiente")
+        fragment = "clave revisor_modelo mal formada"
+    else:
+        _200d_ficha(world["files"], _200d_model(world["author"]), "x|modelo-raro")
+        fragment = "modelo-raro"
+    rc, line, _, stderr, _ = _200d_generar(world)
+    assert rc == 0, f"b-04 {case}: rc {rc}"
+    expected = "- Lentes declaradas: " + _200d_pair(world["a"], world["c"]) + "."
+    assert line == expected, f"b-04 {case}: linea {line}"
+    assert stderr.count("\n") == 1 and stderr.endswith("\n"), (
+        f"b-04 {case}: stderr {stderr}"
+    )
+    assert stderr.startswith("AVISO lentes: no comparadas con la ficha ("), (
+        f"b-04 {case}: stderr {stderr}"
+    )
+    assert fragment in stderr, f"b-04 {case}: stderr {stderr}"
+
+
+def test_200d_b05_sin_pareja_no_hay_brief(tmp_path: Path, monkeypatch) -> None:
+    """b-05: do not write a brief without a valid pair.
+
+    Before: the verifier ladder contains only the ficha reviewer lens.
+    During: attempt brief generation with the real entrypoint.
+    After: rc 2 is returned, no file exists, and the failure is explained.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    data = json.loads(world["files"]["agents"].read_text(encoding="utf-8"))
+    data["asignaciones"]["lentes_p34"]["papeles"]["verificador"]["im"] = [
+        world["c"]["backend_key"]
+    ]
+    world["files"]["agents"].write_text(
+        json.dumps(data), encoding="utf-8", newline="\n"
+    )
+    _200d_ficha(world["files"], _200d_model(world["author"]), _200d_model(world["c"]))
+    rc, _, stdout, _, out = _200d_generar(world)
+    assert rc == 2, f"b-05: rc {rc}"
+    assert not out.exists(), f"b-05: fichero {out}"
+    assert "sin candidato valido para papel verificador" in stdout, (
+        f"b-05: stdout {stdout}"
+    )
+
+
+def test_200d_b06_familia(tmp_path: Path, monkeypatch) -> None:
+    """b-06 familia: the replacement pair passes family checks.
+
+    Before: the ficha reviewer collides with the current pair.
+    During: generate the brief and resolve its two declared backend keys.
+    After: family violations and unverifiable results are both empty.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(world["files"], _200d_model(world["author"]), _200d_model(world["c"]))
+    rc, line, _, _, _ = _200d_generar(world)
+    assert rc == 0, f"b-06 familia: rc {rc}"
+    document, _ = load_declaration(world["files"]["agents"])
+    backends = document["ensemble_registry"]["backend_keys"]
+    lens_line = (line or "").split(". AVISO", 1)[0]
+    keys = re.findall(r"\(([^)]+)\)", lens_line)
+    assert len(keys) == 2, f"b-06 familia: lentes {keys}"
+    lenses = [{**backends[key], "backend_key": key} for key in keys]
+    from scripts.flight.integrate_ticket import family_unverifiable, family_violations
+
+    violations = family_violations(
+        world["author"]["familia"],
+        world["c"]["familia"],
+        lenses,
+        world["author"]["model"],
+        world["c"]["model"],
+    )
+    unverifiable = family_unverifiable(
+        world["author"]["familia"],
+        world["c"]["familia"],
+        lenses,
+        world["author"]["model"],
+        world["c"]["model"],
+    )
+    assert violations == [], f"b-06 familia: violaciones {violations}"
+    assert unverifiable == [], f"b-06 familia: no verificable {unverifiable}"
+
+
+def test_200d_b06_alta(tmp_path: Path, monkeypatch) -> None:
+    """b-06 alta: accept the replacement only with its reason.
+
+    Before: the brief contains the pair selected for the ficha.
+    During: validate it once with and once without the closed reason.
+    After: the reason accepts the pair and omission rejects the panel mismatch.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(world["files"], _200d_model(world["author"]), _200d_model(world["c"]))
+    rc, line, _, _, _ = _200d_generar(world)
+    assert rc == 0, f"b-06 alta: rc {rc}"
+    document, _ = load_declaration(world["files"]["agents"])
+    backends = document["ensemble_registry"]["backend_keys"]
+    lens_line = (line or "").split(". AVISO", 1)[0]
+    keys = re.findall(r"\(([^)]+)\)", lens_line)
+    assert len(keys) == 2, f"b-06 alta: lentes {keys}"
+    planned = [f"{backends[key]['backend']}|{backends[key]['model']}" for key in keys]
+    item = {
+        "celda_asignacion": {
+            "resolucion": {
+                "puestos": {
+                    "im.builder": world["author"],
+                    "im.revisor": world["reviewer"],
+                }
+            }
+        }
+    }
+    accepted = None
+    accepted_error = None
+    try:
+        accepted = _validate_lentes_against_assignment(
+            planned,
+            role="implantacion",
+            item=item,
+            agents_json=world["files"]["agents"],
+            skip_reason="familia_autor",
+        )
+    except RegistryError as exc:
+        accepted_error = exc
+    error = None
+    try:
+        _validate_lentes_against_assignment(
+            planned,
+            role="implantacion",
+            item={"celda_asignacion": item["celda_asignacion"]},
+            agents_json=world["files"]["agents"],
+            skip_reason=None,
+        )
+    except RegistryError as exc:
+        error = exc
+    assert accepted_error is None, f"b-06 alta: con motivo {accepted_error}"
+    assert accepted == planned, f"b-06 alta: con motivo {accepted}"
+    assert "pareja del panel" in str(error), f"b-06 alta: sin motivo {error}"
+
+
+def test_200d_b07_comprobar(tmp_path: Path, monkeypatch) -> None:
+    """b-07: verify a brief whose notice is stable.
+
+    Before: the generated brief includes a ficha replacement notice.
+    During: check the brief with the standalone verification option.
+    After: verification returns rc 0 and exactly ``OK``.
+    """
+    world = _200d_mundo(tmp_path, monkeypatch)
+    _200d_ficha(world["files"], _200d_model(world["author"]), _200d_model(world["c"]))
+    rc, line, _, _, out = _200d_generar(world)
+    assert rc == 0, f"b-07: rc {rc}"
+    assert "AVISO lentes:" in (line or ""), f"b-07: sin aviso {line}"
+    check_rc, check_stdout, _ = _run(["--comprobar", str(out)])
+    assert check_rc == 0 and check_stdout == "OK\n", (
+        f"b-07: comprobar {check_rc}, {check_stdout}"
+    )
