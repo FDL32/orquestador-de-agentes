@@ -1,10 +1,10 @@
 """Tests de scripts/check_distributable_planning_clean.py (WOT-2026-024h / C4').
 
-El guard mide el ARBOL DE TRABAJO, no el indice de git: el instalador copia con
-``shutil.copy2`` desde el filesystem, asi que un fichero UNTRACKED bajo el
-manifiesto VIAJA IGUAL (medido en la ruta productiva). Una version previa filtraba
-por ``git ls-files`` y producia un FALSO VERDE sobre ese caso; los tests de abajo
-lo fijan con su par de mutacion.
+El guard mide el ARBOL DE TRABAJO, no el indice de git. Hasta WOT-2026-622a el
+instalador copiaba al destino un fichero UNTRACKED bajo el manifiesto. Desde
+entonces no deposita nada en ``.agent/planning/`` y el guard queda como segunda
+barrera. Una version previa filtraba por ``git ls-files`` y producia un FALSO
+VERDE sobre ese caso; los tests de abajo lo fijan con su par de mutacion.
 
 Aun asi los fixtures hacen su propio ``git init``: los tests DISTINGUEN tracked de
 untracked para demostrar que el veredicto NO depende de esa distincion, y un
@@ -107,14 +107,13 @@ def test_neutral_planning_is_clean(tmp_path):
 
 
 def test_untracked_contract_is_caught_because_the_installer_copies_it(tmp_path):
-    """UNTRACKED tambien contamina: el instalador copia del FILESYSTEM, no de git.
+    """UNTRACKED tambien cuenta: el guard mira el FILESYSTEM, no el indice de git.
 
     Este test nace de un FALSO VERDE real. La primera version del guard filtraba
-    por `git ls-files` y daba exit 0 con este mismo estado; el probe en la ruta
-    productiva demostro que `install_agent_system.py --install --dest <tmp>` SI
-    deposita ese fichero en el destino (cabecera `## WOT-2026-021k` medida en el
-    destino, 2026-07-21). Git-tracked era el oraculo equivocado: la pregunta es
-    "lo copia el instalador?", no "se publica en el repo?".
+    por `git ls-files` y daba exit 0 con este mismo estado, cuando el instalador de
+    entonces SI depositaba ese fichero en el destino (cabecera `## WOT-2026-021k`
+    medida en el destino, 2026-07-21). Desde WOT-2026-622a ya no lo deposita: el
+    guard queda como segunda barrera y tiene que seguir viendolo.
     """
     root = _build_motor(tmp_path, {"plan_graph.md": _NEUTRAL_PLANNING})
     # Contrato real presente en disco pero NUNCA anadido al indice.
@@ -176,13 +175,14 @@ def test_real_motor_distributable_surface_is_clean():
     assert hits == {}, f"el motor volvio a embarcar contratos reales: {hits}"
 
 
-def test_e2e_untracked_seed_really_reaches_a_fresh_destination(tmp_path):
-    """El vinculo que justifica el guard: UNTRACKED -> el destino lo recibe.
+def test_622a_a05_untracked_contract_stays_home_and_is_still_caught(
+    tmp_path, capsys
+) -> None:
+    """a-05 keeps an untracked contract home and catches it.
 
-    Sin este test, el guard afirma una consecuencia ('viajarian a cada destino
-    nuevo') que ningun test comprueba: quedaria como una CREENCIA del docstring.
-    Aqui se ejecuta el instalador REAL sobre un motor-fixture cuyo contrato NO
-    esta trackeado, y se afirma sobre el DESTINO.
+    Before: an untracked contract is present.
+    During: copy and run the guard.
+    After: a-05 keeps it home and catches it.
     """
     from scripts.install_agent_system import copy_tree, read_manifest_allowlist
 
@@ -190,19 +190,32 @@ def test_e2e_untracked_seed_really_reaches_a_fresh_destination(tmp_path):
     (root / ".agent" / "planning" / "ticket_contracts.md").write_text(
         _REAL_CONTRACT, encoding="utf-8"
     )
+    (root / ".agent" / "config").mkdir(parents=True)
+    (root / ".agent" / "config" / "agents.json").write_bytes(b"{}\n")
+    untracked = _is_untracked(root, ".agent/planning/ticket_contracts.md")
+    assert untracked is True, f"a-05 partida: {untracked}"
+
     dest_agent = tmp_path / "dest" / ".agent"
     dest_agent.mkdir(parents=True)
-
-    copy_tree(root / ".agent", dest_agent, allowlist=read_manifest_allowlist(root))
-
-    landed = dest_agent / "planning" / "ticket_contracts.md"
-    assert landed.exists(), (
-        "premisa del guard: un contrato untracked bajo el manifiesto SI viaja "
-        "(el instalador copia del filesystem, no de git)"
+    copy_tree(
+        root / ".agent", dest_agent, allowlist=read_manifest_allowlist(root), quiet=True
     )
-    assert "WOT-2026-021k" in landed.read_text(encoding="utf-8")
-    # ...y por eso el guard debe cazarlo en el ORIGEN.
-    assert main(["--motor-root", str(root)]) == 1
+    capsys.readouterr()
+    rc = main(["--motor-root", str(root)])
+    output = capsys.readouterr().out
+    files = sorted(
+        path.relative_to(dest_agent).as_posix()
+        for path in dest_agent.rglob("*")
+        if path.is_file()
+    )
+    named = [line for line in output.splitlines() if line.startswith("  - ")]
+
+    assert files == ["config/agents.json"], f"a-05 llega: {files}"
+    assert rc == 1, f"a-05 rc: {rc}"
+    assert named == ["  - .agent/planning/ticket_contracts.md: WOT-2026-021k"], (
+        f"a-05 nombra: {named}"
+    )
+    assert "VIAJA IGUAL" not in output, f"a-05 dice: {output}"
 
 
 # ---------------------------------------------------------------------------

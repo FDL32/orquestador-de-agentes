@@ -18,10 +18,11 @@ que muerde puede estar mirando donde el fallo NO ocurre. Aqui el fallo ocurre en
 destino, asi que se mide la superficie que llega al destino.
 
 Que cuenta como distribuible: los paths de ``MANIFEST.workspace`` bajo
-``.agent/planning/`` que el instalador copiaria, MIRADOS EN EL ARBOL DE TRABAJO.
-Estar gitignored NO exime: el instalador copia del filesystem (probe en la ruta
-productiva, 2026-07-21). El motor en dogfooding puede tener planning local, pero
-NO con contratos WOT reales dentro de una ruta que el manifiesto distribuye.
+``.agent/planning/``, MIRADOS EN EL ARBOL DE TRABAJO. Estar gitignored NO exime.
+Desde WOT-2026-622a el instalador ya no deposita nada ahi, este o no en git:
+este guard queda como segunda barrera, por si eso se deshace. El motor en dogfooding
+puede tener planning local, pero NO con contratos WOT reales dentro de una ruta
+que el manifiesto distribuye.
 
 Before: ``--motor-root`` apunta a un repo motor con ``MANIFEST.workspace``.
 During: resuelve los paths de planning declarados distribuibles y busca en cada
@@ -85,12 +86,13 @@ def read_distributable_planning_entries(motor_root: Path) -> list[str]:
 def find_contaminated(motor_root: Path) -> dict[str, list[str]]:
     """Ficheros distribuibles que llevan contratos reales -> ids encontrados.
 
-    Se mide el ARBOL DE TRABAJO, no el indice de git. Es deliberado y esta MEDIDO:
-    el instalador copia con ``shutil.copy2`` desde el filesystem (``copy_tree`` ->
-    ``_copy_allowlisted_dir``), NO con ``git archive``. Un fichero UNTRACKED que
-    caiga bajo una entrada del manifiesto VIAJA IGUAL.
+    Se mide el ARBOL DE TRABAJO, no el indice de git. Es deliberado: el instalador
+    trabaja sobre el filesystem (``copy_tree`` -> ``_copy_allowlisted_dir``), NO con
+    ``git archive``. Hasta WOT-2026-622a, un fichero UNTRACKED bajo una entrada del
+    manifiesto viajaba al destino; desde entonces no se deposita nada en
+    ``.agent/planning/``, y este guard queda como segunda barrera: cuenta igual.
 
-    Probe que lo demuestra (2026-07-21, ruta productiva): con
+    Probe de antes de WOT-2026-622a (2026-07-21, ruta productiva): con
     ``.agent/planning/ticket_contracts.md`` presente en disco pero NO trackeado
     (gitignored), ``install_agent_system.py --install --dest <tmp>`` rc=0 deposito
     el fichero en el destino con su cabecera ``## WOT-2026-021k``.
@@ -104,7 +106,7 @@ def find_contaminated(motor_root: Path) -> dict[str, list[str]]:
 
     Consecuencia asumida: el motor en dogfooding NO puede tener un
     ticket_contracts.md con contratos reales en su arbol, ni siquiera gitignored,
-    porque ese fichero contaminaria cualquier install lanzado desde ese arbol.
+    porque ese fichero contaminaria cada install si el deposito volviera.
     """
     hits: dict[str, list[str]] = {}
     for entry in read_distributable_planning_entries(motor_root):
@@ -155,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         "[distributable-planning] FAIL: superficie distribuible con contratos "
-        "REALES del motor (viajarian a cada destino nuevo):"
+        "REALES del motor (viajarian si el instalador volviera a depositarlos):"
     )
     for rel, ids in sorted(hits.items()):
         print(f"  - {rel}: {', '.join(sorted(set(ids)))}")
@@ -166,8 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         "fichero del arbol del motor:\n"
         "  git rm --cached <fichero>   # si estaba trackeado\n"
         "  rm <fichero>                # SIEMPRE: gitignorarlo NO basta\n"
-        "OJO: el instalador copia del FILESYSTEM, no de git. Un fichero untracked "
-        "bajo una ruta del MANIFEST.workspace VIAJA IGUAL al destino (medido).\n"
+        "OJO: se mira el FILESYSTEM, no git: un fichero untracked cuenta igual.\n"
         "NO crees un seed neutro ni un placeholder: el CONTRACT_GAP "
         "(CG-WOT-2026-024h.md) probo que ninguna forma pasa "
         "validate_contract_formation."

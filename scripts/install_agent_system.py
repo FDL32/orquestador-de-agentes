@@ -172,7 +172,7 @@ def read_motor_workspace_root(motor_root: Path) -> Path | None:
 # Contrast with the two neighbouring mechanisms:
 #   LOCAL_DIRS              -> never copied at all; a fresh install gets nothing.
 #   INSTALLER_MANAGED_PATHS -> excluded from the residue/prune calculation only.
-#   DESTINATION_OWNED_DIRS  -> deposited if absent, never clobbered, never pruned.
+#   DESTINATION_OWNED_DIRS  -> never deposited, never clobbered, never pruned.
 #
 # The no-clobber half is now latent for planning (the motor ships nothing to clobber
 # WITH) but stays load-bearing for any future destination-owned dir; the prune filter
@@ -793,7 +793,9 @@ def classify_copy(child_rel: Path, src: Path, dst: Path) -> tuple[str, str]:
     Before: ``child_rel`` is relative to the ``.agent/`` root (same convention as
             ``is_preserved``); ``src`` exists; ``dst`` may or may not.
     During: read-only. DESTINATION_ONLY_FILES are never copied; a present
-            NOCLOBBER / destination-owned file is protected; an absent one is a COPY;
+            NOCLOBBER / destination-owned file is protected; an absent
+            destination-owned one is not deposited (what the motor holds there are its
+            own untracked papers); any other absent one is a COPY;
             byte-identical is SAME; anything else is an UPDATE (announcing its backup
             for BACKUP_ON_UPDATE_FILES).
     After: returns ``(action, reason)`` with action in COPY / UPDATE / SAME / PROTECT.
@@ -804,8 +806,10 @@ def classify_copy(child_rel: Path, src: Path, dst: Path) -> tuple[str, str]:
     present = dst.exists() or dst.is_symlink()
     if present and rel in DESTINATION_NOCLOBBER_FILES:
         return "PROTECT", "no-clobber: propiedad del destino"
-    if present and is_destination_owned(child_rel):
-        return "PROTECT", "destination-owned: no-clobber"
+    if is_destination_owned(child_rel):
+        if present:
+            return "PROTECT", "destination-owned: no-clobber"
+        return "PROTECT", "destination-owned: el motor no deposita nada aqui"
     if not present:
         return "COPY", "el destino no lo tiene"
     try:
@@ -1077,11 +1081,13 @@ def _copy_one_file(
         if not quiet:
             if reason.startswith("destination-only"):
                 print(f"[SKIP] Destination-only path never copied: {rel.as_posix()}")
-            else:
+            elif dst.exists() or dst.is_symlink():
                 print(
                     f"[SKIP] Destination-owned path already exists (no-clobber): "
                     f"{rel.as_posix()}"
                 )
+            else:
+                print(f"[SKIP] Destination-owned path not deposited: {rel.as_posix()}")
         return []
     if action == "SAME":
         return []
@@ -1140,7 +1146,7 @@ def _copy_allowlisted_dir(
                     )
             continue
         if disk_path.is_dir():
-            if not dry_run:
+            if not dry_run and not is_destination_owned(child_rel):
                 _require_no_link_in_chain(dest_root, child_rel)
                 (dest_root / child_rel).mkdir(parents=True, exist_ok=True)
             continue
@@ -1174,8 +1180,10 @@ def copy_tree(  # noqa: C901 - allowlist-aware sync needs explicit branch handli
     During: Iterates source items, skips preserved/ignored paths, checks allowlist.
             Directories are walked recursively and each file goes through
             ``classify_copy`` (WOT-2026-140a): DESTINATION_ONLY_FILES are never
-            copied, NOCLOBBER / destination-owned files that exist are kept, identical
-            files are left alone, the rest is written atomically. Non-allowlisted
+            copied, NOCLOBBER files that exist are kept, destination-owned ones are
+            neither written nor created, identical files are left alone, the rest is
+            written atomically. A destination FILE sitting where a destination-owned
+            directory would go is kept. Non-allowlisted
             children are skipped with a [SKIP] message (no RuntimeError raised).
             ``plan`` receives one ``(action, rel, reason)`` per file seen; ``quiet``
             silences the per-file messages (read-only planning pass); ``backup`` saves
@@ -1217,7 +1225,12 @@ def copy_tree(  # noqa: C901 - allowlist-aware sync needs explicit branch handli
         dst_item = dest / item.name
 
         if item.is_dir():
-            if not dry_run and dst_item.exists() and dst_item.is_file():
+            if (
+                not dry_run
+                and dst_item.exists()
+                and dst_item.is_file()
+                and not is_destination_owned(rel)
+            ):
                 dst_item.unlink()
             copied.extend(
                 _copy_allowlisted_dir(

@@ -3052,25 +3052,64 @@ def _build_destination_with_own_cf(tmp_path: Path) -> Path:
     return project_agent
 
 
-def test_copy_tree_deposits_planning_when_absent(tmp_path):
-    """DoD (a): a fresh install must still receive the seed.
+def _papers_622a(tmp_path: Path) -> tuple[Path, Path, set[str]]:
+    """Create the a-01, a-02 and a-03 paper fixtures.
 
-    Mutation-2 target: putting 'planning' in LOCAL_DIRS makes this FAIL, because
-    LOCAL_DIRS means 'never copied at all' and would starve a fresh install.
+    Before: no fixture exists.
+    During: create motor papers and destination.
+    After: return paths and allowlist for the three cases.
     """
-    template_agent = _build_motor_template(tmp_path)
-    project_agent = tmp_path / "dest" / ".agent"
-    project_agent.mkdir(parents=True)
-
-    copy_tree(
-        template_agent,
-        project_agent,
-        allowlist={".agent/planning/"},
+    motor_agent = tmp_path / "motor" / ".agent"
+    (motor_agent / "planning" / "sub").mkdir(parents=True)
+    (motor_agent / "config").mkdir(parents=True)
+    (motor_agent / "planning" / "PAPEL.md").write_bytes(b"motor\n")
+    (motor_agent / "planning" / "sub" / "OTRO.md").write_bytes(b"motor\n")
+    (motor_agent / "config" / "agents.json").write_bytes(b"motor\n")
+    destination_agent = tmp_path / "dest" / ".agent"
+    destination_agent.mkdir(parents=True)
+    return (
+        motor_agent,
+        destination_agent,
+        {".agent/planning/", ".agent/config/agents.json"},
     )
 
-    seeded = project_agent / "planning" / "ticket_contracts.md"
-    assert seeded.exists(), "a fresh install must receive the Contract Formation seed"
-    assert seeded.read_text(encoding="utf-8") == _MOTOR_SEED
+
+def _files_622a(root: Path) -> list[str]:
+    """Collect file paths for the 622a cases.
+
+    Before: a root may contain files.
+    During: collect relative POSIX paths.
+    After: return them sorted.
+    """
+    return sorted(
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
+    )
+
+
+def test_622a_a01_fresh_destination_gets_no_motor_papers(tmp_path, capsys) -> None:
+    """a-01 proves motor papers stay home.
+
+    Before: destination is empty.
+    During: copy the allowlist.
+    After: a-01 leaves only the non-owned file.
+    """
+    source, destination, allowlist = _papers_622a(tmp_path)
+
+    returned = copy_tree(source, destination, allowlist=allowlist)
+    output = capsys.readouterr().out
+    files = _files_622a(destination)
+    folders = sorted(path.name for path in destination.iterdir())
+    skips = sorted(line for line in output.splitlines() if line.startswith("[SKIP]"))
+
+    assert files == ["config/agents.json"], f"a-01 llega: {files}"
+    assert sorted(path.as_posix() for path in returned) == ["config/agents.json"], (
+        f"a-01 devuelve: {returned}"
+    )
+    assert folders == ["config"], f"a-01 carpeta: {folders}"
+    assert skips == [
+        "[SKIP] Destination-owned path not deposited: planning/PAPEL.md",
+        "[SKIP] Destination-owned path not deposited: planning/sub/OTRO.md",
+    ], f"a-01 aviso: {skips}"
 
 
 def test_copy_tree_does_not_clobber_destination_planning(tmp_path):
@@ -6455,3 +6494,110 @@ def test_148b_d10_collect_write_targets_has_one_project_entry(tmp_path):
     targets = ias._collect_write_targets(motor, project_agent, ias.SyncPlan(), "XXX")
 
     assert sum(rel == Path("PROJECT.md") for rel, _is_plan in targets) == 1
+
+
+def test_622a_a02_destination_papers_stay_untouched(tmp_path: Path) -> None:
+    """a-02 preserves every destination paper.
+
+    Before: destination papers exist.
+    During: sync quietly.
+    After: a-02 keeps their bytes and names.
+    """
+    source, destination, allowlist = _papers_622a(tmp_path)
+    planning = destination / "planning"
+    planning.mkdir()
+    (planning / "PAPEL.md").write_bytes(b"destino\n")
+    (planning / "MIO.md").write_bytes(b"mio\n")
+
+    copy_tree(source, destination, allowlist=allowlist, quiet=True)
+    contents = [
+        (planning / "PAPEL.md").read_bytes(),
+        (planning / "MIO.md").read_bytes(),
+    ]
+    files = _files_622a(destination)
+
+    assert contents == [b"destino\n", b"mio\n"], f"a-02 pisa: {contents}"
+    assert files == ["config/agents.json", "planning/MIO.md", "planning/PAPEL.md"], (
+        f"a-02 llega: {files}"
+    )
+
+
+def test_622a_a03_dry_run_plans_papers_as_protect(tmp_path: Path) -> None:
+    """a-03 plans protection without writing.
+
+    Before: destination is empty.
+    During: dry-run the copy.
+    After: a-03 records protection and writes nothing.
+    """
+    source, destination, allowlist = _papers_622a(tmp_path)
+    plan: list[tuple[str, str, str]] = []
+
+    copy_tree(
+        source, destination, allowlist=allowlist, dry_run=True, plan=plan, quiet=True
+    )
+    expected = [
+        ("COPY", "config/agents.json", "el destino no lo tiene"),
+        (
+            "PROTECT",
+            "planning/PAPEL.md",
+            "destination-owned: el motor no deposita nada aqui",
+        ),
+        (
+            "PROTECT",
+            "planning/sub/OTRO.md",
+            "destination-owned: el motor no deposita nada aqui",
+        ),
+    ]
+
+    assert sorted(plan) == expected, f"a-03 plan: {plan}"
+    assert list(destination.iterdir()) == [], (
+        f"a-03 escribe: {list(destination.iterdir())}"
+    )
+
+
+def test_622a_a04_destination_papers_are_not_residues(tmp_path: Path) -> None:
+    """a-04 reports only the foreign file.
+
+    Before: destination-owned and foreign files exist.
+    During: detect residues.
+    After: a-04 excludes destination-owned planning files.
+    """
+    source, destination, _allowlist = _papers_622a(tmp_path)
+    planning = destination / "planning"
+    (planning / "sub").mkdir(parents=True)
+    (planning / "MIO.md").write_bytes(b"mio\n")
+    (planning / "sub" / "MIO2.md").write_bytes(b"mio2\n")
+    (destination / "viejo.txt").write_bytes(b"viejo\n")
+
+    residues = detect_destination_residues(source, destination)
+
+    assert sorted(path.as_posix() for path in residues) == ["viejo.txt"], (
+        f"a-04 residuo: {residues}"
+    )
+
+
+def test_622a_a07_file_named_planning_survives_sync(tmp_path: Path) -> None:
+    """a-07 keeps a destination file named planning.
+
+    Before: planning is a destination file.
+    During: sync the motor.
+    After: a-07 keeps the file and succeeds.
+    """
+    motor = _motor_140a(tmp_path)
+    (motor / "planning").mkdir()
+    (motor / "planning" / "PAPEL.md").write_bytes(b"motor\n")
+    destination = tmp_path / "dest" / ".agent"
+    (destination / "config").mkdir(parents=True)
+    (destination / "config" / "hooks_config.json").write_text(
+        _jdump(_MOTOR_HOOKS_140A), encoding="utf-8"
+    )
+    (destination / "planning").write_bytes(b"mio\n")
+    before = (destination / "planning").read_bytes()
+
+    rc = sync_agent_system(motor, destination)
+    papers = [
+        path.read_bytes() for path in destination.glob("planning") if path.is_file()
+    ]
+
+    assert papers == [before], f"a-07 borra: {papers}"
+    assert rc == 0, f"a-07 rc: {rc}"
