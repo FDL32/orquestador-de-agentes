@@ -879,13 +879,46 @@ def _paused_motive(pause):
     return "; ".join(details)
 
 
+def _sin_completar(item, completed_at, now, flight_dir):
+    """Clasifica una sesion cuya ultima ejecucion no acabo completed.
+
+    Before: ``item`` representa una sesion seleccionada y ``completed_at`` es
+        la fecha de su ultima ejecucion terminal.
+    During: mide la antiguedad, el arbol apuntado y la custodia vigente.
+    After: devuelve ESPERA o NO_MEDIDO sin efectos laterales.
+    """
+    datos = (item["codigo"], item["thread"], item["clase"])
+    motivo = "ultima ejecucion no completada"
+    try:
+        quiet = now - _iso_seconds(completed_at)
+    except MeasurementError:
+        return Resultado("ESPERA", *datos, motivo, None, False)
+    minutes = quiet / 60.0
+    path = item["payload"].get("worktreePath")
+    if quiet < SOSIEGO or not isinstance(path, str) or not path:
+        return Resultado("ESPERA", *datos, motivo, minutes, False)
+    try:
+        inventory = _git_inventory(Path(path))
+    except (MeasurementError, OSError, ValueError):
+        return Resultado("NO_MEDIDO", *datos, "arbol no medido", minutes, False)
+    if not inventory["rutas"]:
+        return Resultado("ESPERA", *datos, motivo, minutes, False)
+    if _custody_valid(flight_dir, datos[0], datos[1], Path(path), inventory):
+        return Resultado(
+            "ESPERA", *datos, f"{motivo}; custodia vigente", minutes, False
+        )
+    texto = f"{len(inventory['rutas'])} rutas sin commit: guardar copia; {motivo}"
+    return Resultado("ESPERA", *datos, texto, minutes, minutes >= 30)
+
+
 def _classify_one_impl(item, connection, motor_root, receipt_dirs, now, flight_dir):  # noqa: C901
     """Clasifica una sesion ya seleccionada.
 
     Before: ``item`` representa un hilo existente y no asentado.
     During: mide actividad, espera y estado del arbol.
     After: devuelve ``Resultado`` en los estados VIVA, NO_MEDIDO, ESPERA o
-        ASENTAR sin efectos laterales; la sustitucion por PAUSADA se hace en
+        ASENTAR sin efectos laterales; una ejecucion no completada delega en
+        ``_sin_completar`` y la sustitucion por PAUSADA se hace en
         ``_classify_one``.
     """
     thread_id = item["thread"]
@@ -915,15 +948,7 @@ def _classify_one_impl(item, connection, motor_root, receipt_dirs, now, flight_d
             "NO_MEDIDO", code, thread_id, cls, "ultima ejecucion no medida", None, False
         )
     if status != "completed":
-        return Resultado(
-            "ESPERA",
-            code,
-            thread_id,
-            cls,
-            "ultima ejecucion no completada",
-            None,
-            False,
-        )
+        return _sin_completar(item, completed_at, now, flight_dir)
     try:
         quiet = now - _iso_seconds(completed_at)
     except MeasurementError:
@@ -1279,12 +1304,30 @@ def _select_code(results, code):
     return matches[0]
 
 
+def _tras_custodia(item, connection, now, flight, creada):
+    """Reclasifica una sesion despues de asegurar su custodia.
+
+    Before: ``item`` identifica una sesion con custodia creada o vigente.
+    During: clasifica por la ruta publica, incluyendo la sustitucion PAUSADA.
+    After: devuelve ``(rc, linea)`` coherente con la clasificacion actual.
+    """
+    despues = _classify_one(item, connection, None, [], now, flight)
+    if despues.estado == "ESPERA" and "guardar copia" in despues.motivo:
+        return 1, linea(despues)
+    if creada:
+        despues = dataclasses.replace(
+            despues, motivo=f"custodia creada; {despues.motivo}"
+        )
+    return 0, linea(despues)
+
+
 def _custody_action(flight, store, code, now):
     """Ejecuta la ruta independiente de ``--custodia``.
 
     Before: ``code`` identifica una sesion registrada.
     During: mide vivacidad, inventario y copia sin exigir diez minutos de espera.
-    After: devuelve ``(rc, linea)`` con rc 0, 1 o 2.
+    After: devuelve ``(rc, linea)`` con rc 0, 1 o 2 y el estado reclasificado
+        cuando la custodia queda creada o ya estaba vigente.
     """
     connection = None
     try:
@@ -1339,29 +1382,9 @@ def _custody_action(flight, store, code, now):
             "ESPERA", code, item["thread"], item["clase"], "guardar copia", None, False
         )
         if _custody_valid(flight, code, item["thread"], tree, inventory):
-            return 0, linea(
-                Resultado(
-                    "ASENTAR",
-                    code,
-                    item["thread"],
-                    item["clase"],
-                    "custodia vigente",
-                    None,
-                    True,
-                )
-            )
+            return _tras_custodia(item, connection, now, flight, False)
         if _make_custody(flight, code, result, tree, inventory, now):
-            return 0, linea(
-                Resultado(
-                    "ASENTAR",
-                    code,
-                    item["thread"],
-                    item["clase"],
-                    "custodia creada",
-                    None,
-                    True,
-                )
-            )
+            return _tras_custodia(item, connection, now, flight, True)
         return 2, linea(
             Resultado(
                 "NO_MEDIDO",

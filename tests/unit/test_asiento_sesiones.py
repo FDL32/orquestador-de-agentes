@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1115,3 +1116,323 @@ def test_599c_c10f_bad_pause_has_wait_diagnostic(mundo, pause):
     _599c_set_pause(mundo, **pause)
     row, _rc = mundo.una()
     assert row.estado == "PAUSADA" and row.motivo == "sin dato de que espera"
+
+
+_599D_MOTIVO = "ultima ejecucion no completada"
+_599D_COPIA = "1 rutas sin commit: guardar copia; ultima ejecucion no completada"
+
+
+def _599d_cortada(mundo, status="failed", minutos=31, sucia=True, **kwargs):
+    """Prepara una sesion cortada para WOT-2026-599d.
+
+    Before: ``mundo`` ofrece una sesion y un arbol git aislados.
+    During: cambia el estado de la ultima ejecucion y agrega un cambio opcional.
+    After: devuelve el hilo y el arbol de la sesion cortada.
+    """
+    thread, tree = mundo.sesion(minutos=minutos, commit=False, **kwargs)
+    mundo.sql(
+        "UPDATE orchestration_v2_projection_runs SET status = ? WHERE thread_id = ?",
+        (status, thread),
+    )
+    if sucia:
+        (tree / "dirty.txt").write_text("dirty", encoding="ascii")
+    return thread, tree
+
+
+@pytest.mark.parametrize("orden", ["--code", "--custodia"], ids=["code", "custodia"])
+def test_599d_d02_sin_rellenar(orden, mundo) -> None:
+    """D02 rechaza una orden sin codigo y no crea custodia.
+
+    Before: existe una sesion cortada con cambios sin guardar.
+    During: ejecuta cada orden con el literal ``<codigo>``.
+    After: ambas ordenes devuelven 2 y no existe la carpeta de custodia.
+    """
+    _599d_cortada(mundo)
+    assert mundo.cli(orden, "<codigo>") == 2
+    assert (mundo.flight / "diseno" / "custodia").exists() is False
+
+
+@pytest.mark.parametrize(
+    "status,minutos",
+    [
+        (status, minutos)
+        for status in ["failed", "interrupted", "cancelled", "rolled_back"]
+        for minutos in [29, 30]
+    ],
+    ids=lambda value: str(value),
+)
+def test_599d_d03_plazo(status, minutos, mundo) -> None:
+    """D03 aplica el plazo de treinta minutos a toda cortada terminal.
+
+    Before: la sesion tiene el estado terminal indicado y un cambio sin commit.
+    During: clasifica la lista, la orden de lista y la orden ``--code``.
+    After: el motivo, minutos, pendiente y rc coinciden con el umbral exacto.
+    """
+    _599d_cortada(mundo, status=status, minutos=minutos)
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert row.motivo == _599D_COPIA
+    assert row.minutos == minutos
+    assert row.pendiente == (minutos == 30)
+    assert rc == (1 if minutos == 30 else 0)
+    assert mundo.cli() == rc
+    assert mundo.cli("--code", "IM-599-1") == 1
+
+
+def test_599d_d04_limpia(mundo) -> None:
+    """D04 mantiene en espera una cortada cuyo arbol esta limpio.
+
+    Before: la ultima ejecucion esta cortada hace 31 minutos y el arbol no cambia.
+    During: clasifica la sesion y la consulta por ``--code``.
+    After: no se pide copia y ambas rutas conservan el rc esperado.
+    """
+    _599d_cortada(mundo, sucia=False)
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert row.motivo == _599D_MOTIVO
+    assert row.minutos == 31
+    assert row.pendiente is False
+    assert rc == 0
+    assert mundo.cli("--code", "IM-599-1") == 1
+
+
+def test_599d_d05_con_copia(mundo, capsys) -> None:
+    """D05 hace vigente la custodia sin convertir la cortada en ASENTAR.
+
+    Before: una sesion cortada tiene cambios y supera el plazo.
+    During: crea custodia, lista, consulta por codigo y cambia el arbol.
+    After: la custodia elimina la pendiente hasta que aparece otro cambio.
+    """
+    _thread, tree = _599d_cortada(mundo)
+    capsys.readouterr()
+    assert mundo.cli("--custodia", "IM-599-1") == 0
+    created = capsys.readouterr().out
+    assert created.startswith("ESPERA IM-599-1 ")
+    assert created.endswith(
+        "motivo=custodia creada; ultima ejecucion no completada; custodia vigente\n"
+    )
+    capsys.readouterr()
+    assert mundo.cli() == 0
+    listed = capsys.readouterr().out
+    assert listed.startswith("ESPERA IM-599-1 ")
+    capsys.readouterr()
+    assert mundo.cli("--code", "IM-599-1") == 1
+    coded = capsys.readouterr().out
+    assert coded.startswith("ESPERA IM-599-1 ")
+    assert coded.endswith("motivo=ultima ejecucion no completada; custodia vigente\n")
+    row, _rc = mundo.una()
+    assert row.motivo == "ultima ejecucion no completada; custodia vigente"
+    (tree / "otro.txt").write_text("otro", encoding="ascii")
+    capsys.readouterr()
+    assert mundo.cli() == 1
+    row, _rc = mundo.una()
+    assert (
+        row.motivo
+        == "2 rutas sin commit: guardar copia; ultima ejecucion no completada"
+    )
+
+
+@pytest.mark.parametrize("vigente", [False, True], ids=["recien-hecha", "ya-vigente"])
+def test_599d_d05_arbol_cambia_tras_la_copia(
+    vigente, mundo, monkeypatch, capsys
+) -> None:
+    """D05 invalida la copia si el arbol cambia durante la reclasificacion.
+
+    Before: la sesion cortada tiene un cambio, con custodia opcional ya vigente.
+    During: la reclasificacion inserta un fichero intruso antes de medir.
+    After: ``--custodia`` devuelve 1 con las dos rutas sin commit exactas.
+    """
+    _thread, tree = _599d_cortada(mundo)
+    if vigente:
+        capsys.readouterr()
+        assert mundo.cli("--custodia", "IM-599-1") == 0
+        capsys.readouterr()
+    real = mundo.module._classify_one
+
+    def intruso(item, connection, motor_root, receipt_dirs, now, flight):
+        (tree / "intruso.txt").write_text("intruso", encoding="ascii")
+        return real(item, connection, motor_root, receipt_dirs, now, flight)
+
+    monkeypatch.setattr(mundo.module, "_classify_one", intruso)
+    capsys.readouterr()
+    assert mundo.cli("--custodia", "IM-599-1") == 1
+    output = capsys.readouterr().out
+    assert output == (
+        "ESPERA IM-599-1 hilo=thread-1 parada=31min "
+        "motivo=2 rutas sin commit: guardar copia; ultima ejecucion no completada\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "caso,esperado,code_rc,minutos",
+    [
+        ("cortada", "ESPERA", 1, 31),
+        ("terminada-2", "ESPERA", 1, 2),
+        ("terminada-31", "ASENTAR", 0, 31),
+    ],
+    ids=lambda value: str(value),
+)
+@pytest.mark.parametrize("vigente", [False, True], ids=["recien-hecha", "ya-vigente"])
+def test_599d_d06_mismo_estado(
+    caso, esperado, code_rc, minutos, vigente, mundo, capsys
+) -> None:
+    """D06 hace coincidir ``--custodia`` y ``--code`` en cada estado.
+
+    Before: se prepara una cortada o una terminada con cambios sin commit.
+    During: crea la custodia y, si procede, repite la accion ya vigente.
+    After: ambas lineas comparten estado y la custodia creada solo antepone su motivo.
+    """
+    if caso == "cortada":
+        _599d_cortada(mundo, minutos=minutos)
+    else:
+        _thread, tree = mundo.sesion(minutos=minutos, commit=False)
+        (tree / "dirty.txt").write_text("dirty", encoding="ascii")
+    capsys.readouterr()
+    assert mundo.cli("--custodia", "IM-599-1") == 0
+    first = capsys.readouterr().out
+    if vigente:
+        capsys.readouterr()
+        assert mundo.cli("--custodia", "IM-599-1") == 0
+        first = capsys.readouterr().out
+    capsys.readouterr()
+    assert mundo.cli("--code", "IM-599-1") == code_rc
+    second = capsys.readouterr().out
+    assert first.split()[0] == esperado
+    assert second.split()[0] == esperado
+    if vigente:
+        assert first == second
+    else:
+        assert first == second.replace("motivo=", "motivo=custodia creada; ", 1)
+
+
+def test_599d_d06_pausada(mundo, capsys) -> None:
+    """D06 conserva PAUSADA al crear custodia sobre una cortada.
+
+    Before: la cortada sucia esta pausada con espera y fecha validas.
+    During: ejecuta custodia y consulta la misma sesion por codigo.
+    After: ambas rutas devuelven PAUSADA con sus rc respectivos.
+    """
+    _599d_cortada(mundo)
+    _599c_set_pause(
+        mundo, espera="ticket", tickets=[], desde="2026-12-26T08:00:00+01:00"
+    )
+    capsys.readouterr()
+    assert mundo.cli("--custodia", "IM-599-1") == 0
+    first = capsys.readouterr().out
+    capsys.readouterr()
+    assert mundo.cli("--code", "IM-599-1") == 1
+    second = capsys.readouterr().out
+    assert first.split()[0] == "PAUSADA"
+    assert second.split()[0] == "PAUSADA"
+
+
+@pytest.mark.parametrize("completed_at", [None, "no-es-fecha"], ids=["null", "texto"])
+def test_599d_d07_sin_fecha(completed_at, mundo) -> None:
+    """D07 conserva la salida de espera cuando falta la fecha de fin.
+
+    Before: una cortada sucia tiene ``completed_at`` nulo o ilegible.
+    During: clasifica la fila y la consulta con ``--code``.
+    After: no mide minutos ni marca pendiente y devuelve rc 0 en lista.
+    """
+    thread, _tree = _599d_cortada(mundo)
+    mundo.sql(
+        "UPDATE orchestration_v2_projection_runs SET completed_at = ? WHERE thread_id = ?",
+        (completed_at, thread),
+    )
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert row.motivo == _599D_MOTIVO
+    assert row.minutos is None
+    assert row.pendiente is False
+    assert rc == 0
+    assert mundo.cli("--code", "IM-599-1") == 1
+
+
+def test_599d_d07_sin_medir(mundo) -> None:
+    """D07 distingue un arbol apuntado que ya no existe.
+
+    Before: una cortada apunta a un worktree que se elimina por completo.
+    During: comprueba la ausencia y clasifica la sesion.
+    After: devuelve NO_MEDIDO, diagnostico de arbol y rc 2 en ambas rutas.
+    """
+    _thread, tree = _599d_cortada(mundo)
+    shutil.rmtree(tree)
+    assert tree.exists() is False
+    row, rc = mundo.una()
+    assert row.estado == "NO_MEDIDO"
+    assert row.motivo == "arbol no medido"
+    assert row.minutos == 31
+    assert rc == 2
+    assert mundo.cli("--code", "IM-599-1") == 2
+
+
+def test_599d_d07_sin_arbol_apuntado(mundo) -> None:
+    """D07 deja en espera una cortada sin worktree apuntado.
+
+    Before: el payload de la sesion no contiene ruta de arbol.
+    During: clasifica la ejecucion cortada de 31 minutos.
+    After: devuelve ESPERA sin motivo de copia y rc 0.
+    """
+    _599d_cortada(mundo, payload_extra={"worktreePath": None})
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert row.motivo == _599D_MOTIVO
+    assert row.minutos == 31
+    assert row.pendiente is False
+    assert rc == 0
+    assert mundo.cli("--code", "IM-599-1") == 1
+
+
+@pytest.mark.parametrize("minutos", [9, 10], ids=["nueve", "diez"])
+def test_599d_d08_recien_cortada(minutos, mundo) -> None:
+    """D08 no solicita custodia antes de los diez minutos.
+
+    Before: una cortada sucia tiene nueve o diez minutos de antiguedad.
+    During: clasifica la lista y consulta sus campos exactos.
+    After: ambas son ESPERA sin pendiente, con copia solo a los diez minutos.
+    """
+    _599d_cortada(mundo, minutos=minutos)
+    row, rc = mundo.una()
+    assert row.estado == "ESPERA"
+    assert row.motivo == (_599D_MOTIVO if minutos == 9 else _599D_COPIA)
+    assert row.minutos == minutos
+    assert row.pendiente is False
+    assert rc == 0
+
+
+@pytest.mark.parametrize("minutos", [31, 5], ids=["treinta-y-uno", "cinco"])
+def test_599d_d09_pausada(minutos, mundo) -> None:
+    """D09 mantiene PAUSADA aunque la cortada tenga cambios.
+
+    Before: una cortada sucia se pausa con metadata valida.
+    During: clasifica la sesion a los dos tiempos indicados.
+    After: devuelve PAUSADA no pendiente con el motivo canonico de pausa.
+    """
+    _599d_cortada(mundo, minutos=minutos)
+    _599c_set_pause(
+        mundo, espera="ticket", tickets=[], desde="2026-12-26T08:00:00+01:00"
+    )
+    row, rc = mundo.una()
+    assert row.estado == "PAUSADA"
+    assert row.pendiente is False
+    assert rc == 0
+    assert row.motivo == "espera ticket; desde 2026-12-26T08:00:00+01:00"
+
+
+def test_599d_d09_pausada_sin_arbol(mundo) -> None:
+    """D09 prioriza NO_MEDIDO si la pausa pierde su arbol.
+
+    Before: una cortada pausada apunta a un worktree que se elimina.
+    During: borra el arbol y clasifica la sesion pausada.
+    After: devuelve NO_MEDIDO, arbol no medido y rc 2.
+    """
+    _thread, tree = _599d_cortada(mundo)
+    _599c_set_pause(
+        mundo, espera="ticket", tickets=[], desde="2026-12-26T08:00:00+01:00"
+    )
+    shutil.rmtree(tree)
+    assert tree.exists() is False
+    row, rc = mundo.una()
+    assert row.estado == "NO_MEDIDO"
+    assert row.motivo == "arbol no medido"
+    assert rc == 2

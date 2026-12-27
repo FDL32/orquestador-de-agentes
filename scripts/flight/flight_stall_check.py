@@ -7088,7 +7088,7 @@ def _asiento_tick():  # noqa: C901
     """Ejecuta el tick de sesiones despues de los avisos.
 
     Before: ``CFG`` ya fue resuelto y el tick normal termino de notificar.
-    During: mide sesiones, imprime pasos operativos y nunca entra en alertas.
+    During: mide sesiones, imprime pasos operativos con ``<codigo>`` y nunca entra en alertas.
     After: devuelve 0, 3 por pendiente/ceguera o 2 por fallo de integracion.
     """
     if getattr(CFG, "sin_asiento", False):
@@ -7118,7 +7118,6 @@ def _asiento_tick():  # noqa: C901
                 if root.exists() and root not in roots:
                     roots.append(root)
             motor = str(CFG.motor) if CFG.motor is not None else "<motor>"
-            result = visibles[0]
             common = [
                 sys.executable,
                 str(Path(asiento.__file__).resolve()),
@@ -7133,13 +7132,17 @@ def _asiento_tick():  # noqa: C901
                 common.extend(("--receipts-dir", str(root)))
 
             def order(flag):
-                """Construye una orden de comprobacion para el codigo visible."""
-                command = [*common, flag, result.codigo]
+                """Construye una orden que deja el codigo para quien la ejecuta."""
+                command = [*common, flag, "<codigo>"]
                 return " ".join(f'"{part}"' for part in command)
 
             if any("guardar copia" in item.motivo for item in visibles):
-                print(f"ASIENTO 1/3 {order('--custodia')}")
-            print(f"ASIENTO 1/3 {order('--code')}; rc 0 = se puede")
+                print(
+                    f"ASIENTO 1/3 {order('--custodia')}; <codigo> = cada una que diga guardar copia"
+                )
+            print(
+                f"ASIENTO 1/3 {order('--code')}; <codigo> = cada ASENTAR; rc 0 = se puede"
+            )
             print("ASIENTO 2/3 asentar ese hilo en T3 (t3_thread_organize)")
             print("ASIENTO 3/3 repetir el tick hasta que no salga rc 3")
         return 0 if module_rc == 0 else 3

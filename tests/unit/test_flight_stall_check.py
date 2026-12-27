@@ -13600,7 +13600,7 @@ def test_599a_a06_im_asentable(box):
     assert any(line.startswith("ASENTAR IM-599-1 ") for line in lines)
     assert len([line for line in lines if line.startswith("ASIENTO")]) == 3
     assert any(
-        '"--code" "IM-599-1"' in line for line in lines if line.startswith("ASIENTO")
+        '"--code" "<codigo>"' in line for line in lines if line.startswith("ASIENTO")
     )
     assert all(
         "ASIENTO" not in message and "ASENTAR " not in message
@@ -13684,11 +13684,11 @@ def test_599a_a06_guardar_copia(box):
     assert result.rc == 3
     assert len([line for line in lines if line.startswith("ASIENTO")]) == 4
     assert any(
-        '"--code" "IM-599-1"' in line for line in lines if line.startswith("ASIENTO")
+        '"--code" "<codigo>"' in line for line in lines if line.startswith("ASIENTO")
     )
     assert any("--custodia" in line for line in lines if line.startswith("ASIENTO"))
     assert any(
-        '"--custodia" "IM-599-1"' in line
+        '"--custodia" "<codigo>"' in line
         for line in lines
         if line.startswith("ASIENTO")
     )
@@ -13716,7 +13716,7 @@ def test_599a_a06_copia_no_es_la_primera(box, monkeypatch, capsys):
         if line.startswith("ASIENTO")
     ]
     assert len(lines) == 4
-    assert any('"--custodia" "IM-599-1"' in line for line in lines)
+    assert any('"--custodia" "<codigo>"' in line for line in lines)
 
 
 @pytest.mark.parametrize("case", ["aviso", "detector", "modulo"])
@@ -14211,3 +14211,96 @@ def test_599c_c10g_tick_lists_paused_without_asiento(box):
     assert result.keys == []
     assert any(line.startswith("PAUSADA IM-599-1 ") for line in result.out.splitlines())
     assert not any(line.startswith("ASIENTO") for line in result.out.splitlines())
+
+
+def test_599d_d01_ninguna_orden_nombra_sesion(box, monkeypatch, capsys) -> None:
+    """DoD d-01 mantiene los codigos de las ordenes como marcadores.
+
+    Before: hay dos resultados visibles y solo el segundo pide guardar copia.
+    During: ejecuta el tick de asiento con un ``Resultado`` real por sesion.
+    After: las lineas de sesion conservan sus codigos y ninguna orden nombra una sesion.
+    """
+    asiento = box.m._load_asiento()
+    r1 = asiento.Resultado(
+        "ASENTAR", "IM-599-1", "h1", "IM", "commit propio", 40.0, True
+    )
+    r2 = asiento.Resultado(
+        "ESPERA",
+        "IM-599-2",
+        "h2",
+        "IM",
+        "1 rutas sin commit: guardar copia",
+        40.0,
+        True,
+    )
+    monkeypatch.setattr(asiento, "revisa", lambda *_args, **_kwargs: ([r1, r2], 1))
+    monkeypatch.setattr(box.m, "_load_asiento", lambda: asiento)
+    _im_tr_cfg(box)
+
+    assert box.m._asiento_tick() == 3
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if not line.startswith("ASIENTO")] == [
+        asiento.linea(r1),
+        asiento.linea(r2),
+    ]
+    assert lines[0].startswith("ASENTAR IM-599-1 ")
+    assert lines[1].startswith("ESPERA IM-599-2 ")
+    asiento_lines = [line for line in lines if line.startswith("ASIENTO")]
+    assert len(asiento_lines) == 4
+    assert asiento_lines[0].endswith(
+        '"--custodia" "<codigo>"; <codigo> = cada una que diga guardar copia'
+    )
+    assert asiento_lines[1].endswith(
+        '"--code" "<codigo>"; <codigo> = cada ASENTAR; rc 0 = se puede'
+    )
+    assert asiento_lines[2] == "ASIENTO 2/3 asentar ese hilo en T3 (t3_thread_organize)"
+    assert asiento_lines[3] == "ASIENTO 3/3 repetir el tick hasta que no salga rc 3"
+    assert all(
+        code not in line for line in asiento_lines for code in ("IM-599-1", "IM-599-2")
+    )
+
+
+@pytest.mark.parametrize("dirty", [True, False], ids=["sucia", "limpia"])
+def test_599d_d04_cortada_en_el_tick(box, dirty) -> None:
+    """DoD d-04 eleva a 3 solo una cortada sucia con copia pendiente.
+
+    Before: la ultima ejecucion fallo hace 31 minutos y el caso puede tener cambios.
+    During: ejecuta el tick completo, escribiendo ``dirty.txt`` solo en la variante sucia.
+    After: la variante sucia lista custodia con rc 3; la limpia conserva rc 1 sin ASIENTO.
+    """
+    tree = _599a_tf_session(
+        box,
+        commit=False,
+        runs=[
+            (
+                "thread-599",
+                "failed",
+                1,
+                dt.datetime.fromtimestamp(
+                    box.clock.now - (31 * 60 + 30), tz=dt.timezone.utc
+                ).isoformat(),
+            )
+        ],
+    )
+    if dirty:
+        (tree / "dirty.txt").write_text("dirty", encoding="utf-8")
+
+    result = box.tick()
+    assert result.keys == ["im-tr-parado-IM-599-1"]
+    espera = [line for line in result.out.splitlines() if line.startswith("ESPERA ")]
+    asiento_lines = [
+        line for line in result.out.splitlines() if line.startswith("ASIENTO")
+    ]
+    if dirty:
+        assert result.rc == 3
+        assert espera == [
+            "ESPERA IM-599-1 hilo=thread-599 parada=31min motivo=1 rutas sin commit: guardar copia; ultima ejecucion no completada"
+        ]
+        assert len(asiento_lines) == 4
+        assert '"--custodia" "<codigo>"' in asiento_lines[0]
+    else:
+        assert result.rc == 1
+        assert espera == [
+            "ESPERA IM-599-1 hilo=thread-599 parada=31min motivo=ultima ejecucion no completada"
+        ]
+        assert asiento_lines == []
