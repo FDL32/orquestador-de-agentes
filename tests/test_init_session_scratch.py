@@ -2512,3 +2512,383 @@ class TestLegacyTolerantArchive066o:
         assert out["status"] == "ok"
         assert "legacy_tolerant" not in out
         assert "tolerated_findings" not in out
+
+
+@pytest.fixture
+def _618a_otro() -> Iterator[subprocess.Popen]:
+    """Start a process that remains alive while a lock is tested.
+
+    Before: no foreign process is available for the lock fixture.
+    During: launch a stdin-blocked child and yield it to the test.
+    After: always kill, close stdin, and wait for the child.
+    """
+    otro = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        assert otro.poll() is None, f"618a: child poll={otro.poll()}"
+        yield otro
+    finally:
+        otro.kill()
+        if otro.stdin:
+            otro.stdin.close()
+        otro.wait(timeout=60)
+
+
+_618a_windows = pytest.mark.skipif(
+    os.name != "nt", reason="la hora de arranque solo se mide en Windows"
+)
+
+
+def _618a_repo_session() -> tuple[Path, str, Path]:
+    """Create a no-git repo and initialize its session in a subprocess.
+
+    Before: no isolated repository or session lock exists.
+    During: create the repository and invoke init through the scratch process.
+    After: return the repository, session id, and lock path for the caller.
+    """
+    repo = _make_repo(REAL_SYSTEM_TEMP, f"l618_{uuid.uuid4().hex[:8]}", with_git=False)
+    sid = _sentinel_id()
+    result = _run_scratch(
+        [
+            "--project-root",
+            str(repo),
+            "init",
+            "--session-id",
+            sid,
+            "--generator",
+            "test",
+        ],
+        timeout=120,
+    )
+    assert result.returncode == 0, f"618a setup: rc={result.returncode} {result.stdout}"
+    lock_path = repo / ".agent" / "runtime" / "session" / sid / "lock.json"
+    assert lock_path.exists(), f"618a setup: lock={lock_path.exists()}"
+    return repo, sid, lock_path
+
+
+def _618a_start_time(pid: int, case_id: str) -> int:
+    """Read and validate a process creation time for a named case.
+
+    Before: a case has only a foreign process id.
+    During: import the launcher's creation-time reader and query that id.
+    After: return a strictly positive integer creation time.
+    """
+    from scripts.flight import launch_suite_detached
+
+    value = launch_suite_detached._creation_filetime(pid)
+    assert isinstance(value, int) and not isinstance(value, bool) and value > 0, (
+        f"{case_id}: hora {value}"
+    )
+    return value
+
+
+def _618a_rewrite_lock(lock_path: Path, **changes: object) -> bytes:
+    """Rewrite selected lock fields and return the resulting bytes.
+
+    Before: lock.json contains the session lock produced by init.
+    During: update only the requested JSON fields and preserve its live expiry.
+    After: return the exact bytes now stored on disk.
+    """
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    data.update(changes)
+    lock_path.write_text(json.dumps(data), encoding="utf-8")
+    return lock_path.read_bytes()
+
+
+def _618a_archive(repo: Path, sid: str) -> subprocess.CompletedProcess:
+    """Run archive dry-run for one session with the required timeout.
+
+    Before: an isolated session lock is prepared by the caller.
+    During: invoke archive as a subprocess with its session id.
+    After: return the subprocess result for the caller's first assertion.
+    """
+    return _run_scratch(
+        [
+            "--project-root",
+            str(repo),
+            "archive",
+            "--session-id",
+            sid,
+            "--dry-run",
+        ],
+        timeout=120,
+    )
+
+
+def _618a_init(repo: Path, sid: str) -> subprocess.CompletedProcess:
+    """Run init for an existing session with the required timeout.
+
+    Before: an isolated session lock is prepared by the caller.
+    During: invoke init as a subprocess with its session id and test generator.
+    After: return the subprocess result for the caller's first assertion.
+    """
+    return _run_scratch(
+        [
+            "--project-root",
+            str(repo),
+            "init",
+            "--session-id",
+            sid,
+            "--generator",
+            "test",
+        ],
+        timeout=120,
+    )
+
+
+@_618a_windows
+def test_618a_a01_archive_pid_heredado(_618a_otro) -> None:
+    """a-01 archive accepts a pid inherited by another process.
+
+    Before: init wrote a live lock with its author's start time.
+    During: replace only the lock pid and archive the session.
+    After: archive returns zero because the pid's start time differs.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    repo, sid, lock_path = _618a_repo_session()
+    _618a_rewrite_lock(lock_path, pid=pid)
+    result = _618a_archive(repo, sid)
+    assert result.returncode == 0, f"a-01: rc={result.returncode} {result.stdout}"
+
+
+@_618a_windows
+def test_618a_a02_init_pid_heredado(_618a_otro) -> None:
+    """a-02 init accepts a pid inherited by another process.
+
+    Before: init wrote a live lock with its author's start time.
+    During: replace only the lock pid and resume the session.
+    After: init returns zero and writes the current process pid.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    repo, sid, lock_path = _618a_repo_session()
+    _618a_rewrite_lock(lock_path, pid=pid)
+    result = _618a_init(repo, sid)
+    assert result.returncode == 0, f"a-02: rc={result.returncode} {result.stdout}"
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert data.get("pid") != pid, f"a-02: pid={data.get('pid')}"
+
+
+@_618a_windows
+def test_618a_a03_archive_dueno_vivo(_618a_otro) -> None:
+    """a-03 archive preserves a lock owned by a live foreign process.
+
+    Before: a live child and its measured creation time are prepared.
+    During: rewrite the lock with both foreign identity fields and archive.
+    After: archive returns two and lock.json remains byte-for-byte unchanged.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    started = _618a_start_time(pid, "a-03 archive")
+    repo, sid, lock_path = _618a_repo_session()
+    original = _618a_rewrite_lock(lock_path, pid=pid, pid_started=started)
+    result = _618a_archive(repo, sid)
+    assert result.returncode == 2, (
+        f"a-03 archive: rc={result.returncode} {result.stdout}"
+    )
+    assert lock_path.read_bytes() == original, (
+        f"a-03 archive: cerrojo={lock_path.read_bytes()}"
+    )
+
+
+@_618a_windows
+def test_618a_a03_init_dueno_vivo(_618a_otro) -> None:
+    """a-03 init preserves a lock owned by a live foreign process.
+
+    Before: a live child and its measured creation time are prepared.
+    During: rewrite the lock with both foreign identity fields and initialize.
+    After: init returns two and lock.json remains byte-for-byte unchanged.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    started = _618a_start_time(pid, "a-03 init")
+    repo, sid, lock_path = _618a_repo_session()
+    original = _618a_rewrite_lock(lock_path, pid=pid, pid_started=started)
+    result = _618a_init(repo, sid)
+    assert result.returncode == 2, f"a-03 init: rc={result.returncode} {result.stdout}"
+    assert lock_path.read_bytes() == original, (
+        f"a-03 init: cerrojo={lock_path.read_bytes()}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case_id,started",
+    [("ausente", ...), ("nulo", None), ("texto", "x"), ("cero", 0), ("true", True)],
+    ids=["ausente", "nulo", "texto", "cero", "true"],
+)
+def test_618a_a04_sin_hora_valida(_618a_otro, case_id, started) -> None:
+    """a-04 invalid start times retain the fail-safe live-pid behavior.
+
+    Before: a live child owns a session lock with an invalid start-time field.
+    During: rewrite the lock and attempt archive dry-run.
+    After: archive returns two and does not treat the owner as dead.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    repo, sid, lock_path = _618a_repo_session()
+    changes = {"pid": pid}
+    if started is ...:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        data["pid"] = pid
+        data.pop("pid_started", None)
+        lock_path.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        changes["pid_started"] = started
+        _618a_rewrite_lock(lock_path, **changes)
+    result = _618a_archive(repo, sid)
+    assert result.returncode == 2, (
+        f"a-04 {case_id}: rc={result.returncode} {result.stdout}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case_id,probe_result",
+    [("no_medido", "no_medido"), ("error", OSError("probe"))],
+    ids=["no_medido", "error"],
+)
+def test_618a_a05_no_poder_medir(
+    _618a_otro, monkeypatch, case_id, probe_result
+) -> None:
+    """a-05 an unavailable probe retains the fail-safe live-pid behavior.
+
+    Before: a live child owns a lock with a deliberately false start time.
+    During: replace the probe with a no-measurement or raising implementation.
+    After: direct acquisition returns False instead of stealing the lock.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    _repo, sid, lock_path = _618a_repo_session()
+    _618a_rewrite_lock(lock_path, pid=pid, pid_started=1)
+    if isinstance(probe_result, Exception):
+
+        def _probe(*_args, **_kwargs):
+            raise probe_result
+    else:
+
+        def _probe(*_args, **_kwargs):
+            return probe_result
+
+    monkeypatch.setattr("scripts.flight.launch_suite_detached._probe", _probe)
+    taken = _iss._acquire_lock(lock_path.parent, sid, "init")
+    assert taken is False, f"a-05 {case_id}: toma={taken}"
+
+
+def test_618a_a05_sin_sonda(_618a_otro, monkeypatch) -> None:
+    """a-05 a missing probe retains the fail-safe live-pid behavior.
+
+    Before: a live child owns a lock with a measured-looking start time.
+    During: make both supported flight imports unavailable and acquire.
+    After: direct acquisition returns False instead of stealing the lock.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    _repo, sid, lock_path = _618a_repo_session()
+    _618a_rewrite_lock(lock_path, pid=pid, pid_started=1)
+    monkeypatch.setitem(sys.modules, "scripts.flight", None)
+    monkeypatch.setitem(sys.modules, "flight", None)
+    taken = _iss._acquire_lock(lock_path.parent, sid, "init")
+    assert taken is False, f"a-05 sin sonda: toma={taken}"
+
+
+@_618a_windows
+def test_618a_a06_write_lock_graba_hora() -> None:
+    """a-06 _write_lock records the current process creation time.
+
+    Before: an empty session directory is available for a direct lock write.
+    During: write a lock and measure this process through the launcher probe.
+    After: pid_started equals the measured creation time.
+    """
+    session_dir = REAL_SYSTEM_TEMP / f"l618_{uuid.uuid4().hex[:8]}"
+    _TRACKED_REAL_TEMP.append(session_dir)
+    session_dir.mkdir(parents=True)
+    expected = _618a_start_time(os.getpid(), "a-06 write")
+    lock_path = _iss._write_lock(session_dir, _sentinel_id(), "init")
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert data.get("pid_started") == expected, (
+        f"a-06 write: pid_started={data.get('pid_started')}"
+    )
+
+
+@_618a_windows
+def test_618a_a06_create_exclusive_graba_hora() -> None:
+    """a-06 _try_create_lock_exclusive records the current process time.
+
+    Before: an empty session directory is available for an exclusive create.
+    During: create a lock and measure this process through the launcher probe.
+    After: creation succeeds and pid_started equals the measured time.
+    """
+    session_dir = REAL_SYSTEM_TEMP / f"l618_{uuid.uuid4().hex[:8]}"
+    _TRACKED_REAL_TEMP.append(session_dir)
+    session_dir.mkdir(parents=True)
+    expected = _618a_start_time(os.getpid(), "a-06 create")
+    created = _iss._try_create_lock_exclusive(session_dir, _sentinel_id(), "init")
+    assert created is True, f"a-06 create: creado={created}"
+    data = json.loads((session_dir / "lock.json").read_text(encoding="utf-8"))
+    assert data.get("pid_started") == expected, (
+        f"a-06 create: pid_started={data.get('pid_started')}"
+    )
+
+
+@_618a_windows
+def test_618a_a07_toma_dueno_vivo(_618a_otro) -> None:
+    """a-07 takeover refuses a live foreign owner.
+
+    Before: a live child and its measured creation time own the lock.
+    During: attempt the atomic takeover with that unchanged live identity.
+    After: takeover returns False and lock.json remains byte-for-byte unchanged.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    started = _618a_start_time(pid, "a-07 vivo")
+    _repo, sid, lock_path = _618a_repo_session()
+    original = _618a_rewrite_lock(lock_path, pid=pid, pid_started=started)
+    taken = _iss._takeover_lock(lock_path.parent, sid, "init")
+    assert taken is False, f"a-07 vivo: toma={taken}"
+    assert lock_path.read_bytes() == original, (
+        f"a-07 vivo: cerrojo={lock_path.read_bytes()}"
+    )
+
+
+@_618a_windows
+def test_618a_a07_toma_pid_heredado(_618a_otro) -> None:
+    """a-07 takeover reclaims a pid inherited by another process.
+
+    Before: a live child owns the lock but its recorded time is one tick old.
+    During: attempt the atomic takeover with the inherited identity.
+    After: takeover succeeds and the lock pid is this process's pid.
+    """
+    otro = _618a_otro
+    pid = otro.pid
+    started = _618a_start_time(pid, "a-07 heredado")
+    _repo, sid, lock_path = _618a_repo_session()
+    _618a_rewrite_lock(lock_path, pid=pid, pid_started=started - 1)
+    taken = _iss._takeover_lock(lock_path.parent, sid, "init")
+    assert taken is True, f"a-07 heredado: toma={taken}"
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert data.get("pid") == os.getpid(), f"a-07 heredado: pid={data.get('pid')}"
+
+
+@_618a_windows
+def test_618a_a08_tasklist_lento(monkeypatch) -> None:
+    """a-08 a slow tasklist cannot resuscitate a dead lock owner.
+
+    Before: init has left a lock whose owning subprocess has already exited.
+    During: make tasklist timeout and archive through the real main path.
+    After: archive returns zero instead of reporting a live lock.
+    """
+    repo, sid, lock_path = _618a_repo_session()
+    original_run = _iss.subprocess.run
+
+    def _slow_tasklist(cmd, *args, **kwargs):
+        if "tasklist" in str(cmd[0]).lower():
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return original_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(_iss.subprocess, "run", _slow_tasklist)
+    result = _iss.main(
+        ["--project-root", str(repo), "archive", "--session-id", sid, "--dry-run"]
+    )
+    assert result == 0, f"a-08: rc={result} lock={lock_path}"

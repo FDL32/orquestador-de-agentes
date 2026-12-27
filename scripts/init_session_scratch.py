@@ -13,8 +13,10 @@ Design decisions (plan v2, plan-audit adversarial with probes executed):
   (``msvcrt.locking`` on nt, ``fcntl.flock`` on posix). Append-only strict, no tail-cap.
 - Lock: TTL pure (``expires_at``, 900s, primary authority; pattern
   ``bus/builder_locks.py:104-132`` ``builder_alive``). ``is_pid_alive_best_effort``
-  = pattern ``tests/conftest.py:114`` (fail-safe to ALIVE), auxiliary signal only in
-  archive/gc. Takeover atomic (``O_CREAT|O_EXCL``) + marker ``.takeover`` with TTL 60s.
+  = pattern ``tests/conftest.py:114`` (fail-safe to ALIVE), auxiliary signal. The
+  lock owner is pid plus start time (``pid_started``); with no readable start time
+  the pid alone decides. Takeover atomic (``O_CREAT|O_EXCL``) + marker ``.takeover``
+  with TTL 60s.
 - ``required`` CONDITIONAL by event: ``lock_reclaimed`` -> ``frozenset()`` empty.
 - Exit codes hybrid (E1): infrastructure -> exit 0 + ``degraded: true``; usage -> exit 2;
   OK -> exit 0.
@@ -522,11 +524,64 @@ def _is_pid_alive_best_effort(pid: int) -> bool:
     return True
 
 
+def _start_probe():
+    """Load the exact (pid, creation time) probe, or None if it cannot load.
+
+    Before: runs as a script (``scripts/`` on the path) or as ``scripts.*``.
+    During: reuses the launcher's probe instead of a second Win32 binding.
+    After: returns the module; any failure means "cannot tell", never "dead".
+    """
+    try:
+        try:
+            from scripts.flight import launch_suite_detached as probe
+        except ImportError:
+            from flight import launch_suite_detached as probe
+    except Exception:
+        return None
+    return probe
+
+
+def _own_start_time() -> int | None:
+    """Return the creation time of THIS process when it can be read.
+
+    Before: the lock writer has no recorded creation time for its process.
+    During: query the shared launcher probe for the current process id.
+    After: return its integer creation time, or None when it cannot be read.
+    """
+    probe = _start_probe()
+    try:
+        return probe._creation_filetime(os.getpid()) if probe else None
+    except Exception:
+        return None
+
+
+def _lock_owner_is_alive(lock_data: dict | None) -> bool:
+    """Is the process that WROTE the lock alive, not just its pid number?
+
+    Before: ``lock_data`` is a lock whose TTL has not expired.
+    During: the OS reuses pids, so a living pid can be another process; the
+        creation time recorded in the lock tells them apart.
+    After: False only if the pid is dead or belongs to another process. With no
+        recorded or readable time, the pid alone decides, as before: a doubt
+        never lets anyone take a live lock.
+    """
+    data = lock_data or {}
+    pid = data.get("pid", 0)
+    probe = _start_probe()
+    if probe:
+        with contextlib.suppress(Exception):
+            verdict = probe._probe(pid, data.get("pid_started"))
+            if verdict in ("vivo", "muerto"):
+                return verdict == "vivo"
+    return _is_pid_alive_best_effort(pid)
+
+
 def _write_lock(session_dir: Path, sid: str, op: str) -> Path:
     lock_path = _lock_path(session_dir)
     now = datetime.now(timezone.utc)
     data = {
         "pid": os.getpid(),
+        "pid_started": _own_start_time(),
         "session_id": sid,
         "op": op,
         "created_at": now.isoformat(),
@@ -539,6 +594,8 @@ def _write_lock(session_dir: Path, sid: str, op: str) -> Path:
 def _try_create_lock_exclusive(session_dir: Path, sid: str, op: str) -> bool:
     """Atomically create lock.json via O_CREAT|O_EXCL. Returns True if won."""
     lock_path = _lock_path(session_dir)
+    # Read before the file exists: the lock must not sit empty while we probe.
+    started = _own_start_time()
     try:
         fd = os.open(
             str(lock_path),
@@ -552,6 +609,7 @@ def _try_create_lock_exclusive(session_dir: Path, sid: str, op: str) -> bool:
         now = datetime.now(timezone.utc)
         data = {
             "pid": os.getpid(),
+            "pid_started": started,
             "session_id": sid,
             "op": op,
             "created_at": now.isoformat(),
@@ -589,8 +647,8 @@ def _acquire_lock(session_dir: Path, sid: str, op: str) -> bool:
         through the takeover and rewrite the lock for no reason);
       - held by THIS process for ANOTHER session -> False. Same process, different
         owner.
-    A STALE lock (expired, or a dead pid) is reclaimed via the atomic takeover, as
-    before.
+    A STALE lock (expired, or a dead pid, including a pid inherited by another
+    process) is reclaimed via the atomic takeover, as before.
     """
     lock_path = _lock_path(session_dir)
     if not lock_path.exists():
@@ -602,7 +660,7 @@ def _acquire_lock(session_dir: Path, sid: str, op: str) -> bool:
         if pid == os.getpid():
             holder = lock_data.get("session_id") if lock_data else None
             return holder == sid
-        if _is_pid_alive_best_effort(pid):
+        if _lock_owner_is_alive(lock_data):
             return False
     return _takeover_lock(session_dir, sid, op)
 
@@ -627,7 +685,7 @@ def _revalidate_before_unlink(lock_path: Path, sid: str) -> bool | None:
     if cur_pid == os.getpid():
         # our own live lock: idempotent re-entry, leave it byte-for-byte
         return (current.get("session_id") if current else None) == sid
-    if _is_pid_alive_best_effort(cur_pid):
+    if _lock_owner_is_alive(current):
         return False  # live and foreign: do NOT steal it (this was the TOCTOU)
     return None  # foreign but dead -> a legitimate reclaim, proceed
 
@@ -1224,7 +1282,7 @@ def cmd_archive(args: argparse.Namespace) -> int:  # noqa: C901
     lock_data = _read_lock(_lock_path(sdir))
     if _lock_is_live(lock_data):
         pid = lock_data.get("pid", 0) if lock_data else 0
-        if pid != os.getpid() and _is_pid_alive_best_effort(pid):
+        if pid != os.getpid() and _lock_owner_is_alive(lock_data):
             print(
                 json.dumps(
                     {
