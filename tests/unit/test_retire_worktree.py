@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1050,6 +1051,8 @@ def test_480c_d05_sweep_registers_success_and_failures(
     )
     apply_archive = apply_root / "archive"
     apply_archive.mkdir()
+    apply_flights = apply_root / "flights"
+    _599e_registry(apply_flights, [])
     apply_args = [
         "--sweep",
         "--apply",
@@ -1061,6 +1064,8 @@ def test_480c_d05_sweep_registers_success_and_failures(
         str(apply_db),
         "--archive-root",
         str(apply_archive),
+        "--flights-root",
+        str(apply_flights),
     ]
     assert retire.main(apply_args) == 0
     applied = json.loads(
@@ -1802,6 +1807,8 @@ def test_480d_r06_main_apply_removes_junction_without_external_deletion(
     motor, t3_root, t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
     t3_candidate.joinpath("tracked.txt").write_text("changed\n", encoding="utf-8")
     candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [])
     outside = tmp_path / "outside-venv"
     (outside / "Lib" / "site-packages").mkdir(parents=True)
     (outside / "Include").mkdir()
@@ -1825,6 +1832,8 @@ def test_480d_r06_main_apply_removes_junction_without_external_deletion(
             str(db),
             "--archive-root",
             str(archive),
+            "--flights-root",
+            str(flights),
             "--extra-root",
             str(extra_root),
         ]
@@ -2023,3 +2032,684 @@ def test_480d_r02_extra_root_junction_is_not_a_direct_child(tmp_path: Path) -> N
             check=True,
             capture_output=True,
         )
+
+
+def _599e_registry(
+    flights: Path, rows: list[dict[str, object]], name: str = "v"
+) -> Path:
+    """Before: ``flights`` is a disposable registry root.
+    During: write one complete session registry with the requested rows.
+    After: return the registry path used by the production reader.
+    """
+    path = flights / name / "session_registry.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"sessions": rows}), encoding="utf-8")
+    return path
+
+
+def _599e_row(
+    candidate: Path, status: str = "PAUSADA", **extra: object
+) -> dict[str, object]:
+    """Before: a candidate identity is available.
+    During: construct the minimal registry row for one session state.
+    After: return a row containing the requested status and optional fields.
+    """
+    return {"code": "IM-599-1", "status": status, "worktree": str(candidate), **extra}
+
+
+def _599e_note(candidate: Path) -> None:
+    """Before: ``candidate`` is a disposable worktree.
+    During: create the known untracked note used by conservation assertions.
+    After: leave ``nota.txt`` with stable content in the candidate root.
+    """
+    (candidate / "nota.txt").write_text("nota-599e\n", encoding="utf-8")
+
+
+def _599e_assert_note(candidate: Path) -> None:
+    """Before: a candidate was expected to survive a sweep.
+    During: read its known note from the original path.
+    After: prove the worktree and its content remain available.
+    """
+    assert candidate.exists()
+    assert (candidate / "nota.txt").read_text(encoding="utf-8") == "nota-599e\n"
+
+
+def _599e_args(
+    motor: Path, t3_root: Path, db: Path, archive: Path, flights: Path, *extra: str
+) -> list[str]:
+    """Before: all disposable command roots are known.
+    During: compose a four-root CLI invocation and optional flags.
+    After: return arguments with no production defaults.
+    """
+    return [
+        "--sweep",
+        "--motor-root",
+        str(motor),
+        "--t3-root",
+        str(t3_root),
+        "--state-db",
+        str(db),
+        "--archive-root",
+        str(archive),
+        "--flights-root",
+        str(flights),
+        *extra,
+    ]
+
+
+@pytest.mark.parametrize("status", ["PAUSADA", "ASENTADA"], ids=["pausada", "asentada"])
+def test_599e_e01_pausada_asentada_conserva_arbol(tmp_path: Path, status: str) -> None:
+    """Before: a settled disposable candidate has a matching registry row.
+    During: apply a sweep three hours after settlement.
+    After: PAUSADA is conserved and ASENTADA is retired.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [_599e_row(candidate, status)])
+    now = datetime(2026, 12, 10, 3, tzinfo=timezone.utc).timestamp()
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        now=now,
+        flights_root=flights,
+    )
+    if status == "PAUSADA":
+        assert result[0]["status"] == "CONSERVADO"
+        assert result[0]["reason"] == "c2: sesion en pausa IM-599-1"
+        _599e_assert_note(candidate)
+    else:
+        assert result[0]["status"] == "RETIRADO"
+        assert not candidate.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "arbol_barras",
+        "arbol_mayusculas",
+        "hilo",
+        "segundo_hilo",
+        "hilo_con_otro_arbol",
+        "arbol_con_otro_hilo",
+        "minusculas",
+        "con_texto",
+    ],
+    ids=[
+        "arbol_barras",
+        "arbol_mayusculas",
+        "hilo",
+        "segundo_hilo",
+        "hilo_con_otro_arbol",
+        "arbol_con_otro_hilo",
+        "minusculas",
+        "con_texto",
+    ],
+)
+def test_599e_e02_casa_por_arbol_o_hilo(tmp_path: Path, case: str) -> None:
+    """Before: one paused row identifies a candidate by tree or owner thread.
+    During: vary separators, case, status text, and owner identity.
+    After: every valid identity conserves the candidate.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    row = _599e_row(candidate)
+    if case == "arbol_barras":
+        row["worktree"] = str(candidate).replace("\\", "/") + "/"
+    elif case == "arbol_mayusculas":
+        row["worktree"] = str(candidate).upper()
+        if sys.platform != "win32":
+            pytest.skip("case folding is platform-specific")
+    elif case == "hilo":
+        row.pop("worktree")
+        row["threadId"] = "thread-1"
+    elif case == "segundo_hilo":
+        row.pop("worktree")
+        row["threadId"] = "thread-2"
+        connection = sqlite3.connect(db)
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)",
+            (
+                "thread-2",
+                json.dumps(
+                    {
+                        "worktreePath": str(candidate),
+                        "settledAt": "2026-12-10T00:00:00Z",
+                        "settledOverride": "settled",
+                        "unsettledAt": None,
+                    }
+                ),
+            ),
+        )
+        connection.commit()
+        connection.close()
+    elif case == "hilo_con_otro_arbol":
+        row = {
+            "code": "IM-599-1",
+            "status": "PAUSADA",
+            "threadId": "thread-1",
+            "worktree": str(tmp_path / "other"),
+        }
+    elif case == "arbol_con_otro_hilo":
+        row = {
+            "code": "IM-599-1",
+            "status": "PAUSADA",
+            "worktree": str(candidate),
+            "threadId": "thread-other",
+        }
+    elif case == "minusculas":
+        row["status"] = "pausada"
+    elif case == "con_texto":
+        row["status"] = "PAUSADA (espera hueco)"
+    _599e_registry(flights, [row])
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        flights_root=flights,
+    )
+    assert result[0]["status"] == "CONSERVADO"
+    assert result[0]["reason"] == "c2: sesion en pausa IM-599-1"
+    _599e_assert_note(candidate)
+
+
+def test_599e_e02_pausada_ajena_no_conserva(tmp_path: Path) -> None:
+    """Before: a paused row names neither the candidate nor its owner thread.
+    During: apply the protected sweep.
+    After: the unrelated candidate is retired.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [_599e_row(tmp_path / "other", **{"threadId": "other"})])
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        flights_root=flights,
+    )
+    assert result[0]["status"] == "RETIRADO"
+    assert not candidate.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "sin_registros",
+        "json_roto",
+        "raiz_no_objeto",
+        "sessions_no_lista",
+        "fila_no_objeto",
+        "status_nulo",
+        "segundo_vuelo_roto",
+    ],
+    ids=[
+        "sin_registros",
+        "json_roto",
+        "raiz_no_objeto",
+        "sessions_no_lista",
+        "fila_no_objeto",
+        "status_nulo",
+        "segundo_vuelo_roto",
+    ],
+)
+def test_599e_e03_registro_ilegible_no_retira(
+    tmp_path: Path, case: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the flight registry set is absent or malformed.
+    During: invoke the applied CLI with explicit disposable roots.
+    After: rc 1 records the fail-closed error and keeps the candidate.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    flights.mkdir()
+    if case != "sin_registros":
+        _599e_registry(flights, [], "a")
+        path = flights / "a" / "session_registry.json"
+        if case == "json_roto":
+            path.write_text("{", encoding="utf-8")
+        elif case == "raiz_no_objeto":
+            path.write_text("[]", encoding="utf-8")
+        elif case == "sessions_no_lista":
+            path.write_text(json.dumps({"sessions": {}}), encoding="utf-8")
+        elif case == "fila_no_objeto":
+            path.write_text(json.dumps({"sessions": [7]}), encoding="utf-8")
+        elif case == "status_nulo":
+            path.write_text(
+                json.dumps({"sessions": [{"status": None}]}), encoding="utf-8"
+            )
+        elif case == "segundo_vuelo_roto":
+            (flights / "b").mkdir()
+            (flights / "b" / "session_registry.json").write_text("{", encoding="utf-8")
+    assert retire.main(_599e_args(motor, t3_root, db, archive, flights, "--apply")) == 1
+    _599e_assert_note(candidate)
+    bad_path = (
+        flights
+        if case == "sin_registros"
+        else flights / "b" / "session_registry.json"
+        if case == "segundo_vuelo_roto"
+        else path
+    )
+    assert f"c2: registro de sesiones no legible: {bad_path}" in capsys.readouterr().out
+    record = json.loads(
+        (archive / "barridos.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert record["rc"] == 1
+    assert record["aplicado"] is True
+    assert record["retirados"] is None
+
+
+def test_599e_e03_fallo_suelta_el_cerrojo(tmp_path: Path) -> None:
+    """Before: a malformed registry blocks an applied pass.
+    During: repair it and invoke the same pass again.
+    After: the first pass releases the lock and the repaired pass retires.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    path = _599e_registry(flights, [], "a")
+    path.write_text("{", encoding="utf-8")
+    assert retire.main(_599e_args(motor, t3_root, db, archive, flights, "--apply")) == 1
+    assert not (archive / ".p7.lock").exists()
+    path.write_text(json.dumps({"sessions": []}), encoding="utf-8")
+    assert retire.main(_599e_args(motor, t3_root, db, archive, flights, "--apply")) == 0
+    assert not candidate.exists()
+
+
+def test_599e_e03_registro_roto_a_mitad_conserva(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: two candidates have readable flight metadata.
+    During: the registry breaks after the first candidate is checked.
+    After: both candidates are conserved with the malformed-registry reason.
+    """
+    motor, t3_root, first, db = _make_repo(tmp_path, name="triaje-a")
+    _599e_note(first)
+    second = _add_480c_candidate(motor, t3_root, db, "triaje-b")
+    _599e_note(second)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    path = _599e_registry(flights, [])
+    original = retire.check_scope
+    calls = 0
+
+    def wrapped(*args: object, **kwargs: object) -> tuple[bool, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            path.write_text("{", encoding="utf-8")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(retire, "check_scope", wrapped)
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        flights_root=flights,
+    )
+    conserved = [r for r in result if r["status"] == "CONSERVADO"]
+    assert len(conserved) == 2
+    assert all(
+        r["reason"] == f"c2: registro de sesiones no legible: {path}" for r in conserved
+    )
+    _599e_assert_note(first)
+    _599e_assert_note(second)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["por_arbol", "por_hilo_nuevo", "registro_roto"],
+    ids=["por_arbol", "por_hilo_nuevo", "registro_roto"],
+)
+def test_599e_e04_pausa_a_mitad_devuelve_arbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Before: a candidate passes initial checks with a readable registry.
+    During: after staging, a paused row appears by tree, new owner, or bad registry.
+    After: the original tree is restored as CONSERVADO: reactivado.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    path = _599e_registry(flights, [])
+    original = retire._run_git
+    changed = False
+
+    def wrapped(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal changed
+        result = original(root, *args)
+        if not changed and args[:2] == ("worktree", "move"):
+            changed = True
+            if case == "registro_roto":
+                path.write_text("{", encoding="utf-8")
+            else:
+                path.write_text(
+                    json.dumps(
+                        {
+                            "sessions": [
+                                _599e_row(candidate)
+                                if case == "por_arbol"
+                                else {
+                                    "code": "IM-599-1",
+                                    "status": "PAUSADA",
+                                    "threadId": "thread-nuevo",
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            if case == "por_hilo_nuevo":
+                connection = sqlite3.connect(db)
+                connection.execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)",
+                    (
+                        "thread-nuevo",
+                        json.dumps(
+                            {
+                                "worktreePath": str(candidate),
+                                "settledAt": "2026-12-10T00:00:00Z",
+                                "settledOverride": "settled",
+                                "unsettledAt": None,
+                            }
+                        ),
+                    ),
+                )
+                connection.commit()
+                connection.close()
+        return result
+
+    monkeypatch.setattr(retire, "_run_git", wrapped)
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        flights_root=flights,
+    )
+    assert result[-1]["status"] == "CONSERVADO: reactivado"
+    expected_reason = (
+        f"E1: c2: registro de sesiones no legible: {path}"
+        if case == "registro_roto"
+        else "E1: c2: sesion en pausa IM-599-1"
+    )
+    assert result[-1]["reason"] == expected_reason
+    assert (
+        p7_common.load_jsonl_index(archive / "index.jsonl")[-1]["status"]
+        == "CONSERVADO: reactivado"
+    )
+    _599e_assert_note(candidate)
+    assert not candidate.with_name(candidate.name + ".retiring").exists()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["ausentes", "nulos", "vacios", "espacios", "no_texto"],
+    ids=["ausentes", "nulos", "vacios", "espacios", "no_texto"],
+)
+def test_599e_e05_pausada_sin_identidad_frena(tmp_path: Path, value: str) -> None:
+    """Before: a paused row has no usable tree or thread identity.
+    During: represent missing, null, empty, whitespace, and non-text values.
+    After: the candidate remains conserved with the explicit identity reason.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    row = {"code": "IM-599-1", "status": "PAUSADA"}
+    if value == "nulos":
+        row.update(worktree=None, threadId=None)
+    elif value == "vacios":
+        row.update(worktree="", threadId="")
+    elif value == "espacios":
+        row.update(worktree="   ", threadId="   ")
+    elif value == "no_texto":
+        row.update(worktree=7, threadId=["thread-1"])
+    _599e_registry(flights, [row])
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        flights_root=flights,
+    )
+    assert result[0]["status"] == "CONSERVADO"
+    assert result[0]["reason"] == "c2: pausada IM-599-1 sin arbol ni hilo"
+    _599e_assert_note(candidate)
+
+
+@pytest.mark.parametrize(
+    "field", ["arbol_vacio", "hilo_vacio"], ids=["arbol_vacio", "hilo_vacio"]
+)
+def test_599e_e05_un_campo_vacio_no_frena(tmp_path: Path, field: str) -> None:
+    """Before: one paused identity field is empty and the other is unrelated.
+    During: run the protected applied sweep.
+    After: an incomplete identity does not conserve the candidate.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    row = {
+        "code": "IM-599-1",
+        "status": "PAUSADA",
+        "worktree": str(tmp_path / "other"),
+        "threadId": "other",
+    }
+    row["worktree" if field == "arbol_vacio" else "threadId"] = ""
+    _599e_registry(flights, [row])
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        flights_root=flights,
+    )
+    assert result[0]["status"] == "RETIRADO"
+    assert not candidate.exists()
+
+
+@pytest.mark.parametrize("mode", ["consola", "log"], ids=["consola", "log"])
+def test_599e_e06_aplicar_sin_opcion_no_retira(
+    tmp_path: Path, mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: apply is requested without a flights root.
+    During: invoke the CLI with all other disposable roots and optional log.
+    After: rc 1 records the explicit fail-closed requirement without mutation.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    args = _599e_args(motor, t3_root, db, archive, flights, "--apply")
+    args.remove("--flights-root")
+    args.remove(str(flights))
+    if mode == "log":
+        args += ["--log", str(tmp_path / "pass.log")]
+    assert retire.main(args) == 1
+    _599e_assert_note(candidate)
+    record_path = archive / "barridos.jsonl"
+    assert record_path.exists()
+    log_path = tmp_path / "pass.log"
+    if mode == "log":
+        assert log_path.exists()
+    assert "--sweep --apply exige --flights-root; no se retira nada" in (
+        log_path.read_text(encoding="utf-8")
+        if mode == "log"
+        else capsys.readouterr().out
+    )
+    if mode == "log":
+        assert capsys.readouterr().out == ""
+    assert len(record_path.read_text(encoding="utf-8").splitlines()) == 1
+    record = json.loads(record_path.read_text(encoding="utf-8").splitlines()[0])
+    assert record["rc"] == 1
+    assert record["aplicado"] is True
+
+
+@pytest.mark.parametrize("mode", ["consola", "log"], ids=["consola", "log"])
+def test_599e_e06_seco_sin_opcion_avisa(
+    tmp_path: Path, mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: a dry sweep has no flights root.
+    During: execute it on disposable roots with or without a log target.
+    After: it succeeds, preserves the tree, and emits the paused warning.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    args = _599e_args(motor, t3_root, db, archive, flights)
+    args.remove("--flights-root")
+    args.remove(str(flights))
+    if mode == "log":
+        args += ["--log", str(tmp_path / "pass.log")]
+    assert retire.main(args) == 0
+    _599e_assert_note(candidate)
+    text = (
+        (tmp_path / "pass.log").read_text(encoding="utf-8")
+        if mode == "log"
+        else capsys.readouterr().out
+    )
+    assert (
+        "AVISO: sin --flights-root no se miran las sesiones en pausa"
+        in text.splitlines()
+    )
+    if mode == "log":
+        assert capsys.readouterr().out == ""
+
+
+def test_599e_e06_seco_con_opcion_conserva_sin_aviso(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: a dry sweep has a readable paused row for its candidate.
+    During: run with the flights root enabled.
+    After: the candidate is conserved and the missing-root warning is absent.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    _599e_note(candidate)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [_599e_row(candidate)])
+    assert retire.main(_599e_args(motor, t3_root, db, archive, flights)) == 0
+    out = capsys.readouterr().out
+    _599e_assert_note(candidate)
+    assert f"CONSERVADO {candidate}: c2: sesion en pausa IM-599-1" in out.splitlines()
+    assert "AVISO: sin --flights-root no se miran las sesiones en pausa" not in out
+
+
+def test_599e_e06_resume_no_exige_opcion(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: resume is requested with an empty archive and no flights root.
+    During: invoke the explicit-root resume command.
+    After: resume succeeds without creating a sweep register.
+    """
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    db = tmp_path / "db.sqlite"
+    motor = tmp_path / "motor"
+    t3_root = tmp_path / "t3"
+    flights = tmp_path / "flights"
+    motor.mkdir()
+    t3_root.mkdir()
+    flights.mkdir()
+    assert (
+        retire.main(
+            [
+                "--sweep",
+                "--apply",
+                "--resume",
+                "--motor-root",
+                str(motor),
+                "--t3-root",
+                str(t3_root),
+                "--state-db",
+                str(db),
+                "--archive-root",
+                str(archive),
+            ]
+        )
+        == 0
+    )
+    assert not (archive / "barridos.jsonl").exists()
+
+
+def test_599e_e08_m06_orden_y_frase() -> None:
+    """Before: the protocol and parser are available.
+    During: inspect m-06 text and parse its versioned protection option.
+    After: the phrase, option, and values are present in the documented order.
+    """
+    text = (ROOT / "docs/protocol/rotacion_disco_vuelo.md").read_text(encoding="utf-8")
+    section = text[text.index("### m-06") : text.index("### m-07")]
+    assert (
+        "ninguna sesion en PAUSADA en los registros de vuelo, que tienen que poder leerse;"
+        in " ".join(section.split())
+    )
+    line = next(line for line in section.splitlines() if "--flights-root" in line)
+    assert line.rstrip().endswith(
+        '--extra-root "C:\\w" --flights-root "<repo_destino>\\.agent\\runtime\\flight"'
+    )
+    args = [part.strip('"') for part in line[line.index("--sweep") :].split()]
+    parsed = retire.build_parser().parse_args(args)
+    assert parsed.sweep and parsed.apply
+    assert (
+        str(parsed.flights_root) == "<repo_destino>\\.agent\\runtime\\flight"
+        and str(parsed.extra_roots[0]) == "C:\\w"
+    )
+
+
+def test_599e_e08_a25_orden_de_pasos() -> None:
+    """Before: A-25 contains the pause/resume protocol.
+    During: normalize its section and locate the ordered lifecycle markers.
+    After: settle follows PAUSADA and unsettle precedes ACTIVA.
+    """
+    text = (ROOT / ".agent/rules/common/arranque_coordinadora_agnostica.md").read_text(
+        encoding="utf-8"
+    )
+    start = text.index("<!-- ACTIVIDAD: A-25")
+    end = text.find("<!-- ACTIVIDAD:", start + len("<!-- ACTIVIDAD:"))
+    if end == -1:
+        end = len(text)
+    section = " ".join(text[start:end].split())
+    step5 = section[section.index("5. Reanudar") : section.index("6. Una pausa")]
+    assert section.index("--status PAUSADA") < section.index("`settle`")
+    assert "nunca antes que la fila" in section
+    assert step5.index("`unsettle`") < step5.index(
+        "comprobar que ha quedado sin asentar"
+    )
+    assert step5.index("comprobar que ha quedado sin asentar") < step5.index(
+        "--status ACTIVA"
+    )
+    assert "pausadas que sigan sin asentar" in section

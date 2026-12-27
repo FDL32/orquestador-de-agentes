@@ -143,7 +143,8 @@ bajo la raiz T3, nombre permitido; o hijo directo de una raiz extra declarada en
 la orden (`--extra-root`), con rama `implantador/`, `triaje/` o `t3/` y todos sus
 commits en `origin/main`, contenidos o equivalentes por parche, y nunca el arbol
 desde el que corre el motor; (c2) hilos T3 asentados mas de 2 h,
-sin runs, subagentes ni tareas programadas activas; (c3) sin operacion Git,
+sin runs, subagentes ni tareas programadas activas, y ninguna sesion en PAUSADA
+en los registros de vuelo, que tienen que poder leerse; (c3) sin operacion Git,
 lock pytest ni proceso vivo; (c4) trabajo versionado limpio, punta de rama o
 detached contenido/anclado y, si hay rama, todos sus commits en la troncal del
 motor que ejecuta el barrido, contenidos o equivalentes por parche; (c5)
@@ -162,7 +163,7 @@ Orden versionada de la tarea, sin consola intermedia ni variables de entorno:
 Programa `<python del entorno del vuelo>`; Iniciar en `<repo_motor>`:
 
 ```text
--X utf8 "<repo_motor>\scripts\flight\retire_worktree.py" --sweep --apply --max 10 --minutos-max 40 --log "D:\flight_archive\worktrees\barrido.log" --extra-root "C:\w"
+-X utf8 "<repo_motor>\scripts\flight\retire_worktree.py" --sweep --apply --max 10 --minutos-max 40 --log "D:\flight_archive\worktrees\barrido.log" --extra-root "C:\w" --flights-root "<repo_destino>\.agent\runtime\flight"
 ```
 
 ### m-07 P5, sesiones (TEXTO LITERAL OBLIGATORIO, N3)

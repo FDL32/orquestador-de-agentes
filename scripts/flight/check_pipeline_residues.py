@@ -155,7 +155,7 @@ def _classification(
     if kind == "worktree" and worktree_live:
         return (
             "CONSERVAR",
-            "worktree citado por un ticket vivo con sesion ACTIVA",
+            "worktree citado por una sesion ACTIVA o en PAUSADA",
             "ticket-vivo-session-registry",
         )
     if kind == "worktree" and not session_registry_available:
@@ -366,8 +366,8 @@ def filter_candidates_by_window(
 
 def _session_registry_state(project_root: Path) -> tuple[set[Path], bool]:
     """Before: ``project_root`` contains zero or more flight registries.
-    During: load every parseable ``sessions`` list and collect ACTIVA paths.
-    After: return active worktree roots and whether at least one registry was
+    During: load every parseable ``sessions`` list and collect ACTIVA/PAUSADA paths.
+    After: return live worktree roots and whether at least one registry was
     legible; an absent/corrupt complete registry set is fail-closed metadata.
     """
 
@@ -388,7 +388,10 @@ def _session_registry_state(project_root: Path) -> tuple[set[Path], bool]:
             continue
         valid_registries += 1
         for session in sessions:
-            if not isinstance(session, dict) or session.get("status") != "ACTIVA":
+            if not isinstance(session, dict) or session.get("status") not in (
+                "ACTIVA",
+                "PAUSADA",
+            ):
                 continue
             worktree = session.get("worktree")
             if isinstance(worktree, str) and worktree.strip():

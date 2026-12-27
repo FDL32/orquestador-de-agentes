@@ -254,13 +254,16 @@ bbdb2277-a518-4b16-a79a-7d5676bb3cb4). Nunca con turno de pruebas, hijos o tarea
 1. Pausar: `registry_ops.py asiento --code <codigo> --status PAUSADA --espera "<que espera>"
    [--espera-ticket <WOT-...>] --reason <motivo> --apply`. Un `--espera-ticket` por ticket.
    PARADA es otra cosa: un cierre sin entrega.
-2. El arbol se conserva y el hilo NO se asienta en T3: con el hilo asentado, la retirada
-   automatica puede llevarse un arbol que solo tenga ficheros nuevos sin anadir.
+2. El arbol se conserva: la retirada automatica no toca el de una fila PAUSADA, y si no
+   puede leer el registro no retira ninguno. Con la fila ya en PAUSADA, comprobada, se
+   asienta el hilo en T3 (`t3_thread_organize`, `settle`); nunca antes que la fila.
 3. La plaza se repone en el mismo tick (P2).
-4. El tick lista las pausadas, y avisa cuando ya se han integrado los tickets que
-   esperaba o cuando lleva 24 horas. Si debe seguir en pausa, se renueva repitiendo el paso 1.
+4. El tick lista las pausadas que sigan sin asentar, y avisa cuando ya se han
+   integrado los tickets que esperaba o cuando lleva 24 horas. Si debe seguir en
+   pausa, se renueva repitiendo el paso 1.
 5. Reanudar, solo con hueco libre en su puesto dentro de los topes de P10; sin hueco,
-   sigue en pausa. En este orden: `registry_ops.py asiento --code <codigo> --status ACTIVA
+   sigue en pausa. En este orden: desasentar el hilo en T3 (`unsettle`) y comprobar
+   que ha quedado sin asentar; `registry_ops.py asiento --code <codigo> --status ACTIVA
    --reason <motivo> --apply`; comprobar que la fila dice ACTIVA; y despues el mensaje a la
    sesion. Sin `--apply` solo imprime el plan, con rc 0, y la fila sigue en pausa. Antes de
    estar ACTIVA no puede escribir en su carpeta de D. En un relevo, `traspaso` mueve

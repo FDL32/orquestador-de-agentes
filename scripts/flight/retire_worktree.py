@@ -38,6 +38,9 @@ ALLOWED_PREFIXES = ("implantador-", "triaje-", "t3-")
 MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
 ACTIVE_STATUSES = {"running", "starting", "queued", "pending", "active", "started"}
 TERMINAL_TASK_STATUSES = {"completed", "cancelled", "canceled", "disabled", "failed"}
+REGISTRY_UNREADABLE = "c2: registro de sesiones no legible"
+APPLY_NEEDS_FLIGHTS = "--sweep --apply exige --flights-root; no se retira nada"
+PAUSED_NOT_CHECKED = "AVISO: sin --flights-root no se miran las sesiones en pausa"
 TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:auth|token|tokens|credential|credentials)(?![A-Za-z0-9])", re.I
 )
@@ -1091,11 +1094,13 @@ def _archive_candidate(  # noqa: C901
     state_db: Path,
     apply: bool,
     now: float | None = None,
+    flights_root: Path | None = None,
 ) -> dict[str, Any]:
     """Before: c1-c5 passed and archive disk is available for this candidate.
     During: create evidence, stage with ``git worktree move``, re-consult T3,
-        delete unchanged selected entries, and remove the staged worktree without
-        ``--force`` or global prune.
+        look again after moving the tree when ``flights_root`` is set using its
+        original path, delete unchanged selected entries, and remove the staged
+        worktree without ``--force`` or global prune; ``None`` means do not look.
     After: return a lifecycle row; any mutation failure is recorded as PARCIAL.
     """
     c5 = classify_unversioned(candidate.path)
@@ -1172,12 +1177,17 @@ def _archive_candidate(  # noqa: C901
             )
         moved = True
         renewed = read_t3_owners(state_db, candidate.path)
-        if not renewed.ok:
+        blocked = None if renewed.ok else f"reconsulta T3 bloqueo: {renewed.reason}"
+        if blocked is None and flights_root is not None:
+            blocked = paused_session_reason(
+                flights_root, candidate.path, renewed.thread_ids
+            )
+        if blocked:
             back = _run_git(
                 motor_root, "worktree", "move", str(retiring), str(candidate.path)
             )
             status = "CONSERVADO: reactivado" if back.returncode == 0 else "PARCIAL"
-            reason = f"E1: reconsulta T3 bloqueo: {renewed.reason}"
+            reason = f"E1: {blocked}"
             _record(archive_root, {**record, "status": status, "reason": reason})
             return {**record, "status": status, "reason": reason}
         _same_manifest(retiring, manifest)
@@ -1271,7 +1281,7 @@ def _unintegrated_reason(motor_root: Path, head: str) -> str | None:
     return None
 
 
-def evaluate_candidate(
+def evaluate_candidate(  # noqa: C901
     candidate: Worktree,
     *,
     motor_root: Path,
@@ -1279,10 +1289,12 @@ def evaluate_candidate(
     state_db: Path,
     now: float | None = None,
     extra_roots: Iterable[Path] = (),
+    flights_root: Path | None = None,
 ) -> tuple[bool, str]:
     """Before: candidate is parsed from the motor's linked-worktree list.
     During: evaluate c1, c2, c3, c4 and c5 in order, including extra-root
-        branch and published-main checks, without mutations.
+        branch and published-main checks, look at paused sessions after c2 when
+        ``flights_root`` is set, and make no mutations; ``None`` means do not look.
     After: return eligibility and the first named blocking reason.
     """
     linked = list_worktrees(motor_root)
@@ -1302,6 +1314,10 @@ def evaluate_candidate(
     c2 = read_t3_owners(state_db, candidate.path, now=now)
     if not c2.ok:
         return False, c2.reason
+    if flights_root is not None:
+        paused = paused_session_reason(flights_root, candidate.path, c2.thread_ids)
+        if paused:
+            return False, paused
     ok, reason = check_activity(candidate.path, motor_root)
     if not ok:
         return False, reason
@@ -1325,6 +1341,72 @@ def evaluate_candidate(
     return bool(c5["ok"]), str(c5["reason"])
 
 
+def _row_text(value: object) -> str | None:
+    """Before: a registry value may be absent, malformed, or whitespace.
+    During: accept only non-empty strings after trimming both ends.
+    After: return normalized text or ``None`` for invalid/empty values.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def read_flight_registries(flights_root: Path) -> list[dict[str, Any]]:
+    """Before: ``flights_root`` is the root containing flight directories.
+    During: read every sorted ``*/session_registry.json`` and validate its rows.
+    After: return all session rows, or fail closed with the offending path.
+    """
+    paths = sorted(flights_root.glob("*/session_registry.json"))
+    if not paths:
+        raise RetirementError(f"{REGISTRY_UNREADABLE}: {flights_root}")
+    rows: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError("registry root")
+            sessions = data["sessions"]
+            if not isinstance(sessions, list):
+                raise TypeError("sessions")
+            for row in sessions:
+                if not isinstance(row, dict) or not isinstance(row["status"], str):
+                    raise TypeError("session row")
+                rows.append(row)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:  # noqa: PERF203
+            raise RetirementError(f"{REGISTRY_UNREADABLE}: {path}") from exc
+    return rows
+
+
+def paused_session_reason(
+    flights_root: Path, worktree: Path, thread_ids: Iterable[str]
+) -> str | None:
+    """Before: a candidate path and its current T3 owner threads are known.
+    During: compare each readable paused registry row by canonical tree or owner.
+    After: return the conservation reason, including malformed-registry reasons.
+    """
+    thread_ids = tuple(thread_ids)
+    target = _canonical(worktree)
+    try:
+        rows = read_flight_registries(flights_root)
+    except RetirementError as exc:
+        return str(exc)
+    except OSError:
+        return f"{REGISTRY_UNREADABLE}: {flights_root}"
+    for row in rows:
+        if not row["status"].strip().casefold().startswith("pausada"):
+            continue
+        tree = _row_text(row.get("worktree"))
+        thread = _row_text(row.get("threadId"))
+        code = row.get("code")
+        if tree is None and thread is None:
+            return f"c2: pausada {code} sin arbol ni hilo"
+        if tree is not None and _canonical(tree) == target:
+            return f"c2: sesion en pausa {code}"
+        if thread is not None and thread in thread_ids:
+            return f"c2: sesion en pausa {code}"
+    return None
+
+
 def sweep(  # noqa: C901
     *,
     motor_root: Path,
@@ -1337,12 +1419,14 @@ def sweep(  # noqa: C901
     now: float | None = None,
     stats: dict[str, Any] | None = None,
     extra_roots: Iterable[Path] = (),
+    flights_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Before: roots are explicit and both sweep limits are positive.
-    During: hold one shared P7 lock, interleave the T3 and declared extra-root
-        candidate groups by turns, evaluate candidates, and optionally retire no
-        more than the configured attempts within the configured time; print
-        conserved reasons and >24h warnings.
+    During: hold one shared P7 lock, read the registries before the first tree
+        when ``flights_root`` is set, interleave candidate groups by turns,
+        evaluate candidates, and optionally retire no more than the configured
+        attempts within the configured time; print conserved reasons and >24h
+        warnings; ``None`` means do not look.
     After: return one result per considered candidate and release the lock.
     """
     inicio = time.monotonic()
@@ -1362,6 +1446,8 @@ def sweep(  # noqa: C901
     attempts = 0
     corte: str | None = None
     try:
+        if flights_root is not None:
+            read_flight_registries(flights_root)
         for candidate in selected:
             if attempts >= maximum:
                 corte = "max"
@@ -1376,6 +1462,7 @@ def sweep(  # noqa: C901
                 state_db=state_db,
                 now=now,
                 extra_roots=extra_roots,
+                flights_root=flights_root,
             )
             owner = read_t3_owners(state_db, candidate.path, now=now)
             age_hours = (
@@ -1404,6 +1491,7 @@ def sweep(  # noqa: C901
                 state_db=state_db,
                 apply=apply,
                 now=now,
+                flights_root=flights_root,
             )
             result["age_hours"] = age_hours
             results.append(result)
@@ -1473,6 +1561,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--minutos-max", type=int, default=40, dest="maximum_minutes")
     parser.add_argument("--log", type=Path, default=None)
+    parser.add_argument(
+        "--flights-root",
+        type=Path,
+        default=None,
+        help="raiz de vuelos cuyos registros protegen sesiones PAUSADA",
+    )
     return parser
 
 
@@ -1501,6 +1595,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 result = resume_partial(args.archive_root, args.state_db)
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True))
                 return 0
+            if args.flights_root is None:
+                if args.apply:
+                    raise RetirementError(APPLY_NEEDS_FLIGHTS)
+                print(PAUSED_NOT_CHECKED)
             sweep(
                 motor_root=args.motor_root.resolve(),
                 t3_root=args.t3_root,
@@ -1511,6 +1609,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 maximum_minutes=args.maximum_minutes,
                 stats=stats,
                 extra_roots=args.extra_roots,
+                flights_root=args.flights_root,
             )
         except (
             OSError,

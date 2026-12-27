@@ -375,6 +375,50 @@ def test_registro_ausente_es_decision_usuario(tmp_path: Path):
     assert report["entries"][0]["class"] == "DECISION_USUARIO"
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["pausada", "activa", "parada", "pausada_sin_arbol", "activada"],
+    ids=["pausada", "activa", "parada", "pausada_sin_arbol", "activada"],
+)
+def test_599e_e07_pausada_se_conserva_en_el_cierre(tmp_path: Path, case: str) -> None:
+    """Before: a worktree registry row has one of the lifecycle statuses.
+    During: pass its registry-derived path through the production census.
+    After: ACTIVA and PAUSADA conserve; PARADA and non-exact statuses delete.
+    """
+    worktree = tmp_path / "triaje-live"
+    worktree.mkdir()
+    project = tmp_path / "destination"
+    registry = (
+        project / ".agent" / "runtime" / "flight" / "f1" / "session_registry.json"
+    )
+    registry.parent.mkdir(parents=True)
+    status = {
+        "pausada": "PAUSADA",
+        "activa": "ACTIVA",
+        "parada": "PARADA",
+        "pausada_sin_arbol": "PAUSADA",
+        "activada": "ACTIVADA",
+    }[case]
+    row: dict[str, object] = {"worktree": str(worktree), "status": status}
+    if case == "pausada_sin_arbol":
+        row.pop("worktree")
+    registry.write_text(json.dumps({"sessions": [row]}), encoding="utf-8")
+    active, available = guard._session_registry_state(project)
+    assert available is True
+    report = guard.census(
+        [guard.Candidate(worktree, "worktree")],
+        pipeline="live",
+        live_worktrees=active,
+        session_registry_available=available,
+    )
+    entry = report["entries"][0]
+    expected = "CONSERVAR" if case in ("pausada", "activa") else "BORRAR"
+    assert entry["class"] == expected
+    if expected == "CONSERVAR":
+        assert entry["rule"] == "ticket-vivo-session-registry"
+        assert entry["reason"] == "worktree citado por una sesion ACTIVA o en PAUSADA"
+
+
 def test_performance_sin_lectura_de_contenido(tmp_path: Path, monkeypatch):
     """Structural manifests do not read large worktree file contents.
 
