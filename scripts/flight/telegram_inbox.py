@@ -48,7 +48,29 @@ def _load_comms_alert():
         return module
 
 
+def _load_p7_common():
+    """Carga ``p7_common`` desde la ruta hermana, como ``_load_comms_alert``.
+
+    Before: ``p7_common.py`` esta junto a este script y solo usa la biblioteca estandar.
+    During: intenta el paquete normal y despues la ruta absoluta del modulo hermano.
+    After: devuelve el modulo; ImportError si no se puede cargar.
+    """
+    try:
+        from scripts.flight import p7_common as module
+
+        return module
+    except (ImportError, ModuleNotFoundError):
+        path = Path(__file__).resolve().with_name("p7_common.py")
+        spec = importlib.util.spec_from_file_location("telegram_inbox_p7_common", path)
+        if spec is None or spec.loader is None:
+            raise ImportError("no se pudo cargar p7_common.py") from None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+
 ca = _load_comms_alert()
+p7_common = _load_p7_common()
 
 OFFSET_NAME = "telegram_offset.json"
 LEASE_NAME = "telegram_poller.lease"
@@ -307,45 +329,93 @@ def lease_path(ops_dir):
 
 
 def _pid_alive(pid):
-    """Comprueba liveness de un pid sin producir diagnósticos con secretos."""
+    """Pregunta si un pid vive, sin mandarle ninguna señal en Windows.
+
+    Before: ``pid`` viene de un fichero y puede no ser un número.
+    During: reutiliza ``p7_common._pid_alive``; en Windows ``os.kill(pid, 0)`` manda
+        Ctrl+C o termina el proceso (WOT-2026-248p).
+    After: ``False`` si no es un pid o ha muerto; ante la duda, vivo.
+    """
     try:
         pid = int(pid)
-        if pid <= 0:
-            return False
-        if pid == os.getpid():
-            return True
-        os.kill(pid, 0)
-    except (OSError, ValueError, TypeError):
+    except (OverflowError, ValueError, TypeError):
         return False
-    return True
+    return pid == os.getpid() or p7_common._pid_alive(pid)
+
+
+def _lease_bytes(path):
+    """Lee los bytes actuales de una lease sin convertir un fallo en cambio.
+
+    Before: ``path`` identifica la lease compartida que se va a comparar.
+    During: lee los bytes una vez y transforma cualquier ``OSError`` en ``None``.
+    After: devuelve los bytes observados o ``None`` si no pudo observarlos.
+    """
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return None
+
+
+def _lease_data(raw):
+    """Decodifica una instantanea de lease, devolviendo un objeto seguro.
+
+    Before: ``raw`` es la instantanea de bytes obtenida de la lease o ``None``.
+    During: decodifica JSON con BOM y absorbe datos invalidos o recursivos.
+    After: devuelve los datos de la lease o ``{}`` si no son utilizables.
+    """
+    if raw is None:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _lease_expires(data):
+    """Convierte el plazo sin impedir que el pid decida la lease.
+
+    Before: ``data`` contiene el JSON de una lease y su plazo puede ser ilegible.
+    During: convierte el plazo a ``float`` y usa infinito si no se puede convertir.
+    After: devuelve un plazo numerico, sin tratar un dato ilegible como caducado.
+    """
+    try:
+        return float(data.get("expires_epoch", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return float("inf")
 
 
 def _acquire_lease(ops_dir):
     """Toma la lease o devuelve ``None`` si otro poller sigue vivo.
 
     Before: ``ops_dir`` es un directorio existente y compartido por el vuelo.
-    During: crea con exclusión, recupera una lease caducada o de pid muerto y escribe su TTL.
+    During: primero comprueba la caducidad, consulta el pid solo si sigue vigente;
+        con un plazo ilegible decide el pid, relee y no borra si ha cambiado;
+        el plazo cuenta desde que se crea.
     After: devuelve el path tomado; ``None`` significa que no se debe llamar a ``getUpdates``.
     """
     path = lease_path(ops_dir)
-    payload = {"pid": os.getpid(), "expires_epoch": _now() + LEASE_TTL_S}
-    for _attempt in range(2):
+    for _attempt in range(3):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            current = _read_json(path, {})
-            live = (
-                _pid_alive(current.get("pid"))
-                and float(current.get("expires_epoch", 0) or 0) > _now()
-            )
+            raw = _lease_bytes(path)
+            current = _lease_data(raw)
+            expires = _lease_expires(current)
+            live = expires > _now() and _pid_alive(current.get("pid"))
             if live:
                 return None
-            with contextlib.suppress(OSError):
-                path.unlink()
+            if _lease_bytes(path) == raw:
+                with contextlib.suppress(OSError):
+                    path.unlink()
             continue
         except OSError:
             return None
         try:
+            payload = {
+                "pid": os.getpid(),
+                "expires_epoch": _now() + LEASE_TTL_S,
+            }
             os.write(fd, json.dumps(payload).encode("utf-8"))
         finally:
             os.close(fd)

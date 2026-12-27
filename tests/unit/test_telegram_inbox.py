@@ -161,6 +161,7 @@ def test_d01_lease_viva_impide_get_updates_y_escribe_heartbeat(
     inbox, monkeypatch, capsys
 ):
     """T1: una lease viva no permite un segundo consumidor."""
+    _probe_doubles(inbox.m, monkeypatch, vivos={os.getpid()})
     lease = inbox.m.lease_path(inbox.ops)
     lease.write_text(
         json.dumps({"pid": os.getpid(), "expires_epoch": inbox.m.time.time() + 600}),
@@ -1391,3 +1392,293 @@ def test_141d_d09_d17_orden_autoridad_rechazada_tambien_despierta(inbox, monkeyp
     assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 0
     delivery_rows = _jsonl(inbox, "delivery_inbox.jsonl")
     assert any(row.get("ref") == "telegram:2" for row in delivery_rows)
+
+
+def _probe_doubles(
+    inbox_module, monkeypatch, *, vivos=(), hook=None, timeout=False
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Instala dobles para liveness sin ejecutar ``os.kill`` real.
+
+    Before: ``inbox_module`` usa ``p7_common`` para consultar PIDs.
+    During: sustituye el ``os.kill`` global y la rama Windows de ``p7_common``.
+    After: devuelve llamadas a senales y consultas observadas.
+    """
+    import subprocess as real_subprocess
+
+    killed = []
+    queries = []
+    alive = {int(pid) for pid in vivos}
+
+    def fake_kill(pid, signal):
+        killed.append((pid, signal))
+        if hook is not None:
+            hook("kill", int(pid))
+        raise ProcessLookupError(pid)
+
+    def fake_run(command, **_kwargs):
+        pid = int(str(command[2]).split()[-1])
+        queries.append(pid)
+        if hook is not None:
+            hook("run", pid)
+        if timeout:
+            raise real_subprocess.TimeoutExpired(command, 5)
+        stdout = str(pid) if pid in alive else ""
+        return types.SimpleNamespace(returncode=0, stdout=stdout)
+
+    from scripts.flight import p7_common
+
+    monkeypatch.setattr(
+        p7_common, "os", types.SimpleNamespace(name="nt", kill=fake_kill)
+    )
+    monkeypatch.setattr(os, "kill", fake_kill)
+    monkeypatch.setattr(
+        p7_common, "shutil", types.SimpleNamespace(which=lambda _: "tasklist")
+    )
+    monkeypatch.setattr(
+        p7_common,
+        "subprocess",
+        types.SimpleNamespace(
+            run=fake_run,
+            SubprocessError=real_subprocess.SubprocessError,
+            TimeoutExpired=real_subprocess.TimeoutExpired,
+        ),
+    )
+    return killed, queries
+
+
+def _write_lease(inbox, value) -> Path:
+    """Escribe una lease sintetica para los casos 248p.
+
+    Before: ``inbox`` ofrece el directorio de operaciones y ``value`` es JSON.
+    During: serializa la lease en su ruta canonica.
+    After: devuelve la ruta escrita sin arrancar el lector.
+    """
+    path = inbox.m.lease_path(inbox.ops)
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+def test_248p_p01_windows_no_manda_senal(inbox, monkeypatch) -> None:
+    """p-01: Windows consulta tasklist y nunca manda una senal.
+
+    Before: existe una lease vigente de otro pid.
+    During: se ejecuta la adquisicion con tasklist doble.
+    After: la lease sigue bloqueando sin llamadas a ``os.kill``.
+    """
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, vivos={4321})
+    _write_lease(
+        inbox, {"pid": 4321, "expires_epoch": inbox.m._now() + inbox.m.LEASE_TTL_S}
+    )
+    result = inbox.m._acquire_lease(inbox.ops)
+    assert killed == []
+    assert result is None
+    assert queries == [4321]
+
+
+def test_248p_p02_caducado_no_pregunta_por_nadie(inbox, monkeypatch) -> None:
+    """p-02: una lease caducada se recupera sin consultar al propietario.
+
+    Before: la lease tiene un plazo vencido.
+    During: se intenta adquirirla con dobles de liveness.
+    After: se recupera sin consultas ni senales.
+    """
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, vivos={4321})
+    path = _write_lease(inbox, {"pid": 4321, "expires_epoch": inbox.m._now() - 1})
+    result = inbox.m._acquire_lease(inbox.ops)
+    assert killed == []
+    assert queries == []
+    assert result == path
+    assert json.loads(path.read_text(encoding="utf-8"))["pid"] == os.getpid()
+
+
+def test_248p_p03_muerto_se_recupera_con_su_plazo_entero(inbox, monkeypatch) -> None:
+    """p-03: el plazo empieza despues de la consulta lenta de liveness.
+
+    Before: el propietario no aparece en tasklist y el reloj es controlable.
+    During: tasklist adelanta el reloj antes de crear la nueva lease.
+    After: el plazo completo parte de la hora posterior a la consulta.
+    """
+    clock = [100.0]
+    queried_at = []
+
+    def now():
+        return clock[0]
+
+    def advance(event, _pid):
+        if event == "run":
+            queried_at.append(clock[0])
+            clock[0] = 105.0
+
+    monkeypatch.setattr(inbox.m, "_now", now)
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, vivos=set(), hook=advance)
+    path = _write_lease(inbox, {"pid": 4321, "expires_epoch": 110.0})
+    result = inbox.m._acquire_lease(inbox.ops)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert killed == []
+    assert result == path
+    assert queries == [4321]
+    assert queried_at == [100.0]
+    assert data["pid"] == os.getpid()
+    assert data["expires_epoch"] == 105.0 + inbox.m.LEASE_TTL_S
+
+
+def test_248p_p04_ante_la_duda_no_se_quita(inbox, monkeypatch) -> None:
+    """p-04: un timeout de tasklist conserva la lease byte a byte.
+
+    Before: la lease vigente pertenece a un pid cuya consulta expira.
+    During: se adquiere con ``TimeoutExpired`` en el doble de tasklist.
+    After: no se borra ni se manda ninguna senal.
+    """
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, timeout=True)
+    path = _write_lease(
+        inbox, {"pid": 4321, "expires_epoch": inbox.m._now() + inbox.m.LEASE_TTL_S}
+    )
+    before = path.read_bytes()
+    result = inbox.m._acquire_lease(inbox.ops)
+    assert path.read_bytes() == before
+    assert result is None
+    assert queries == [4321]
+    assert killed == []
+
+
+@pytest.mark.parametrize(
+    "pid", [None, "x", 0, -5], ids=["null", "texto", "cero", "negativo"]
+)
+def test_248p_p05_pid_ilegible_no_bloquea(inbox, monkeypatch, pid) -> None:
+    """p-05: un pid ilegible no impide recuperar una lease vigente.
+
+    Before: la lease contiene uno de los cuatro valores ilegibles.
+    During: se intenta adquirir sin llegar a tasklist.
+    After: la lease nueva pertenece al proceso actual.
+    """
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, vivos={4321})
+    path = _write_lease(
+        inbox, {"pid": pid, "expires_epoch": inbox.m._now() + inbox.m.LEASE_TTL_S}
+    )
+    assert inbox.m._acquire_lease(inbox.ops) == path
+    assert json.loads(path.read_text(encoding="utf-8"))["pid"] == os.getpid()
+    assert killed == []
+    assert queries == []
+
+
+@pytest.mark.parametrize(
+    "expires_epoch", ["x", [1], 10**400], ids=["texto", "lista", "enorme"]
+)
+def test_248p_p05_plazo_ilegible_dueno_muerto_se_recupera(
+    inbox, monkeypatch, expires_epoch
+) -> None:
+    """p-05: un plazo ilegible no bloquea la recuperacion de un pid muerto.
+
+    Before: la lease contiene un plazo que no se puede convertir a ``float``.
+    During: tasklist doble no encuentra al pid 4321.
+    After: se recupera la lease sin senales y con el pid actual.
+    """
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, vivos=set())
+    path = _write_lease(inbox, {"pid": 4321, "expires_epoch": expires_epoch})
+    result = inbox.m._acquire_lease(inbox.ops)
+    assert result == path
+    assert json.loads(path.read_text(encoding="utf-8"))["pid"] == os.getpid()
+    assert queries == [4321]
+    assert killed == []
+
+
+@pytest.mark.parametrize(
+    "expires_epoch", ["x", [1], 10**400], ids=["texto", "lista", "enorme"]
+)
+def test_248p_p05_plazo_ilegible_dueno_vivo_no_se_quita(
+    inbox, monkeypatch, expires_epoch
+) -> None:
+    """p-05: un plazo ilegible no permite quitar la lease de un pid vivo.
+
+    Before: la lease contiene un plazo no convertible y el pid 4321 esta vivo.
+    During: tasklist doble consulta al propietario.
+    After: los bytes permanecen iguales y no se manda ninguna senal.
+    """
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, vivos={4321})
+    path = _write_lease(inbox, {"pid": 4321, "expires_epoch": expires_epoch})
+    before = path.read_bytes()
+    result = inbox.m._acquire_lease(inbox.ops)
+    assert path.read_bytes() == before
+    assert result is None
+    assert queries == [4321]
+    assert killed == []
+
+
+def test_248p_p06_arranca_como_guion_suelto(monkeypatch) -> None:
+    """p-06: la carga por ruta hermana funciona sin el paquete scripts.
+
+    Before: ``scripts`` y ``scripts.flight`` no estan disponibles en imports.
+    During: se carga ``telegram_inbox.py`` por su ruta absoluta.
+    After: el pid actual se reconoce como vivo.
+    """
+    monkeypatch.setitem(sys.modules, "scripts", None)
+    monkeypatch.setitem(sys.modules, "scripts.flight", None)
+    module = _load(f"telegram_inbox_standalone_{os.getpid()}")
+    assert module._pid_alive(os.getpid()) is True
+
+
+def test_248p_p08_no_borra_el_permiso_de_otro(inbox, monkeypatch) -> None:
+    """p-08: una lease cambiada durante tasklist nunca se borra.
+
+    Before: otro lector puede escribir una lease vigente durante la consulta.
+    During: el gancho reemplaza la lease en la primera llamada a run o kill.
+    After: quedan exactamente los bytes del otro lector y no se toma la lease.
+    """
+    other = {"pid": 8765, "expires_epoch": inbox.m._now() + inbox.m.LEASE_TTL_S}
+    writes = {"count": 0}
+
+    def race(event, _pid):
+        if event in {"run", "kill"} and writes["count"] == 0:
+            writes["count"] += 1
+            _write_lease(inbox, other)
+
+    killed, queries = _probe_doubles(inbox.m, monkeypatch, vivos={8765}, hook=race)
+    _write_lease(
+        inbox, {"pid": 4321, "expires_epoch": inbox.m._now() + inbox.m.LEASE_TTL_S}
+    )
+    result = inbox.m._acquire_lease(inbox.ops)
+    assert inbox.m.lease_path(inbox.ops).read_bytes() == json.dumps(other).encode(
+        "utf-8"
+    )
+    assert result is None
+    assert killed == []
+    assert queries == [4321, 8765]
+
+
+def test_248p_p08_nan_se_recupera(inbox, monkeypatch) -> None:
+    """p-08: NaN no consta como lease vigente y permite recuperar.
+
+    Before: el plazo JSON es ``NaN`` y el pid ajeno figura vivo.
+    During: se evalua la lease con bytes y tasklist doble.
+    After: la lease queda en manos del proceso actual.
+    """
+    _probe_doubles(inbox.m, monkeypatch, vivos={4321})
+    path = _write_lease(inbox, {"pid": 4321, "expires_epoch": float("nan")})
+    assert inbox.m._acquire_lease(inbox.ops) == path
+    assert json.loads(path.read_text(encoding="utf-8"))["pid"] == os.getpid()
+
+
+def test_248p_p08_relectura_fallida_se_recupera(inbox, monkeypatch) -> None:
+    """p-08: una relectura fallida deja un tercer intento disponible.
+
+    Before: la segunda lectura de la lease falla solo una vez.
+    During: se intenta adquirir con una lectura transitoriamente prohibida.
+    After: el tercer intento recupera la lease en la misma llamada.
+    """
+    _probe_doubles(inbox.m, monkeypatch, vivos=set())
+    path = _write_lease(
+        inbox, {"pid": 4321, "expires_epoch": inbox.m._now() + inbox.m.LEASE_TTL_S}
+    )
+    original = Path.read_bytes
+    calls = {"count": 0}
+
+    def flaky_read(candidate):
+        if candidate == path:
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise PermissionError("transitorio")
+        return original(candidate)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read)
+    assert inbox.m._acquire_lease(inbox.ops) == path
+    assert json.loads(path.read_text(encoding="utf-8"))["pid"] == os.getpid()
