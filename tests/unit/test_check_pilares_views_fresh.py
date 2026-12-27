@@ -13,11 +13,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 import scripts.flight.check_pilares_views_fresh as views_fresh
+import yaml
 from scripts.flight.check_pilares_views_fresh import (
     _cells,
     _load_rows,
@@ -1022,3 +1027,497 @@ def test_104y_y09b_flight_dir_hit_skips_runtime_folder_search(
         [{"pillar": "P1", "source": "same.md"}], tmp_path
     ) == {"P1": "same.md"}
     assert calls == []
+
+
+def _231z_git_env(config_path: Path) -> dict[str, str]:
+    """Return the isolated Git environment used by the 231z toy repository."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_") and key != "FLIGHT_DIR"
+    } | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(config_path)}
+
+
+def _231z_git(
+    root: Path, env: dict[str, str], *args: str
+) -> subprocess.CompletedProcess:
+    """Run one isolated Git command with the toy repository as its cwd."""
+    git_executable = shutil.which("git") or "git"
+    return subprocess.run(
+        [git_executable, *args], cwd=root, env=env, capture_output=True, check=True
+    )
+
+
+def _231z_sources() -> tuple[bytes, bytes, bytes, bytes]:
+    """Build the real, old-format and equal historical checker sources."""
+    real = Path(views_fresh.__file__).read_bytes().replace(b"\r\n", b"\n")
+    marker = b"ACTIVITY_MAP_GENERATOR"
+    assert real.count(marker) == 1
+    old = real.replace(marker, b"ACTIVITY_MAP_GENERATOR_OLD", 1)
+    equal = real + b"\n# equal historical checker\n"
+    equal_two = equal + b"# another equal historical checker\n"
+    return real, old, equal, equal_two
+
+
+def _puente_toy(
+    tmp_path: Path,
+    history: list[bytes | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, dict[str, str], bytes, bytes, bytes, bytes]:
+    """Create a Git toy with historical checker commits and fresh real views."""
+    for key in list(os.environ):
+        if key.startswith("GIT_") or key == "FLIGHT_DIR":
+            monkeypatch.delenv(key, raising=False)
+    root = tmp_path / "toy"
+    root.mkdir()
+    config = tmp_path / "empty-git-config"
+    config.write_bytes(b"")
+    env = _231z_git_env(config)
+    _231z_git(root, env, "init", "-q")
+    _write_fixture_tree(root)
+    _write_activity_tree(root, _activity_line(), "followup")
+    canon = root / "vuelo_pilares.md"
+    canon.rename(root / ".agent" / "rules" / "common" / "vuelo_pilares.md")
+    checker = root / views_fresh._PILARES_CHECKER_PATH
+    real, old, equal, equal_two = _231z_sources()
+    for source in history:
+        checker.parent.mkdir(parents=True, exist_ok=True)
+        if source is None:
+            if checker.exists():
+                checker.unlink()
+        else:
+            checker.write_bytes(source)
+        _231z_git(root, env, "add", "-A")
+        _231z_git(
+            root,
+            env,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "history",
+        )
+    checker.parent.mkdir(parents=True, exist_ok=True)
+    checker.write_bytes(real)
+    _231z_git(root, env, "add", "-A")
+    generate_views_and_indices(project_root=root)
+    _231z_git(root, env, "add", "-A")
+    assert run_pilares_views_fresh_check(root)[0] == 0
+    return root, env, real, old, equal, equal_two
+
+
+def _tempdir_vacio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point tempfile's base at an empty directory outside the toy."""
+    empty = tmp_path / "empty-tempdir"
+    empty.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(empty))
+    return empty
+
+
+def _231z_commit_tree(
+    root: Path, env: dict[str, str], tree: str, parents: tuple[str, ...]
+) -> str:
+    """Create a deterministic toy merge commit and return its object id."""
+    result = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit-tree",
+            tree,
+            *[item for parent in parents for item in ("-p", parent)],
+        ],
+        cwd=root,
+        env=env,
+        input=b"merge\n",
+        capture_output=True,
+        check=True,
+    )
+    return result.stdout.decode().strip()
+
+
+def _231z_bridge_lines(messages: list[str]) -> list[str]:
+    """Extract the numbered bridge instructions after removing indentation."""
+    text = "\n".join(messages)
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().startswith(("1.", "2.", "3."))
+    ]
+
+
+@pytest.mark.parametrize("source_kind", ["old", "dataclass", "empty"])
+def test_231z_z01_missing_bridge_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
+) -> None:
+    """z-01 DoD: Before old HEAD; During parent check; After bridge diagnostics are exact."""
+    _, old, _, _ = _231z_sources()
+    if source_kind == "old":
+        source = old
+    elif source_kind == "dataclass":
+        source = old + (
+            b"\nfrom dataclasses import dataclass\n"
+            b"@dataclass\nclass Extra:\n    field: str\n"
+        )
+    else:
+        source = b"def run_pilares_views_fresh_check(root):\n    return (1, [])\n"
+    root, _, _, _, _, _ = _puente_toy(tmp_path, [source], monkeypatch)
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 1 and "falta el commit puente" in text
+    assert "regeneralas" not in text
+    assert [line.split(maxsplit=1)[0] for line in _231z_bridge_lines(messages)] == [
+        "1.",
+        "2.",
+        "3.",
+    ]
+    assert "28d2a89b0" in text and "e9ec815e1" in text
+    if source_kind != "empty":
+        assert "activity map: content mismatch" in text
+    assert "historical_pilares_views_checker" not in sys.modules
+
+
+def test_231z_z01_checker_uses_running_module_for_other_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """z-01 DoD: Before another root has old bytes; During live check; After bridge is required."""
+    _, old, _, _ = _231z_sources()
+    root, _, _, _, _, _ = _puente_toy(tmp_path, [old], monkeypatch)
+    (root / views_fresh._PILARES_CHECKER_PATH).write_bytes(old)
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 1 and "falta el commit puente" in text
+
+
+@pytest.mark.parametrize("history_kind", ["one", "two", "missing-parent"])
+def test_231z_z02_equal_checker_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history_kind: str
+) -> None:
+    """z-02 DoD: Before equal checker history; During comparison; After no warning."""
+    _, _, equal, equal_two = _231z_sources()
+    history = {
+        "one": [equal],
+        "two": [equal_two, equal],
+        "missing-parent": [None, equal],
+    }[history_kind]
+    root, _, _, _, _, _ = _puente_toy(tmp_path, history, monkeypatch)
+    code, messages = views_fresh.check_parent_views(root)
+    assert code == 0 and "AVISO" not in "\n".join(messages)
+
+
+def test_231z_z03_bridge_warning_mentions_amend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """z-03 DoD: Before bridge history; During parent comparison; After warning names amend."""
+    _, old, equal, _ = _231z_sources()
+    root, _, _, _, _, _ = _puente_toy(tmp_path, [old, equal], monkeypatch)
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 0 and "AVISO" in text and "puente" in text and "--amend" in text
+    assert "activity map: content mismatch" in text
+
+
+@pytest.mark.parametrize("parents", [("old", "equal"), ("equal", "old")])
+def test_231z_z03_merge_parent_order_controls_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parents: tuple[str, str]
+) -> None:
+    """z-03 DoD: Before merge parents; During first-parent comparison; After order controls AVISO."""
+    _, old, equal, _ = _231z_sources()
+    root, env, _, _, _, _ = _puente_toy(tmp_path, [old, equal], monkeypatch)
+    first = _231z_git(root, env, "rev-parse", "HEAD^").stdout.decode().strip()
+    second = _231z_git(root, env, "rev-parse", "HEAD").stdout.decode().strip()
+    trees = {
+        "old": _231z_git(root, env, "rev-parse", f"{first}^{{tree}}")
+        .stdout.decode()
+        .strip(),
+        "equal": _231z_git(root, env, "rev-parse", f"{second}^{{tree}}")
+        .stdout.decode()
+        .strip(),
+    }
+    merge = _231z_commit_tree(
+        root,
+        env,
+        trees["equal"],
+        tuple({"old": first, "equal": second}[item] for item in parents),
+    )
+    _231z_git(root, env, "update-ref", "HEAD", merge)
+    code, messages = views_fresh.check_parent_views(root)
+    if parents == ("old", "equal"):
+        assert code == 0 and "AVISO" in "\n".join(messages)
+    else:
+        assert code == 0 and "AVISO" not in "\n".join(messages)
+
+
+def test_231z_z04_amend_warning_when_head_matches_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """z-04 DoD: Before HEAD equals tree; During parent check; After warning remains."""
+    real, old, _, _ = _231z_sources()
+    root, env, _, _, _, _ = _puente_toy(tmp_path, [old, real], monkeypatch)
+    assert (
+        _231z_git(root, env, "show", f"HEAD:{views_fresh._PILARES_CHECKER_PATH}").stdout
+        == real
+    )
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 0 and "AVISO" in text and "activity map: content mismatch" in text
+
+
+def test_231z_z05a_stale_old_views_precede_bridge_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """z-05 DoD: Before old-format views; During own check; After regeneration is required."""
+    _, old, _, _ = _231z_sources()
+    root, _, _, _, _, _ = _puente_toy(tmp_path, [old], monkeypatch)
+    old_copy = tmp_path / "old-checker.py"
+    old_copy.write_bytes(old)
+    generated = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(old_copy),
+            "--generate",
+            "--project-root",
+            str(root),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0
+    activity = root / "prompts" / "vuelo_pilares_views" / "ACTIVITY_MAP.md"
+    assert (
+        activity.read_text(encoding="utf-8").count("ACTIVITY_MAP_GENERATOR_OLD:") == 1
+    )
+    accepted = subprocess.run(
+        [sys.executable, "-B", str(old_copy), "--check", "--project-root", str(root)],
+        capture_output=True,
+        check=False,
+    )
+    assert accepted.returncode == 0
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 1 and "regeneralas con --generate" in text
+    assert "activity map: content mismatch" in text and "puente" not in text
+
+
+def test_231z_z05b_hand_edited_view_precedes_bridge_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """z-05 DoD: Before a real checker and edited view; During own check; After regeneration is required."""
+    real, _, _, _ = _231z_sources()
+    root, _, _, _, _, _ = _puente_toy(tmp_path, [real], monkeypatch)
+    activity = root / "prompts" / "vuelo_pilares_views" / "ACTIVITY_MAP.md"
+    activity.write_text(
+        activity.read_text(encoding="utf-8") + "extra\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 1 and "regeneralas con --generate" in text
+    assert "activity map: content mismatch" in text and "puente" not in text
+
+
+_Z06_CASES = [
+    (b"def run_pilares_views_fresh_check(:\n", "SyntaxError"),
+    (b"raise RuntimeError('carga-rota')\n", "carga-rota"),
+    (b"raise SystemExit('carga-salida')\n", "carga-salida"),
+    (b"def other(root):\n    return (0, [])\n", "run_pilares_views_fresh_check"),
+    (
+        b"def run_pilares_views_fresh_check(root):\n    raise RuntimeError('boom-ejecucion')\n",
+        "boom-ejecucion",
+    ),
+    (
+        b"def run_pilares_views_fresh_check(root):\n    raise SystemExit('salida-ejecucion')\n",
+        "salida-ejecucion",
+    ),
+    (b"def run_pilares_views_fresh_check(root):\n    return None\n", "TypeError"),
+]
+
+
+@pytest.mark.parametrize(
+    "source,cause", _Z06_CASES, ids=[cause for _, cause in _Z06_CASES]
+)
+def test_231z_z06_broken_historical_checker_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: bytes, cause: str
+) -> None:
+    """z-06 DoD: Before broken historical checker; During guarded execution; After exact cause is a warning."""
+    empty = _tempdir_vacio(tmp_path, monkeypatch)
+    root, _, _, _, _, _ = _puente_toy(tmp_path, [source], monkeypatch)
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 0 and "AVISO" in text and cause in text
+    assert not list(empty.iterdir())
+
+
+def test_231z_z06_execution_failure_in_head_parent_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """z-06 DoD: Before executable broken HEAD^; During historical execution; After HEAD^ cause warns."""
+    _, _, equal, _ = _231z_sources()
+    boom = b"def run_pilares_views_fresh_check(root):\n    raise RuntimeError('boom-ejecucion')\n"
+    root, _, _, _, _, _ = _puente_toy(tmp_path, [boom, equal], monkeypatch)
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert (
+        code == 0 and "AVISO" in text and "HEAD^" in text and "boom-ejecucion" in text
+    )
+
+
+def test_231z_z06_missing_blob_warns_with_git_show_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """z-06 DoD: Before missing checker blob; During Git read; After git show failure warns."""
+    _, old, _, _ = _231z_sources()
+    root, env, _, _, _, _ = _puente_toy(tmp_path, [old], monkeypatch)
+    blob = (
+        _231z_git(root, env, "rev-parse", f"HEAD:{views_fresh._PILARES_CHECKER_PATH}")
+        .stdout.decode()
+        .strip()
+    )
+    object_path = root / ".git" / "objects" / blob[:2] / blob[2:]
+    object_path.chmod(0o666)
+    object_path.unlink()
+    code, messages = views_fresh.check_parent_views(root)
+    text = "\n".join(messages)
+    assert code == 0 and "AVISO" in text and "git show failed" in text
+
+
+@pytest.mark.parametrize("history", [[], [None]], ids=["empty", "missing"])
+def test_231z_z07_without_parent_checker_is_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: list[bytes | None]
+) -> None:
+    """z-07 DoD: Before no parent checker; During comparison; After rc zero without warning."""
+    root, _, _, _, _, _ = _puente_toy(tmp_path, history, monkeypatch)
+    code, messages = views_fresh.check_parent_views(root)
+    assert code == 0 and "AVISO" not in "\n".join(messages)
+
+
+def test_231z_z08_precommit_hook_contract() -> None:
+    """z-08 DoD: Before real hook config; During YAML parsing; After exact hook contract."""
+    config = yaml.safe_load(
+        (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    )
+    hooks = [
+        hook
+        for repo in config["repos"]
+        for hook in repo["hooks"]
+        if hook["id"] == "check-views-parent"
+    ]
+    assert len(hooks) == 1
+    hook = hooks[0]
+    assert (
+        hook["entry"]
+        == "uv run python scripts/flight/check_pilares_views_fresh.py --check-parent"
+    )
+    assert hook["stages"] == ["pre-commit"] and hook["verbose"] is True
+    assert hook["pass_filenames"] is False and hook["language"] == "system"
+    pattern = re.compile(hook["files"])
+    assert pattern.search("scripts/flight/check_pilares_views_fresh.py")
+    assert not any(
+        pattern.search(path)
+        for path in (
+            "scripts/flight/integrate_ticket.py",
+            "x/scripts/flight/check_pilares_views_fresh.py",
+            "scripts/flight/check_pilares_views_fresh.py.bak",
+            "scripts/flight/check_pilares_views_freshXpy",
+        )
+    )
+
+
+@pytest.mark.parametrize("historical_kind", ["old", "equal"], ids=["old", "equal"])
+def test_231z_z09_native_hook_blocks_old_and_allows_equal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical_kind: str
+) -> None:
+    """z-09 DoD: Before linked worktree; During relative native hook; After commit policy holds."""
+    real, old, equal, _ = _231z_sources()
+    historical = old if historical_kind == "old" else equal
+    root, env, _, _, _, _ = _puente_toy(tmp_path, [historical], monkeypatch)
+    before = _231z_git(root, env, "rev-parse", "HEAD").stdout.decode().strip()
+    linked = tmp_path / "linked"
+    _231z_git(root, env, "worktree", "add", "--detach", str(linked), "HEAD")
+    assert (linked / ".git").is_file()
+    hook = root / ".git" / "hooks" / "pre-commit"
+    hook.write_text(
+        '#!/bin/sh\nexec "'
+        + str(sys.executable).replace("\\", "/")
+        + '" -B scripts/flight/check_pilares_views_fresh.py --check-parent\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    hook.chmod(0o755)
+    (linked / views_fresh._PILARES_CHECKER_PATH).write_bytes(real)
+    generate_views_and_indices(project_root=linked)
+    _231z_git(linked, env, "add", "-A")
+    result = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "candidate",
+        ],
+        cwd=linked,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    if historical_kind == "old":
+        assert result.returncode != 0 and "falta el commit puente" in output
+        assert (
+            _231z_git(linked, env, "rev-parse", "HEAD").stdout.decode().strip()
+            == before
+        )
+    else:
+        assert result.returncode == 0
+        assert (
+            _231z_git(linked, env, "rev-parse", "HEAD").stdout.decode().strip()
+            != before
+        )
+        assert (
+            _231z_git(linked, env, "rev-parse", "HEAD^").stdout.decode().strip()
+            == before
+        )
+        assert (
+            _231z_git(
+                linked, env, "show", f"HEAD:{views_fresh._PILARES_CHECKER_PATH}"
+            ).stdout
+            == real
+        )
+
+
+@pytest.mark.parametrize("historical", ["old", "equal"], ids=["old", "equal"])
+def test_231z_z10_parent_check_is_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical: str
+) -> None:
+    """z-10 DoD: Before snapshots; During parent check; After status, views and files are unchanged."""
+    _, old, equal, _ = _231z_sources()
+    empty = _tempdir_vacio(tmp_path, monkeypatch)
+    source = old if historical == "old" else equal
+    root, env, _, _, _, _ = _puente_toy(tmp_path, [source], monkeypatch)
+    before_status = _231z_git(root, env, "status", "--porcelain").stdout
+    before_files = {
+        path.relative_to(root): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.parts
+    }
+    code, _ = views_fresh.check_parent_views(root)
+    after_status = _231z_git(root, env, "status", "--porcelain").stdout
+    after_files = {
+        path.relative_to(root): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.parts
+    }
+    assert code == (1 if historical == "old" else 0)
+    assert before_status == after_status and before_files == after_files
+    assert not list(empty.iterdir())

@@ -479,6 +479,17 @@ repos:
         always_run: true
         stages: [pre-commit]
 
+      # WOT-2026-231z: detecta cambios de formato sin commit puente; verbose
+      # evita que pre-commit esconda la salida de un gancho verde.
+      - id: check-views-parent
+        name: check pillar views against parent checker
+        entry: uv run python scripts/flight/check_pilares_views_fresh.py --check-parent
+        language: system
+        pass_filenames: false
+        files: '^scripts/flight/check_pilares_views_fresh\.py$'
+        stages: [pre-commit]
+        verbose: true
+
       # WOT-2026-094a: --check-contract y --check-naming existian pero solo los
       # corria run_gates_dispatch.py si alguien invocaba el dispatcher (medido
       # 2026-10-07: los 3 rojos de 093d/093e los vio primero la suite canonica

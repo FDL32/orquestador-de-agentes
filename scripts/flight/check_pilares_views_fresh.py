@@ -4,18 +4,22 @@ Before: the canonical pillar table is available in the motor repository.
 During: project its current operational rows into deterministic Markdown views
 and indices, recording the canonical SHA-256 in every generated view.
 After: generation and verification are fail-closed; stale, edited, incomplete,
-or unsafe references are rejected.
+or unsafe references are rejected, and parent-check mode detects missing bridge
+commits before a format change reaches the gate.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -945,12 +949,246 @@ def run_pilares_views_fresh_check(
     return 1, diagnostics
 
 
+_PILARES_CHECKER_PATH = "scripts/flight/check_pilares_views_fresh.py"
+_PARENT_BRIDGE_MESSAGE = (
+    "falta el commit puente: las vistas valen con el comprobador de este commit, "
+    "pero no con el del anterior, y la puerta juzga con el que ya esta integrado. "
+    "Que hacer:\n"
+    "  1. Un commit previo que solo cambie scripts/flight/check_pilares_views_fresh.py "
+    "para que admita las dos formas; sin tocar anclas ni vistas.\n"
+    "  2. Ese commit pasa la puerta solo y queda integrado.\n"
+    "  3. Este commit, encima: convierte las anclas y las vistas y retira la forma vieja.\n"
+    "Molde: 28d2a89b0 y e9ec815e1 (WOT-2026-231y)."
+)
+_PARENT_WARNING_MESSAGE = (
+    "AVISO el commit anterior tambien cambio el comprobador, y con el de antes "
+    "estas vistas no valen. Si el anterior es el puente, tiene que quedar integrado "
+    "antes de que este pase la puerta. Si estas rehaciendo ese commit (--amend), "
+    "falta el puente: un commit previo en que el comprobador admita las dos formas."
+)
+
+
+def _git_checker_blob(root: Path, revision: str) -> bytes | None:
+    """Read the checker blob from a revision, or return None when absent.
+
+    Before: ``root`` is a Git repository and ``revision`` names a candidate
+    commit or its first parent.
+    During: query Git with the inherited environment and distinguish a missing
+    revision or path from a failed blob read.
+    After: return the exact checker bytes, ``None`` for an absent object, or
+    raise when Git cannot read an object that exists.
+    """
+    git_executable = shutil.which("git")
+    if git_executable is None:
+        raise OSError("git executable not found")
+    revision_probe = subprocess.run(  # noqa: S603
+        [
+            git_executable,
+            "-C",
+            str(root),
+            "rev-parse",
+            "--verify",
+            f"{revision}^{{commit}}",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if revision_probe.returncode != 0:
+        return None
+    tree_probe = subprocess.run(  # noqa: S603
+        [
+            git_executable,
+            "-C",
+            str(root),
+            "ls-tree",
+            "-z",
+            revision,
+            "--",
+            _PILARES_CHECKER_PATH,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if tree_probe.returncode != 0:
+        detail = tree_probe.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-tree failed: {detail}")
+    if not tree_probe.stdout.strip():
+        return None
+    blob_probe = subprocess.run(  # noqa: S603
+        [
+            git_executable,
+            "-C",
+            str(root),
+            "show",
+            f"{revision}:{_PILARES_CHECKER_PATH}",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if blob_probe.returncode != 0:
+        detail = blob_probe.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git show failed: {detail}")
+    return blob_probe.stdout
+
+
+def _run_historical_checker(root: Path, checker_bytes: bytes) -> list[str]:
+    """Run an extracted checker in a temporary directory and return failures.
+
+    Before: ``checker_bytes`` came from a committed checker blob and ``root``
+    is the live project tree to inspect.
+    During: load the checker under a distinct module name, register it in
+    ``sys.modules`` while it runs, then validate and call its public checker
+    function.
+    After: return its diagnostics when it rejects the tree, or an empty list;
+    return a diagnostic for a non-zero result without diagnostics, and propagate
+    any load, shape, or execution error to the caller.
+    """
+    with tempfile.TemporaryDirectory(prefix="pilares-views-parent-") as temporary:
+        checker_path = Path(temporary) / "historical_checker.py"
+        checker_path.write_bytes(checker_bytes)
+        spec = importlib.util.spec_from_file_location(
+            "historical_pilares_views_checker", checker_path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("could not load historical checker")
+        module = importlib.util.module_from_spec(spec)
+        module_name = "historical_pilares_views_checker"
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+            checker = getattr(module, "run_pilares_views_fresh_check", None)
+            if not callable(checker):
+                raise AttributeError(
+                    "historical checker has no run_pilares_views_fresh_check"
+                )
+            result = checker(root)
+            if (
+                not isinstance(result, tuple)
+                or len(result) != 2
+                or not isinstance(result[0], int)
+                or not isinstance(result[1], list)
+                or not all(isinstance(item, str) for item in result[1])
+            ):
+                raise TypeError("historical checker did not return (int, list[str])")
+            if result[0] != 0:
+                return result[1] or [
+                    f"historical checker returned rc {result[0]} without diagnostics"
+                ]
+            return []
+        finally:
+            sys.modules.pop(module_name, None)
+
+
+def _historical_diagnostics(
+    root: Path, checker_bytes: bytes
+) -> tuple[list[str] | None, str | None]:
+    """Run one historical checker and capture expected execution failures.
+
+    Before: ``checker_bytes`` is a committed checker blob and ``root`` is the
+    tree under review.
+    During: catch ordinary exceptions and ``SystemExit`` from loading or
+    executing the old checker, while allowing ``KeyboardInterrupt`` through.
+    After: return diagnostics on success or ``repr(error)`` on failure.
+    """
+    try:
+        return _run_historical_checker(root, checker_bytes), None
+    except (Exception, SystemExit) as exc:
+        return None, repr(exc)
+
+
+def _read_checker_or_warning(
+    root: Path, revision: str
+) -> tuple[bytes | None, str | None]:
+    """Read one checker blob and turn read failures into an AVISO cause.
+
+    Before: ``revision`` identifies ``HEAD`` or its first parent in ``root``.
+    During: read the committed blob and catch only the execution failures that
+    parent-check mode is required to downgrade to a warning.
+    After: return the blob and no error, an absent blob and no error, or an
+    absent blob plus the exception representation.
+    """
+    try:
+        return _git_checker_blob(root, revision), None
+    except (Exception, SystemExit) as exc:
+        return None, repr(exc)
+
+
+def _historical_result_if_changed(
+    root: Path, checker_bytes: bytes, baseline: bytes
+) -> tuple[list[str] | None, str | None]:
+    """Run a historical checker only when its normalized bytes differ.
+
+    Before: ``checker_bytes`` is a committed checker and ``baseline`` is the
+    checker whose result is already known for the live tree.
+    During: normalize CRLF to LF for the optimization and execute the old
+    checker only when the bytes are genuinely different.
+    After: return diagnostics, an empty successful result, or an execution
+    error representation.
+    """
+    if checker_bytes.replace(b"\r\n", b"\n") == baseline.replace(b"\r\n", b"\n"):
+        return [], None
+    return _historical_diagnostics(root, checker_bytes)
+
+
+def check_parent_views(project_root: Path | str | None = None) -> tuple[int, list[str]]:
+    """Check the live views with this checker and the committed parent checker.
+
+    Before: the project root is supplied explicitly or resolved using the
+    module's normal defaults.
+    During: reject stale live views, compare the checker in ``HEAD`` and its
+    first parent, and report bridge or historical-checker warnings as required.
+    After: return the pre-commit exit code and diagnostic lines; no repository
+    file or Git object is modified.
+    """
+    root, _, _ = _defaults(None, None, Path(project_root) if project_root else None)
+    own_code, own_messages = run_pilares_views_fresh_check(root)
+    if own_code != 0:
+        return 1, ["vistas desfasadas: regeneralas con --generate", *own_messages]
+
+    head_checker, error = _read_checker_or_warning(root, "HEAD")
+    if error is not None:
+        return 0, [f"AVISO el comprobador de HEAD no se puede ejecutar: {error}"]
+    if head_checker is None:
+        return 0, ["OK no hay comprobador en HEAD"]
+
+    own_bytes = Path(__file__).read_bytes().replace(b"\r\n", b"\n")
+    head_result, error = _historical_result_if_changed(root, head_checker, own_bytes)
+    if error is not None:
+        return 0, [f"AVISO el comprobador de HEAD no se puede ejecutar: {error}"]
+    if head_result:
+        return 1, [_PARENT_BRIDGE_MESSAGE, *head_result]
+
+    parent_checker, error = _read_checker_or_warning(root, "HEAD^")
+    if error is not None:
+        return 0, [f"AVISO el comprobador de HEAD^ no se puede ejecutar: {error}"]
+    if parent_checker is None:
+        return 0, [
+            "OK las vistas valen con el comprobador de este commit y con el anterior"
+        ]
+
+    parent_result, error = _historical_result_if_changed(
+        root, parent_checker, head_checker
+    )
+    if error is not None:
+        return 0, [f"AVISO el comprobador de HEAD^ no se puede ejecutar: {error}"]
+    if parent_result:
+        return 0, [_PARENT_WARNING_MESSAGE, *parent_result]
+    return 0, [
+        "OK las vistas valen con el comprobador de este commit y con el anterior"
+    ]
+
+
 def main() -> int:
-    """Provide the ``--generate`` and ``--check`` command-line interface."""
+    """Provide the ``--generate``, ``--check`` and ``--check-parent`` CLI modes."""
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--generate", action="store_true")
     mode.add_argument("--check", action="store_true")
+    mode.add_argument(
+        "--check-parent",
+        action="store_true",
+        help="check views with this checker and its parent; use only --project-root",
+    )
     parser.add_argument("--project-root", type=Path)
     parser.add_argument("--canon-path", type=Path)
     parser.add_argument("--output-dir", type=Path)
@@ -958,6 +1196,11 @@ def main() -> int:
     if args.generate:
         generate_views_and_indices(args.canon_path, args.output_dir, args.project_root)
         return 0
+    if args.check_parent:
+        code, messages = check_parent_views(args.project_root)
+        for message in messages:
+            print(message)
+        return code
     code, messages = run_pilares_views_fresh_check(
         args.project_root, args.canon_path, args.output_dir
     )
