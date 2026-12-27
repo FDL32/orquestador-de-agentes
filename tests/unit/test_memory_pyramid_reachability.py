@@ -383,8 +383,10 @@ def test_d10_docs_name_both_family_commands_without_always_loaded_growth() -> No
         text = (ROOT / relative).read_text(encoding="utf-8")
         assert "--families" in text
         assert "--family" in text
+    # AGENTS.md se fija por su blob, no por un commit. Si lo cambias a proposito:
+    # `git add AGENTS.md` y pon aqui lo que da `git rev-parse :AGENTS.md`.
     assert (ROOT / "AGENTS.md").read_bytes() == subprocess.run(
-        ["git", "show", "32a84506a:AGENTS.md"],
+        ["git", "show", "497be0817cc474d44a081fab18201b4eb08d4bb1"],
         cwd=ROOT,
         capture_output=True,
         check=True,

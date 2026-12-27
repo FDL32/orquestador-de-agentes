@@ -162,6 +162,25 @@ Antes de nada, declarar explicitamente (no asumir):
    publico/sin restriccion, el bucle usa SOLO lentes `channel: agent`**
    (fail-closed en privacidad).
 
+### 1.1 Que fue de la auditoria anterior (tope 30 minutos)
+
+Antes de recoger nada, producir `AUDIT_PREVIOUS.md` con una fila por recomendacion priorizada de la ULTIMA auditoria del mismo ambito (si no hubo ninguna, decirlo y con que busqueda):
+
+| Recomendacion anterior | Estado hoy | Prueba |
+|---|---|---|
+| texto corto | HECHA / A MEDIAS / SIN TOCAR / NO VERIFICABLE | fichero:linea, fila de backlog o commit |
+
+- El estado se mide, no se recuerda: cada fila lleva su prueba de solo lectura.
+- Un hallazgo nuevo que repita una causa ya nombrada en la auditoria anterior se marca "ya dicho" y cita esa causa. No se presenta como nuevo.
+- Si la mayoria de las recomendaciones anteriores sigue SIN TOCAR o A MEDIAS, el primer hallazgo del informe es ese, con sus filas: encontrar mas no sirve si lo encontrado no se cierra.
+
+### 1.2 Seguir el dato antes de proponer
+
+Para cada hallazgo que proponga un arreglo sobre un dato compartido (un fichero de estado, una salida que otro programa lee, un campo del roster o del registro):
+
+- se nombra QUIEN LO ESCRIBE y QUIEN LO LEE, con fichero:linea de cada uno, partiendo de una ejecucion real (un tick, un cierre), no del texto que la describe;
+- el arreglo se comprueba contra CADA lector de esa lista antes de proponerlo; si alguno no se ha leido, el arreglo se marca "sin comprobar en <lector>".
+
 ## 2. Fase 1 — Recoleccion determinista (sin LLM, por lane)
 
 Por cada lane, correr SOLO herramientas deterministas y volcar su salida

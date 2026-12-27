@@ -124,7 +124,7 @@ append `--project-root <destino>` to commands that operate on project state.
 - Calidad: `ruff check . && ruff format .`
 - Auditoria de dependencias: `python scripts/pip_audit_project.py`
 - Archivar colaboracion: `python scripts/archive_collaboration_artifacts.py [--dry-run] [--project-root <workspace>]`
-- Cierre de pipeline: `python scripts/flight/close_pipeline.py --project-root <destino> --motor-root <motor> --pipeline <id> --cierre-vuelo run/resume` (K/L2 aun no existen: declara a mano, 239p/239g).
+- Cierre de pipeline: `python scripts/flight/close_pipeline.py --project-root <destino> --motor-root <motor> --pipeline <id> --cierre-vuelo run/resume` (K/L2 solo se declaran a mano si falta su guard).
 
 ## Convenciones
 
