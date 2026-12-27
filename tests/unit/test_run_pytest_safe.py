@@ -7715,3 +7715,215 @@ class TestRelevoSuiteMutex136r:
             assert not mutex.exists()
         else:
             assert mutex.read_bytes() == original
+
+
+def _harness_199b(tmp_path, monkeypatch, argv):
+    """Build the real-lock harness for WOT-2026-199b pre-suite probes."""
+    mod = load_runner_module()
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True, exist_ok=True)
+    lock_dir = tmp_path / "shared" / "agent-runtime"
+    monkeypatch.setattr(mod, "_AGENT_DIR", tmp_path / ".agent")
+    monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "_PROJECT_ROOT_BOOTSTRAP", tmp_path)
+    monkeypatch.setattr(mod, "RUNTIME_DIR", runtime)
+    monkeypatch.setattr(mod, "LOCK_FILE", runtime / "pytest.lock")
+    monkeypatch.setattr(mod, "LAST_RUN_JSON", runtime / "last-run.json")
+    monkeypatch.setattr(mod, "LAST_RUN_LOG", runtime / "last-run.log")
+    monkeypatch.setattr(mod, "RUN_HISTORY_JSONL", runtime / "run_history.jsonl")
+    monkeypatch.setattr(mod, "CROSS_WORKTREE_LOCK_DIR", lock_dir)
+    monkeypatch.setattr(
+        mod, "CROSS_WORKTREE_LOCK_FILE", lock_dir / "pytest-canonical.lock"
+    )
+    monkeypatch.setattr(mod, "RELEVO_LOCK_FILE", lock_dir / "relevo.lock")
+    monkeypatch.setattr(mod, "RELEVO_SUITE_MUTEX", lock_dir / "relevo_suite.mutex")
+    monkeypatch.setattr(
+        mod,
+        "CROSS_WORKTREE_ADMISSION_JSONL",
+        runtime / "cross_worktree_admission.jsonl",
+    )
+    monkeypatch.setattr(mod, "_abort_on_mismatch", lambda: None)
+    monkeypatch.setattr(
+        mod, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: sys.executable)
+    stream_calls = []
+    monkeypatch.setattr(
+        mod,
+        "stream_pytest",
+        lambda *args, **kwargs: (
+            stream_calls.append((args, kwargs)) or (0, [], [], False)
+        ),
+    )
+    real_run = mod.subprocess.run
+    probe_locks = []
+
+    def probe_or_real(*args, **kwargs):
+        command = args[0]
+        if "-c" in command:
+            code = command[command.index("-c") + 1]
+            if "import pytest" in code:
+                probe_locks.append(
+                    (
+                        Path(mod.LOCK_FILE).exists(),
+                        Path(mod.CROSS_WORKTREE_LOCK_FILE).exists(),
+                    )
+                )
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", probe_or_real)
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", *argv])
+    return mod, stream_calls, probe_locks
+
+
+@pytest.mark.parametrize(
+    "extra",
+    ["", "--dry-run"],
+    ids=["normal", "dry_run"],
+)
+def test_199b_b05_sin_confirmar_no_prueba_nada(
+    tmp_path, monkeypatch, capsys, extra
+) -> None:
+    """WOT-2026-199b b-05: an unconfirmed probe blocks before the suite.
+
+    Before: the real local and cross-worktree locks are available to main.
+    During: both probe attempts time out while the locks are held.
+    After: main writes the blocking seal, releases both locks, and never streams.
+    """
+    argv = ["--level", "unit", "--allow-full-unit", "199b"]
+    if extra:
+        argv.append(extra)
+    mod, stream_calls, probe_locks = _harness_199b(tmp_path, monkeypatch, argv)
+
+    assert mod.main() == mod.EX_PRE_SUITE_BLOCKED == 78
+    assert stream_calls == []
+    assert probe_locks == [(True, True), (True, True)]
+    seal = json.loads(Path(mod.LAST_RUN_JSON).read_text(encoding="utf-8"))
+    assert seal["status"] == "pre_suite_blocked"
+    assert seal["exit_code"] == 78
+    assert seal["pre_suite"]["reason"].startswith("probe_pytest: ")
+    assert "5 y 60 segundos" in seal["pre_suite"]["reason"]
+    assert not Path(mod.LOCK_FILE).exists()
+    assert not Path(mod.CROSS_WORKTREE_LOCK_FILE).exists()
+    stderr = capsys.readouterr().err
+    assert "repite la corrida" in stderr
+    assert seal["pre_suite"]["reason"] in stderr
+    assert not Path(mod.RUN_HISTORY_JSONL).exists()
+
+
+@pytest.mark.parametrize(
+    "failure", ["sello", "cerrojo_local"], ids=["sello", "cerrojo_local"]
+)
+def test_199b_b05_cerrojos_libres_aunque_falle(tmp_path, monkeypatch, failure) -> None:
+    """WOT-2026-199b b-05: seal and release failures remain fail-closed.
+
+    Before: the real runner has acquired both locks.
+    During: either the seal write or local release is forced to fail.
+    After: the expected error is exposed and the cross-worktree lock is free.
+    """
+    mod, _stream_calls, _probe_locks = _harness_199b(
+        tmp_path, monkeypatch, ["--level", "unit", "--allow-full-unit", "199b"]
+    )
+    if failure == "sello":
+        real_write_json = mod.write_json
+
+        def fail_seal(path, payload, fsync=False):
+            if Path(path) == Path(mod.LAST_RUN_JSON):
+                raise OSError("sello 199b")
+            return real_write_json(path, payload, fsync=fsync)
+
+        monkeypatch.setattr(mod, "write_json", fail_seal)
+        assert mod.main() == 78
+        assert not Path(mod.LOCK_FILE).exists()
+        assert not Path(mod.CROSS_WORKTREE_LOCK_FILE).exists()
+    else:
+
+        def fail_local_release():
+            raise PermissionError("cerrojo local 199b")
+
+        monkeypatch.setattr(mod, "release_lock", fail_local_release)
+        with pytest.raises(PermissionError, match="cerrojo local 199b"):
+            mod.main()
+        assert not Path(mod.CROSS_WORKTREE_LOCK_FILE).exists()
+
+
+def test_199b_b06_un_verde_anterior_no_sobrevive(tmp_path, monkeypatch) -> None:
+    """WOT-2026-199b b-06: an older green seal is replaced by the block.
+
+    Before: last-run.json contains a finished green run with a tested SHA.
+    During: the next invocation cannot confirm the pytest interpreter.
+    After: the new seal is blocked and contains no stale tested commit SHA.
+    """
+    mod, _stream_calls, _probe_locks = _harness_199b(
+        tmp_path, monkeypatch, ["--level", "unit", "--allow-full-unit", "199b"]
+    )
+    mod.LAST_RUN_JSON.parent.mkdir(parents=True, exist_ok=True)
+    mod.LAST_RUN_JSON.write_text(
+        json.dumps({"status": "finished", "exit_code": 0, "tested_commit_sha": "old"}),
+        encoding="utf-8",
+    )
+
+    assert mod.main() == 78
+    seal = json.loads(mod.LAST_RUN_JSON.read_text(encoding="utf-8"))
+    assert seal["status"] == "pre_suite_blocked"
+    assert seal["exit_code"] == 78
+    assert "tested_commit_sha" not in seal
+
+
+def test_199b_ensayo_en_paralelo_falla_con_el_detalle(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """WOT-2026-199b b-05: rehearsal records the probe diagnostic.
+
+    Before: rehearsal dependencies are redirected to a private runtime root.
+    During: the real runner probe times out twice before stream_pytest.
+    After: measurement is aborted with the timeout detail, not the unittest text.
+    """
+    mod = load_runner_module()
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(mod, "RUNTIME_DIR", runtime)
+    monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "_wait_for_rehearsal_admission", lambda _wait: None)
+    monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: "python-test")
+    monkeypatch.setenv("TEMP", str(_load_conftest().REAL_SYSTEM_TEMP))
+    monkeypatch.setattr(
+        mod,
+        "_capture_collection",
+        lambda *_args, **_kwargs: {
+            "head_sha": "abc123",
+            "nodeids": ["tests/test_x.py::test_x"],
+            "collection_hash": mod.collection_hash(["tests/test_x.py::test_x"]),
+        },
+    )
+    stream_calls = []
+    monkeypatch.setattr(
+        mod,
+        "stream_pytest",
+        lambda *args, **kwargs: (
+            stream_calls.append((args, kwargs)) or (0, [], [], False)
+        ),
+    )
+    real_run = mod.subprocess.run
+
+    def timeout_probe(*args, **kwargs):
+        command = args[0]
+        if "-c" in command and "import pytest" in command[command.index("-c") + 1]:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", timeout_probe)
+    args = SimpleNamespace(
+        level="all", shards=1, xdist_workers=None, pytest_args=[], wait_lock=None
+    )
+
+    assert mod._run_parallel_rehearsal(args) == 1
+    assert stream_calls == []
+    run_dir = next((runtime.parent / "pytest-rehearsal").iterdir())
+    measurement = json.loads((run_dir / "measurement.json").read_text(encoding="utf-8"))
+    assert measurement["status"] == "aborted"
+    assert "vencieron los topes configurados de 5 y 60 segundos" in measurement["error"]
+    assert "requires pytest, not unittest" not in measurement["error"]
+    assert "requires pytest, not unittest" not in capsys.readouterr().err

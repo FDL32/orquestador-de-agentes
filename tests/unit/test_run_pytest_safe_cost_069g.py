@@ -323,7 +323,13 @@ def test_i2_motor_prefiere_su_venv_cuando_probe_pasa(motor_layout, monkeypatch):
     monkeypatch.setattr(
         rps, "_venv_python", lambda root: venv if root == motor else None
     )
-    monkeypatch.setattr(rps, "probe_pytest", lambda interp: interp == str(venv))
+    monkeypatch.setattr(
+        rps,
+        "probe_pytest_state",
+        lambda interp: rps.PytestProbe(
+            "presente" if interp == str(venv) else "ausente", "ok", None
+        ),
+    )
     monkeypatch.setattr(sys, "executable", "system-python")
     assert rps.resolve_test_interpreter() == str(venv)
 
@@ -335,7 +341,11 @@ def test_i2_motor_rechaza_venv_sin_pytest_y_avisa_ruinosamente(
     monkeypatch.setattr(
         rps, "_venv_python", lambda root: venv if root == motor else None
     )
-    monkeypatch.setattr(rps, "probe_pytest", lambda interp: False)
+    monkeypatch.setattr(
+        rps,
+        "probe_pytest_state",
+        lambda interp: rps.PytestProbe("ausente", "ok", None),
+    )
     monkeypatch.setattr(sys, "executable", str(Path(sys.executable).resolve()))
     picked = rps.resolve_test_interpreter()
     assert Path(picked).resolve() == Path(sys.executable).resolve()
@@ -346,11 +356,62 @@ def test_i2_motor_rechaza_venv_sin_pytest_y_avisa_ruinosamente(
 def test_i2_motor_sin_venv_comportamiento_legado(motor_layout, monkeypatch, capsys):
     _motor, _venv = motor_layout
     monkeypatch.setattr(rps, "_venv_python", lambda root: None)
-    monkeypatch.setattr(rps, "probe_pytest", lambda interp: False)
+    monkeypatch.setattr(
+        rps,
+        "probe_pytest_state",
+        lambda interp: rps.PytestProbe("ausente", "ok", None),
+    )
     monkeypatch.setattr(sys, "executable", "system-python")
     assert rps.resolve_test_interpreter() == "system-python"
     # sin .venv no hay candidato que rechazar -> ni WARN ni crash (legado)
     assert "[WARN]" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["tope", "ausente", "no_arranca", "rc"],
+    ids=["tope", "ausente", "no_arranca", "rc"],
+)
+def test_199b_b07_venv_segun_la_comprobacion(
+    motor_layout, monkeypatch, capsys, kind
+) -> None:
+    """WOT-2026-199b b-07: the motor venv follows the probe classification.
+
+    Before: a motor layout exposes a candidate venv and a system interpreter.
+    During: simulate each probe outcome, including the timeout retry.
+    After: timeout keeps the venv; other unconfirmed outcomes warn and fall back.
+    """
+    motor, venv = motor_layout
+    monkeypatch.setattr(
+        rps, "_venv_python", lambda root: venv if root == motor else None
+    )
+    monkeypatch.setattr(sys, "executable", "system-python")
+    calls = 0
+
+    def fake_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if kind == "tope":
+            raise rps.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        if kind == "ausente":
+            return rps.subprocess.CompletedProcess(
+                args[0], rps.PYTEST_PROBE_MISSING_RC, b"", b""
+            )
+        if kind == "no_arranca":
+            raise OSError("no arranca 199b")
+        return rps.subprocess.CompletedProcess(args[0], 1, b"", b"roto 199b")
+
+    monkeypatch.setattr(rps.subprocess, "run", fake_run)
+    picked = rps.resolve_test_interpreter()
+
+    if kind == "tope":
+        assert picked == str(venv)
+        assert calls == 2
+        assert "[WARN]" not in capsys.readouterr().err
+    else:
+        assert picked == "system-python"
+        assert calls == 1
+        assert "[WARN]" in capsys.readouterr().err
 
 
 def test_i2_clasificador_kind_de_interprete(motor_layout):

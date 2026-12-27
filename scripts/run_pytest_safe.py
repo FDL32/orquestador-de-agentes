@@ -1236,8 +1236,12 @@ def resolve_test_interpreter() -> str:
     # below still fires (candidato-existente-pero-rechazado == interprete-
     # que-no-es-el-venv), per WOT-2026-041h.
     motor_venv = _venv_python(motor)
-    if motor_venv is not None and probe_pytest(str(motor_venv)):
-        return str(motor_venv)
+    if motor_venv is not None:
+        motor_probe = probe_pytest_state(str(motor_venv))
+        if motor_probe.state == "presente" or (
+            motor_probe.state == "sin_confirmar" and motor_probe.cause == "tope"
+        ):
+            return str(motor_venv)
     # WOT-2026-041h (RAMA 2): the motor case falls through to sys.executable,
     # which may be the system python without this repo's deps. Diagnose it
     # BEFORE the suite starts -- silence here is what cost ~1h of a session.
@@ -2987,28 +2991,104 @@ def make_run_dir() -> Path:
     return base / f"run-{stamp}-{os.getpid()}"
 
 
+class PytestProbeError(RuntimeError):
+    """Signal that pytest could not be confirmed for an interpreter.
+
+    Before: the probe has returned a non-present state.
+    During: stores the diagnostic detail as a RuntimeError message.
+    After: callers can distinguish an unconfirmed probe from pytest absence.
+    """
+
+
+PYTEST_PROBE_TIMEOUTS_S = (5, 60)
+PYTEST_PROBE_MISSING_RC = 86
+
+
+@dataclasses.dataclass(frozen=True)
+class PytestProbe:
+    """Represent the three possible outcomes of the pytest probe.
+
+    Before: a target interpreter is available for probing.
+    During: stores the state, diagnostic detail and applicable cause.
+    After: exposes an immutable probe result without raising.
+    """
+
+    state: str
+    detail: str
+    cause: str | None
+
+
+def probe_pytest_state(interpreter: str) -> PytestProbe:
+    """Probe whether *interpreter* can import pytest without raising.
+
+    Before: `interpreter` is the target test-interpreter path.
+    During: runs the import probe with the configured timeout and retries once
+        only after a timeout.
+    After: returns a classified immutable result; never raises.
+    """
+
+    probe_code = (
+        "try:\n"
+        "    import pytest\n"
+        "except ModuleNotFoundError as exc:\n"
+        "    if exc.name == 'pytest':\n"
+        f"        raise SystemExit({PYTEST_PROBE_MISSING_RC})\n"
+        "    raise\n"
+    )
+    for timeout in PYTEST_PROBE_TIMEOUTS_S:
+        try:
+            result = subprocess.run(  # noqa: S603
+                [interpreter, "-c", probe_code],
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        except Exception as exc:
+            return PytestProbe(
+                "sin_confirmar",
+                f"pytest no confirmado en {interpreter}: no se pudo arrancar: {exc}",
+                "no_arranca",
+            )
+
+        if result.returncode == 0:
+            return PytestProbe("presente", f"pytest presente en {interpreter}", None)
+        if result.returncode == PYTEST_PROBE_MISSING_RC:
+            return PytestProbe("ausente", f"pytest ausente en {interpreter}", None)
+        stderr = result.stderr
+        if isinstance(stderr, bytes):
+            stderr_text = stderr.decode("utf-8", errors="replace")
+        else:
+            stderr_text = str(stderr or "")
+        return PytestProbe(
+            "sin_confirmar",
+            f"pytest no confirmado en {interpreter}: rc={result.returncode}; "
+            f"stderr final: {stderr_text[-500:]}",
+            "rc",
+        )
+
+    return PytestProbe(
+        "sin_confirmar",
+        f"pytest no confirmado en {interpreter}: vencieron los topes "
+        f"configurados de {PYTEST_PROBE_TIMEOUTS_S[0]} y "
+        f"{PYTEST_PROBE_TIMEOUTS_S[1]} segundos",
+        "tope",
+    )
+
+
 def probe_pytest(interpreter: str) -> bool:
-    """Return True if *interpreter* can import pytest.
+    """Return True only when *interpreter* is confirmed to import pytest.
 
     WOT-2026-014b: runner-detection seam. Runs a fast subprocess against the
     TARGET test interpreter (not the current process), so a destination whose
     .venv has no pytest is detected independently of the motor environment.
 
     Before: interpreter is the resolved test-interpreter path (string).
-    During: spawns <interpreter> -c "import pytest" with a 5-second
-        timeout; captures stdout+stderr without printing them.
-    After: returns True if returncode == 0; False otherwise (no pytest,
-        import error, or timeout). Never raises.
+    During: delegates to `probe_pytest_state` and keeps its boolean seam.
+    After: returns True only for state ``presente``; returns False otherwise,
+        without raising.
     """
-    try:
-        result = subprocess.run(  # noqa: S603
-            [interpreter, "-c", "import pytest"],
-            capture_output=True,
-            timeout=5,
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
+    return probe_pytest_state(interpreter).state == "presente"
 
 
 def select_test_runner(
@@ -3022,16 +3102,16 @@ def select_test_runner(
 ) -> tuple[list[str], str]:
     """Build the subprocess command for the resolved *interpreter*.
 
-    WOT-2026-014b: testable command-selection seam.  Probes whether the
-    target interpreter has pytest; falls back to python -m unittest
-    discover when it does not.
+    WOT-2026-014b: testable command-selection seam. Probes whether the target
+    interpreter has pytest; falls back to python -m unittest discover only
+    when the probe confirms pytest is absent.
 
     Before: interpreter is the resolved test-interpreter string; pytest_args
         and xdist_flags are the already-normalized pytest argument lists;
         run_dir is the per-run temp directory Path; test_dir is the directory
         to pass to unittest discover -s; _probe overrides the pytest
         probe result (test seam only -- do NOT use in production code).
-    During: calls probe_pytest(interpreter) unless _probe is supplied.
+    During: calls probe_pytest_state(interpreter) unless _probe is supplied.
         pytest branch: builds the command and injects --durations=0 so the
             per-run last-run.log always carries pytest's FULL durations table
             for timing telemetry (WOT-2026-021t; WOT-2026-109a widened it from
@@ -3044,11 +3124,18 @@ def select_test_runner(
             per worker).
         unittest branch: omits xdist_flags (incompatible) and basetemp;
             passes -s <test_dir> to unittest discover.
-    After: returns (command, runner) where runner is "pytest" or "unittest".
-        Never raises.  last-run.json callers may record the runner field for
+    After: returns (command, runner) where runner is "pytest" or "unittest";
+        raises PytestProbeError when the real probe cannot confirm a state.
+        last-run.json callers may record the runner field for
         observability without changing the gate-required fields.
     """
-    has_pytest = probe_pytest(interpreter) if _probe is None else _probe
+    if _probe is None:
+        probe = probe_pytest_state(interpreter)
+        if probe.state == "sin_confirmar":
+            raise PytestProbeError(probe.detail)
+        has_pytest = probe.state == "presente"
+    else:
+        has_pytest = _probe
 
     if has_pytest:
         # --durations=0 goes BEFORE *pytest_args so an explicit user
@@ -4351,6 +4438,46 @@ def _write_suite_floor_invalid_block(args, args_mode: str, detail: str) -> int:
     except OSError as exc:
         print(f"[pytest-safe] AVISO: no se pudo escribir el bloqueo: {exc}")
     return EX_PRE_SUITE_BLOCKED
+
+
+def _block_unconfirmed_pytest(args, args_mode: str, detail: str) -> int:
+    """Persist a fail-closed block when the pytest probe is inconclusive.
+
+    Before: both suite locks are held and no test runner has started.
+    During: report the probe cause, write the blocking seal, and release both
+        locks even if releasing the local lock raises an exception.
+    After: return ``EX_PRE_SUITE_BLOCKED`` without creating run-history data.
+    """
+    reason = f"probe_pytest: {detail}"
+    stamp = {
+        "status": "pre_suite_blocked",
+        "exit_code": EX_PRE_SUITE_BLOCKED,
+        "level": args.level,
+        "args_mode": args_mode,
+        "started_at": iso_now(),
+        "finished_at": iso_now(),
+        "pre_suite": {
+            "blocked": True,
+            "reason": reason,
+            "allow_env": bool(args.allow_env),
+        },
+    }
+    print(f"[pytest-safe] {reason}", file=sys.stderr)
+    print(
+        "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): repite la corrida",
+        file=sys.stderr,
+    )
+    try:
+        try:
+            write_json(LAST_RUN_JSON, stamp, fsync=True)
+        except OSError as exc:
+            print(f"[pytest-safe] AVISO: no se pudo escribir el bloqueo: {exc}")
+        return EX_PRE_SUITE_BLOCKED
+    finally:
+        try:
+            release_lock()
+        finally:
+            release_cross_worktree_lock()
 
 
 def _apply_suite_floor(
@@ -6482,18 +6609,22 @@ def main() -> int:  # noqa: C901
     # CTL-2026-007b (Fase 2.4): run the suite with the delivery repo's
     # interpreter so the destination's deps are present. Falls back to
     # sys.executable for the motor/single-repo case.
-    # WOT-2026-014b: runner-detection seam. select_test_runner probes whether
-    # the resolved interpreter has pytest; falls back to unittest discover when
-    # it does not. For interpreters that DO have pytest the command matches the
+    # WOT-2026-014b: runner-detection seam. select_test_runner falls back to
+    # unittest discover only when the resolved interpreter lacks pytest. An
+    # unconfirmed probe blocks before any runner command is built. For
+    # interpreters that DO have pytest the command matches the
     # historic construction plus the --durations=25 telemetry flag (WOT-2026-021t).
     _chosen_interpreter = resolve_test_interpreter()
-    command, _runner = select_test_runner(
-        _chosen_interpreter,
-        pytest_args,
-        xdist_flags,
-        run_dir,
-        test_dir=default_test_target().rstrip("/"),
-    )
+    try:
+        command, _runner = select_test_runner(
+            _chosen_interpreter,
+            pytest_args,
+            xdist_flags,
+            run_dir,
+            test_dir=default_test_target().rstrip("/"),
+        )
+    except PytestProbeError as exc:
+        return _block_unconfirmed_pytest(args, args_mode, str(exc))
     if _runner == "unittest":
         print(unittest_fallback_reason(_chosen_interpreter))
 

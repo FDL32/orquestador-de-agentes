@@ -15,6 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = PROJECT_ROOT / "scripts" / "run_pytest_safe.py"
@@ -353,3 +355,177 @@ def test_probe_pytest_returns_false_for_nonexistent_interpreter() -> None:
     """A non-existent interpreter path -> probe returns False (never raises)."""
     mod = load_runner_module()
     assert mod.probe_pytest("/nonexistent/python") is False
+
+
+def test_199b_b01_tardar_no_es_faltar(tmp_path: Path, monkeypatch) -> None:
+    """WOT-2026-199b b-01: repeated timeout is not pytest absence.
+
+    Before: the subprocess probe always exceeds its configured timeout.
+    During: select_test_runner and the state/boolean probes consume the double.
+    After: a PytestProbeError reports sin_confirmar/tope with both timeouts.
+    """
+    mod = load_runner_module()
+    timeouts = []
+
+    def timeout_run(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(mod.subprocess, "run", timeout_run)
+    with pytest.raises(RuntimeError) as caught:
+        mod.select_test_runner(sys.executable, [], [], tmp_path)
+    assert isinstance(caught.value, mod.PytestProbeError)
+    assert timeouts == [5, 60]
+    state = mod.probe_pytest_state(sys.executable)
+    assert state.state == "sin_confirmar"
+    assert state.cause == "tope"
+    assert sys.executable in state.detail
+    assert "5 y 60 segundos" in state.detail
+    assert mod.probe_pytest(sys.executable) is False
+
+
+def test_199b_b02_lentitud_pasajera(tmp_path: Path, monkeypatch) -> None:
+    """WOT-2026-199b b-02: a second successful probe permits pytest.
+
+    Before: the first subprocess attempt times out and the second succeeds.
+    During: select_test_runner and a fresh state probe use the retry behavior.
+    After: pytest is selected and both calls use [5, 60].
+    """
+    mod = load_runner_module()
+    timeouts = []
+    calls = 0
+
+    def transient_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        timeouts.append(kwargs["timeout"])
+        if calls % 2:
+            raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        return subprocess.CompletedProcess(args[0], 0, b"", b"")
+
+    monkeypatch.setattr(mod.subprocess, "run", transient_run)
+    command, runner = mod.select_test_runner(sys.executable, [], [], tmp_path)
+    assert runner == "pytest"
+    assert "pytest" in command
+    assert timeouts == [5, 60]
+    fresh = mod.probe_pytest_state(sys.executable)
+    assert fresh.state == "presente"
+
+
+def test_199b_b03_faltar_es_faltar(tmp_path: Path, monkeypatch) -> None:
+    """WOT-2026-199b b-03: only a missing pytest module is absent.
+
+    Before: a temporary pytest module raises the precise ModuleNotFoundError.
+    During: the real subprocess probe runs with that directory on PYTHONPATH.
+    After: one attempt yields absent and the runner uses unittest discover.
+    """
+    mod = load_runner_module()
+    (tmp_path / "pytest.py").write_text(
+        "raise ModuleNotFoundError(\"No module named 'pytest'\", name='pytest')\n",
+        encoding="ascii",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    real_run = mod.subprocess.run
+    calls = 0
+
+    def counted_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", counted_run)
+    state = mod.probe_pytest_state(sys.executable)
+    assert state.state == "ausente"
+    assert state.cause is None
+    assert calls == 1
+    command, runner = mod.select_test_runner(sys.executable, [], [], tmp_path)
+    assert runner == "unittest"
+    assert command[2:4] == ["unittest", "discover"]
+    assert mod.unittest_fallback_reason(sys.executable) == (
+        f"pytest ausente en {sys.executable}"
+    )
+
+
+@pytest.mark.parametrize(
+    "fixture, marker",
+    [
+        ("import modulo_que_no_existe_199b\n", "modulo_que_no_existe_199b"),
+        ("raise ImportError('roto_199b')\n", "roto_199b"),
+        (
+            "import sys\nprint('fallo_199b', file=sys.stderr)\nraise SystemExit(1)\n",
+            "fallo_199b",
+        ),
+    ],
+    ids=["otro_modulo", "import_error", "sale_con_1"],
+)
+def test_199b_b04_roto_no_es_ausente(
+    tmp_path: Path, monkeypatch, fixture: str, marker: str
+) -> None:
+    """WOT-2026-199b b-04: broken imports are unconfirmed, not absent.
+
+    Before: a temporary pytest module fails for a reason other than missing pytest.
+    During: the real subprocess probe executes the selected broken fixture.
+    After: one rc attempt yields sin_confirmar/rc and selection raises the detail.
+    """
+    mod = load_runner_module()
+    (tmp_path / "pytest.py").write_text(fixture, encoding="ascii")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    real_run = mod.subprocess.run
+    calls = 0
+
+    def counted_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", counted_run)
+    state = mod.probe_pytest_state(sys.executable)
+    assert state.state == "sin_confirmar"
+    assert state.cause == "rc"
+    assert marker in state.detail
+    assert calls == 1
+    with pytest.raises(mod.PytestProbeError, match=marker):
+        mod.select_test_runner(sys.executable, [], [], tmp_path)
+
+
+def test_199b_b04_final_de_stderr(tmp_path: Path, monkeypatch) -> None:
+    """WOT-2026-199b b-04: diagnostics retain only the decoded stderr tail.
+
+    Before: subprocess returns a long byte stderr with invalid UTF-8 in the middle.
+    During: the probe decodes with replacement and truncates to 500 characters.
+    After: the recognizable tail remains while the recognizable prefix is absent.
+    """
+    mod = load_runner_module()
+    stderr = b"principio_199b" + (b"x" * 600) + b"\xfffinal_199b"
+
+    def broken_run(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 1, b"", stderr)
+
+    monkeypatch.setattr(mod.subprocess, "run", broken_run)
+    state = mod.probe_pytest_state(sys.executable)
+    assert state.state == "sin_confirmar"
+    assert "final_199b" in state.detail
+    assert "principio_199b" not in state.detail
+
+
+def test_199b_interprete_inexistente_un_intento(tmp_path: Path, monkeypatch) -> None:
+    """WOT-2026-199b b-04: an unlaunchable interpreter is unconfirmed.
+
+    Before: the interpreter path does not exist.
+    During: the real subprocess runner is wrapped only to count attempts.
+    After: one no_arranca result is returned without raising.
+    """
+    mod = load_runner_module()
+    real_run = mod.subprocess.run
+    calls = 0
+
+    def counted_run(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(mod.subprocess, "run", counted_run)
+    state = mod.probe_pytest_state(str(tmp_path / "missing-python-199b"))
+    assert state.state == "sin_confirmar"
+    assert state.cause == "no_arranca"
+    assert calls == 1
