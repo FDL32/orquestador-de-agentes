@@ -14171,6 +14171,137 @@ def test_599c_c07c_resume_order_is_executable(box):
     assert "pausa" not in row
 
 
+def _599f_avisos(box, *sessions):
+    """Monta sesiones pausadas y devuelve sus avisos de integracion.
+
+    Before: ``sessions`` contiene sesiones pausadas con hilos opcionales.
+    During: persiste el registro, el store y el recibo de WOT-2026-599a.
+    After: devuelve los avisos del detector, llamado directamente y sin el latido.
+    """
+    _im_tr_registry(box, sessions)
+    threaded = [
+        session.get("threadId", session.get("thread_id")) for session in sessions
+    ]
+    threaded = [thread for thread in threaded if thread is not None]
+    _im_tr_store(
+        box,
+        [_im_tr_row(thread) for thread in threaded],
+        [(thread, "completed", 1) for thread in threaded],
+    )
+    _im_tr_cfg(box)
+    _im_tr_receipts(box, ["WOT-2026-599a"])
+    return box.m.check_im_sin_asentar({}, {})
+
+
+def test_599f_f01_desasentar_y_comprobar_van_antes_de_la_orden(box):
+    """Comprueba que el aviso ordena desasentar antes de reanudar.
+
+    Before: una sesion pausada tiene hilo legible y su ticket integrado.
+    During: genera el aviso y examina sus frases y posiciones.
+    After: la herramienta, la comprobacion y el motivo preceden la orden.
+    """
+    avisos = _599f_avisos(
+        box,
+        _599c_pause(
+            "IM-599-1", "hilo-actual", ["WOT-2026-599a"], desde=_599c_iso(box, 60)
+        ),
+    )
+    assert [aviso[:2] for aviso in avisos] == [
+        ("im-sin-asentar-pausada-IM-599-1", "AVISO")
+    ], f"f-01 hallazgo: {avisos}"
+    texto = avisos[0][2]
+    lista = [
+        item
+        for item in ("unsettle", "ha quedado sin asentar", "reanudala: ")
+        if item not in texto
+    ]
+    assert lista == [], f"f-01 falta: {lista}"
+    posiciones = [
+        texto.find(item)
+        for item in ("unsettle", "ha quedado sin asentar", "reanudala: ")
+    ]
+    assert posiciones == sorted(posiciones), f"f-01 orden: {posiciones}"
+    antes = texto.partition("reanudala: ")[0]
+    lista = [
+        item
+        for item in ("t3_thread_organize", "retirada automatica")
+        if item not in antes
+    ]
+    assert lista == [], f"f-01 antes de la orden falta: {lista}"
+
+
+def test_599f_f02_nombra_el_hilo_de_la_fila(box):
+    """Comprueba que cada aviso nombra el hilo de su fila.
+
+    Before: dos sesiones pausadas usan las claves nueva y antigua del hilo.
+    During: genera ambos avisos y busca cada hilo antes de su orden.
+    After: cada aviso contiene el identificador de su propia fila.
+    """
+    avisos = _599f_avisos(
+        box,
+        _599c_pause(
+            "IM-599-1", "hilo-actual", ["WOT-2026-599a"], desde=_599c_iso(box, 60)
+        ),
+        _599c_pause(
+            "IM-599-2",
+            None,
+            ["WOT-2026-599a"],
+            desde=_599c_iso(box, 60),
+            thread_id="hilo-antiguo",
+        ),
+    )
+    assert [aviso[0] for aviso in avisos] == [
+        "im-sin-asentar-pausada-IM-599-1",
+        "im-sin-asentar-pausada-IM-599-2",
+    ], f"f-02 hallazgo: {avisos}"
+    hilos = ("hilo-actual", "hilo-antiguo")
+    lista = [
+        hilo
+        for aviso, hilo in zip(avisos, hilos, strict=True)
+        if hilo not in aviso[2].partition("reanudala: ")[0]
+    ]
+    assert lista == [], f"f-02 hilo: faltan {lista}"
+
+
+def test_599f_f03_sin_hilo_legible_no_dice_none(box):
+    """Comprueba el texto seguro cuando la sesion no tiene hilo legible.
+
+    Before: una sesion pausada carece de threadId y de thread_id.
+    During: genera el aviso y separa la parte anterior a la orden.
+    After: nombra el hilo de la sesion sin imprimir el valor None.
+    """
+    avisos = _599f_avisos(
+        box,
+        _599c_pause("IM-599-1", None, ["WOT-2026-599a"], desde=_599c_iso(box, 60)),
+    )
+    assert [aviso[0] for aviso in avisos] == ["im-sin-asentar-pausada-IM-599-1"], (
+        f"f-03 hallazgo: {avisos}"
+    )
+    texto = avisos[0][2]
+    assert "None" not in texto, f"f-03 None: {texto}"
+    antes = texto.partition("reanudala: ")[0]
+    assert "el hilo de esa sesion" in antes, f"f-03 sin hilo: {texto}"
+
+
+def test_599f_f05_despues_de_la_orden_mirar_la_fila(box):
+    """Comprueba que el aviso manda mirar la fila tras reanudar.
+
+    Before: una sesion pausada tiene hilo legible y su ticket integrado.
+    During: genera el aviso y examina solo el texto posterior a la orden.
+    After: ACTIVA aparece antes que el envio del mensaje.
+    """
+    avisos = _599f_avisos(
+        box,
+        _599c_pause(
+            "IM-599-1", "hilo-actual", ["WOT-2026-599a"], desde=_599c_iso(box, 60)
+        ),
+    )
+    texto = avisos[0][2]
+    despues = texto.partition("; y despues")[2]
+    posiciones = [despues.find("ACTIVA"), despues.find("mensaje")]
+    assert 0 <= posiciones[0] < posiciones[1], f"f-05 fila: {posiciones}"
+
+
 def test_599c_c07d_no_ticket_no_reminder(box):
     """No avisa una pausa sin tickets esperados aunque exista su recibo propio.
 

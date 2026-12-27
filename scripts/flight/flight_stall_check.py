@@ -5586,13 +5586,18 @@ def _pause_aviso(session, integrated, now):
     espera_text = " ".join(espera.split())
     if tickets and all(ticket in integrated for ticket in tickets):
         order = _pause_resume_order(code, tickets)
+        thread = _im_tr_thread_id(session)
+        hilo = f"su hilo {thread}" if thread else "el hilo de esa sesion"
         return (
             f"im-sin-asentar-pausada-{code}",
             "AVISO",
             f"{code} en pausa: ya estan integrados los tickets que esperaba "
             f"({', '.join(tickets)}); decia: {espera_text}. Si no falta nada mas y hay "
-            f"hueco dentro de los topes de P10, reanudala: {order}; y despues "
-            f"su mensaje. Si falta algo, renueva la pausa",
+            f"hueco dentro de los topes de P10, primero desasienta en T3 {hilo} "
+            f"(t3_thread_organize, unsettle) y comprueba que ha quedado sin asentar: "
+            f"si no, la retirada automatica puede llevarse su arbol. Solo entonces "
+            f"reanudala: {order}; y despues comprueba que la fila dice ACTIVA y "
+            f"mandale su mensaje. Si falta algo, renueva la pausa",
         )
     if now - started.timestamp() >= PAUSA_AVISO_H * 60 * 60:
         return (
