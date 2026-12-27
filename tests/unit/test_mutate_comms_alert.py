@@ -38,17 +38,23 @@ def _load():
 def test_import_has_no_cli_side_effects():
     module = _load()
     assert module.RETIRED == {}
-    assert len(module.MUT) == 130
+    assert len(module.MUT) == 137
 
 
 def test_validate_only_covers_current_patterns_and_retired_reasons():
     module = _load()
     selected = module._selected("all", "", visible=True)
-    assert len(selected) == 130
+    assert len(selected) == 137
     assert all(item[0] not in module.RETIRED for item in selected)
     assert set(module.REANCHORED) == {
         "N1",
         "N2",
+        "N3",
+        "M14",
+        "N10",
+        "N13",
+        "N15",
+        "M1",
         "E2",
         "N7",
         "X14",
@@ -57,6 +63,8 @@ def test_validate_only_covers_current_patterns_and_retired_reasons():
         "N32",
         "D19b",
         "N38",
+        "X9",
+        "N41",
         "N42",
         "N44",
         "N46",

@@ -8,8 +8,7 @@ Before: Windows (o POSIX) con un directorio de operacion existente y ABSOLUTO qu
 During: modo manual (--what/--error), ``--event`` (causa con nivel), ``--scan`` (FAIL
     nuevos del ledger desde el ultimo escaneo), ``--ack`` y ``--resolve``. El estado
     se actualiza bajo un bloqueo del sistema operativo sobre un fichero de lock
-    SEPARADO; tras 5 s sin obtenerlo se SIGUE sin bloqueo (mejor avisar que quedarse
-    mudo; puede perderse una clave, gana el ultimo escritor). El directorio de
+    SEPARADO; si no se obtiene, el aviso sigue pero el estado no se escribe. El directorio de
     operacion es DATOS: de el nunca se carga ni se ejecuta codigo.
 After: rc 0 = aviso emitido, 10 = limitado o nada nuevo, 2 = error (incluye ops-dir
     sin resolver y aviso fallido). Un fallo del propio aviso nunca se confunde con
@@ -56,6 +55,8 @@ except ImportError:  # Windows
 OPS_DIR_ENV = "FLIGHT_OPS_DIR"
 THROTTLE_S = 30 * 60
 LOCK_WAIT_S = 5
+IO_RETRY_ATTEMPTS = 10
+IO_RETRY_SLEEP_S = 0.1
 NO_WINDOW = 0x08000000
 LEVELS = ("URGENTE", "AVISO")
 # URGENTE persistente: espera entre avisos (minutos), tope 4 h, hasta ack o hasta que el detector deje de verla.
@@ -186,6 +187,92 @@ LEDGER_LOCK = None
 
 class OpsDirError(Exception):
     """El directorio de operacion no se pudo resolver o no es utilizable."""
+
+
+class StateNotSavedError(OSError):
+    """El estado no se pudo guardar de forma segura."""
+
+    def __init__(self, path, reason):
+        super().__init__(f"estado no guardado: {Path(path).name}: {reason}")
+        self.path = Path(path)
+        self.reason = reason
+
+
+def _with_permission_retries(operation):
+    """Ejecuta una operacion de I/O y reintenta solo PermissionError.
+
+    Before: ``operation`` es una funcion sin argumentos que realiza una lectura o sustitucion.
+    During: cuenta intentos y espera 0,1 s entre los diez intentos permitidos.
+    After: devuelve el resultado; propaga el ultimo error, sin reintentar otros OSError.
+    """
+    for attempt in range(IO_RETRY_ATTEMPTS):
+        try:
+            return operation()
+        except PermissionError:  # noqa: PERF203 - the contract counts I/O attempts
+            if attempt + 1 == IO_RETRY_ATTEMPTS:
+                raise
+            _real_time.sleep(IO_RETRY_SLEEP_S)
+
+
+def _read_json_document(path):
+    """Lee un documento JSON distinguiendo ausencia, corrupcion y fallo de lectura.
+
+    Before: ``path`` es un fichero de estado configurado.
+    During: lee sin ``exists()``, reintenta permisos y clasifica JSON invalido como vacio.
+    After: devuelve un dict, ``{}`` si falta o es invalido, y propaga otros fallos de lectura.
+    """
+    try:
+        raw = _with_permission_retries(lambda: path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError):
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read_state():
+    """Lee el estado principal y conserva el diagnostico de su resultado.
+
+    Before: ``STATE`` esta configurado y puede faltar, estar corrupto o no poder leerse.
+    During: lee sin ``exists()``, reintenta permisos y clasifica solo el contenido invalido.
+    After: devuelve un dict; lanza ``OSError`` cuando la lectura no fue posible.
+    """
+    global STATE_LOAD_STATUS
+    try:
+        raw = _with_permission_retries(lambda: STATE.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        STATE_LOAD_STATUS = "missing"
+        return {}
+    except (ValueError, RecursionError):
+        STATE_LOAD_STATUS = "corrupt"
+        return {}
+    except OSError:
+        STATE_LOAD_STATUS = "corrupt"
+        raise
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        STATE_LOAD_STATUS = "corrupt"
+        return {}
+    if not isinstance(data, dict):
+        STATE_LOAD_STATUS = "corrupt"
+        return {}
+    STATE_LOAD_STATUS = None
+    return data
+
+
+def _replace_with_retries(tmp, path):
+    """Sustituye un fichero atomico reintentando solo permisos transitorios.
+
+    Before: ``tmp`` contiene el documento completo y ``path`` es su destino.
+    During: llama a ``os.replace`` hasta diez veces solo ante PermissionError.
+    After: el destino queda sustituido o se propaga el OSError original.
+    """
+    return _with_permission_retries(lambda: os.replace(tmp, path))
 
 
 def resolve_ops_dir(arg=None, environ=None):
@@ -477,6 +564,7 @@ def load_state():
     """Lee el estado y distingue ausencia legitima de corrupcion.
 
     Before: STATE configurado.
+    During: distingue ausencia y corrupcion de un fallo de lectura del documento.
     During: lee con utf-8-sig (tolera BOM), parsea JSON y actualiza STATE_LOAD_STATUS a
         ``missing`` para ausencia o ``corrupt`` para vacio, truncado, tipo equivocado, JSON
         anidado que desborda la recursion o error de I/O.
@@ -485,19 +573,11 @@ def load_state():
     """
     global STATE_LOAD_STATUS
     _require_configured()
-    if not STATE.exists():
-        STATE_LOAD_STATUS = "missing"
-        return {}
     try:
-        data = json.loads(STATE.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
+        return _read_state()
+    except OSError:
         STATE_LOAD_STATUS = "corrupt"
         return {}
-    if not isinstance(data, dict):
-        STATE_LOAD_STATUS = "corrupt"
-        return {}
-    STATE_LOAD_STATUS = None
-    return data
 
 
 def save_state(st):
@@ -513,7 +593,7 @@ def save_state(st):
         tmp.write_text(
             json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8", newline="\n"
         )
-        os.replace(tmp, STATE)
+        _replace_with_retries(tmp, STATE)
     except OSError:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -556,9 +636,11 @@ class _Lock:
 
     Todos los procesos bloquean el MISMO intervalo (1 byte en el offset 0) de un fichero de
     lock SEPARADO, abierto SIN truncado y mantenido abierto hasta liberar. Si no se obtiene
-    en LOCK_WAIT_S segundos se SIGUE SIN bloqueo y SOLO ese caso se declara en stderr; si falla
-    la apertura del fichero de lock o el bloqueo por una causa que no es contencion tambien se
-    sigue sin bloqueo pero en silencio (``held`` queda False). Sin reclamacion por mtime.
+    Before: ``path`` es el lock separado del documento que el llamador va a escribir.
+    During: abre sin truncar, intenta el mismo byte en todos los procesos y reintenta solo
+        la contencion hasta ``LOCK_WAIT_S``; toda perdida se informa por stderr.
+    After: devuelve ``held=False`` sin lanzar cuando no obtiene el lock; el llamador decide
+        si debe rechazar la escritura. Libera y cierra el descriptor siempre.
     """
 
     def __init__(self, path):
@@ -570,7 +652,10 @@ class _Lock:
         end = _real_time.time() + LOCK_WAIT_S
         try:
             self.fh = open(self.path, "a+b")
-        except OSError:
+        except OSError as exc:
+            print(
+                f"bloqueo no obtenido en {Path(self.path).name}: {exc}", file=sys.stderr
+            )
             return self
         while True:
             try:
@@ -579,10 +664,14 @@ class _Lock:
                 return self
             except OSError as exc:  # noqa: PERF203 - un intento de bloqueo por vuelta es el diseno
                 if exc.errno not in _CONTENTION:
+                    print(
+                        f"bloqueo no obtenido en {Path(self.path).name}: {exc}",
+                        file=sys.stderr,
+                    )
                     return self
                 if _real_time.time() >= end:
                     print(
-                        f"bloqueo no obtenido en {LOCK_WAIT_S} s: se sigue SIN bloqueo (puede perderse una clave)",
+                        f"bloqueo no obtenido en {Path(self.path).name}: espera agotada",
                         file=sys.stderr,
                     )
                     return self
@@ -606,15 +695,22 @@ def update_state(fn):
 
     Before: STATE y LOCK configurados; ``fn(st)`` muta el dict.
     During: toma el bloqueo, relee, aplica fn y guarda de forma atomica.
-    After: el bloqueo se libera siempre (tambien si fn lanza); la excepcion se propaga. La
-        exclusion vale SOLO si el bloqueo se obtuvo de verdad; en la degradacion declarada de
-        ``_Lock`` (sin bloqueo) dos escritores pueden pisarse y gana el ultimo.
+    After: el bloqueo se libera siempre; sin bloqueo o ante I/O fallido lanza
+        ``StateNotSavedError`` y conserva el fichero anterior.
     """
     _require_configured()
-    with _Lock(LOCK):
-        st = load_state()
+    with _Lock(LOCK) as lock:
+        if not lock.held:
+            raise StateNotSavedError(STATE, "bloqueo no obtenido")
+        try:
+            st = _read_state()
+        except OSError as exc:
+            raise StateNotSavedError(STATE, f"lectura fallida: {exc}") from exc
         fn(st)
-        save_state(st)
+        try:
+            save_state(st)
+        except OSError as exc:
+            raise StateNotSavedError(STATE, f"sustitucion fallida: {exc}") from exc
 
 
 class HelperError(Exception):
@@ -739,12 +835,11 @@ def ledger_append(row):
 
     Before: LEDGER y LEDGER_LOCK configurados; ``row`` serializable.
     During: redacta los campos libres (what, nota, error), toma ``comms_ledger.oslock``
-        (misma degradacion que el estado), repara un final sin salto de linea y escribe UNA
+        y, aunque el libro degrade sin bloqueo, repara un final sin salto de linea y escribe UNA
         linea con un solo write. LIMITE declarado: ``send_with_ledger.cmd_record`` (no se toca)
         anade al mismo ledger SIN este bloqueo, asi que entre ambos escritores sigue habiendo carrera.
-    After: el ledger termina en salto de linea; con el bloqueo obtenido ninguna fila de comms_alert
-        se pierde ni se parte (sin el, en la degradacion declarada de ``_Lock``, dos escritores
-        pueden intercalar bytes).
+    After: el ledger termina en salto de linea; un fallo del libro se propaga al llamador,
+        pero no convierte el libro en un escritor fail-closed como el estado.
     """
     _require_configured()
     clean = {
@@ -1047,7 +1142,7 @@ def _write_json_atomic(path, data):
             encoding="utf-8",
             newline="\n",
         )
-        os.replace(tmp, path)
+        _replace_with_retries(tmp, path)
     except OSError:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -1074,7 +1169,7 @@ def _load_channel_state():
     """
     path = _channel_state_path()
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+        data = _read_json_document(path)
     except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -1084,11 +1179,18 @@ def _record_channel_result(ok):
     """Registra una sola tentativa lógica de envío bajo el lock del estado.
 
     Before: ``ok`` representa el resultado agregado tras agotar los reintentos.
+    During: si no hay lock o falla la lectura, lanza ``StateNotSavedError`` sin sobrescribir.
     During: actualiza contador consecutivo y persiste con temporal atómico bajo ``LOCK``.
     After: devuelve el estado normalizado y si acaba de cruzarse el umbral ROTO.
     """
-    with _Lock(LOCK):
-        data = _load_channel_state()
+    path = _channel_state_path()
+    with _Lock(LOCK) as lock:
+        if not lock.held:
+            raise StateNotSavedError(path, "bloqueo no obtenido")
+        try:
+            data = _read_json_document(path)
+        except OSError as exc:
+            raise StateNotSavedError(path, f"lectura fallida: {exc}") from exc
         try:
             previous = int(data.get("fallos_consecutivos", 0) or 0)
         except (TypeError, ValueError, OverflowError):
@@ -1102,7 +1204,10 @@ def _record_channel_result(ok):
         data["estado"] = (
             "ACTIVO" if data["fallos_consecutivos"] < TELEGRAM_FAIL_LIMIT else "ROTO"
         )
-        _write_json_atomic(_channel_state_path(), data)
+        try:
+            _write_json_atomic(path, data)
+        except OSError as exc:
+            raise StateNotSavedError(path, f"sustitucion fallida: {exc}") from exc
     broken = not ok and previous < TELEGRAM_FAIL_LIMIT <= data["fallos_consecutivos"]
     return data, broken
 
@@ -1152,22 +1257,25 @@ def _append_sent_record(message_id, sender, *, expires_at=None):
     """Añade un recibo mínimo del envío y poda entradas caducadas o antiguas.
 
     Before: ``sender`` contiene la identidad resuelta y ``message_id`` es seguro.
+    During: sin lock o ante lectura/escritura fallida lanza ``StateNotSavedError``.
     During: filtra retención y añade el recibo bajo su lock con escritura atómica.
     After: ``telegram_enviados.jsonl`` conserva solo filas dentro de la retención.
     """
     path = STATE.parent / TELEGRAM_SENT_NAME
-    with _Lock(STATE.parent / "telegram_enviados.oslock"):
+    with _Lock(STATE.parent / "telegram_enviados.oslock") as lock:
+        if not lock.held:
+            raise StateNotSavedError(path, "bloqueo no obtenido")
         now = time.time()
         rows = []
-        if path.exists():
-            try:
-                rows = [
-                    json.loads(line)
-                    for line in path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-            except (OSError, ValueError, RecursionError):
-                rows = []
+        try:
+            raw = _with_permission_retries(lambda: path.read_text(encoding="utf-8"))
+            rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        except FileNotFoundError:
+            rows = []
+        except OSError as exc:
+            raise StateNotSavedError(path, f"lectura fallida: {exc}") from exc
+        except (ValueError, RecursionError):
+            rows = []
         kept = []
         for row in rows:
             try:
@@ -1189,7 +1297,10 @@ def _append_sent_record(message_id, sender, *, expires_at=None):
                 **({"expires_epoch": expires_at} if expires_at else {}),
             }
         )
-        _write_json_lines_atomic(path, kept)
+        try:
+            _write_json_lines_atomic(path, kept)
+        except OSError as exc:
+            raise StateNotSavedError(path, f"sustitucion fallida: {exc}") from exc
 
 
 def _write_json_lines_atomic(path, rows):
@@ -1206,7 +1317,7 @@ def _write_json_lines_atomic(path, rows):
             encoding="utf-8",
             newline="\n",
         )
-        os.replace(tmp, path)
+        _replace_with_retries(tmp, path)
     except OSError:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -1307,7 +1418,8 @@ def notify_telegram(
     Before: el marcador activa una configuración válida y ``text`` describe el aviso o pregunta.
     During: carga la allowlist, intenta cada chat con reintentos propios y anota una única racha
         por envío lógico; el transporte es inyectable y el predicado de Telegram no toca el toast.
-    After: devuelve un dict seguro con ``ok``, ids y error redactado; nunca propaga el token.
+    After: devuelve un dict seguro con ``ok``, ids y error redactado; nunca propaga el token ni
+        deja que un fallo de persistencia corte los chats restantes.
     """
     try:
         config = _load_telegram_config()
@@ -1359,11 +1471,19 @@ def notify_telegram(
                 {"chat_sha": _telegram_hash(chat_id), "message_id": message_id}
             )
             if record:
-                _append_sent_record(message_id, sender, expires_at=expires_at)
+                try:
+                    _append_sent_record(message_id, sender, expires_at=expires_at)
+                except StateNotSavedError as exc:
+                    print(f"telegram: recibo no guardado: {exc}", file=sys.stderr)
         else:
             errors.append(error)
     ok = bool(message_ids) and not errors
-    state, broken = _record_channel_result(ok)
+    try:
+        state, broken = _record_channel_result(ok)
+    except StateNotSavedError as exc:
+        print(f"telegram: estado de canal no guardado: {exc}", file=sys.stderr)
+        state = _load_channel_state()
+        broken = False
     if broken:
         event(
             "telegram-canal-roto",
@@ -1395,10 +1515,8 @@ def _question_state():
     After: devuelve el mapping de preguntas o ``{}``.
     """
     path = STATE.parent / TELEGRAM_QUESTIONS_NAME
-    if not path.exists():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = _read_json_document(path)
     except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -1408,13 +1526,23 @@ def _save_question(question_id, question):
     """Guarda una pregunta bajo el lock del estado del canal.
 
     Before: ``question_id`` y ``question`` ya fueron validados y redactados.
+    During: sin lock o ante I/O fallido lanza ``StateNotSavedError`` y conserva el documento.
     During: combina el mapping existente y persiste con el temporal atómico.
     After: la pregunta queda disponible como ``pending`` en el ops-dir.
     """
-    with _Lock(LOCK):
-        questions = _question_state()
+    path = STATE.parent / TELEGRAM_QUESTIONS_NAME
+    with _Lock(LOCK) as lock:
+        if not lock.held:
+            raise StateNotSavedError(path, "bloqueo no obtenido")
+        try:
+            questions = _read_json_document(path)
+        except OSError as exc:
+            raise StateNotSavedError(path, f"lectura fallida: {exc}") from exc
         questions[question_id] = question
-        _write_json_atomic(STATE.parent / TELEGRAM_QUESTIONS_NAME, questions)
+        try:
+            _write_json_atomic(path, questions)
+        except OSError as exc:
+            raise StateNotSavedError(path, f"sustitucion fallida: {exc}") from exc
 
 
 def _load_sender_for_cli():
@@ -1529,7 +1657,8 @@ def ask_question(args):
 
     Before: ``args`` procede del parser nominal de ``--ask`` y el canal está activado.
     During: valida campos, resuelve identidad, persiste pending y usa el transporte inyectable.
-    After: devuelve 0 solo si el mensaje fue enviado; devuelve 2 con causa de negocio sin enviar.
+    After: devuelve 0 solo si mensaje y pregunta quedan procesados; devuelve 2 ante un fallo
+        de negocio, transporte o persistencia.
     """
     if not telegram_activation_present():
         print("canal no activado", file=sys.stderr)
@@ -1568,17 +1697,21 @@ def ask_question(args):
         ],
     }
     ask_key = getattr(args, "ask", None)
-    _save_question(
-        question_id,
-        {
-            **safe_question,
-            "id": question_id,
-            "estado": "pending",
-            "expires_epoch": expires_epoch,
-            **({"clave": ask_key} if ask_key is not None else {}),
-            "mensajes": result.get("envios", []),
-        },
-    )
+    try:
+        _save_question(
+            question_id,
+            {
+                **safe_question,
+                "id": question_id,
+                "estado": "pending",
+                "expires_epoch": expires_epoch,
+                **({"clave": ask_key} if ask_key is not None else {}),
+                "mensajes": result.get("envios", []),
+            },
+        )
+    except StateNotSavedError as exc:
+        print(f"la respuesta no se reconocera: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -1588,7 +1721,7 @@ def confirmar_question(args):
     Before: ``args`` contiene la orden y sus tres campos libres.
     During: exige activación, ``c10_enabled`` e identidad, bloquea frases de autoridad y envía
         exactamente los botones contractuales con caducidad fija de quince minutos.
-    After: devuelve 0 tras registrar una pregunta pending o 2 sin transporte ante cualquier rechazo.
+    After: devuelve 0 tras registrar una pregunta pending o 2 ante rechazo, transporte o I/O.
     """
     if not telegram_activation_present():
         print("canal no activado", file=sys.stderr)
@@ -1653,18 +1786,22 @@ def confirmar_question(args):
     if not result["ok"]:
         print(result["error"] or "envío Telegram fallido", file=sys.stderr)
         return 2
-    _save_question(
-        question_id,
-        {
-            **question,
-            "orden": redact_telegram(question["orden"]),
-            "alcance": redact_telegram(question["alcance"]),
-            "regla": redact_telegram(question["regla"]),
-            "no_incluye": redact_telegram(question["no_incluye"]),
-            **({"clave": confirmar_key} if confirmar_key is not None else {}),
-            "mensajes": result.get("envios", []),
-        },
-    )
+    try:
+        _save_question(
+            question_id,
+            {
+                **question,
+                "orden": redact_telegram(question["orden"]),
+                "alcance": redact_telegram(question["alcance"]),
+                "regla": redact_telegram(question["regla"]),
+                "no_incluye": redact_telegram(question["no_incluye"]),
+                **({"clave": confirmar_key} if confirmar_key is not None else {}),
+                "mensajes": result.get("envios", []),
+            },
+        )
+    except StateNotSavedError as exc:
+        print(f"la respuesta no se reconocera: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -1815,8 +1952,8 @@ def alert(key, what, error, force, dry):
     Before: configurado.
     During: consulta el limite, avisa y deja una fila en el ledger. Decide FUERA del bloqueo
         (leer, avisar, registrar): dos procesos simultaneos pueden avisar los dos.
-    After: rc 0 avisado, 10 limitado, 2 aviso fallido. Riesgo residual de la carrera: un doble
-        toast, nunca un aviso perdido.
+    After: rc 0 avisado, 10 limitado, 2 aviso fallido o estado no guardado. Un fallo de estado
+        no calla el aviso.
     """
     st = load_state()
     now = time.time()
@@ -1835,18 +1972,26 @@ def alert(key, what, error, force, dry):
         f"{what}: {error}. El vuelo puede estar parado; sigo reintentando.",
         dry,
     )
+    state_not_saved = False
     if not dry:
         if rc == 0:
-            update_state(lambda s: s.__setitem__(key, now))
+            try:
+                update_state(lambda s: s.__setitem__(key, now))
+            except StateNotSavedError as exc:
+                state_not_saved = True
+                print(f"estado no guardado: {exc}", file=sys.stderr)
+        nota = _nota("-", "manual", rc, what)
+        if state_not_saved:
+            nota = "estado=no_guardado; " + nota
         ledger_append(
             _ledger_row(
                 key,
                 "ALERT" if rc == 0 else "ALERT_FALLIDO",
-                _nota("-", "manual", rc, what),
+                nota,
                 error,
             )
         )
-    return 0 if rc == 0 else 2
+    return 2 if state_not_saved else (0 if rc == 0 else 2)
 
 
 def _is_num(v):
@@ -2049,8 +2194,10 @@ def event(  # noqa: C901
     """Aviso de escritorio por una causa de parada, UNA vez por aparicion; URGENTE se repite con retroceso hasta ack o hasta que deje de verse.
 
     Before: configurado; ``level`` URGENTE o AVISO.
-    During: decide con _due FUERA del bloqueo, avisa y, solo si el aviso salio, registra la clave.
-    After: rc 0 avisado, 10 limitado, 2 nivel desconocido o aviso fallido (no consume el limite).
+    During: decide con _due FUERA del bloqueo, avisa y registra la clave; un fallo de estado
+        se marca en el ledger y no impide el envio Telegram.
+    After: rc 0 avisado, 10 limitado, 2 nivel desconocido o aviso fallido; el rc 0 se conserva
+        aunque el estado no se haya podido guardar.
         Antes de ``_due``, ``decision``, ``aprobacion`` y ``parada`` con separador ``-``/``_``
         o fin fuerzan el nivel efectivo URGENTE. La categoria de presentación se calcula
         con ``presentation_category`` y se entrega a ``notify``; Telegram sigue dependiendo
@@ -2097,19 +2244,44 @@ def event(  # noqa: C901
             presentation=presentation_category(key),
         )
     if not dry:
+        state_not_saved = False
         if rc == 0:
-            update_state(lambda s: _record(s, key, level, now, owner))
-            if silenced: update_state(lambda s: s["event:" + key].__setitem__("toast", False))  # noqa: E701  # fmt: skip
+            try:
+                update_state(lambda s: _record(s, key, level, now, owner))
+            except StateNotSavedError as exc:
+                state_not_saved = True
+                print(f"estado no guardado: {exc}", file=sys.stderr)
+            if silenced and not state_not_saved:
+
+                def mark_silenced(state):
+                    record = state.get("event:" + key)
+                    if isinstance(record, dict):
+                        record["toast"] = False
+
+                try:
+                    update_state(mark_silenced)
+                except StateNotSavedError as exc:
+                    state_not_saved = True
+                    print(f"estado no guardado: {exc}", file=sys.stderr)
         nota = _nota(level, why, rc, what)
         if silenced and rc == 0:
             nota += "; toast=silenciado"
+        if state_not_saved:
+            nota = "estado=no_guardado; " + nota
+        row_nota = nota + (
+            "; titulo_sesion=ok" if safe_code else "; titulo_sesion=fallback"
+        )
         toast_row = _ledger_row(
             key,
             "ALERT" if rc == 0 else "ALERT_FALLIDO",
-            nota + ("; titulo_sesion=ok" if safe_code else "; titulo_sesion=fallback"),
+            row_nota,
             "" if rc == 0 else f"notify rc={rc}",
         )
-        ledger_append(toast_row)
+        first_error = None
+        try:
+            ledger_append(toast_row)
+        except OSError as exc:
+            first_error = exc
         if level == "URGENTE" and not _skip_telegram and telegram_activation_present():
             telegram = notify_telegram(what, level=level)
             if not telegram.get("inactive"):
@@ -2120,16 +2292,28 @@ def event(  # noqa: C901
                     f"toast_mensaje_id={toast_row['mensaje_id']}; rc={'0' if telegram.get('ok') else '2'}",
                     telegram_error,
                 )
-                ledger_append(telegram_row)
+                try:
+                    ledger_append(telegram_row)
+                except OSError as exc:
+                    if first_error is None:
+                        first_error = exc
             if key.startswith("hueco-puestos-") and not telegram.get("ok"):
                 print(f"ENTREGA_HUECO_NO_MEDIDA {key} motivo=telegram-no-entregado")
+        if first_error is not None:
+            raise first_error
     if silenced and rc == 0:
         print(f"toast silenciado (niveles_escritorio={niveles_efectivos})")
     return 0 if rc == 0 else 2
 
 
 def mark_seen(key, level, owner=None, dry=False):
-    """Linea base: da la clave por avisada SIN notificar."""
+    """Da la clave por avisada sin notificar y exige guardar el estado.
+
+    Before: ``key`` y ``level`` identifican una alerta y el modulo esta configurado.
+    During: construye el registro y delega la persistencia en ``update_state``.
+    After: devuelve ``None`` si guarda; propaga ``StateNotSavedError`` y conserva el fichero
+        anterior si no hay bloqueo o falla la escritura.
+    """
     if dry:
         return
     now = time.time()
@@ -2151,7 +2335,13 @@ def mark_seen(key, level, owner=None, dry=False):
 
 
 def ack(key, dry=False):
-    """Reconocida la causa: no se repite mientras el detector la siga viendo."""
+    """Reconoce la causa y no la repite mientras el detector la siga viendo.
+
+    Before: ``key`` tiene un registro utilizable en el estado.
+    During: marca ``acked`` bajo persistencia atomica y retira el toast si procede.
+    After: devuelve 0 al guardar, 10 si falta la clave y 2 ante un fallo de estado sin imprimir
+        un reconocimiento falso.
+    """
     state = load_state()
     if "event:" + key not in state:
         print(f"sin registro de {key}")
@@ -2167,7 +2357,11 @@ def ack(key, dry=False):
                 r["acked"] = True
                 s["event:" + key] = r
 
-        update_state(f)
+        try:
+            update_state(f)
+        except StateNotSavedError as exc:
+            print(f"ack FALLO: {exc}", file=sys.stderr)
+            return 2
         rec = _rec(load_state().get("event:" + key))
         if (
             rec is not None
@@ -2185,10 +2379,10 @@ def resolve(key, dry=False):
     """Resolve a valid alert record, preserving unreadable evidence.
 
     Before: ``key`` identifies a detector-owned alert record.
-    During: validate the persisted record before removing it; an unreadable
-        record is an operational error, not proof that the condition resolved.
-    After: remove a valid record and its toast, or return a non-zero code without
-        destroying evidence.
+    During: valida el registro persistido antes de quitarlo; uno ilegible es un error operativo,
+        no prueba de que la condicion se resolvio.
+    After: quita un registro valido y su toast, o devuelve un codigo distinto de cero sin
+        destruir evidencia si falla la persistencia.
     """
     state = load_state()
     if "event:" + key not in state:
@@ -2199,7 +2393,11 @@ def resolve(key, dry=False):
         print(f"resolve FALLO: registro ilegible para {key}", file=sys.stderr)
         return 2
     if not dry:
-        update_state(lambda s: s.pop("event:" + key, None))
+        try:
+            update_state(lambda s: s.pop("event:" + key, None))
+        except StateNotSavedError as exc:
+            print(f"resolve FALLO: {exc}", file=sys.stderr)
+            return 2
         if (
             rec is not None
             and rec.get("toast") is True
@@ -2459,7 +2657,14 @@ def go_resolve(  # noqa: C901 - contrato de cola, estado y reconciliacion en un 
 
 
 def reconcile(prefixes, active, dry=False, owner=None):  # noqa: C901 - filtros de estado y limpieza fail-soft
-    """Borra las claves de evento con esos prefijos que el detector ya NO ve (una recaida vuelve a avisar). Con owner, solo las suyas o las heredadas sin dueno."""
+    """Borra eventos ya ausentes y retira sus toasts tras guardar.
+
+    Before: ``prefixes`` delimita causas y ``active`` contiene las aun visibles.
+    During: calcula las claves fuera del lock; si falla ``update_state``, informa y no devuelve
+        ni retira claves que no se hayan persistido.
+    After: devuelve las claves borradas y limpia sus toasts, o ``[]`` ante un fallo de estado.
+    Con ``owner``, solo actua sobre las suyas o las heredadas sin dueno.
+    """
     gone = []
     toast_keys = set()
 
@@ -2483,7 +2688,11 @@ def reconcile(prefixes, active, dry=False, owner=None):  # noqa: C901 - filtros 
     if dry:
         f(load_state())
     else:
-        update_state(f)
+        try:
+            update_state(f)
+        except StateNotSavedError as exc:
+            print(f"reconcile FALLO: {exc}", file=sys.stderr)
+            return []
         for key in gone:
             if key not in toast_keys:
                 continue

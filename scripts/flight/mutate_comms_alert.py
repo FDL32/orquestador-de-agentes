@@ -28,17 +28,25 @@ MUT = []
 RETIRED = {}
 
 REANCHORED = {
-    "N1": "153m 567eb000: bloque except de load_state con STATE_LOAD_STATUS",
-    "N2": "153m 567eb000: bloque except de load_state con STATE_LOAD_STATUS",
+    "N1": "248m: _read_state deja de capturar RecursionError del JSON",
+    "N2": "248m: _read_state deja de capturar ValueError del JSON",
     "E2": "153m 567eb000: validacion de tipo de load_state",
+    "N3": "248m: sustitucion atomica del estado con reintentos",
+    "M14": "248m: update_state exige el bloqueo real",
     "N7": "153m 567eb000: _try_lock usa seek y LK_NBLCK",
+    "N10": "248m: apertura del lock no degrada la escritura",
+    "N13": "248m: apertura fallida del lock se informa",
+    "N15": "248m: error de bloqueo no contencioso se informa",
+    "M1": "248m: primer guardado del evento conserva el fail-soft",
     "X14": "153i vigente: rama ack de clave ausente; 146c f81f1acd: resolve repite el patron, se ancla a la linea _rec de ack",
     "N30": "153i vigente: borrado de clave en reconcile",
-    "N31": "153i vigente: rama dry de reconcile",
-    "N32": "153i vigente: rama update_state de reconcile",
+    "N31": "248m: rama dry de reconcile re-anclada",
+    "N32": "248m: rama update_state de reconcile re-anclada",
     "D19b": "153i vigente: argumentos controlados de notify",
     "N38": "153i vigente: fallo sin SYSTEMROOT en notify",
-    "N42": "153i vigente: persistencia despues de notify",
+    "X9": "248m: alert conserva rc 2 cuando no guarda estado",
+    "N41": "248m: alert devuelve rc 2 cuando no guarda estado",
+    "N42": "248m: persistencia despues de notify re-anclada",
     "N44": "153m 567eb000: offset inicial de scan",
     "N46": "153m 567eb000: normalizacion folded del resultado",
     "D15a": "153m 567eb000: filtro folded de resultados",
@@ -63,14 +71,14 @@ def m(mid, box, pattern, repl, target="comms_alert.py"):
 m(
     "N1",
     "1A",
-    'try:\n        data = json.loads(STATE.read_text(encoding="utf-8-sig"))\n    except (OSError, ValueError, RecursionError):',
-    'try:\n        data = json.loads(STATE.read_text(encoding="utf-8-sig"))\n    except (OSError, ValueError):',
+    '    try:\n        data = json.loads(raw)\n    except (ValueError, RecursionError):\n        STATE_LOAD_STATUS = "corrupt"',
+    '    try:\n        data = json.loads(raw)\n    except ValueError:\n        STATE_LOAD_STATUS = "corrupt"',
 )
 m(
     "N2",
     "1A",
-    '    except (OSError, ValueError, RecursionError):\n        STATE_LOAD_STATUS = "corrupt"\n        return {}\n    if not isinstance(data, dict):',
-    '    except (OSError, RecursionError):\n        STATE_LOAD_STATUS = "corrupt"\n        return {}\n    if not isinstance(data, dict):',
+    '    try:\n        data = json.loads(raw)\n    except (ValueError, RecursionError):\n        STATE_LOAD_STATUS = "corrupt"',
+    '    try:\n        data = json.loads(raw)\n    except RecursionError:\n        STATE_LOAD_STATUS = "corrupt"',
 )
 m(
     "E1",
@@ -87,7 +95,7 @@ m(
 m(
     "N3",
     "1A",
-    "        os.replace(tmp, STATE)\n",
+    "        _replace_with_retries(tmp, STATE)\n",
     '        STATE.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")\n',
 )
 m(
@@ -99,8 +107,8 @@ m(
 m(
     "M14",
     "1A",
-    "    with _Lock(LOCK):\n        st = load_state()",
-    "    if True:\n        st = load_state()",
+    '    with _Lock(LOCK) as lock:\n        if not lock.held:\n            raise StateNotSavedError(STATE, "bloqueo no obtenido")',
+    '    with contextlib.nullcontext(type("Held", (), {"held": True})()) as lock:\n        if not lock.held:\n            raise StateNotSavedError(STATE, "bloqueo no obtenido")',
 )
 m(
     "N5",
@@ -130,8 +138,8 @@ m(
 m(
     "N10",
     "1A",
-    "    with _Lock(LOCK):\n        st = load_state()",
-    "    with _Lock(STATE):\n        st = load_state()",
+    '    with _Lock(LOCK) as lock:\n        if not lock.held:\n            raise StateNotSavedError(STATE, "bloqueo no obtenido")',
+    '    with _Lock(STATE) as lock:\n        if not lock.held:\n            raise StateNotSavedError(STATE, "bloqueo no obtenido")',
 )
 m(
     "N11",
@@ -148,8 +156,8 @@ m(
 m(
     "N13",
     "1A",
-    "        except OSError:\n            return self\n        while True:",
-    "        except OSError:\n            raise\n        while True:",
+    '        except OSError as exc:\n            print(\n                f"bloqueo no obtenido en {Path(self.path).name}: {exc}", file=sys.stderr\n            )\n            return self\n        while True:',
+    "        except OSError as exc:\n            raise\n        while True:",
 )
 m(
     "N14",
@@ -160,7 +168,7 @@ m(
 m(
     "N15",
     "1A",
-    "                if exc.errno not in _CONTENTION:\n                    return self",
+    '                if exc.errno not in _CONTENTION:\n                    print(\n                        f"bloqueo no obtenido en {Path(self.path).name}: {exc}",\n                        file=sys.stderr,\n                    )\n                    return self',
     "                if exc.errno not in _CONTENTION:\n                    raise",
 )
 m(
@@ -229,8 +237,8 @@ m(
 m(
     "M1",
     "1A",
-    "        if rc == 0:\n            update_state(lambda s: _record(s, key, level, now, owner))",
-    "        if True:\n            update_state(lambda s: _record(s, key, level, now, owner))",
+    "        if rc == 0:\n            try:\n                update_state(lambda s: _record(s, key, level, now, owner))",
+    "        if True:\n            try:\n                update_state(lambda s: _record(s, key, level, now, owner))",
 )
 m(
     "N26",
@@ -271,8 +279,8 @@ m(
 m(
     "N31",
     "1A",
-    "    if dry:\n        f(load_state())\n    else:\n        update_state(f)",
-    "    if dry:\n        f(load_state())\n    else:\n        pass",
+    "    if dry:\n        f(load_state())\n    else:\n        try:\n            update_state(f)",
+    "    if dry:\n        f(load_state())\n    else:\n        try:\n            if False:\n                update_state(f)",
 )
 m(
     "M2",
@@ -289,7 +297,7 @@ m(
 m(
     "N32",
     "1A",
-    "    if dry:\n        f(load_state())\n    else:\n        update_state(f)\n        for key in gone:",
+    '    if dry:\n        f(load_state())\n    else:\n        try:\n            update_state(f)\n        except StateNotSavedError as exc:\n            print(f"reconcile FALLO: {exc}", file=sys.stderr)\n            return []\n        for key in gone:',
     "    if dry:\n        f(load_state())\n    else:\n        pass\n        for key in gone:",
 )
 m(
@@ -389,26 +397,26 @@ m(
 m(
     "X9",
     "1B",
-    "        if rc == 0:\n            update_state(lambda s: s.__setitem__(key, now))",
-    "        if True:\n            update_state(lambda s: s.__setitem__(key, now))",
+    "        if rc == 0:\n            try:\n                update_state(lambda s: s.__setitem__(key, now))",
+    "        if True:\n            try:\n                update_state(lambda s: s.__setitem__(key, now))",
 )
 m(
     "N40",
     "1B",
-    '                "ALERT" if rc == 0 else "ALERT_FALLIDO",\n                _nota("-", "manual", rc, what),',
-    '                "ALERT",\n                _nota("-", "manual", rc, what),',
+    '                "ALERT" if rc == 0 else "ALERT_FALLIDO",\n                nota,',
+    '                "ALERT",\n                nota,',
 )
 m(
     "N41",
     "1B",
-    "    return 0 if rc == 0 else 2\n\n\ndef _is_num",
+    "    return 2 if state_not_saved else (0 if rc == 0 else 2)\n\n\ndef _is_num",
     "    return 0\n\n\ndef _is_num",
 )
 m(
     "N42",
     "1B",
-    '    rc = notify(\n        "Vuelo: comunicacion T3 con problemas",\n        f"{what}: {error}. El vuelo puede estar parado; sigo reintentando.",\n        dry,\n    )\n    if not dry:\n        if rc == 0:',
-    '    rc = notify(\n        "Vuelo: comunicacion T3 con problemas",\n        f"{what}: {error}. El vuelo puede estar parado; sigo reintentando.",\n        dry,\n    )\n    if True:\n        if rc == 0:',
+    '    rc = notify(\n        "Vuelo: comunicacion T3 con problemas",\n        f"{what}: {error}. El vuelo puede estar parado; sigo reintentando.",\n        dry,\n    )\n    state_not_saved = False\n    if not dry:\n        if rc == 0:',
+    '    rc = notify(\n        "Vuelo: comunicacion T3 con problemas",\n        f"{what}: {error}. El vuelo puede estar parado; sigo reintentando.",\n        dry,\n    )\n    state_not_saved = False\n    if True:\n        if rc == 0:',
 )
 m(
     "N43",
@@ -697,6 +705,50 @@ m(
     "1C",
     '    if not isinstance(data, dict):\n        STATE_LOAD_STATUS = "corrupt"\n        return {}\n    STATE_LOAD_STATUS = None',
     '    if False:\n        STATE_LOAD_STATUS = "corrupt"\n        return {}\n    STATE_LOAD_STATUS = None',
+)
+
+# ---- mutantes de estado no guardado (WOT-2026-248m) ----
+m(
+    "S1",
+    "1A",
+    '                update_state(lambda s: _record(s, key, level, now, owner))\n            except StateNotSavedError as exc:\n                state_not_saved = True\n                print(f"estado no guardado: {exc}", file=sys.stderr)',
+    "                update_state(lambda s: _record(s, key, level, now, owner))\n            except StateNotSavedError:\n                raise",
+)
+m(
+    "S2a",
+    "1A",
+    '    with _Lock(LOCK) as lock:\n        if not lock.held:\n            raise StateNotSavedError(STATE, "bloqueo no obtenido")',
+    '    with _Lock(LOCK) as lock:\n        if False:\n            raise StateNotSavedError(STATE, "bloqueo no obtenido")',
+)
+m(
+    "S2b",
+    "1A",
+    '    path = _channel_state_path()\n    with _Lock(LOCK) as lock:\n        if not lock.held:\n            raise StateNotSavedError(path, "bloqueo no obtenido")',
+    '    path = _channel_state_path()\n    with _Lock(LOCK) as lock:\n        if False:\n            raise StateNotSavedError(path, "bloqueo no obtenido")',
+)
+m(
+    "S2c",
+    "1A",
+    '    with _Lock(STATE.parent / "telegram_enviados.oslock") as lock:\n        if not lock.held:\n            raise StateNotSavedError(path, "bloqueo no obtenido")',
+    '    with _Lock(STATE.parent / "telegram_enviados.oslock") as lock:\n        if False:\n            raise StateNotSavedError(path, "bloqueo no obtenido")',
+)
+m(
+    "S2d",
+    "1A",
+    '    path = STATE.parent / TELEGRAM_QUESTIONS_NAME\n    with _Lock(LOCK) as lock:\n        if not lock.held:\n            raise StateNotSavedError(path, "bloqueo no obtenido")',
+    '    path = STATE.parent / TELEGRAM_QUESTIONS_NAME\n    with _Lock(LOCK) as lock:\n        if False:\n            raise StateNotSavedError(path, "bloqueo no obtenido")',
+)
+m(
+    "S3",
+    "1A",
+    '    except OSError:\n        STATE_LOAD_STATUS = "corrupt"\n        raise',
+    '    except OSError:\n        STATE_LOAD_STATUS = "corrupt"\n        return {}',
+)
+m(
+    "S6",
+    "1A",
+    "                _try_lock(self.fh)\n                self.held = True",
+    "                self.held = True",
 )
 m("C2a", "1C", "re.compile(r'\\{\\s*[\"}]')", "re.compile(r'\\{')")
 m("C2b", "1C", "re.compile(r'\\{\\s*[\"}]')", "re.compile(r'\\{[\"}]')")

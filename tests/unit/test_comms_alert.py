@@ -359,13 +359,49 @@ def test_fila04_tmp_unico_por_proceso(ca, monkeypatch):
 
 # ------------------------------------------------------------------ Filas 5-21: bloqueo del SO (D18, mecanismo A)
 def test_fila05_cuatro_hilos_no_pierden_claves(ca):
+    """WOT-2026-248m fila 05: la prueba no depende del reloj del equipo."""
+    guard = threading.Lock()
+    waits = [0]
+    errors = []
+
+    class FrozenClock:
+        def time(self):
+            return 1_000_000.0
+
+        def sleep(self, seconds):
+            mark = (
+                (
+                    ca.m.STATE.stat().st_mtime_ns,
+                    ca.m.STATE.stat().st_size,
+                )
+                if ca.m.STATE.exists()
+                else None
+            )
+            with guard:
+                if waits[0] and mark != self.previous:
+                    waits[0] = 0
+                else:
+                    waits[0] += 1
+                self.previous = mark
+                if waits[0] > 2000:
+                    raise RuntimeError("sin avance")
+            _time.sleep(seconds)
+
+        previous = None
+
+    ca.m._real_time = FrozenClock()
+
     def worker(tag):
-        for i in range(25):
-            ca.m.update_state(lambda s, k=f"event:{tag}{i}": s.__setitem__(k, 1))
+        try:
+            for i in range(25):
+                ca.m.update_state(lambda s, k=f"event:{tag}{i}": s.__setitem__(k, 1))
+        except BaseException as exc:  # se recoge para afirmar el hilo
+            errors.append(exc)
 
     hilos = [threading.Thread(target=worker, args=(c,)) for c in "abcd"]
     [h.start() for h in hilos]
     [h.join() for h in hilos]
+    assert errors == []
     assert len([k for k in ca.m.load_state() if k.startswith("event:")]) == 100
 
 
@@ -426,6 +462,7 @@ _WORKER = (
     "spec = importlib.util.spec_from_file_location('ca_w', sys.argv[1])\n"
     "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
     "m.configure(sys.argv[2])\n"
+    "m.LOCK_WAIT_S = 100\n"
     "tag = sys.argv[3]\n"
     "for i in range(int(sys.argv[4])):\n"
     "    m.update_state(lambda s, k='event:%s%d' % (tag, i): s.__setitem__(k, 1))\n"
@@ -443,65 +480,80 @@ def test_fila11_cuatro_procesos_con_replace_concurrente_no_pierden_claves(ca):
     assert len([k for k in ca.m.load_state() if k.startswith("event:")]) == 100
 
 
-def test_fila12_agotados_5s_se_sigue_sin_bloqueo_y_se_declara(ca, monkeypatch, capsys):
+def test_fila12_bloqueo_agotado_no_guarda_estado(ca, monkeypatch, capsys):
+    """WOT-2026-248m fila 12: contencion agotada conserva el fichero."""
     clk = FakeClock()
     monkeypatch.setattr(ca.m, "_real_time", clk)
     monkeypatch.setattr(ca.m, "_try_lock", _contend())
-
-    def fn(s):
-        ca.m.STATE.write_text(
-            json.dumps({"event:otro": 1}), encoding="utf-8"
-        )  # otro escritor, sin bloqueo
-        s["event:mio"] = 1
-
-    ca.m.update_state(fn)
-    assert "SIN bloqueo" in capsys.readouterr().err
-    assert "event:mio" in ca.m.load_state()
-    assert (
-        "event:otro" not in ca.m.load_state()
-    )  # degradacion declarada: gana el ultimo escritor
+    previous = b'{"event:otro": 1}\n'
+    ca.m.STATE.write_bytes(previous)
+    called = []
+    with pytest.raises(ca.m.StateNotSavedError):
+        ca.m.update_state(lambda state: called.append(state))
+    assert called == []
+    assert ca.m.STATE.read_bytes() == previous
+    assert capsys.readouterr().err.count("comms_alert.oslock") == 1
 
 
-def test_fila13_un_lock_viejo_ajeno_no_se_reclama_por_mtime(ca, monkeypatch):
+def test_fila13_lock_ajeno_no_se_reclama_y_no_guarda(ca, monkeypatch, capsys):
+    """WOT-2026-248m fila 13: un lock viejo no se reclama."""
     clk = FakeClock()
     monkeypatch.setattr(ca.m, "_real_time", clk)
     monkeypatch.setattr(ca.m, "_try_lock", _contend())
     ca.m.LOCK.write_bytes(b"")
     viejo = clk.t - 120
     os.utime(ca.m.LOCK, (viejo, viejo))
-    ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
+    previous = b'{"previo": 1}\n'
+    ca.m.STATE.write_bytes(previous)
+    with pytest.raises(ca.m.StateNotSavedError):
+        ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
     assert ca.m.LOCK.exists()
     assert os.path.getmtime(ca.m.LOCK) == pytest.approx(viejo, abs=1)
+    assert ca.m.STATE.read_bytes() == previous
+    assert capsys.readouterr().err.count("comms_alert.oslock") == 1
 
 
-def test_fila14_oserror_al_abrir_el_lock_sigue_sin_bloqueo(ca, monkeypatch):
+def test_fila14_oserror_al_abrir_el_lock_no_guarda(ca, monkeypatch, capsys):
+    """WOT-2026-248m fila 14: abrir el lock tambien es fail-closed."""
+
     def boom(*a, **k):
         raise PermissionError(errno.EACCES, "no abre")
 
     monkeypatch.setattr(ca.m, "open", boom, raising=False)
-    ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
-    assert "event:z" in ca.m.load_state()
+    previous = b'{"previo": 1}\n'
+    ca.m.STATE.write_bytes(previous)
+    with pytest.raises(ca.m.StateNotSavedError):
+        ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
+    assert ca.m.STATE.read_bytes() == previous
+    assert capsys.readouterr().err.count("comms_alert.oslock") == 1
 
 
-def test_fila15_bloqueo_ajeno_fresco_agotado_a_5s_sigue_sin_bloqueo(ca, monkeypatch):
+def test_fila15_bloqueo_ajeno_fresco_agotado_a_5s_no_guarda(ca, monkeypatch):
     clk = FakeClock()
     inicio = clk.t
     monkeypatch.setattr(ca.m, "_real_time", clk)
     monkeypatch.setattr(ca.m, "_try_lock", _contend())
-    ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
+    previous = b'{"previo": 1}\n'
+    ca.m.STATE.write_bytes(previous)
+    with pytest.raises(ca.m.StateNotSavedError):
+        ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
     assert 5 <= clk.t - inicio < 6
-    assert "event:z" in ca.m.load_state()
+    assert ca.m.STATE.read_bytes() == previous
 
 
-def test_fila16_error_que_no_es_contencion_sigue_sin_bloqueo_sin_esperar(
-    ca, monkeypatch
+def test_fila16_error_que_no_es_contencion_no_guarda_sin_esperar(
+    ca, monkeypatch, capsys
 ):
     clk = FakeClock()
     monkeypatch.setattr(ca.m, "_real_time", clk)
     monkeypatch.setattr(ca.m, "_try_lock", _contend(errno.EIO))
-    ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
+    previous = b'{"previo": 1}\n'
+    ca.m.STATE.write_bytes(previous)
+    with pytest.raises(ca.m.StateNotSavedError):
+        ca.m.update_state(lambda s: s.__setitem__("event:z", 1))
     assert clk.sleeps == 0
-    assert "event:z" in ca.m.load_state()
+    assert ca.m.STATE.read_bytes() == previous
+    assert capsys.readouterr().err.count("comms_alert.oslock") == 1
 
 
 def test_fila17_liberacion_normal_permite_a_otro_adquirir(ca):
@@ -5214,3 +5266,738 @@ def test_wot146n_claves_reales_hueco_puestos_son_integridad(ca, key):
 def test_wot146k_clave_hueco_ocioso_es_integridad(ca):
     """D: las alertas por sesión ociosa usan la presentación de integridad."""
     assert ca.m.presentation_category("hueco-ocioso-IM-1") == "integridad"
+
+
+def _248m_writer_cases(ca):
+    """WOT-2026-248m: devuelve los cuatro escritores y sus ficheros."""
+    return [
+        (
+            "estado",
+            ca.m.STATE,
+            lambda: ca.m.update_state(lambda s: s.__setitem__("x", 1)),
+        ),
+        (
+            "canal",
+            ca.m._channel_state_path(),
+            lambda: ca.m._record_channel_result(True),
+        ),
+        (
+            "recibos",
+            ca.m.STATE.parent / ca.m.TELEGRAM_SENT_NAME,
+            lambda: ca.m._append_sent_record("1", {"thread_id": "", "code": ""}),
+        ),
+        (
+            "preguntas",
+            ca.m.STATE.parent / ca.m.TELEGRAM_QUESTIONS_NAME,
+            lambda: ca.m._save_question("q", {"estado": "pending"}),
+        ),
+    ]
+
+
+def _248m_prepare_writer(path, name, now=1_000_000.0):
+    if name == "recibos":
+        path.write_text(
+            json.dumps({"message_id": "old", "_epoch": now - 1}) + "\n",
+            encoding="utf-8",
+        )
+    else:
+        path.write_text('{"previo":true}\n', encoding="utf-8")
+
+
+def _248m_telegram_setup(env, monkeypatch, chat_ids=(111,)):
+    _activate_telegram(env)
+    allowlist = json.loads(env.config.joinpath("allowlist.json").read_text())
+    allowlist["chat_ids"] = list(chat_ids)
+    env.config.joinpath("allowlist.json").write_text(json.dumps(allowlist))
+    env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    calls = []
+    env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        calls.append(kwargs),
+        {"ok": True, "result": {"message_id": len(calls)}},
+    )[1]
+    return calls
+
+
+def _248m_replace_destination(ca, monkeypatch, destination, failure=None):
+    real_replace = ca.m.os.replace
+    calls = []
+
+    def replace(src, dst):
+        if Path(dst) == Path(destination):
+            calls.append(Path(dst))
+            if failure is None or failure(len(calls)):
+                raise PermissionError("estado ocupado")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(ca.m.os, "replace", replace)
+    return calls
+
+
+def test_248m_c01_urgente_sale_sin_guardar(telegram_env, monkeypatch):
+    """WOT-2026-248m c-01: dos urgentes siguen a Telegram si falla el estado."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch)
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    previous = b'{"previo":true}\n'
+    ca.m.STATE.write_bytes(previous)
+    _248m_replace_destination(ca, monkeypatch, ca.m.STATE)
+
+    assert ca.m.event("c01-a", "URGENTE", None, "aviso-a", False, False) == 0
+    assert ca.m.event("c01-b", "URGENTE", None, "aviso-b", False, False) == 0
+
+    rows = _rows(ca)
+    assert len(ca.sent) == 2
+    assert len(calls) == 2
+    assert [row["resultado"] for row in rows] == ["ALERT", "TELEGRAM_OK"] * 2
+    assert all(
+        row["nota"].startswith("estado=no_guardado; nivel=URGENTE") for row in rows[::2]
+    )
+    assert all(tuple(row) == ca.m._ROW_KEYS for row in rows)
+    assert ca.m.STATE.read_bytes() == previous
+
+
+def test_248m_c01_nota_larga(ca, monkeypatch):
+    """WOT-2026-248m c-01: redacta el secreto antes del corte de la nota."""
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    _248m_replace_destination(ca, monkeypatch, ca.m.STATE)
+    base = "estado=no_guardado; " + ca.m._nota("URGENTE", "nueva", 0, "")
+    fill = 152 - len(base) - 1
+    token = "ghp_" + "A1b2C3d4E5f6" * 2
+    what = "x" * fill + " " + token + "-tail"
+    expected = base + what
+    assert expected.index("ghp_") == 152
+    assert expected[151] == " "
+    ca.m.event("long", "URGENTE", None, what, False, False)
+
+    alert = next(row for row in _rows(ca) if row["resultado"] == "ALERT")
+    assert len(alert["nota"]) <= ca.m.TEXT_LIMIT
+    assert alert["nota"].startswith(base)
+    assert "ghp_" not in alert["nota"]
+    assert "A1b2C3d4E5f6" not in alert["nota"]
+
+
+def test_248m_c01_silenciado(telegram_env, monkeypatch):
+    """WOT-2026-248m c-01: un silencio solo intenta una escritura de estado."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch)
+    ca.dir.joinpath("avisos_escritorio.json").write_text(
+        '{"niveles_escritorio": ["AVISO"]}'
+    )
+    replace_calls = _248m_replace_destination(ca, monkeypatch, ca.m.STATE)
+
+    assert ca.m.event("silent", "URGENTE", None, "aviso", False, False) == 0
+    assert ca.sent == []
+    assert len(calls) == 1
+    assert len(replace_calls) == 10
+    assert _rows(ca)[0]["nota"].startswith("estado=no_guardado; nivel=URGENTE")
+
+
+def test_248m_c01_silenciado_segundo_guardado(telegram_env, monkeypatch):
+    """WOT-2026-248m c-01: falla el segundo guardado sin cortar Telegram."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch)
+    ca.dir.joinpath("avisos_escritorio.json").write_text(
+        '{"niveles_escritorio": ["AVISO"]}'
+    )
+    replace_calls = _248m_replace_destination(
+        ca, monkeypatch, ca.m.STATE, failure=lambda n: n > 1
+    )
+
+    assert ca.m.event("silent-2", "URGENTE", None, "aviso", False, False) == 0
+    assert ca.sent == []
+    assert len(calls) == 1
+    assert len(replace_calls) == 11
+    assert ca.m.load_state()["event:silent-2"]["toast"] is True
+    assert _rows(ca)[0]["nota"].startswith("estado=no_guardado; nivel=URGENTE")
+
+
+def test_248m_c01_silenciado_clave_borrada(telegram_env, monkeypatch):
+    """WOT-2026-248m c-01: el segundo paso tolera que falte su clave."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch)
+    ca.dir.joinpath("avisos_escritorio.json").write_text(
+        '{"niveles_escritorio": ["AVISO"]}'
+    )
+    real_replace = ca.m.os.replace
+    seen = []
+
+    def replace(src, dst):
+        result = real_replace(src, dst)
+        if Path(dst) == ca.m.STATE:
+            seen.append(Path(dst))
+            if len(seen) == 1:
+                ca.m.STATE.write_text("{}")
+        return result
+
+    monkeypatch.setattr(ca.m.os, "replace", replace)
+    assert ca.m.event("silent-delete", "URGENTE", None, "aviso", False, False) == 0
+    assert len(calls) == 1
+    assert ca.m.load_state() == {}
+    row = next(row for row in _rows(ca) if row["resultado"] == "ALERT")
+    assert not row["nota"].startswith("estado=no_guardado; ")
+
+
+@pytest.mark.parametrize("writer_index", range(4))
+@pytest.mark.parametrize("cause", ["contencion", "EIO", "no_abre"])
+def test_248m_c02_sin_bloqueo_no_se_escribe(
+    ca, monkeypatch, writer_index, cause, capsys
+):
+    """WOT-2026-248m c-02: los cuatro escritores rechazan cada perdida de lock."""
+    name, path, writer = _248m_writer_cases(ca)[writer_index]
+    _248m_prepare_writer(path, name)
+    previous = path.read_bytes()
+    if cause == "no_abre":
+        monkeypatch.setattr(
+            ca.m,
+            "open",
+            lambda *a, **k: (_ for _ in ()).throw(OSError("no abre")),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            ca.m, "_try_lock", _contend(errno.EIO if cause == "EIO" else errno.EACCES)
+        )
+        monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    with pytest.raises(ca.m.StateNotSavedError):
+        writer()
+    assert path.read_bytes() == previous
+    assert (
+        capsys.readouterr().err.count(
+            "telegram_enviados.oslock" if name == "recibos" else "comms_alert.oslock"
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("writer_index", range(4))
+def test_248m_c03_lectura_fallida_no_borra(ca, monkeypatch, writer_index):
+    """WOT-2026-248m c-03: una lectura fallida conserva el fichero del escritor."""
+    name, path, writer = _248m_writer_cases(ca)[writer_index]
+    _248m_prepare_writer(path, name)
+    previous = path.read_bytes()
+    real_read = Path.read_text
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+
+    def fail_read(candidate, *args, **kwargs):
+        if candidate == path:
+            raise PermissionError("lectura")
+        return real_read(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_read)
+    with pytest.raises(ca.m.StateNotSavedError):
+        writer()
+    assert path.read_bytes() == previous
+
+
+def test_248m_c03_exists_no_decide(ca, monkeypatch):
+    """WOT-2026-248m c-03: una lectura fallida decide, no exists()."""
+    monkeypatch.setattr(
+        Path, "exists", lambda _path: (_ for _ in ()).throw(AssertionError("exists"))
+    )
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("lectura")),
+    )
+    with pytest.raises(ca.m.StateNotSavedError) as caught:
+        ca.m.update_state(lambda s: s.__setitem__("x", 1))
+    assert caught.value.path == ca.m.STATE
+
+
+def test_248m_c03_no_utf8_es_corrupto(ca):
+    """WOT-2026-248m c-03: UTF-8 invalido es corrupcion y se puede reemplazar."""
+    ca.m.STATE.write_bytes(b"\xff")
+    assert ca.m.load_state() == {}
+    assert ca.m.STATE_LOAD_STATUS == "corrupt"
+    ca.m.update_state(lambda s: s.__setitem__("x", 1))
+
+
+def _248m_retry_case(ca, mode):
+    cases = {
+        "sustituir_estado": (
+            "estado",
+            ca.m.STATE,
+            lambda: ca.m.update_state(lambda s: s.update(x=1)),
+            "replace",
+        ),
+        "sustituir_canal": (
+            "canal",
+            ca.m._channel_state_path(),
+            lambda: ca.m._record_channel_result(True),
+            "replace",
+        ),
+        "sustituir_recibos": (
+            "recibos",
+            ca.m.STATE.parent / ca.m.TELEGRAM_SENT_NAME,
+            lambda: ca.m._append_sent_record("new", {"thread_id": "", "code": ""}),
+            "replace",
+        ),
+        "leer_estado": (
+            "estado",
+            ca.m.STATE,
+            lambda: ca.m.update_state(lambda s: s.update(x=1)),
+            "read",
+        ),
+        "leer_canal": (
+            "canal",
+            ca.m._channel_state_path(),
+            lambda: ca.m._record_channel_result(True),
+            "read",
+        ),
+        "leer_recibos": (
+            "recibos",
+            ca.m.STATE.parent / ca.m.TELEGRAM_SENT_NAME,
+            lambda: ca.m._append_sent_record("new", {"thread_id": "", "code": ""}),
+            "read",
+        ),
+        "leer_preguntas": (
+            "preguntas",
+            ca.m.STATE.parent / ca.m.TELEGRAM_QUESTIONS_NAME,
+            lambda: ca.m._save_question("q", {"estado": "pending"}),
+            "read",
+        ),
+    }
+    return cases[mode]
+
+
+def _248m_counted_failure(ca, monkeypatch, path, operation, error, failures):
+    attempts = []
+    if operation == "replace":
+        real = ca.m.os.replace
+
+        def replace(src, dst):
+            if Path(dst) == path:
+                attempts.append(Path(dst))
+                if len(attempts) <= failures:
+                    raise error
+            return real(src, dst)
+
+        monkeypatch.setattr(ca.m.os, "replace", replace)
+    else:
+        real = Path.read_text
+
+        def read(candidate, *args, **kwargs):
+            if candidate == path:
+                attempts.append(Path(candidate))
+                if len(attempts) <= failures:
+                    raise error
+            return real(candidate, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read)
+    return attempts
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sustituir_estado",
+        "sustituir_canal",
+        "sustituir_recibos",
+        "leer_estado",
+        "leer_canal",
+        "leer_recibos",
+        "leer_preguntas",
+    ],
+)
+def test_248m_c04_a_la_decima_va(ca, monkeypatch, mode):
+    """WOT-2026-248m c-04: PermissionError llega al decimo intento."""
+    name, path, writer, operation = _248m_retry_case(ca, mode)
+    _248m_prepare_writer(path, name)
+    previous = path.read_bytes()
+
+    class RetryClock(FakeClock):
+        def __init__(self):
+            super().__init__()
+            self.durations = []
+
+        def sleep(self, seconds):
+            self.durations.append(seconds)
+            super().sleep(seconds)
+
+    clock = RetryClock()
+    monkeypatch.setattr(ca.m, "_real_time", clock)
+    attempts = _248m_counted_failure(
+        ca, monkeypatch, path, operation, PermissionError("transitorio"), 9
+    )
+    writer()
+    assert len(attempts) == 10
+    assert clock.sleeps == 9
+    assert clock.durations == [0.1] * 9
+    if name == "estado":
+        assert ca.m.load_state()["previo"] is True
+        assert ca.m.load_state()["x"] == 1
+    elif name == "canal":
+        assert json.loads(path.read_text())["previo"] is True
+        assert json.loads(path.read_text())["fallos_consecutivos"] == 0
+    elif name == "recibos":
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert {row["message_id"] for row in rows} == {"old", "new"}
+    else:
+        assert json.loads(path.read_text())["previo"] is True
+        assert json.loads(path.read_text())["q"]["estado"] == "pending"
+    assert path.read_bytes() != previous
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sustituir_estado",
+        "sustituir_canal",
+        "sustituir_recibos",
+        "leer_estado",
+        "leer_canal",
+        "leer_recibos",
+        "leer_preguntas",
+    ],
+)
+def test_248m_c04_diez_fallos(ca, monkeypatch, mode):
+    """WOT-2026-248m c-04: diez PermissionError conservan el fichero."""
+    name, path, writer, operation = _248m_retry_case(ca, mode)
+    _248m_prepare_writer(path, name)
+    previous = path.read_bytes()
+
+    class RetryClock(FakeClock):
+        def __init__(self):
+            super().__init__()
+            self.durations = []
+
+        def sleep(self, seconds):
+            self.durations.append(seconds)
+            super().sleep(seconds)
+
+    clock = RetryClock()
+    monkeypatch.setattr(ca.m, "_real_time", clock)
+    attempts = _248m_counted_failure(
+        ca, monkeypatch, path, operation, PermissionError("persistente"), 10
+    )
+    with pytest.raises(ca.m.StateNotSavedError):
+        writer()
+    assert len(attempts) == 10
+    assert clock.sleeps == 9
+    assert clock.durations == [0.1] * 9
+    assert path.read_bytes() == previous
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "sustituir_estado",
+        "sustituir_canal",
+        "sustituir_recibos",
+        "leer_estado",
+        "leer_canal",
+        "leer_recibos",
+        "leer_preguntas",
+    ],
+)
+def test_248m_c05_otro_oserror_un_intento(ca, monkeypatch, mode):
+    """WOT-2026-248m c-05: EIO no activa reintentos."""
+    name, path, writer, operation = _248m_retry_case(ca, mode)
+    _248m_prepare_writer(path, name)
+    previous = path.read_bytes()
+    clock = FakeClock()
+    monkeypatch.setattr(ca.m, "_real_time", clock)
+    error = OSError(errno.EIO, "EIO")
+    attempts = _248m_counted_failure(ca, monkeypatch, path, operation, error, 1)
+    with pytest.raises(ca.m.StateNotSavedError):
+        writer()
+    assert len(attempts) == 1
+    assert clock.sleeps == 0
+    assert path.read_bytes() == previous
+
+
+def test_248m_c07_alert(ca, monkeypatch, capsys):
+    """WOT-2026-248m c-07: alert registra un estado no guardado."""
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    previous = b'{"previo":true}\n'
+    ca.m.STATE.write_bytes(previous)
+    monkeypatch.setattr(
+        ca.m.os,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("ocupado")),
+    )
+    assert ca.m.alert("alert", "w", "e", False, False) == 2
+    assert len(ca.sent) == 1
+    assert _rows(ca)[0]["resultado"] == "ALERT"
+    assert _rows(ca)[0]["nota"].startswith("estado=no_guardado;")
+    assert "estado no guardado" in capsys.readouterr().err
+    assert ca.m.STATE.read_bytes() == previous
+
+
+def test_248m_c07_ack(ca, monkeypatch, capsys):
+    """WOT-2026-248m c-07: ack devuelve error y conserva el registro."""
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    assert ca.m.event("k", "URGENTE", None, "aviso", False, False) == 0
+    before_cleanup = list(ca.cleanup)
+    capsys.readouterr()
+    previous = ca.m.STATE.read_bytes()
+    monkeypatch.setattr(
+        ca.m.os,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("ocupado")),
+    )
+    assert ca.m.ack("k") == 2
+    state = ca.m.load_state()
+    assert state["event:k"]["acked"] is False
+    assert ca.cleanup == before_cleanup
+    output = capsys.readouterr()
+    assert "ack FALLO" in output.err
+    assert "ack k" not in output.out
+    assert ca.m.STATE.read_bytes() == previous
+
+
+def test_248m_c07_resolve(ca, monkeypatch, capsys):
+    """WOT-2026-248m c-07: resolve no borra si no guarda."""
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    assert ca.m.event("k", "URGENTE", None, "aviso", False, False) == 0
+    before_cleanup = list(ca.cleanup)
+    capsys.readouterr()
+    previous = ca.m.STATE.read_bytes()
+    monkeypatch.setattr(
+        ca.m.os,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("ocupado")),
+    )
+    assert ca.m.resolve("k") == 2
+    assert "event:k" in ca.m.load_state()
+    assert ca.cleanup == before_cleanup
+    output = capsys.readouterr()
+    assert "resolve FALLO" in output.err
+    assert "resuelta" not in output.out
+    assert ca.m.STATE.read_bytes() == previous
+
+
+def test_248m_c07_scan_con_fail(ca, monkeypatch, capsys):
+    """WOT-2026-248m c-07: scan conserva el cursor ante fallo."""
+    _write_ledger(ca, _fail_row(), offset=0)
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    monkeypatch.setattr(
+        ca.m.os,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("ocupado")),
+    )
+    assert ca.m.scan(True, False) == 2
+    assert len(ca.sent) == 1
+    assert ca.m.load_state()["_last_scan_offset"] == 0
+    assert "estado no guardado" in capsys.readouterr().err
+
+
+def test_248m_c07_scan_sin_fail(ca, monkeypatch):
+    """WOT-2026-248m c-07: scan sin FAIL propaga el estado no guardado."""
+    _write_ledger(ca, b'{"resultado":"enviado"}\n', offset=0)
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    monkeypatch.setattr(
+        ca.m.os,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("ocupado")),
+    )
+    with pytest.raises(ca.m.StateNotSavedError):
+        ca.m.scan(False, False)
+    assert ca.m.load_state()["_last_scan_offset"] == 0
+    assert ca.m.main(["--ops-dir", str(ca.dir), "--scan"]) == 2
+    assert ca.m.load_state()["_last_scan_offset"] == 0
+
+
+def test_248m_c07_reconcile(ca, monkeypatch, capsys):
+    """WOT-2026-248m c-07: reconcile es fail-soft y no borra evidencia."""
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    assert ca.m.event("k", "AVISO", None, "aviso", False, False) == 0
+    before_cleanup = list(ca.cleanup)
+    capsys.readouterr()
+    monkeypatch.setattr(
+        ca.m.os,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("ocupado")),
+    )
+    assert ca.m.reconcile(("k",), set()) == []
+    assert "event:k" in ca.m.load_state()
+    assert ca.cleanup == before_cleanup
+    assert "reconcile FALLO" in capsys.readouterr().err
+
+
+def test_248m_c07_telegram_dos_chats_recibo(telegram_env, monkeypatch):
+    """WOT-2026-248m c-07: un recibo fallido no corta los dos chats."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch, (111, 222))
+    sent_path = ca.dir / ca.m.TELEGRAM_SENT_NAME
+    _248m_replace_destination(ca, monkeypatch, sent_path)
+    result = ca.m.notify_telegram("aviso")
+    assert result["ok"] is True
+    assert result["message_ids"] == [1, 2]
+    assert len(calls) == 2
+    assert len(result["envios"]) == 2
+    assert len({call["chat_id"] for call in calls}) == 2
+
+
+def test_248m_c07_telegram_dos_chats_canal(telegram_env, monkeypatch):
+    """WOT-2026-248m c-07: el canal fallido no corta los dos chats."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch, (111, 222))
+    previous = {"fallos_consecutivos": 2}
+    channel_path = ca.m._channel_state_path()
+    channel_path.write_text(json.dumps(previous))
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    _248m_replace_destination(ca, monkeypatch, channel_path)
+    result = ca.m.notify_telegram("aviso")
+    assert result["ok"] is True
+    assert result["message_ids"] == [1, 2]
+    assert len(calls) == 2
+    assert len(result["envios"]) == 2
+    assert result["broken"] is False
+    assert result["state"] == previous
+
+
+def test_248m_c07_ask(telegram_env, monkeypatch, capsys):
+    """WOT-2026-248m c-07: ask informa si no puede guardar."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch)
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    roster, registry = _sender_sources(ca.dir)
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry))
+    _248m_replace_destination(ca, monkeypatch, ca.dir / ca.m.TELEGRAM_QUESTIONS_NAME)
+    assert ca.m.main(_ask_argv(ca)) == 2
+    assert len(calls) == 1
+    assert "no se reconocera" in capsys.readouterr().err
+    assert not (ca.dir / ca.m.TELEGRAM_QUESTIONS_NAME).exists()
+
+
+def test_248m_c07_confirmar(telegram_env, monkeypatch, capsys):
+    """WOT-2026-248m c-07: confirmar informa si no puede guardar."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch)
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    roster, registry = _sender_sources(ca.dir)
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry))
+    _248m_replace_destination(ca, monkeypatch, ca.dir / ca.m.TELEGRAM_QUESTIONS_NAME)
+    assert ca.m.main(_confirmar_argv(ca)) == 2
+    assert len(calls) == 1
+    assert "no se reconocera" in capsys.readouterr().err
+    assert not (ca.dir / ca.m.TELEGRAM_QUESTIONS_NAME).exists()
+
+
+def test_248m_c07_mark_seen(ca, monkeypatch):
+    """WOT-2026-248m c-07: mark_seen propaga el error propio."""
+    monkeypatch.setattr(
+        ca.m.os,
+        "replace",
+        lambda *_args: (_ for _ in ()).throw(PermissionError("ocupado")),
+    )
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    previous = ca.m.STATE.read_bytes() if ca.m.STATE.exists() else None
+    with pytest.raises(ca.m.StateNotSavedError):
+        ca.m.mark_seen("k", "AVISO")
+    assert (ca.m.STATE.read_bytes() if ca.m.STATE.exists() else None) == previous
+    assert ca.sent == []
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_248m_c08_libro_falla(ca, monkeypatch, second):
+    """WOT-2026-248m c-08: un fallo del libro no calla Telegram."""
+    calls = []
+    config = ca.dir / "telegram"
+    config.mkdir(exist_ok=True)
+    config.joinpath("allowlist.json").write_text(
+        json.dumps({"enabled": True, "c10_enabled": True, "chat_ids": [111]})
+    )
+    config.joinpath("token.dpapi").write_bytes(b"synthetic")
+    ca.dir.joinpath("telegram_activo.json").write_text(str(config))
+    ca.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    ca.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        calls.append(kwargs),
+        {"ok": True, "result": {"message_id": len(calls)}},
+    )[1]
+    real_open = open
+    failed = {"count": 0}
+
+    def fake_open(path, *args, **kwargs):
+        if Path(path) == ca.m.LEDGER:
+            failed["count"] += 1
+            if not second or failed["count"] == 2:
+                raise OSError("libro")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(ca.m, "open", fake_open, raising=False)
+    with pytest.raises(OSError, match="libro"):
+        ca.m.event("ledger", "URGENTE", None, "aviso", False, False)
+    assert len(calls) == 1
+    assert ca.m.load_state()["event:ledger"]["toast"] is True
+    rows = _rows(ca) if ca.m.LEDGER.exists() else []
+    assert [row["resultado"] for row in rows] == ([] if not second else ["ALERT"])
+
+
+@pytest.mark.parametrize("reader", ["state", "channel", "question"])
+def test_248m_c11_lectores_no_lanzan(ca, monkeypatch, reader):
+    """WOT-2026-248m c-11: los tres lectores publicos son fail-soft."""
+    paths = {
+        "state": ca.m.STATE,
+        "channel": ca.m._channel_state_path(),
+        "question": ca.m.STATE.parent / ca.m.TELEGRAM_QUESTIONS_NAME,
+    }
+    path = paths[reader]
+    previous = b'{"previo":true}\n'
+    path.write_bytes(previous)
+    real = Path.read_text
+
+    assert {
+        "state": ca.m.load_state,
+        "channel": ca.m._load_channel_state,
+        "question": ca.m._question_state,
+    }[reader]() == {"previo": True}
+
+    def fail(candidate, *args, **kwargs):
+        if candidate == path:
+            raise PermissionError("ilegible")
+        return real(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail)
+    result = {
+        "state": ca.m.load_state,
+        "channel": ca.m._load_channel_state,
+        "question": ca.m._question_state,
+    }[reader]()
+    assert result == {}
+
+
+def test_248m_c11_event_con_todo_ilegible(telegram_env, monkeypatch):
+    """WOT-2026-248m c-11: tres ficheros ilegibles no callan Telegram."""
+    ca = telegram_env
+    calls = _248m_telegram_setup(ca, monkeypatch)
+    monkeypatch.setattr(ca.m, "_real_time", FakeClock())
+    state_previous = b'{"previo":true}\n'
+    channel_previous = b'{"fallos_consecutivos":0}\n'
+    sent_previous = b'{"message_id":"old","_epoch":999999}\n'
+    ca.m.STATE.write_bytes(state_previous)
+    channel_path = ca.m._channel_state_path()
+    channel_path.write_bytes(channel_previous)
+    sent_path = ca.m.STATE.parent / ca.m.TELEGRAM_SENT_NAME
+    sent_path.write_bytes(sent_previous)
+    paths = {
+        ca.m.STATE,
+        channel_path,
+        sent_path,
+    }
+    real = Path.read_text
+
+    def fail(candidate, *args, **kwargs):
+        if candidate in paths:
+            raise PermissionError("ilegible")
+        return real(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail)
+    assert (
+        ca.m.event(
+            "ilegible", "URGENTE", None, "aviso", False, False, session_code="CO-1"
+        )
+        == 0
+    )
+    assert len(ca.sent) == 1
+    assert len(calls) == 1
+    rows = _rows(ca)
+    assert [row["resultado"] for row in rows] == ["ALERT", "TELEGRAM_OK"]
+    assert rows[0]["nota"].startswith("estado=no_guardado; ")
+    assert ca.m.STATE.read_bytes() == state_previous
+    assert channel_path.read_bytes() == channel_previous
+    assert sent_path.read_bytes() == sent_previous

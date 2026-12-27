@@ -166,8 +166,9 @@ C:/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInterac
 <PY> <MOTOR>/scripts/flight/quota_tick.py --flight-dir <VUELO> --monitor <MONITOR> --probe <PROBE> --codex-home <CODEX_HOME> > <OPS>/quota_last.txt
 ```
 
-Retirada manual: borrar la clave del estado de `comms_alert` se hace con `--resolve`; un bloqueo del
-estado huerfano se degrada solo (tras 5 s se sigue sin bloqueo).
+Retirada manual: borrar la clave del estado de `comms_alert` se hace con `--resolve`; sin bloqueo
+o sin poder leer, el aviso sale igual, el estado no se escribe, la fila del libro lleva
+`estado=no_guardado` y el aviso puede repetirse en el tick siguiente.
 
 ## Filtro de avisos de escritorio
 
