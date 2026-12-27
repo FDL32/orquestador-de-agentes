@@ -415,6 +415,8 @@ def check_scope_gate(
         exclude_files,
         parse_files_likely_touched_fn=parse_files_likely_touched,
         deliverable_type=dt,
+        project_root=PROJECT_ROOT.resolve(),
+        same_root=_MOTOR_ROOT.resolve() == PROJECT_ROOT.resolve(),
     )
 
 
@@ -1982,10 +1984,41 @@ def _check_implementation_evidence(plan_id: str) -> list[str]:  # noqa: C901
             if plan_content:
                 likely_files = parse_files_likely_touched(plan_content)
                 if likely_files and all_files:
-                    likely_basenames = {Path(f).name for f in likely_files}
+                    flt_tokens = scope_gate.files_likely_touched_tokens(
+                        plan_content, deliverable_type=deliverable_type
+                    )
+                    motor_directory_tokens = scope_gate.flt_directory_tokens(
+                        plan_content,
+                        target="motor",
+                        same_root=_MOTOR_ROOT.resolve() == PROJECT_ROOT.resolve(),
+                        deliverable_type=deliverable_type,
+                    )
+                    destino_directory_tokens = scope_gate.flt_directory_tokens(
+                        plan_content,
+                        target="destino",
+                        same_root=_MOTOR_ROOT.resolve() == PROJECT_ROOT.resolve(),
+                        deliverable_type=deliverable_type,
+                    )
+                    file_tokens = {
+                        scope_gate._normalize_raw_flt_path(token)
+                        for token in flt_tokens
+                        if not scope_gate._normalize_raw_flt_path(token).endswith("/")
+                    }
+                    likely_basenames = {Path(f).name for f in file_tokens}
                     matched = any(
                         Path(f).name in likely_basenames or f in likely_files
                         for f in all_files
+                    )
+                    matched = (
+                        matched
+                        or any(
+                            scope_gate.flt_scope_covers(f, motor_directory_tokens)
+                            for f in evidence["motor_files"]
+                        )
+                        or any(
+                            scope_gate.flt_scope_covers(f, destino_directory_tokens)
+                            for f in evidence["destination_files"]
+                        )
                     )
                     if not matched:
                         errors.append(
@@ -3667,8 +3700,27 @@ def _handle_mark_ready(  # noqa: C901 - linear guard chain (HUMAN_GATE, already-
                 )
                 motor_set = {f.replace("\\", "/") for f in cp_files}
                 flt_set = {p.replace("\\", "/") for p in flt_motor_paths}
-                outside_flt = motor_set - flt_set
-                inside_flt = motor_set & flt_set
+                directory_set = scope_gate.flt_directory_tokens(
+                    plan_content,
+                    target=(
+                        "destino" if checkpoint_root_mr == project_root_mr else "motor"
+                    ),
+                    same_root=False,
+                    deliverable_type=_dt_mr,
+                )
+                # WOT-2026-068t: a FLT bullet in DIRECTORY form (trailing '/')
+                # covers the files under it; only files not covered by any
+                # entry are outside. Prefix matching cannot widen past a
+                # sibling directory ('reports_extra/' does not match 'reports/').
+                outside_flt = {
+                    f
+                    for f in motor_set
+                    if f not in flt_set
+                    and not scope_gate.flt_scope_covers(
+                        f, directory_set, repo_root=checkpoint_root_mr
+                    )
+                }
+                inside_flt = motor_set - outside_flt
 
                 if inside_flt and not outside_flt:
                     # Full scope compliance: checkpoint files within FLT
@@ -4310,8 +4362,19 @@ def _handle_pre_handoff(json_output: bool) -> int:  # noqa: C901
         # Normalize both sets to motor-relative forward-slash paths (TP-06)
         motor_set = {f.replace("\\", "/") for f in motor_uncommitted}
         flt_set = {p.replace("\\", "/") for p in flt_motor_paths}
-        outside_flt = motor_set - flt_set
-        inside_flt = motor_set & flt_set
+        directory_set = scope_gate.flt_directory_tokens(
+            plan_content,
+            target="motor",
+            same_root=motor_root.resolve() == project_root.resolve(),
+            deliverable_type=_dt_ph,
+        )
+        outside_flt = {
+            f
+            for f in motor_set
+            if f not in flt_set
+            and not scope_gate.flt_scope_covers(f, directory_set, repo_root=motor_root)
+        }
+        inside_flt = motor_set - outside_flt
 
         if not outside_flt:
             # All motor changes within FLT: commit in motor_root (TP-02)
@@ -4363,7 +4426,20 @@ def _handle_pre_handoff(json_output: bool) -> int:  # noqa: C901
     # Determine files to stage: intersection of whitelist and delivery changes
     files_to_stage = set()
     if files_likely_touched and delivery_changes:
-        files_to_stage = files_likely_touched & delivery_changes
+        directory_tokens = scope_gate.flt_directory_tokens(
+            plan_content,
+            target="destino",
+            same_root=motor_root.resolve() == project_root.resolve(),
+            deliverable_type=_dt_ph,
+        )
+        files_to_stage = {
+            changed
+            for changed in delivery_changes
+            if changed in files_likely_touched
+            or scope_gate.flt_scope_covers(
+                changed, directory_tokens, repo_root=project_root
+            )
+        }
 
     tag_name = f"checkpoint/review-{plan_id}"
 
@@ -5183,7 +5259,28 @@ def _check_scope_for_validate(
             )
         else:
             changed_files = get_productive_changed_files(da) or set()
-            out_of_scope = changed_files - motor_whitelist
+            motor_root_for_scope = (
+                _MOTOR_ROOT.resolve()
+                if (_MOTOR_ROOT / ".git").exists()
+                else PROJECT_ROOT.resolve()
+            )
+            motor_directory_tokens = scope_gate.flt_directory_tokens(
+                plan_content,
+                target="motor",
+                same_root=motor_root_for_scope == PROJECT_ROOT.resolve(),
+                deliverable_type=_read_deliverable_type(plan_content),
+            )
+            covered_files = {
+                changed
+                for changed in changed_files
+                if changed in motor_whitelist
+                or scope_gate.flt_scope_covers(
+                    changed,
+                    motor_directory_tokens,
+                    repo_root=motor_root_for_scope,
+                )
+            }
+            out_of_scope = changed_files - covered_files
             if out_of_scope:
                 motor_root_str = str(_MOTOR_ROOT.resolve())
 

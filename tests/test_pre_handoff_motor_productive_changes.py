@@ -4,6 +4,7 @@
 import subprocess
 from pathlib import Path
 
+import pytest
 from bus.evidence import motor_uncommitted_productive
 
 from tests.test_pre_handoff_guard import init_git_repo
@@ -346,7 +347,7 @@ def test_pre_handoff_fails_closed_when_work_plan_guard_raises(
     """WOT-2026-009g fail-closed: gate 2 must BLOCK if the helper raises.
 
     A broken work_plan commit guard must never let _handle_pre_handoff proceed
-    to a successful return — that would reopen the 008b false green.
+    to a successful return -- that would reopen the 008b false green.
     """
     import agent_controller
 
@@ -383,3 +384,275 @@ def test_pre_handoff_fails_closed_when_work_plan_guard_raises(
     )
     stderr_text = capsys.readouterr().err
     assert "work_plan commit guard could not run" in stderr_text
+
+
+def _setup_589a(tmp_path: Path, monkeypatch, flt: list[str]):
+    """Create the WOT-2026-589a motor/destination handoff fixture.
+
+    Before: receive a temporary test root and raw FLT entries.
+    During: initialize both repos, commit the work plan, and patch controller roots.
+    After: return motor, destination, work-plan, and execution-log paths.
+    """
+    import agent_controller
+
+    motor = tmp_path / "motor"
+    dest = tmp_path / "dest"
+    init_git_repo(motor)
+    init_git_repo(dest)
+    _git(
+        ["commit", "--allow-empty", "-m", "feat(WT-2026-228a): base"],
+        cwd=motor,
+    )
+    collab_dir = dest / ".agent" / "collaboration"
+    collab_dir.mkdir(parents=True, exist_ok=True)
+    bullets = "\n".join(f"- {entry}" for entry in flt)
+    work_plan = collab_dir / "work_plan.md"
+    work_plan.write_text(
+        "# Work Plan\n\n**ID:** WT-2026-228a\n**Estado:** APPROVED\n"
+        "**deliverable_type:** code\n\n## Files Likely Touched\n"
+        f"{bullets}\n"
+    )
+    execution_log = collab_dir / "execution_log.md"
+    execution_log.write_text("# Execution Log\n\n")
+    _git(["add", str(work_plan)], cwd=dest)
+    _git(["commit", "-m", "add work plan"], cwd=dest)
+    monkeypatch.setattr(agent_controller, "PROJECT_ROOT", dest)
+    monkeypatch.setattr(agent_controller, "WORK_PLAN", work_plan)
+    monkeypatch.setattr(agent_controller, "EXEC_LOG", execution_log)
+    monkeypatch.setattr(agent_controller, "_MOTOR_ROOT", motor)
+    monkeypatch.setattr(agent_controller, "BUS_AVAILABLE", False)
+    return motor, dest, work_plan, execution_log
+
+
+def _commit_files(repo: Path) -> set[str]:
+    """Return the complete path set from the current commit.
+
+    Before: ``repo`` is a git repository with a current HEAD.
+    During: query ``git show --name-only --format=``.
+    After: return every non-empty committed relative path.
+    """
+    result = _git(["show", "--name-only", "--format=", "HEAD"], cwd=repo)
+    return {line for line in result.stdout.splitlines() if line}
+
+
+def _clean_productive_tree(repo: Path) -> bool:
+    """Check that only allowed collaboration changes remain, if any.
+
+    Before: ``repo`` is the repository under handoff.
+    During: inspect porcelain status including untracked files.
+    After: return whether every remaining line belongs to ``.agent/``.
+    """
+    result = _git(["status", "--porcelain", "--untracked-files=all"], cwd=repo)
+    return all(
+        not line[3:].strip() or line[3:].strip().startswith(".agent/")
+        for line in result.stdout.splitlines()
+    )
+
+
+def _setup_589a_body(
+    tmp_path: Path, monkeypatch, body: str, authority: str | None = None
+):
+    """Create the standard fixture with an exact multiline FLT body."""
+    motor, dest, work_plan, execution_log = _setup_589a(
+        tmp_path, monkeypatch, ["src/a.py"]
+    )
+    content = work_plan.read_text()
+    header = content.split("## Files Likely Touched", 1)[0]
+    authority_line = f"**delivery_authority:** {authority}\n" if authority else ""
+    content = header + authority_line + "## Files Likely Touched\n" + body + "\n"
+    work_plan.write_text(content)
+    _git(["add", str(work_plan)], cwd=dest)
+    _git(["commit", "-m", "update work plan for WOT-2026-589a"], cwd=dest)
+    return motor, dest, work_plan, execution_log
+
+
+@pytest.mark.parametrize(
+    ("body", "authority"),
+    [
+        ("### repo_motor\n- reports/", None),
+        ("- src/a.py\n\nreports/ no se toca", None),
+        ("- reports/", "repo_motor"),
+    ],
+)
+def test_589a_n7_carpeta_que_no_es_del_destino_no_autoriza(
+    tmp_path: Path, monkeypatch, body: str, authority: str | None
+) -> None:
+    """Before: destination reports/a.txt is modified but FLT targets motor or prose.
+    During: pre-handoff runs with the rewritten destination plan.
+    After: it blocks without changing destination HEAD or clearing the modification.
+    """
+    _motor, dest, _work_plan, _execution_log = _setup_589a_body(
+        tmp_path, monkeypatch, body, authority
+    )
+    report = _create_file(dest, "reports/a.txt", "one")
+    _git(["add", str(report)], cwd=dest)
+    _git(["commit", "-m", "initial destination report"], cwd=dest)
+    before = _git(["rev-parse", "HEAD"], cwd=dest).stdout.strip()
+    report.write_text("two")
+    result = __import__("agent_controller")._handle_pre_handoff(json_output=False)
+    assert result == 1, "[n7] destination outside-scope change was not blocked"
+    assert _git(["rev-parse", "HEAD"], cwd=dest).stdout.strip() == before, (
+        "[n7] destination HEAD changed"
+    )
+    assert " M reports/a.txt" in _git(["status", "--porcelain"], cwd=dest).stdout, (
+        "[n7] destination modification disappeared"
+    )
+
+
+@pytest.mark.parametrize(
+    ("repo", "body", "authority"),
+    [
+        ("dest", "### repo_destino\n- `reports/` (aclaracion)", None),
+        ("motor", "### repo_motor\n- reports/", None),
+        ("motor", "- reports/", "repo_motor"),
+    ],
+)
+def test_589a_n8_vineta_del_repo_sigue_autorizando(
+    tmp_path: Path, monkeypatch, repo: str, body: str, authority: str | None
+) -> None:
+    """Before: one selected repository has a modified reports/a.txt.
+    During: pre-handoff evaluates a repository bullet, including annotated syntax.
+    After: the selected repository commits the file and becomes clean.
+    """
+    motor, dest, _work_plan, _execution_log = _setup_589a_body(
+        tmp_path, monkeypatch, body, authority
+    )
+    target = dest if repo == "dest" else motor
+    report = _create_file(target, "reports/a.txt", "one")
+    _git(["add", str(report)], cwd=target)
+    _git(["commit", "-m", "initial report"], cwd=target)
+    report.write_text("two")
+    result = __import__("agent_controller")._handle_pre_handoff(json_output=False)
+    assert result == 0, "[n8] repository directory bullet did not authorize change"
+    assert _commit_files(target) == {"reports/a.txt"}, "[n8] committed files mismatch"
+    assert _clean_productive_tree(target), "[n8] selected repository is dirty"
+
+
+def test_589a_n9_prosa_no_autoriza_en_el_motor(tmp_path: Path, monkeypatch) -> None:
+    """Before: motor reports/a.py is modified and the plan mentions reports only in prose.
+    During: pre-handoff evaluates the motor productive-change barrier.
+    After: it blocks and preserves the motor HEAD.
+    """
+    motor, _dest, _work_plan, _execution_log = _setup_589a_body(
+        tmp_path, monkeypatch, "- src/a.py\n\nreports/ no se toca"
+    )
+    report = _create_file(motor, "reports/a.py", "one")
+    _git(["add", str(report)], cwd=motor)
+    _git(["commit", "-m", "initial motor report"], cwd=motor)
+    before = _git(["rev-parse", "HEAD"], cwd=motor).stdout.strip()
+    report.write_text("two")
+    result = __import__("agent_controller")._handle_pre_handoff(json_output=False)
+    assert result == 1, "[n9] prose authorized a motor directory"
+    assert _git(["rev-parse", "HEAD"], cwd=motor).stdout.strip() == before, (
+        "[n9] motor HEAD changed"
+    )
+
+
+def test_589a_pre_handoff_motor_commitea_la_carpeta(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before: motor has one modified and one new file below reports/. During: hand off.
+    After: both files are in the motor commit and no productive changes remain.
+    """
+    motor, _dest, _work_plan, _execution_log = _setup_589a(
+        tmp_path, monkeypatch, ["reports/"]
+    )
+    _create_file(motor, "reports/a.py", "one")
+    _git(["add", "reports/a.py"], cwd=motor)
+    _git(["commit", "-m", "initial report"], cwd=motor)
+    _create_file(motor, "reports/a.py", "two")
+    _create_file(motor, "reports/sub/n.py", "new")
+    import agent_controller
+
+    assert agent_controller._handle_pre_handoff(json_output=False) == 0
+    assert _commit_files(motor) == {"reports/a.py", "reports/sub/n.py"}
+    assert _clean_productive_tree(motor)
+
+
+def test_589a_pre_handoff_motor_bloquea_si_hay_uno_fuera(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Before: motor also changes src/z.py outside reports/. During: hand off is attempted.
+    After: it blocks, leaves HEAD unchanged, and names only the outside file.
+    """
+    motor, _dest, _work_plan, _execution_log = _setup_589a(
+        tmp_path, monkeypatch, ["reports/"]
+    )
+    _create_file(motor, "reports/a.py", "one")
+    _git(["add", "reports/a.py"], cwd=motor)
+    _git(["commit", "-m", "initial report"], cwd=motor)
+    before = _git(["rev-parse", "HEAD"], cwd=motor).stdout.strip()
+    _create_file(motor, "reports/a.py", "two")
+    _create_file(motor, "reports/sub/n.py", "new")
+    _create_file(motor, "src/z.py", "outside")
+    import agent_controller
+
+    assert agent_controller._handle_pre_handoff(json_output=False) == 1
+    assert _git(["rev-parse", "HEAD"], cwd=motor).stdout.strip() == before
+    stderr = capsys.readouterr().err
+    assert "src/z.py" in stderr
+    assert "reports/a.py" not in stderr
+
+
+def test_589a_pre_handoff_destino_prepara_la_carpeta(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before: destination has modified and new reports files. During: hand off runs.
+    After: both destination files are committed and the productive tree is clean.
+    """
+    motor, dest, _work_plan, _execution_log = _setup_589a(
+        tmp_path, monkeypatch, ["reports/"]
+    )
+    _create_file(dest, "reports/a.txt", "one")
+    _git(["add", "reports/a.txt"], cwd=dest)
+    _git(["commit", "-m", "initial destination report"], cwd=dest)
+    _create_file(dest, "reports/a.txt", "two")
+    _create_file(dest, "reports/b.txt", "new")
+    import agent_controller
+
+    assert agent_controller._handle_pre_handoff(json_output=False) == 0
+    assert _commit_files(dest) == {"reports/a.txt", "reports/b.txt"}
+    assert _clean_productive_tree(dest)
+    assert _clean_productive_tree(motor)
+
+
+def test_589a_pre_handoff_destino_no_prepara_lo_de_fuera(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Before: destination also changes docs/z.txt outside reports/. During: hand off runs.
+    After: only reports files are committed and docs/z.txt remains modified.
+    """
+    _motor, dest, _work_plan, _execution_log = _setup_589a(
+        tmp_path, monkeypatch, ["reports/"]
+    )
+    _create_file(dest, "reports/a.txt", "one")
+    _create_file(dest, "docs/z.txt", "one")
+    _git(["add", "reports/a.txt", "docs/z.txt"], cwd=dest)
+    _git(["commit", "-m", "initial destination files"], cwd=dest)
+    _create_file(dest, "reports/a.txt", "two")
+    _create_file(dest, "reports/b.txt", "new")
+    _create_file(dest, "docs/z.txt", "two")
+    import agent_controller
+
+    assert agent_controller._handle_pre_handoff(json_output=False) == 1
+    assert _commit_files(dest) == {"reports/a.txt", "reports/b.txt"}
+    assert "Tree still dirty after pre-handoff: docs/z.txt" in capsys.readouterr().err
+    assert " M docs/z.txt" in _git(["status", "--porcelain"], cwd=dest).stdout
+
+
+def test_589a_pre_handoff_destino_carpeta_nueva_entera(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before: destination has only a new nueva directory. During: hand off runs.
+    After: every file below the new directory is committed and the tree is clean.
+    """
+    _motor, dest, _work_plan, _execution_log = _setup_589a(
+        tmp_path, monkeypatch, ["nueva/"]
+    )
+    _create_file(dest, "nueva/a.txt", "a")
+    _create_file(dest, "nueva/sub/b.txt", "b")
+    import agent_controller
+
+    assert agent_controller._handle_pre_handoff(json_output=False) == 0
+    assert _commit_files(dest) == {"nueva/a.txt", "nueva/sub/b.txt"}
+    assert _clean_productive_tree(dest)

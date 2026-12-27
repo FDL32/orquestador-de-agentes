@@ -9,6 +9,8 @@ import sys
 from io import StringIO
 from pathlib import Path
 
+import pytest
+
 from tests.test_pre_handoff_guard import init_git_repo
 
 
@@ -599,3 +601,238 @@ class TestFallbackCheckpointMotor:
         assert result["valid"] is False
         assert result["missing_checkpoint"] is True
         assert result["dirty_tree"] is True
+
+
+@pytest.mark.parametrize(
+    ("flt", "file_rel", "has_error"),
+    [
+        (["reports/"], "reports/x.py", False),
+        (["reports/"], "src/x.py", True),
+        (["reports/"], "src/reports", True),
+        (["reports\\"], "src/reports", True),
+        (["otra/x.py"], "src/x.py", False),
+    ],
+)
+def test_589a_evidencia_carpeta(
+    tmp_path: Path, monkeypatch, flt: list[str], file_rel: str, has_error: bool
+) -> None:
+    """Before: evidence contains one checkpoint file and a raw FLT entry.
+    During: run the real implementation-evidence checker without its replacement.
+    After: only the declared directory child avoids the exact best-effort error.
+    """
+    import agent_controller
+
+    motor, dest, wp, exec_log, _plan_content = _setup_multi_repo(
+        tmp_path, motor_flt=flt
+    )
+    _create_checkpoint(motor, file_rel, "WT-2026-232a")
+    exec_log.write_text("# Execution Log\n\npytest y ruff: passed\n")
+    monkeypatch.setattr(agent_controller, "PROJECT_ROOT", dest)
+    monkeypatch.setattr(agent_controller, "WORK_PLAN", wp)
+    monkeypatch.setattr(agent_controller, "EXEC_LOG", exec_log)
+    monkeypatch.setattr(agent_controller, "_MOTOR_ROOT", motor)
+    result = agent_controller._check_implementation_evidence("WT-2026-232a")
+    expected = (
+        ["No Files Likely Touched match git changes (best-effort)"] if has_error else []
+    )
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("file_rel", "expected_rc"),
+    [("reports/sub/x.py", 0), ("reports_extra/x.py", 1)],
+)
+def test_589a_checkpoint_cubre_la_carpeta(
+    tmp_path: Path, monkeypatch, file_rel: str, expected_rc: int
+) -> None:
+    """Before: a checkpoint has a file inside or beside reports/. During: mark-ready runs.
+    After: only the inside checkpoint returns success.
+    """
+    import agent_controller
+
+    motor, dest, wp, exec_log, _plan_content = _setup_multi_repo(
+        tmp_path, motor_flt=["reports/"]
+    )
+    _create_checkpoint(motor, file_rel, "WT-2026-232a")
+    _monkeypatch_mark_ready(
+        monkeypatch, agent_controller, motor, dest, wp, exec_log, _plan_content
+    )
+    result = agent_controller._handle_mark_ready(
+        scope_override=None, json_output=True, force_mode=False
+    )
+    assert result == expected_rc
+
+
+def test_589a_validate_no_avisa_de_la_carpeta(tmp_path: Path, monkeypatch) -> None:
+    """Before: motor has committed files, then both are modified. During: validate scope.
+    After: only the file outside reports/ is warned about, and adding it to FLT clears it.
+    """
+    import agent_controller
+
+    motor, dest, wp, exec_log, plan_content = _setup_multi_repo(
+        tmp_path, motor_flt=["reports/"]
+    )
+    _create_file(motor, "reports/x.py", "one")
+    _create_file(motor, "src/y.py", "one")
+    _git(["add", "."], cwd=motor)
+    _git(["commit", "-m", "initial files"], cwd=motor)
+    _create_file(motor, "reports/x.py", "two")
+    _create_file(motor, "src/y.py", "two")
+    monkeypatch.setattr(agent_controller, "PROJECT_ROOT", dest)
+    monkeypatch.setattr(agent_controller, "WORK_PLAN", wp)
+    monkeypatch.setattr(agent_controller, "EXEC_LOG", exec_log)
+    monkeypatch.setattr(agent_controller, "_MOTOR_ROOT", motor)
+    errors, warnings = agent_controller._check_scope_for_validate(
+        plan_content, "READY_FOR_REVIEW"
+    )
+    assert errors == []
+    assert [
+        warning.replace("\\", "/")
+        for warning in warnings
+        if warning.startswith("Out of scope (motor): ")
+    ] == ["Out of scope (motor): src/y.py"]
+    plan_content_with_src = plan_content.replace("reports/", "reports/\n- `src/y.py`")
+    errors_with_src, warnings_with_src = agent_controller._check_scope_for_validate(
+        plan_content_with_src, "READY_FOR_REVIEW"
+    )
+    assert errors_with_src == []
+    assert [
+        warning
+        for warning in warnings_with_src
+        if warning.startswith("Out of scope (motor): ")
+    ] == []
+
+
+def _plan_with_589a_body(plan_content: str, body: str) -> str:
+    """Return the existing plan header with the requested FLT body."""
+    return plan_content.split("## Files Likely Touched", 1)[0] + (
+        "## Files Likely Touched\n" + body + "\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "has_error"),
+    [
+        ("### repo_destino\n- reports/", True),
+        ("- src/a.py\n\nreports/ no se toca", True),
+        ("### repo_motor\n- reports/", False),
+    ],
+)
+def test_589a_n4_evidencia_respeta_el_repo(
+    tmp_path: Path, monkeypatch, body: str, has_error: bool
+) -> None:
+    """Before: motor evidence contains reports/x.py and FLT names one repository.
+    During: run the real implementation-evidence checker with the rewritten plan.
+    After: only a motor directory declaration suppresses the exact scope error.
+    """
+    import agent_controller
+
+    motor, dest, wp, exec_log, original = _setup_multi_repo(tmp_path)
+    plan_content = _plan_with_589a_body(original, body)
+    wp.write_text(plan_content)
+    _create_checkpoint(motor, "reports/x.py", "WT-2026-232a")
+    exec_log.write_text("# Execution Log\n\npytest y ruff: passed\n")
+    monkeypatch.setattr(agent_controller, "PROJECT_ROOT", dest)
+    monkeypatch.setattr(agent_controller, "WORK_PLAN", wp)
+    monkeypatch.setattr(agent_controller, "EXEC_LOG", exec_log)
+    monkeypatch.setattr(agent_controller, "_MOTOR_ROOT", motor)
+    result = agent_controller._check_implementation_evidence("WT-2026-232a")
+    expected = (
+        ["No Files Likely Touched match git changes (best-effort)"] if has_error else []
+    )
+    assert result == expected, "[n4] evidence scope result mismatch"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_rc"),
+    [("- src/a.py\n\nreports/ no se toca", 1), ("### repo_motor\n- reports/", 0)],
+)
+def test_589a_n5_checkpoint_no_vale_la_prosa(
+    tmp_path: Path, monkeypatch, body: str, expected_rc: int
+) -> None:
+    """Before: a motor checkpoint contains reports/sub/x.py.
+    During: mark-ready evaluates the exact rewritten FLT body.
+    After: prose does not authorize the directory, while a motor bullet does.
+    """
+    import agent_controller
+
+    motor, dest, wp, exec_log, original = _setup_multi_repo(tmp_path)
+    plan_content = _plan_with_589a_body(original, body)
+    wp.write_text(plan_content)
+    _create_checkpoint(motor, "reports/sub/x.py", "WT-2026-232a")
+    _monkeypatch_mark_ready(
+        monkeypatch, agent_controller, motor, dest, wp, exec_log, plan_content
+    )
+    result = agent_controller._handle_mark_ready(
+        scope_override=None, json_output=True, force_mode=False
+    )
+    assert result == expected_rc, "[n5] checkpoint scope result mismatch"
+
+
+def test_589a_n6_validate_no_vale_la_prosa(tmp_path: Path, monkeypatch) -> None:
+    """Before: only reports/x.py is modified in the motor repository.
+    During: validate once with prose and once with a motor directory bullet.
+    After: prose emits exactly one motor warning and the bullet emits none.
+    """
+    import agent_controller
+
+    motor, dest, wp, exec_log, original = _setup_multi_repo(tmp_path)
+    _create_file(motor, "reports/x.py", "one")
+    _git(["add", "."], cwd=motor)
+    _git(["commit", "-m", "initial files"], cwd=motor)
+    _create_file(motor, "reports/x.py", "two")
+    monkeypatch.setattr(agent_controller, "PROJECT_ROOT", dest)
+    monkeypatch.setattr(agent_controller, "WORK_PLAN", wp)
+    monkeypatch.setattr(agent_controller, "EXEC_LOG", exec_log)
+    monkeypatch.setattr(agent_controller, "_MOTOR_ROOT", motor)
+    prose = _plan_with_589a_body(original, "- src/a.py\n\nreports/ no se toca")
+    errors, warnings = agent_controller._check_scope_for_validate(
+        prose, "READY_FOR_REVIEW"
+    )
+    motor_warnings = [
+        w.replace("\\", "/") for w in warnings if w.startswith("Out of scope (motor): ")
+    ]
+    assert errors == [], "[n6] prose validation errors mismatch"
+    assert motor_warnings == ["Out of scope (motor): reports/x.py"], (
+        "[n6] prose warning mismatch"
+    )
+    declared = _plan_with_589a_body(original, "### repo_motor\n- reports/")
+    errors_declared, warnings_declared = agent_controller._check_scope_for_validate(
+        declared, "READY_FOR_REVIEW"
+    )
+    assert errors_declared == [], "[n6] declared validation errors mismatch"
+    assert [
+        w for w in warnings_declared if w.startswith("Out of scope (motor): ")
+    ] == [], "[n6] declared warning mismatch"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_rc"),
+    [("### repo_motor\n- reports/", 1), ("### repo_destino\n- reports/", 0)],
+)
+def test_589a_n10_checkpoint_del_destino_respeta_el_repo(
+    tmp_path: Path, monkeypatch, body: str, expected_rc: int
+) -> None:
+    """Before: a destination checkpoint contains reports/x.py and FLT names one repo.
+    During: mark-ready evaluates the destination checkpoint scope.
+    After: only the destination subsection authorizes the checkpoint directory.
+    """
+    import agent_controller
+
+    motor, dest, wp, exec_log, original = _setup_multi_repo(tmp_path)
+    plan_content = _plan_with_589a_body(original, body).replace(
+        "## Files Likely Touched",
+        "**delivery_authority:** repo_destino\n\n## Files Likely Touched",
+        1,
+    )
+    wp.write_text(plan_content)
+    _git(["add", str(wp)], cwd=dest)
+    _git(["commit", "--amend", "-m", "plan"], cwd=dest)
+    _create_checkpoint(dest, "reports/x.py", "WT-2026-232a")
+    _monkeypatch_mark_ready(
+        monkeypatch, agent_controller, motor, dest, wp, exec_log, plan_content
+    )
+    result = agent_controller._handle_mark_ready(
+        scope_override=None, json_output=True, force_mode=False
+    )
+    assert result == expected_rc, "[n10] destination checkpoint scope mismatch"

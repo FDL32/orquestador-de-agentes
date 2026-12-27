@@ -1,8 +1,11 @@
 """Tests for scope gate functionality in agent_controller.py."""
 
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 
 # Add the agent directory to path for imports
@@ -13,6 +16,7 @@ _AGENT_DIR = _PROJECT_ROOT / ".agent"
 if str(_AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(_AGENT_DIR))
 
+import scope_gate  # noqa: E402
 from agent_controller import (  # noqa: E402
     PROJECT_ROOT,
     _exclude_files,
@@ -651,3 +655,422 @@ class TestScopeGateHeadingEdgeCases:
         assert files == set(), (
             f"Expected empty set (Builder trailing content must not open), got: {files}"
         )
+
+
+class TestFltScopeCovers068t:
+    """WOT-2026-068t: la forma legitima DIRECTORIO de un bullet FLT cubre los
+    ficheros bajo el sin forzar --scope-override en cada cierre.
+
+    Decision del trade-off (documentada en el cierre de la ficha): honrar lo
+    declarado -- un bullet con '/' final es un directorio cuyo prefijo cubre
+    su contenido; sin slash final el comportamiento es el de siempre (match
+    exacto); nada se ensancha mas alla de la declaracion (un hermano
+    'reports_extra/' NO casa con 'reports/').
+    """
+
+    def test_directorio_declarado_cubre_su_contenido(self) -> None:
+        assert scope_gate.flt_scope_covers(
+            "orchestrator_pipeline/reports/x.md",
+            {"orchestrator_pipeline/reports/"},
+        )
+        assert scope_gate.flt_scope_covers("reports/a.md", {"reports/"})
+
+    def test_match_exacto_sigue_funcionando(self) -> None:
+        assert scope_gate.flt_scope_covers(
+            "scripts/check_publication_gate.py",
+            {"scripts/check_publication_gate.py"},
+        )
+
+    def test_hermano_del_directorio_no_casa(self) -> None:
+        assert not scope_gate.flt_scope_covers(
+            "orchestrator_pipeline/reports_extra/x.md",
+            {"orchestrator_pipeline/reports/"},
+        )
+
+    def test_fuera_del_directorio_sigue_fuera(self) -> None:
+        assert not scope_gate.flt_scope_covers("src/other.py", {"reports/"})
+        assert not scope_gate.flt_scope_covers(
+            "scripts/other.py", {"scripts/check_publication_gate.py"}
+        )
+
+    def test_barra_invertida_y_punto_slash_se_normalizan(self) -> None:
+        assert scope_gate.flt_scope_covers(
+            ".\\orchestrator_pipeline\\reports\\x.md",
+            {"orchestrator_pipeline/reports/"},
+        )
+        assert scope_gate.flt_scope_covers("./reports/a.md", {"reports/"})
+
+    def test_entry_sin_slash_final_no_es_directorio(self) -> None:
+        # Decision estrecha: solo el bullet con '/' final es directorio.
+        # Un 'reports' sin slash exige match exacto (no prefix), como antes.
+        assert not scope_gate.flt_scope_covers("reports/a.md", {"reports"})
+        assert scope_gate.flt_scope_covers("reports", {"reports"})
+
+
+def _gate589(root: Path, bullets: list[str], changed: list[str]) -> dict:
+    """Build the WOT-2026-589a scope gate fixture and evaluate it.
+
+    Before: receive a temporary repository root, raw FLT bullets, and changes.
+    During: resolve the changed files and invoke the production scope gate.
+    After: return the complete gate result.
+    """
+    content = "## Files Likely Touched\n" + "\n".join(
+        f"- `{bullet}`" for bullet in bullets
+    )
+    return scope_gate.check_scope_gate(
+        content,
+        {str((root / item).resolve()) for item in changed},
+        set(),
+        parse_files_likely_touched_fn=lambda value, **kwargs: (
+            scope_gate.parse_files_likely_touched(value, project_root=root, **kwargs)
+        ),
+        project_root=root,
+    )
+
+
+class TestFltCarpeta589a:
+    """WOT-2026-589a directory FLT behavior and all scope-gate projections."""
+
+    def test_589a_gate_carpeta_cubre_lo_de_dentro(self, tmp_path: Path) -> None:
+        """Before: FLT declares reports/. During: two nested files change.
+        After: both files are covered and no scope diagnostics are emitted.
+        """
+        root = tmp_path.resolve()
+        result = _gate589(root, ["reports/"], ["reports/a.md", "reports/sub/b.md"])
+        assert result["valid"] is True
+        assert result["out_of_scope"] == set()
+        assert result["missing_from_diff"] == set()
+        assert result["warnings"] == []
+        assert result["covered_files"] == {
+            str((root / "reports/a.md").resolve()),
+            str((root / "reports/sub/b.md").resolve()),
+        }
+
+    def test_589a_controlador_pasa_la_raiz(self, tmp_path: Path, monkeypatch) -> None:
+        """Before: controller uses a temporary project root. During: run its gate.
+        After: a file below the declared directory is accepted.
+        """
+        import agent_controller
+
+        root = tmp_path.resolve()
+        content = "## Files Likely Touched\n- `reports/`\n"
+        monkeypatch.setattr(agent_controller, "PROJECT_ROOT", root)
+        result = agent_controller.check_scope_gate(
+            content, {str((root / "reports/a.md").resolve())}, set()
+        )
+        assert result["valid"] is True
+        assert result["out_of_scope"] == set()
+
+    def test_589a_carpeta_sin_cambios_es_ausente(self, tmp_path: Path) -> None:
+        """Before: declared folders may be untouched. During: evaluate three cases.
+        After: missing, invalid, and empty-diff results match the contract.
+        """
+        root = tmp_path.resolve()
+        first = _gate589(root, ["reports/", "src/a.py"], ["src/a.py"])
+        assert first["missing_from_diff"] == {str((root / "reports").resolve())}
+        assert first["valid"] is True
+        assert first["warnings"] == [
+            "Partial scope coverage: 1 of 2 declared files touched"
+        ]
+        second = _gate589(root, ["reports/"], ["docs/z.md"])
+        assert second["valid"] is False
+        assert second["blocked_reason"] is not None
+        assert second["missing_from_diff"] == {str((root / "reports").resolve())}
+        assert second["out_of_scope"] == {str((root / "docs/z.md").resolve())}
+        third = _gate589(root, ["reports/"], [])
+        assert third["valid"] is False
+        assert third["missing_from_diff"] == {str((root / "reports").resolve())}
+
+    def test_589a_aviso_parcial_cuenta_entradas(self, tmp_path: Path) -> None:
+        """Before: one folder and two files are declared. During: only two entries touch.
+        After: the warning counts declared entries, not files under a folder.
+        """
+        root = tmp_path.resolve()
+        result = _gate589(
+            root,
+            ["reports/", "src/a.py", "docs/z.md"],
+            ["reports/1.md", "reports/2.md", "reports/3.md", "src/a.py"],
+        )
+        assert result["warnings"] == [
+            "Partial scope coverage: 2 of 3 declared files touched"
+        ]
+
+    @pytest.mark.parametrize(
+        ("folder", "file"),
+        [
+            ("scripts/a/", "scripts/ab.py"),
+            ("scripts/a/", "scripts/a.py"),
+            ("reports/", "reports_extra/x.md"),
+            ("reports/", "otra/reports/x.md"),
+        ],
+    )
+    def test_589a_nombre_parecido_no_se_cubre(
+        self, tmp_path: Path, folder: str, file: str
+    ) -> None:
+        """Before: a similarly named path is changed. During: compare with and without root.
+        After: the directory predicate and gate reject the path completely.
+        """
+        root = tmp_path.resolve()
+        assert not scope_gate.flt_scope_covers(file, {folder})
+        assert not scope_gate.flt_scope_covers(file, {folder}, repo_root=root)
+        result = _gate589(root, [folder], [file])
+        assert result["out_of_scope"] == {str((root / file).resolve())}
+
+    @pytest.mark.parametrize(
+        "form",
+        [
+            "./",
+            "/",
+            ".",
+            ".//",
+            "././",
+            "..",
+            "../",
+            "../otra/",
+            "sub/../",
+            "sub/../b/",
+            "<raiz>",
+            "<padre>",
+        ],
+    )
+    def test_589a_la_raiz_no_tapa_nada(self, tmp_path: Path, form: str) -> None:
+        """Before: a root-like FLT form is supplied. During: test three changed files.
+        After: no file is covered in any supported path representation.
+        """
+        root = tmp_path.resolve()
+        raw = (
+            root.as_posix() + "/"
+            if form == "<raiz>"
+            else root.parent.as_posix() + "/"
+            if form == "<padre>"
+            else form
+        )
+        files = ["top.py", "sub/x.py", "b/x.py"]
+        for file in files:
+            assert not scope_gate.flt_scope_covers(file, {raw})
+            assert not scope_gate.flt_scope_covers(file, {raw}, repo_root=root)
+            assert not scope_gate.flt_scope_covers(
+                str((root / file).resolve()), {raw}, repo_root=root
+            )
+        result = _gate589(root, [raw], files)
+        assert result["out_of_scope"] == {
+            str((root / file).resolve()) for file in files
+        }
+        assert result["valid"] is False
+
+    def test_589a_carpeta_absoluta_de_dentro_si_cubre(self, tmp_path: Path) -> None:
+        """Before: an absolute child folder is declared. During: compare relative/absolute files.
+        After: only the child folder is covered, and only with a repository root.
+        """
+        root = tmp_path.resolve()
+        folder = root.as_posix() + "/sub/"
+        assert scope_gate.flt_scope_covers("sub/x.py", {folder}, repo_root=root)
+        assert scope_gate.flt_scope_covers(
+            str((root / "sub/x.py").resolve()), {folder}, repo_root=root
+        )
+        assert not scope_gate.flt_scope_covers("b/x.py", {folder}, repo_root=root)
+        assert not scope_gate.flt_scope_covers("sub/x.py", {folder})
+
+    def test_589a_sin_barra_es_igualdad_exacta(self, tmp_path: Path) -> None:
+        """Before: a non-path token and an exact path are declared. During: test child/exact.
+        After: reports is ignored, the child is outside, and the exact path matches itself.
+        """
+        root = tmp_path.resolve()
+        content = "## Files Likely Touched\n- `reports`\n"
+        assert (
+            scope_gate.parse_files_likely_touched(content, project_root=root) == set()
+        )
+        assert not scope_gate.flt_scope_covers("docs/reports/a.md", {"docs/reports"})
+        assert not scope_gate.flt_scope_covers(
+            "docs/reports/a.md", {"docs/reports"}, repo_root=root
+        )
+        result = _gate589(root, ["docs/reports"], ["docs/reports/a.md"])
+        assert result["out_of_scope"] == {str((root / "docs/reports/a.md").resolve())}
+        assert scope_gate.flt_scope_covers("docs/reports", {"docs/reports"})
+
+    @pytest.mark.parametrize(
+        ("token", "file"),
+        [
+            ("scripts/*.py", "scripts/x.py"),
+            ("scripts/*/", "scripts/sub/x.py"),
+            ("*/", "scripts/x.py"),
+        ],
+    )
+    def test_589a_comodin_no_se_expande(
+        self, tmp_path: Path, token: str, file: str
+    ) -> None:
+        """Before: an FLT wildcard-like token is declared. During: test one file.
+        After: the token remains literal and does not cover the file.
+        """
+        root = tmp_path.resolve()
+        assert not scope_gate.flt_scope_covers(file, {token})
+        assert not scope_gate.flt_scope_covers(file, {token}, repo_root=root)
+        result = _gate589(root, [token], [file])
+        assert result["out_of_scope"] == {str((root / file).resolve())}
+
+    @pytest.mark.parametrize(
+        "token", ["reports\\", ".\\reports\\", "./reports/", "reports//"]
+    )
+    def test_589a_barra_de_windows_y_punto_barra(
+        self, tmp_path: Path, token: str
+    ) -> None:
+        """Before: the same directory uses separator variants. During: cover two spellings.
+        After: both files are accepted and the gate has no outside files.
+        """
+        root = tmp_path.resolve()
+        assert scope_gate.flt_scope_covers("reports/a.md", {token})
+        assert scope_gate.flt_scope_covers("reports/a.md", {token}, repo_root=root)
+        assert scope_gate.flt_scope_covers(".\\reports\\a.md", {token})
+        assert scope_gate.flt_scope_covers(".\\reports\\a.md", {token}, repo_root=root)
+        result = _gate589(root, [token], ["reports/a.md"])
+        assert result["out_of_scope"] == set()
+        assert result["missing_from_diff"] == set()
+        assert result["valid"] is True
+
+    def test_589a_carpeta_nueva_entera_cuenta_como_tocada(self, tmp_path: Path) -> None:
+        """Before: git reports a new directory as one untracked entry. During: run the gate.
+        After: the directory entry counts as touched and both predicate forms cover it.
+        """
+        from tests.test_pre_handoff_guard import init_git_repo
+
+        repo = tmp_path / "repo"
+        init_git_repo(repo)
+        (repo / "nueva").mkdir()
+        (repo / "nueva/a.txt").write_text("a")
+        (repo / "nueva/b.txt").write_text("b")
+        cambios = scope_gate.get_changed_files(
+            project_root=repo.resolve(), motor_root=None
+        )
+        assert cambios == {str((repo / "nueva").resolve())}
+        result = _gate589(repo.resolve(), ["nueva/"], ["nueva"])
+        assert result["valid"] is True
+        assert result["out_of_scope"] == set()
+        assert result["missing_from_diff"] == set()
+        assert scope_gate.flt_scope_covers("nueva", {"nueva/"})
+        assert scope_gate.flt_scope_covers("nueva/", {"nueva/"})
+        assert scope_gate.flt_scope_covers(
+            str((repo / "nueva").resolve()), {"nueva/"}, repo_root=repo
+        )
+
+    def test_589a_un_enlace_no_ensancha(self, tmp_path: Path) -> None:
+        """Before: symlinked files and folders point inside or outside the repository.
+        During: compare raw changed paths against directory FLT entries.
+        After: symlinks never widen scope to their resolved targets.
+        """
+        root = tmp_path / "repo"
+        (root / "reports").mkdir(parents=True)
+        (root / "real").mkdir()
+        (root / "real/x.py").write_text("x")
+        (root / "src").mkdir()
+        sibling = tmp_path / "sibling"
+        sibling.mkdir()
+        (sibling / "x.py").write_text("x")
+        try:
+            os.symlink(root / "reports/x.py", root / "src/ln.py")
+            os.symlink(root / "real", root / "enlace", target_is_directory=True)
+            os.symlink(sibling, root / "sale", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symbolic links are unavailable")
+        assert not scope_gate.flt_scope_covers(
+            "src/ln.py", {"reports/"}, repo_root=root
+        )
+        assert not scope_gate.flt_scope_covers("real/x.py", {"enlace/"}, repo_root=root)
+        assert not scope_gate.flt_scope_covers(
+            str((root / "real/x.py").absolute()), {"enlace/"}, repo_root=root
+        )
+        assert not scope_gate.flt_scope_covers("sale/x.py", {"sale/"}, repo_root=root)
+        assert scope_gate.flt_scope_covers("reports/x.py", {"reports/"}, repo_root=root)
+
+    def test_589a_los_extractores_no_cambian(self, tmp_path: Path) -> None:
+        """Before: both sections contain a directory token. During: call both extractors.
+        After: each returns the same resolved directory path as before.
+        """
+        root = tmp_path.resolve()
+        content = "## Files Likely Touched\n- `reports/`\n\n## Forbidden Surfaces\n- `reports/`\n"
+        expected = {str((root / "reports").resolve())}
+        assert (
+            scope_gate.parse_files_likely_touched(content, project_root=root)
+            == expected
+        )
+        assert (
+            scope_gate.parse_forbidden_surfaces(content, project_root=root) == expected
+        )
+
+
+@pytest.mark.parametrize(
+    ("body", "authority", "motor", "destino"),
+    [
+        ("### repo_motor\n- reports/", None, {"reports/"}, set()),
+        ("### repo_destino\n- reports/", None, set(), {"reports/"}),
+        ("### otro\n- reports/", None, set(), set()),
+        ("- reports/", None, {"reports/"}, {"reports/"}),
+        ("- reports/", "repo_motor", {"reports/"}, set()),
+        ("- reports/", "repo_destino", set(), {"reports/"}),
+        ("- src/a.py\n\nreports/ no se toca", None, set(), set()),
+        ("- `reports/` (aclaracion)", None, {"reports/"}, {"reports/"}),
+        ("* reports/", None, {"reports/"}, {"reports/"}),
+    ],
+)
+def test_589a_n1_carpetas_por_repo(
+    body: str, authority: str | None, motor: set[str], destino: set[str]
+) -> None:
+    """Before: a plan declares directory bullets in several FLT forms.
+    During: classify those bullets by repository authority and subsection.
+    After: only the expected raw directory tokens are returned.
+    """
+    metadata = f"- **delivery_authority:** {authority}\n" if authority else ""
+    content = f"## Metadata\n{metadata}\n## Files Likely Touched\n{body}\n"
+    assert scope_gate.flt_directory_tokens(content, target="motor") == motor, (
+        "[n1] motor directory tokens mismatch"
+    )
+    assert scope_gate.flt_directory_tokens(content, target="destino") == destino, (
+        "[n1] destino directory tokens mismatch"
+    )
+
+
+def test_589a_n2_misma_raiz() -> None:
+    """Before: a same-root plan has one valid and one unknown subsection.
+    During: request both repository views and an invalid target.
+    After: the valid directory belongs to both views and invalid input fails.
+    """
+    content = "## Files Likely Touched\n### repo_motor\n- reports/\n\n### otro\n- docs/"
+    assert scope_gate.flt_directory_tokens(content, target="motor", same_root=True) == {
+        "reports/"
+    }, "[n2] same-root motor directory mismatch"
+    assert scope_gate.flt_directory_tokens(
+        content, target="destino", same_root=True
+    ) == {"reports/"}, "[n2] same-root destino directory mismatch"
+    with pytest.raises(ValueError, match="Unknown FLT directory target"):
+        scope_gate.flt_directory_tokens(content, target="x")
+
+
+@pytest.mark.parametrize(
+    ("body", "covered"),
+    [
+        ("### repo_motor\n- reports/", False),
+        ("- src/a.py\n\nreports/ no se toca", False),
+        ("### repo_destino\n- reports/", True),
+    ],
+)
+def test_589a_n3_control_de_alcance_respeta_el_repo(
+    tmp_path: Path, body: str, covered: bool
+) -> None:
+    """Before: one destination file is changed under a declared or prose path.
+    During: evaluate the production scope gate against the destination root.
+    After: only the destination declaration covers the file.
+    """
+    root = tmp_path.resolve()
+    content = f"## Files Likely Touched\n{body}\n"
+    result = scope_gate.check_scope_gate(
+        content,
+        {str((root / "reports/a.md").resolve())},
+        set(),
+        parse_files_likely_touched_fn=lambda value, **kwargs: (
+            scope_gate.parse_files_likely_touched(value, project_root=root, **kwargs)
+        ),
+        project_root=root,
+    )
+    expected = set() if covered else {str((root / "reports/a.md").resolve())}
+    assert result["out_of_scope"] == expected, (
+        "[n3] scope gate repository coverage mismatch"
+    )

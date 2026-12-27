@@ -131,6 +131,101 @@ def _normalize_raw_flt_path(path: str) -> str:
     return normalized
 
 
+def _flt_directory_prefix(entry: str, repo_root: Path | None) -> str | None:  # noqa: C901
+    """Return a normalized relative directory prefix or ``None``.
+
+    Before: ``entry`` is a raw FLT token.
+    During: normalize separators and reject roots, traversal, and escapes.
+    After: return a relative prefix ending in ``/`` for valid directories.
+    """
+    normalized = _normalize_raw_flt_path(str(entry))
+    if not normalized.endswith("/"):
+        return None
+    segments = normalized.split("/")
+    if ".." in segments:
+        return None
+    path = Path(normalized)
+    if path.is_absolute():
+        if repo_root is None:
+            return None
+        root = repo_root.resolve()
+        try:
+            relative = path.resolve().relative_to(root)
+        except ValueError:
+            return None
+        if not relative.parts:
+            return None
+        return relative.as_posix().rstrip("/") + "/"
+    if normalized.startswith("/") or (segments and ":" in segments[0]):
+        return None
+    clean_segments = [segment for segment in segments if segment not in {"", "."}]
+    if not clean_segments:
+        return None
+    if repo_root is not None:
+        root = repo_root.resolve()
+        try:
+            (root / Path(*clean_segments)).resolve().relative_to(root)
+        except ValueError:
+            return None
+    return "/".join(clean_segments) + "/"
+
+
+def flt_scope_covers(
+    changed_file: str,
+    flt_entries: set[str] | list[str],
+    *,
+    repo_root: Path | None = None,
+) -> bool:
+    """Return True when ``changed_file`` is covered by the declared FLT scope.
+
+    Before:
+        ``changed_file`` and ``flt_entries`` contain normalized or raw path
+        spellings, optionally relative to ``repo_root``.
+    During:
+        Compare exact entries first, then validate directory prefixes and
+        resolve directory declarations on disk when ``repo_root`` is provided,
+        while keeping changed-file comparisons textual.
+    After:
+        Return whether the changed file or newly reported directory is covered.
+
+    WOT-2026-068t: the legitimate DIRECTORY form of a Files Likely Touched
+    bullet (trailing slash, e.g. ``reports/``) must cover the files under it
+    without forcing ``--scope-override`` on every close. Decision of the
+    trade-off the ficha demands (documented in its closure): HONOR what the
+    author declared -- an entry ending in ``/`` is a directory bullet whose
+    prefix covers the files beneath it; exact matches keep working; anything
+    else stays strict (no silent widening: a sibling directory such as
+    ``reports_extra/`` does NOT match ``reports/``). Non-directory entries
+    behave exactly as before.
+    """
+    normalized_file = _normalize_raw_flt_path(changed_file)
+    for entry in flt_entries:
+        normalized_entry = _normalize_raw_flt_path(str(entry))
+        if normalized_file == normalized_entry:
+            return True
+    segments = normalized_file.split("/")
+    if ".." in segments:
+        return False
+    path = Path(normalized_file)
+    if path.is_absolute():
+        if repo_root is None:
+            return False
+        try:
+            normalized_file = path.relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            return False
+    elif normalized_file.startswith("/") or ":" in segments[0]:
+        return False
+    normalized_file = normalized_file.rstrip("/")
+    for entry in flt_entries:
+        prefix = _flt_directory_prefix(str(entry), repo_root)
+        if prefix is not None and (
+            normalized_file == prefix.rstrip("/") or normalized_file.startswith(prefix)
+        ):
+            return True
+    return False
+
+
 def read_delivery_authority(content: str, default: str = "repo_motor") -> str:
     """Read delivery_authority from markdown metadata or prose."""
     match = _DELIVERY_AUTHORITY_RE.search(content or "")
@@ -178,6 +273,95 @@ def files_likely_touched_tokens(
     if not tokens and deliverable_type in _FLT_BUILDER_FALLBACK_TYPES:
         tokens = _section_path_tokens(lines, "Builder")
     return tokens
+
+
+def flt_directory_tokens(  # noqa: C901
+    work_plan_content: str,
+    *,
+    target: str,
+    same_root: bool = False,
+    deliverable_type: str = "code",
+) -> set[str]:
+    """Return raw directory tokens declared for one repository.
+
+    Before: ``work_plan_content`` contains the Files Likely Touched section and
+        ``target`` identifies ``motor`` or ``destino``.
+    During: read only bullet lines, classify repository subsections, and keep
+        normalized path tokens ending in ``/``.
+    After: return the directory declarations for the requested repository, or
+        raise ``ValueError`` for an unknown target.
+    """
+    if target not in {"motor", "destino"}:
+        raise ValueError(f"Unknown FLT directory target: {target}")
+    lines = work_plan_content.split("\n")
+    in_section = False
+    current_ns: str | None = None
+    entries: list[tuple[str | None, str]] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped == "## Files Likely Touched":
+            in_section = True
+            current_ns = None
+            continue
+        if (
+            in_section
+            and stripped.startswith("## ")
+            and not stripped.startswith("### ")
+        ):
+            break
+        if not in_section:
+            continue
+        if stripped.startswith("### "):
+            heading = stripped[4:].strip().lower()
+            current_ns = (
+                "motor"
+                if heading == "repo_motor"
+                else "destino"
+                if heading == "repo_destino"
+                else "unknown"
+            )
+            continue
+        if not (stripped.startswith("- ") or stripped.startswith("* ")):
+            continue
+        normalized = _normalize_flt_line(stripped)
+        if normalized and _looks_like_path_token(normalized):
+            entries.append((current_ns, normalized))
+
+    flt_section_tokens = _section_path_tokens(lines, "Files Likely Touched")
+    if not flt_section_tokens and deliverable_type in _FLT_BUILDER_FALLBACK_TYPES:
+        in_section = False
+        for raw in lines:
+            stripped = raw.strip()
+            if stripped == "## Builder":
+                in_section = True
+                continue
+            if in_section and stripped.startswith("## "):
+                break
+            if in_section and (stripped.startswith("- ") or stripped.startswith("* ")):
+                normalized = _normalize_flt_line(stripped)
+                if normalized and _looks_like_path_token(normalized):
+                    entries.append((None, normalized))
+
+    authority_match = _DELIVERY_AUTHORITY_RE.search(work_plan_content or "")
+    authority = authority_match.group(2).strip().lower() if authority_match else None
+    result: set[str] = set()
+    for namespace, raw_path in entries:
+        normalized = _normalize_raw_flt_path(raw_path)
+        if not normalized.endswith("/"):
+            continue
+        if same_root:
+            belongs = namespace in {None, "motor", "destino"}
+        elif namespace in {"motor", "destino"}:
+            belongs = namespace == target
+        elif namespace is None and authority is None:
+            belongs = True
+        elif namespace is None:
+            belongs = (authority == "repo_destino") == (target == "destino")
+        else:
+            belongs = False
+        if belongs:
+            result.add(normalized)
+    return result
 
 
 def _extract_section_paths(
@@ -567,15 +751,25 @@ def check_cross_root_contamination(
     return {"productive": productive, "operational": operational}
 
 
-def check_scope_gate(
+def check_scope_gate(  # noqa: C901
     work_plan_content: str,
     changed_files: set[str] | None,
     exclude_files: set[str],
     *,
     parse_files_likely_touched_fn,
     deliverable_type: str = "code",
+    project_root: Path | None = None,
+    same_root: bool = False,
 ) -> dict:
-    """Check if changed files stay within the declared Files Likely Touched scope."""
+    """Check changed files against Files Likely Touched declarations.
+
+    Before: ``changed_files`` contains the productive diff and ``project_root``
+        optionally identifies the repository for raw directory tokens.
+    During: compare by equality without ``project_root``; otherwise use the
+        directory declarations for destino and count touched declarations.
+        ``same_root`` indicates that motor and destino are the same directory.
+    After: return the scope verdict, covered files, missing entries, and warnings.
+    """
     if changed_files is None:
         return {
             "valid": True,
@@ -601,9 +795,41 @@ def check_scope_gate(
 
     relevant_changed = changed_files - exclude_files
     relevant_whitelist = whitelist - exclude_files
-    covered_files = relevant_changed & relevant_whitelist
-    missing_from_diff = relevant_whitelist - relevant_changed
-    out_of_scope = relevant_changed - relevant_whitelist
+    if project_root is None:
+        covered_files = relevant_changed & relevant_whitelist
+        touched_whitelist = covered_files
+        missing_from_diff = relevant_whitelist - relevant_changed
+        out_of_scope = relevant_changed - relevant_whitelist
+    else:
+        directory_tokens = flt_directory_tokens(
+            work_plan_content,
+            target="destino",
+            same_root=same_root,
+            deliverable_type=deliverable_type,
+        )
+        covered_files = {
+            changed
+            for changed in relevant_changed
+            if changed in relevant_whitelist
+            or flt_scope_covers(changed, directory_tokens, repo_root=project_root)
+        }
+        out_of_scope = relevant_changed - covered_files
+        touched_whitelist = set()
+        for declared in relevant_whitelist:
+            if declared in relevant_changed:
+                touched_whitelist.add(declared)
+                continue
+            for token in directory_tokens:
+                token_path = project_root / token
+                if str(token_path.resolve()) != declared:
+                    continue
+                if any(
+                    flt_scope_covers(changed, [token], repo_root=project_root)
+                    for changed in relevant_changed
+                ):
+                    touched_whitelist.add(declared)
+                    break
+        missing_from_diff = relevant_whitelist - touched_whitelist
 
     warnings: list[str] = []
     blocked_reason = None
@@ -617,7 +843,7 @@ def check_scope_gate(
     elif covered_files and missing_from_diff:
         warnings.append(
             "Partial scope coverage: "
-            f"{len(covered_files)} of {len(relevant_whitelist)} declared files touched"
+            f"{len(touched_whitelist)} of {len(relevant_whitelist)} declared files touched"
         )
 
     return {
