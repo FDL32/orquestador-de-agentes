@@ -7107,6 +7107,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
     session_id: str | None = None,
     commit_sha: str | None = None,
     challenge_nonce: str | None = None,
+    motor_root: str | Path | None = None,
     author_model: str | None = None,
     reviewer_model: str | None = None,
     peticion_usuario: str | None = None,
@@ -7142,7 +7143,9 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         WOT-2026-066t: si `task_type` pertenece a `GOVERNANCE_TASK_TYPES`, el
         par NO es opcional -- `_validated_governance_pair` lo exige VALIDO
         (sha que resuelve + nonce en el ledger para ESE sha, emitido ANTES) y
-        normaliza `commit_sha` a sha40 antes de registrarlo.
+        normaliza `commit_sha` a sha40 antes de registrarlo. `motor_root`, si
+        se proporciona, sale del caller y se valida antes del gasto; sin el,
+        se usa el motor del enlace.
     During: tras `_validated_governance_pair`, hace la comprobacion de familia
         previa al gasto (WOT-2026-200a), antes de `send_to_profile` y de
         cualquier `_record_round`; lo no verificable avisa `familia no
@@ -7183,6 +7186,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         task_type=task_type,
         commit_sha=commit_sha,
         challenge_nonce=challenge_nonce,
+        motor_root=motor_root,
     )
     profile = config["ensemble_profiles"][profile_name]
     # WOT-2026-034a: el gatillo del fallback de sintesis acepta el perfil
@@ -7398,6 +7402,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
                     author_model=author_model,
                     reviewer_model=reviewer_model,
                     repo_scope_override=repo_scope_override,
+                    motor_root=motor_root,
                 )
             raise
         if no_substitute:
@@ -7425,6 +7430,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             author_model=author_model,
             reviewer_model=reviewer_model,
             repo_scope_override=repo_scope_override,
+            motor_root=motor_root,
         )
     latency_ms = round((time.perf_counter() - _t0) * 1000)
     # WOT-2026-086k (Decision 2 de `DEC-086K-001`): el canal `agent` NO lanza
@@ -7540,6 +7546,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             author_model=author_model,
             reviewer_model=reviewer_model,
             repo_scope_override=repo_scope_override,
+            motor_root=motor_root,
         )
 
     return reply
@@ -7612,6 +7619,7 @@ def _retry_with_similar_fallback(
     author_model: str | None = None,
     reviewer_model: str | None = None,
     repo_scope_override: str | None = None,
+    motor_root: str | Path | None = None,
 ) -> str:
     """Reintenta UNA vez con `resolve_similar_fallback` tras un transport_failed.
 
@@ -7732,6 +7740,7 @@ def _retry_with_similar_fallback(
         session_id=session_id,
         commit_sha=commit_sha,
         challenge_nonce=challenge_nonce,
+        motor_root=motor_root,
         author_model=author_model,
         reviewer_model=reviewer_model,
         repo_scope_override=repo_scope_override,
@@ -8831,7 +8840,121 @@ def _cmd_run(args, config) -> int:
     return 0
 
 
-def _validated_motor_sha(project_root: Path, commit_sha: str) -> str:
+def _motor_root_git(root: str, *args: str) -> subprocess.CompletedProcess:
+    """Ejecuta una consulta Git acotada a una ruta alternativa.
+
+    Before: `root` es la ruta alternativa ya normalizada.
+    During: ejecucion de Git con `-C` y limites de captura y tiempo.
+    After: devuelve el resultado de Git o propaga su error de ejecución.
+    """
+    return subprocess.run(
+        [shutil.which("git") or "git", "-C", root, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+    )
+
+
+def _validate_motor_root_worktree(
+    given: str, given_real: str, norm_given: str, norm_linked: str
+) -> None:
+    """Comprueba Git y la pertenencia al conjunto de worktrees enlazado.
+
+    Before: las rutas ya fueron comparadas y `given_real` es una carpeta.
+    During: consulta la raiz y la lista porcelain solo desde `given_real`.
+    After: retorna si la ruta es una raiz del repositorio enlazado; si no,
+        lanza `ValueError` con la ruta original y la causa.
+    """
+    try:
+        top = _motor_root_git(given_real, "rev-parse", "--show-toplevel")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: git no pudo "
+            f"validar la raiz ({exc})"
+        ) from exc
+    if (
+        top.returncode != 0
+        or os.path.normcase(os.path.realpath(top.stdout.strip())) != norm_given
+    ):
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: no es la raiz "
+            "de un repositorio git"
+        )
+    try:
+        worktrees = _motor_root_git(given_real, "worktree", "list", "--porcelain")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: no pude leer "
+            f"los worktrees ({exc})"
+        ) from exc
+    listed = {
+        os.path.normcase(os.path.realpath(line[9:].strip()))
+        for line in worktrees.stdout.splitlines()
+        if line.startswith("worktree ")
+    }
+    if worktrees.returncode != 0:
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: git worktree "
+            f"fallo (rc={worktrees.returncode})"
+        )
+    if norm_linked not in listed:
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: su repositorio "
+            "no incluye el motor_root del enlace en git worktree list"
+        )
+
+
+def _validated_motor_root_arg(project_root: Path, motor_root: str | Path) -> Path:
+    """Valida una raiz alternativa del mismo repositorio (WOT-2026-075n).
+
+    Before: `project_root` tiene un enlace de destino y `motor_root` es la
+        ruta escrita por el caller.
+    During: lee solo el enlace, compara rutas normalizadas y consulta Git
+        exclusivamente en la ruta dada.
+    After: devuelve la raiz real de un worktree del repositorio enlazado; si
+        falla cualquier condicion, lanza `ValueError` con causa y ruta.
+    """
+    given = str(motor_root)
+    if not given.strip():
+        raise ValueError(f"WOT-2026-075n: --motor-root {given} no vale: ruta vacia")
+    from runtime.motor_link import LINK_OK, read_motor_link
+
+    link_path = project_root / ".agent" / "config" / "motor_destination_link.json"
+    link = read_motor_link(link_path)
+    if link.state != LINK_OK or not isinstance(link.data, dict):
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: el enlace del "
+            f"destino no es LINK_OK ({link.state})"
+        )
+    linked_value = link.data.get("motor_root")
+    if not isinstance(linked_value, str) or not linked_value.strip():
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: el enlace no "
+            "contiene un motor_root de texto"
+        )
+    given_real = os.path.realpath(given)
+    linked_real = os.path.realpath(linked_value)
+    norm_given = os.path.normcase(given_real)
+    norm_linked = os.path.normcase(linked_real)
+    if norm_given == norm_linked:
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: es la misma "
+            "raiz del enlace; omite --motor-root"
+        )
+    if not os.path.isdir(given_real):
+        raise ValueError(
+            f"WOT-2026-075n: --motor-root {given} no vale: no es una carpeta"
+        )
+    _validate_motor_root_worktree(given, given_real, norm_given, norm_linked)
+    return Path(given_real)
+
+
+def _validated_motor_sha(
+    project_root: Path, commit_sha: str, motor_root: str | Path | None = None
+) -> str:
     """WOT-2026-059m: valida y NORMALIZA el --commit-sha de una ronda.
 
     La ronda escribe en el MISMO ledger que emit-nonce y su emparejamiento
@@ -8854,8 +8977,11 @@ def _validated_motor_sha(project_root: Path, commit_sha: str) -> str:
     lo que hace el dominio comun POR CONSTRUCCION y no por acuerdo.
 
     Before: project_root es el destino-rol resuelto; commit_sha la forma
-        que el CLI recibio (puede ser abreviada).
-    During: lectura del link + git rev-parse contra el motor Y el destino. Sin
+        que el CLI recibio (puede ser abreviada); `motor_root`, si no es None,
+        es la ruta alternativa escrita por el caller.
+    During: valida `motor_root` mediante `_validated_motor_root_arg` cuando se
+        proporciona; en caso contrario lee el enlace, y despues hace git
+        rev-parse contra la raiz seleccionada y el destino. Sin
         filas, sin envio: quien llama NO ha gastado todavia la ronda.
     After: sha40 pleno si el sha resuelve en ALGUNA de las dos raices;
         ValueError fail-closed en caso contrario, y tambien si una abreviatura
@@ -8867,8 +8993,12 @@ def _validated_motor_sha(project_root: Path, commit_sha: str) -> str:
         from runtime.motor_link import (  # type: ignore[no-redef]
             resolve_motor_root,
         )
-    motor_root = resolve_motor_root(project_root)
-    if motor_root is None:
+    selected_motor_root = (
+        _validated_motor_root_arg(project_root, motor_root)
+        if motor_root is not None
+        else resolve_motor_root(project_root)
+    )
+    if selected_motor_root is None:
         raise ValueError(
             f"loop-round bloqueado (WOT-2026-059m): no pude comprobar "
             f"'{commit_sha}' -- sin motor_destination_link.json valido "
@@ -8876,7 +9006,7 @@ def _validated_motor_sha(project_root: Path, commit_sha: str) -> str:
         )
     try:
         resolved, _resolved_against = resolve_governed_commit_sha(
-            motor_root, project_root, commit_sha
+            selected_motor_root, project_root, commit_sha
         )
     except ValueError as exc:
         raise ValueError(f"loop-round bloqueado (WOT-2026-059m): {exc}") from exc
@@ -8932,6 +9062,7 @@ def _validated_governance_pair(
     task_type: str,
     commit_sha: str | None,
     challenge_nonce: str | None,
+    motor_root: str | Path | None = None,
 ) -> str | None:
     """WOT-2026-066t: un `task_type` de gobierno exige el par nonce+sha VALIDO.
 
@@ -8951,7 +9082,9 @@ def _validated_governance_pair(
     Before: `project_root` es el destino-rol con
         `.agent/runtime/ensemble/emitted_nonces.jsonl`; `task_type` ya valido
         contra `TASK_TYPES`; `commit_sha`/`challenge_nonce` los crudos del
-        caller (la abreviatura se normaliza aqui).
+        caller (la abreviatura se normaliza aqui); `motor_root`, si se da,
+        sale del argumento CLI y se valida antes de gastar la ronda, mientras
+        que sin el se usa el motor del enlace.
     During: lectura del link motor + `git rev-parse` (via
         `_validated_motor_sha`) y lectura del ledger de nonces. SIN filas, SIN
         envio al backend: quien llama aun no ha gastado la ronda.
@@ -8971,7 +9104,7 @@ def _validated_governance_pair(
             "escribe la fila. Emite el nonce ANTES del fan-out con "
             "`emit-nonce` y pasa ambas banderas en esta ronda."
         )
-    sha40 = _validated_motor_sha(project_root, commit_sha)
+    sha40 = _validated_motor_sha(project_root, commit_sha, motor_root)
     with_nonce = [
         row
         for row in read_emitted_nonces(project_root)
@@ -9366,6 +9499,7 @@ def _watchdog_child_argv(args) -> list[str]:
         ("--context-kind", args.context_kind),
         ("--commit-sha", args.commit_sha),
         ("--challenge-nonce", args.challenge_nonce),
+        ("--motor-root", getattr(args, "motor_root", None)),
         ("--author-model", getattr(args, "author_model", None)),
         ("--reviewer-model", getattr(args, "reviewer_model", None)),
         ("--repo-scope", getattr(args, "repo_scope", None)),
@@ -9447,7 +9581,9 @@ def _record_watchdog_timeout(
     challenge_nonce = None
     if args.commit_sha:
         try:
-            commit_sha = _validated_motor_sha(project_root, args.commit_sha)
+            commit_sha = _validated_motor_sha(
+                project_root, args.commit_sha, getattr(args, "motor_root", None)
+            )
             challenge_nonce = args.challenge_nonce
         except ValueError:
             commit_sha = None  # sha ilegible: la fila va sin traza de cierre
@@ -9578,13 +9714,20 @@ def _cmd_loop_round(args, config) -> int:  # noqa: C901 - WOT-2026-152s-2 anade 
     `check_loop_execution` sea significativo en vez de decorativo.
 
     Before: `--content-file` pasa la allowlist de payload (misma barrera que
-        `run`); `--project-root` es el destino-rol, nunca el motor.
+        `run`); `--project-root` es el destino-rol, nunca el motor; `motor_root`
+        sale del CLI y se valida antes del watchdog y del gasto, o se usa el
+        enlace si no se proporciona.
     During: delega en `run_loop_round`, que despacha via `send_to_profile`
         (preflight de privacidad fail-closed) y APPENDEA exactamente UNA fila.
     After: imprime la respuesta del backend tal cual (el consolidador es el
         chat, nivel 0) y retorna 0. Propaga `DispatchBlockedError` /
         `ValueError` a `main`, que los mapea a exit != 0.
     """
+    motor_root = None
+    if getattr(args, "motor_root", None) is not None:
+        motor_root = _validated_motor_root_arg(
+            _resolve_project_root(args.project_root), args.motor_root
+        )
     # WOT-2026-152s-1: `--watchdog-s N` ejecuta la ronda como HIJO bajo un limite
     # duro (ver `_supervise_loop_round`). ADITIVO: sin la bandera -- o dentro del
     # hijo, que lleva `WATCHDOG_CHILD_ENV` -- esta funcion sigue exactamente igual.
@@ -9606,7 +9749,9 @@ def _cmd_loop_round(args, config) -> int:  # noqa: C901 - WOT-2026-152s-2 anade 
     # RONDA, extraida a _validated_motor_sha. Falla cerrado ANTES de gastar
     # el envio y ANTES de escribir fila (DoD: rc != 0 SIN fila).
     if args.commit_sha:
-        args.commit_sha = _validated_motor_sha(project_root, args.commit_sha)
+        args.commit_sha = _validated_motor_sha(
+            project_root, args.commit_sha, motor_root
+        )
     # C' (DEC-bucle-doc-001): un nonce ya usado con OTRO sha u OTRO loop_id se
     # rechaza AQUI, ANTES de gastar el envio y de escribir fila (misma via que
     # 059m; un nonce identifica UNA corrida).
@@ -9758,6 +9903,7 @@ def _cmd_loop_round(args, config) -> int:  # noqa: C901 - WOT-2026-152s-2 anade 
             peticion_anchor=getattr(args, "peticion_anchor", None),
             no_substitute=getattr(args, "no_substitute", False),
             repo_scope_override=getattr(args, "repo_scope", None),
+            motor_root=motor_root,
         )
     except BackendTimeoutError as exc:
         print(
@@ -10125,7 +10271,8 @@ def _commit_is_new(
 def _cmd_emit_nonce(args, config) -> int:
     """Emite un nonce y aplica el guard de loop_id nuevo de WOT-2026-075d.
 
-    Before: el destino, el registro citable y el commit_sha vienen del CLI.
+    Before: el destino, el registro citable, el commit_sha y la raiz opcional
+        vienen del CLI.
     During: motor-only usa ancestria contra `CUTOFF_SHA`; destino-only es NUEVO
         por definicion; ambiguedad, SHA no resoluble o corte no resoluble fallan
         cerrado sin fila. El escape exige motivo no vacio y lo persiste.
@@ -10141,13 +10288,13 @@ def _cmd_emit_nonce(args, config) -> int:
     # produccion; los tests de join existentes la usan con shas sinteticos).
     # WOT-2026-067i: el dominio incluye el DESTINO, no solo el motor -- ver
     # `resolve_governed_commit_sha`, compartida con el lector.
-    try:
+    requested_motor_root = getattr(args, "motor_root", None)
+    if requested_motor_root is not None:
+        motor_root = _validated_motor_root_arg(project_root, requested_motor_root)
+    else:
         from runtime.motor_link import resolve_motor_root
-    except ImportError:  # pragma: no cover - ruta de import alternativa
-        from runtime.motor_link import (  # type: ignore[no-redef]
-            resolve_motor_root,
-        )
-    motor_root = resolve_motor_root(project_root)
+
+        motor_root = resolve_motor_root(project_root)
     if motor_root is None:
         raise ValueError(
             f"emit-nonce bloqueado (WOT-2026-059c): no pude comprobar "
@@ -10535,6 +10682,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_loop.add_argument("--project-root", required=True)
     p_loop.add_argument(
+        "--motor-root", default=None, help="raiz alternativa del mismo repositorio"
+    )
+    p_loop.add_argument(
         "--peticion-usuario",
         default=None,
         help="messageId UUID36 de una peticion de usuario verificada para elevar nivel",
@@ -10609,6 +10759,9 @@ def main(argv: list[str] | None = None) -> int:
         help="motivo no vacio para emitir un loop_id nuevo fuera del registro",
     )
     p_nonce.add_argument("--project-root", required=True)
+    p_nonce.add_argument(
+        "--motor-root", default=None, help="raiz alternativa del mismo repositorio"
+    )
 
     p_quar = sub.add_parser(
         "quarantine",
@@ -10774,6 +10927,7 @@ def _retry_with_nan_leader_fallback(
     author_model: str | None = None,
     reviewer_model: str | None = None,
     repo_scope_override: str | None = None,
+    motor_root: str | Path | None = None,
 ) -> str:
     """Specialized fallback for synthesis using the best nan model from leaders.json."""
     fallback_profile, fallback_selection = _get_best_nan_for_task(
@@ -10843,5 +10997,6 @@ def _retry_with_nan_leader_fallback(
         author_model=author_model,
         reviewer_model=reviewer_model,
         repo_scope_override=repo_scope_override,
+        motor_root=motor_root,
         _tried_profiles=tried_profiles,
     )

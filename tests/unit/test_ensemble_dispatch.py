@@ -38,6 +38,7 @@ import traceback
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -14675,3 +14676,936 @@ def test_092a_filter_no_aplica_a_ronda_0(tmp_path):
     assert r0_chal and "discarded_reason" not in r0_chal[0], (
         "regresion: la ronda 0 challenger NO debe pasar por filter_lens_output"
     )
+
+
+def _mundo_075n(tmp_path):
+    """Construye dos worktrees del mismo repositorio para WOT-2026-075n."""
+    principal = tmp_path / "principal"
+    principal.mkdir()
+
+    def git(*args):
+        result = subprocess.run(
+            ["git", "-C", str(principal), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "init", "-q")
+    commits = []
+    for index in range(3):
+        (principal / "seed.txt").write_text(f"{index}\n", encoding="ascii")
+        git("add", "seed.txt")
+        git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            f"c{index}",
+        )
+        commits.append(git("rev-parse", "HEAD"))
+    linked = tmp_path / "del_enlace"
+    given = tmp_path / "dado"
+    git("worktree", "add", "--detach", str(linked), commits[1])
+    git("worktree", "add", "--detach", str(given), commits[2])
+    destination = tmp_path / "destino"
+    destination.mkdir()
+    _write_link_059m(destination, linked)
+    return destination, linked, given, commits
+
+
+def _nonces_075n(destination):
+    path = destination / ed.EMITTED_NONCES_REL
+    return [] if not path.exists() else _rows_from_path(path)
+
+
+def _rondas_075n(destination):
+    path = destination / ed.SCORECARD_REL
+    return [] if not path.exists() else _rows_from_path(path)
+
+
+def _rows_from_path(path):
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+
+
+def _args_075n(command, destination, given, sha="HEAD"):
+    content = destination.parent / "bundle.md"
+    content.write_text("material", encoding="ascii")
+    if command == "emit-nonce":
+        args = [
+            "emit-nonce",
+            "--commit-sha",
+            sha,
+            "--loop-id",
+            "L800",
+            "--issuer-backend-key",
+            "BA00",
+            "--project-root",
+            str(destination),
+        ]
+    else:
+        args = [
+            "loop-round",
+            "--profile",
+            "p_chal",
+            "--content-file",
+            str(content),
+            "--ticket",
+            "WOT-2026-075N",
+            "--task-type",
+            "prose",
+            "--rol",
+            "challenger",
+            "--phase",
+            "DESIGN_REVIEW",
+            "--loop-id",
+            "L800",
+            "--backend-key",
+            "BA11",
+            "--data-sensitivity",
+            "public",
+            "--project-root",
+            str(destination),
+        ]
+        if sha is not None:
+            args += ["--commit-sha", sha]
+    if given is not None:
+        args += ["--motor-root", str(given)]
+    return args
+
+
+def test_075n_n01_emit_nonce_usa_la_ruta_dada(tmp_path, monkeypatch) -> None:
+    """DoD n-01 Before: dos worktrees tienen HEAD distinto.
+
+    During: emitir nonce con la raiz alternativa validada.
+    After: la fila usa el HEAD dado y conserva repo_motor.
+    """
+    destination, _linked, given, commits = _mundo_075n(tmp_path)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    rc = ed.main(_args_075n("emit-nonce", destination, given))
+    assert rc == 0
+    rows = _nonces_075n(destination)
+    assert commits[2] != commits[1]
+    assert len(rows) == 1
+    assert rows[-1]["commit_sha"] == commits[2]
+    assert rows[-1]["resolved_against"] == "repo_motor"
+
+
+@pytest.mark.parametrize(
+    "command", ["emit-nonce", "loop-round"], ids=["emit-nonce", "loop-round"]
+)
+def test_075n_n02_sin_la_opcion_vale_el_enlace(tmp_path, monkeypatch, command) -> None:
+    """DoD n-02 Before: el enlace apunta al worktree antiguo.
+
+    During: emitir sin --motor-root.
+    After: la fila conserva el HEAD del enlace.
+    """
+    destination, _linked, _given, commits = _mundo_075n(tmp_path)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    monkeypatch.setattr(ed, "send_to" + "_profile", lambda *a, **k: "ok")
+    rc = ed.main(_args_075n(command, destination, None))
+    assert rc == 0
+    rows = (
+        _nonces_075n(destination)
+        if command == "emit-nonce"
+        else _rondas_075n(destination)
+    )
+    assert rows[-1]["commit_sha"] == commits[1]
+
+
+@pytest.mark.parametrize(
+    "command", ["emit-nonce", "loop-round"], ids=["emit-nonce", "loop-round"]
+)
+def test_075n_n03_otro_repositorio_se_rechaza(
+    tmp_path, monkeypatch, capsys, command
+) -> None:
+    """DoD n-03 Before: la ruta alternativa pertenece a otro repositorio.
+
+    During: pedir emit-nonce con esa ruta.
+    After: falla con WOT-2026-075n y no escribe fila.
+    """
+    destination, _linked, _given, _commits = _mundo_075n(tmp_path)
+    foreign = tmp_path / "ajeno"
+    foreign.mkdir()
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "init",
+            "-q",
+            str(foreign),
+        ],
+        check=True,
+    )
+    (foreign / "x").write_text("x", encoding="ascii")
+    subprocess.run(["git", "-C", str(foreign), "add", "x"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(foreign),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "foreign",
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    calls = []
+    monkeypatch.setattr(
+        ed, "send_to" + "_profile", lambda *a, **k: calls.append(a) or "unexpected"
+    )
+    rc = ed.main(_args_075n(command, destination, foreign))
+    assert rc == ed.EXIT_INVALID_INPUT
+    assert "no incluye el motor_root" in capsys.readouterr().err
+    assert calls == []
+    assert _nonces_075n(destination) == [] and _rondas_075n(destination) == []
+
+
+@pytest.mark.parametrize(
+    "command", ["emit-nonce", "loop-round"], ids=["emit-nonce", "loop-round"]
+)
+@pytest.mark.parametrize(
+    "state",
+    ["ausente", "ilegible", "sin-motor-root", "numerico"],
+    ids=["ausente", "ilegible", "sin-motor-root", "numerico"],
+)
+def test_075n_n05_sin_enlace_con_que_comparar(
+    tmp_path, monkeypatch, capsys, command, state
+) -> None:
+    """DoD n-05: cada estado del enlace rechaza una ruta buena.
+
+    Before: preparar enlace ausente, roto o sin motor_root.
+    During: ejecutar el comando con la ruta del worktree dado.
+    After: fallo cerrado y ambos registros vacios.
+    """
+    destination, _linked, given, _commits = _mundo_075n(tmp_path)
+    link = destination / ".agent" / "config" / "motor_destination_link.json"
+    if state == "ausente":
+        link.unlink()
+    elif state == "ilegible":
+        link.write_text("{", encoding="ascii")
+    elif state == "sin-motor-root":
+        link.write_text(
+            json.dumps({"destination_root": str(destination)}), encoding="ascii"
+        )
+    else:
+        link.write_text(json.dumps({"motor_root": 7}), encoding="ascii")
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    calls = []
+    monkeypatch.setattr(
+        ed, "send_to" + "_profile", lambda *a, **k: calls.append(a) or "unexpected"
+    )
+    rc = ed.main(_args_075n(command, destination, given))
+    assert rc == ed.EXIT_INVALID_INPUT
+    error = capsys.readouterr().err
+    if state in ("ausente", "ilegible"):
+        assert "el enlace del destino no es LINK_OK" in error
+    else:
+        assert "el enlace no contiene un motor_root de texto" in error
+    assert calls == []
+    assert _nonces_075n(destination) == [] and _rondas_075n(destination) == []
+
+
+@pytest.mark.parametrize(
+    "task_type", ["prose", "code-review"], ids=["prosa", "gobierno"]
+)
+def test_075n_n08_la_ronda_lleva_el_head_de_la_ruta(
+    tmp_path, monkeypatch, task_type
+) -> None:
+    """DoD n-08 Before: el contenido y el worktree dado estan disponibles.
+
+    During: ejecutar loop-round prose con la raiz alternativa.
+    After: la ronda registra el HEAD de dado.
+    """
+    destination, _linked, given, commits = _mundo_075n(tmp_path)
+    content = tmp_path / "bundle.md"
+    content.write_text("material", encoding="ascii")
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    monkeypatch.setattr(ed, "send_to" + "_profile", lambda *args, **kwargs: "ok")
+    args = _args_075n("loop-round", destination, given)
+    args[args.index("--task-type") + 1] = task_type
+    if task_type == "code-review":
+        nonce_args = _args_075n("emit-nonce", destination, given)
+        nonce = ed.main(nonce_args)
+        assert nonce == 0
+        nonce_value = _nonces_075n(destination)[-1]["challenge_nonce"]
+        args += ["--challenge-nonce", nonce_value]
+    rc = ed.main(args)
+    assert rc == 0
+    rows = _rondas_075n(destination)
+    assert rows[-1]["commit_sha"] == commits[2]
+
+
+@pytest.mark.parametrize(
+    "command", ["emit-nonce", "loop-round"], ids=["emit-nonce", "loop-round"]
+)
+def test_075n_n04b_la_del_enlace_escrita_de_otra_forma(
+    tmp_path, monkeypatch, capsys, command
+) -> None:
+    """DoD n-04 Before: la ruta dada coincide con la raiz del enlace.
+
+    During: ejecutar emit-nonce con esa ruta, sin iniciar validaciones Git.
+    After: falla indicando que se omita el argumento y no escribe fila.
+    """
+    destination, linked, _given, _commits = _mundo_075n(tmp_path)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    alternate = str(linked)
+    if os.name == "nt":
+        alternate = alternate.swapcase().replace("/", "\\")
+    rc = ed.main(_args_075n(command, destination, alternate))
+    assert rc == ed.EXIT_INVALID_INPUT
+    assert "omite --motor-root" in capsys.readouterr().err
+    assert _nonces_075n(destination) == [] and _rondas_075n(destination) == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["emit-nonce", "loop-round", "loop-round-sin-sha"],
+    ids=["emit-nonce", "loop-round", "loop-round-sin-sha"],
+)
+@pytest.mark.parametrize(
+    "route",
+    ["vacia", "inexistente", "sin-git", "subcarpeta", "clon", "la-del-enlace"],
+    ids=["vacia", "inexistente", "sin-git", "subcarpeta", "clon", "la-del-enlace"],
+)
+def test_075n_n04_ruta_mala_no_cae_al_enlace(
+    tmp_path, monkeypatch, capsys, command, route
+) -> None:
+    """DoD n-04: cada ruta invalida bloquea sin usar el enlace.
+
+    Before: montar la ruta solicitada, incluso clon y subcarpeta.
+    During: ejecutar emit-nonce o loop-round.
+    After: causa especifica, registros vacios y cero llamadas de transporte.
+    """
+    destination, linked, given, _commits = _mundo_075n(tmp_path)
+    if route == "vacia":
+        value = ""
+    elif route == "inexistente":
+        value = tmp_path / "missing"
+    elif route == "sin-git":
+        value = tmp_path / "plain"
+        value.mkdir()
+    elif route == "subcarpeta":
+        value = given / "nested"
+        value.mkdir()
+    elif route == "clon":
+        value = tmp_path / "clon"
+        subprocess.run(["git", "clone", "-q", str(given), str(value)], check=True)
+    else:
+        value = linked
+    calls = []
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    monkeypatch.setattr(
+        ed, "send_to" + "_profile", lambda *a, **k: calls.append(a) or "unexpected"
+    )
+    actual_command = "loop-round" if command == "loop-round-sin-sha" else command
+    sha = None if command == "loop-round-sin-sha" else "HEAD"
+    rc = ed.main(_args_075n(actual_command, destination, value, sha=sha))
+    assert rc == ed.EXIT_INVALID_INPUT
+    captured = capsys.readouterr()
+    error = captured.err + captured.out
+    causes = {
+        "vacia": "ruta vacia",
+        "inexistente": "no es una carpeta",
+        "sin-git": "no es la raiz",
+        "subcarpeta": "no es la raiz",
+        "clon": "no incluye el motor_root",
+        "la-del-enlace": "omite --motor-root",
+    }
+    assert causes[route] in error
+    if route != "vacia":
+        assert str(value) in error
+    assert (
+        calls == []
+        and _nonces_075n(destination) == []
+        and _rondas_075n(destination) == []
+    )
+
+
+def _spy_git_075n(monkeypatch):
+    seen = []
+    original_run = ed.subprocess.run
+    original_popen = ed.subprocess.Popen
+
+    def run(*args, **kwargs):
+        command = args[0] if args else kwargs.get("args")
+        seen.append(("run", list(command) if command else [], kwargs.get("cwd")))
+        return original_run(*args, **kwargs)
+
+    def popen(*args, **kwargs):
+        command = args[0] if args else kwargs.get("args")
+        seen.append(("popen", list(command) if command else [], kwargs.get("cwd")))
+        return original_popen(*args, **kwargs)
+
+    monkeypatch.setattr(ed.subprocess, "run", run)
+    monkeypatch.setattr(ed.subprocess, "Popen", popen)
+    return seen
+
+
+def _assert_git_scope_075n(seen, linked, given):
+    linked_norm = os.path.normcase(os.path.realpath(linked))
+    motor_commands = [entry for entry in seen if "-C" in entry[1]]
+    assert any(
+        entry[1][entry[1].index("-C") + 1] == str(given) for entry in motor_commands
+    )
+    assert all(
+        not os.path.normcase(
+            os.path.realpath(entry[1][entry[1].index("-C") + 1])
+        ).startswith(linked_norm + os.sep)
+        and os.path.normcase(os.path.realpath(entry[1][entry[1].index("-C") + 1]))
+        != linked_norm
+        for entry in motor_commands
+    )
+    assert all(
+        not entry[2] or os.path.normcase(os.path.realpath(entry[2])) != linked_norm
+        for entry in seen
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nonce-registrado", "nonce-sin-registrar", "ronda-prosa", "ronda-gobierno"],
+    ids=["nonce-registrado", "nonce-sin-registrar", "ronda-prosa", "ronda-gobierno"],
+)
+def test_075n_n06_ningun_git_en_el_arbol_del_enlace(
+    tmp_path, monkeypatch, case
+) -> None:
+    """DoD n-06: Git solo consulta la ruta dada, nunca el enlace.
+
+    Before: montar el mundo y cualquier nonce previo requerido.
+    During: instalar espia sobre run y Popen despues del montaje.
+    After: no hay Git en el enlace y si hay Git en dado.
+    """
+    destination, linked, given, commits = _mundo_075n(tmp_path)
+    config = _config()
+    monkeypatch.setattr(ed, "load_motor_config", lambda: config)
+    monkeypatch.setattr(ed, "send_to" + "_profile", lambda *a, **k: "ok")
+    if case == "nonce-sin-registrar":
+        config["ensemble_registry"]["loop_shapes"] = {"UNI-2": {"status": "active"}}
+        monkeypatch.setattr(ed, "CUTOFF_SHA", commits[0])
+        args = _args_075n("emit-nonce", destination, given)
+        args[args.index("--loop-id") + 1] = "NO-REG"
+        args += ["--allow-unregistered-reason", "motivo"]
+    elif case.startswith("nonce"):
+        args = _args_075n("emit-nonce", destination, given)
+    else:
+        args = _args_075n("loop-round", destination, given)
+        if case == "ronda-gobierno":
+            nonce_rc = ed.main(_args_075n("emit-nonce", destination, given))
+            assert nonce_rc == 0
+            args[args.index("--task-type") + 1] = "code-review"
+            args += [
+                "--challenge-nonce",
+                _nonces_075n(destination)[-1]["challenge_nonce"],
+            ]
+    seen = _spy_git_075n(monkeypatch)
+    assert ed.main(args) == 0
+    _assert_git_scope_075n(seen, linked, given)
+    if case == "nonce-sin-registrar":
+        assert any(
+            "merge-base" in entry[1]
+            and entry[1][entry[1].index("-C") + 1] == str(given)
+            for entry in seen
+            if "-C" in entry[1]
+        )
+
+
+@pytest.mark.parametrize(
+    "command", ["emit-nonce", "loop-round"], ids=["emit-nonce", "loop-round"]
+)
+def test_075n_n06_la_del_enlace_no_lanza_git(tmp_path, monkeypatch, command) -> None:
+    """DoD n-06 Before: la ruta es igual al enlace.
+
+    During: ejecutar el comando con espia de Git.
+    After: falla antes de lanzar Git.
+    """
+    destination, linked, _given, _commits = _mundo_075n(tmp_path)
+    seen = _spy_git_075n(monkeypatch)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    assert ed.main(_args_075n(command, destination, linked)) == ed.EXIT_INVALID_INPUT
+    assert not [entry for entry in seen if "-C" in entry[1]]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nonce-registrado", "nonce-sin-registrar", "ronda-prosa", "ronda-gobierno"],
+    ids=["nonce-registrado", "nonce-sin-registrar", "ronda-prosa", "ronda-gobierno"],
+)
+def test_075n_n06b_vale_con_el_arbol_del_enlace_borrado(
+    tmp_path, monkeypatch, case
+) -> None:
+    """DoD n-06b Before: el enlace existe durante el montaje.
+
+    During: borrarlo y ejecutar con la ruta dada.
+    After: la operacion sigue funcionando y registra el SHA dado.
+    """
+    destination, linked, given, commits = _mundo_075n(tmp_path)
+    config = _config()
+    monkeypatch.setattr(ed, "load_motor_config", lambda: config)
+    monkeypatch.setattr(ed, "send_to" + "_profile", lambda *a, **k: "ok")
+    if case == "nonce-sin-registrar":
+        config["ensemble_registry"]["loop_shapes"] = {"UNI-2": {"status": "active"}}
+        monkeypatch.setattr(ed, "CUTOFF_SHA", commits[0])
+        args = _args_075n("emit-nonce", destination, given)
+        args[args.index("--loop-id") + 1] = "NO-REG"
+        args += ["--allow-unregistered-reason", "motivo"]
+    elif case.startswith("nonce"):
+        args = _args_075n("emit-nonce", destination, given)
+    else:
+        args = _args_075n("loop-round", destination, given)
+        if case == "ronda-gobierno":
+            assert ed.main(_args_075n("emit-nonce", destination, given)) == 0
+            args[args.index("--task-type") + 1] = "code-review"
+            args += [
+                "--challenge-nonce",
+                _nonces_075n(destination)[-1]["challenge_nonce"],
+            ]
+    shutil.rmtree(linked)
+    assert ed.main(args) == 0
+    rows = (
+        _nonces_075n(destination)
+        if case.startswith("nonce")
+        else _rondas_075n(destination)
+    )
+    assert rows[-1]["commit_sha"] == commits[2]
+
+
+@pytest.mark.parametrize(
+    "command", ["emit-nonce", "loop-round"], ids=["emit-nonce", "loop-round"]
+)
+def test_075n_n07_el_sha_del_destino_sigue_valiendo(
+    tmp_path, monkeypatch, capsys, command
+) -> None:
+    """DoD n-07 Before: el SHA solo existe en el destino Git.
+
+    During: resolverlo con motor_root.
+    After: se acepta como repo_destino.
+    """
+    destination, linked, given, _commits = _mundo_075n(tmp_path)
+    destination_git = tmp_path / "destino_git"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "init",
+            "-q",
+            str(destination_git),
+        ],
+        check=True,
+    )
+    (destination_git / "x").write_text("x", encoding="ascii")
+    subprocess.run(["git", "-C", str(destination_git), "add", "x"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(destination_git),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "dest",
+        ],
+        check=True,
+    )
+    destination = destination_git
+    _write_link_059m(destination, linked)
+    sha = subprocess.run(
+        ["git", "-C", str(destination_git), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    monkeypatch.setattr(ed, "send_to" + "_profile", lambda *a, **k: "ok")
+    args = _args_075n(command, destination, given, sha=sha)
+    rc = ed.main(args)
+    assert rc == 0, capsys.readouterr().err
+    rows = (
+        _nonces_075n(destination)
+        if command == "emit-nonce"
+        else _rondas_075n(destination)
+    )
+    assert rows[-1]["commit_sha"] == sha
+    if command == "emit-nonce":
+        assert rows[-1]["resolved_against"] == "repo_destino"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["similar", "sintesis-excepcion", "sintesis-vacia"],
+    ids=["similar", "sintesis-excepcion", "sintesis-vacia"],
+)
+def test_075n_n08b_los_reintentos_llevan_la_ruta(tmp_path, monkeypatch, mode) -> None:
+    """DoD n-08b Before: emitir un par y borrar el enlace.
+
+    During: forzar cada tipo de reintento.
+    After: dos llamadas y el SHA dado en la ronda final.
+    """
+    destination, linked, given, commits = _mundo_075n(tmp_path)
+    config = _config()
+    assert ed.main(_args_075n("emit-nonce", destination, given)) == 0
+    nonce = _nonces_075n(destination)[-1]["challenge_nonce"]
+    shutil.rmtree(linked)
+    calls = []
+    monkeypatch.setattr(ed, "resolve_similar_fallback", lambda *a, **k: "p_prop")
+    monkeypatch.setattr(
+        ed, "_get_best_nan_for_task", lambda *a, **k: ("p_prop", "lider")
+    )
+    config["ensemble_profiles"]["p_chal"]["replaced_by"] = (
+        "challenger_opencode_glm_flash"
+    )
+
+    def send(*args, **kwargs):
+        calls.append(kwargs.get("project_root"))
+        if len(calls) == 1:
+            if mode == "similar":
+                raise OSError("quota")
+            if mode == "sintesis-excepcion":
+                raise RuntimeError("synthesis")
+            return ""
+        return "ok"
+
+    monkeypatch.setattr(ed, "send_to" + "_profile", send)
+    result = ed.run_loop_round(
+        "p_chal",
+        "material",
+        config=config,
+        project_root=destination,
+        ticket="WOT-2026-075N",
+        task_type="code-review",
+        rol="challenger",
+        phase="close",
+        loop_id="L800",
+        backend_key="BA11",
+        sensitivity="public",
+        transport=None,
+        commit_sha=commits[2],
+        challenge_nonce=nonce,
+        motor_root=str(given),
+    )
+    assert result == "ok" and len(calls) == 2
+    assert _rondas_075n(destination)[-1]["commit_sha"] == commits[2]
+
+
+@pytest.mark.parametrize("bad", ["", "ajena"], ids=["vacia", "ajena"])
+def test_075n_n08c_python_directo_valida_la_ruta(
+    tmp_path, monkeypatch, capsys, bad
+) -> None:
+    """DoD n-08c: Python directo valida motor_root antes del transporte.
+
+    Before: emitir un par valido y preparar una ruta vacia o ajena.
+    During: llamar run_loop_round directamente.
+    After: ValueError nombrado, sin transporte ni ronda.
+    """
+    destination, _linked, given, commits = _mundo_075n(tmp_path)
+    assert ed.main(_args_075n("emit-nonce", destination, given)) == 0
+    nonce = _nonces_075n(destination)[-1]["challenge_nonce"]
+    route = bad if bad == "" else tmp_path / "ajena"
+    if bad == "ajena":
+        route.mkdir()
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "init",
+                "-q",
+                str(route),
+            ],
+            check=True,
+        )
+        (route / "x").write_text("x", encoding="ascii")
+        subprocess.run(["git", "-C", str(route), "add", "x"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(route),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "foreign",
+            ],
+            check=True,
+        )
+    calls = []
+    monkeypatch.setattr(
+        ed, "send_to" + "_profile", lambda *a, **k: calls.append(a) or "bad"
+    )
+    with pytest.raises(ValueError, match="WOT-2026-075n") as exc_info:
+        ed.run_loop_round(
+            "p_chal",
+            "material",
+            config=_config(),
+            project_root=destination,
+            ticket="WOT-2026-075N",
+            task_type="code-review",
+            rol="challenger",
+            phase="DESIGN_REVIEW",
+            loop_id="L800",
+            backend_key="BA11",
+            sensitivity="public",
+            commit_sha=commits[2],
+            challenge_nonce=nonce,
+            motor_root=route,
+        )
+    error = str(exc_info.value)
+    assert ("ruta vacia" if bad == "" else "no incluye el motor_root") in error
+    assert calls == [] and _rondas_075n(destination) == []
+
+
+def _watchdog_args_075n(destination, given=None, sha="HEAD"):
+    args = _args_075n("loop-round", destination, given, sha=sha)
+    args += ["--watchdog-s", "3"]
+    return args
+
+
+def test_075n_n09_hijo_y_fila_del_supervisor(tmp_path, monkeypatch, capsys) -> None:
+    """DoD n-09 Before: preparar el watchdog y el worktree dado.
+
+    During: fingir timeout del hijo.
+    After: el argv lleva motor_root y la fila usa el SHA dado.
+    """
+    destination, _linked, given, commits = _mundo_075n(tmp_path)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    command = []
+
+    class Process:
+        pid = 123
+
+        def wait(self, timeout=None):
+            raise ed.subprocess.TimeoutExpired(command, timeout)
+
+        def poll(self):
+            return 1
+
+    original_popen = ed.subprocess.Popen
+
+    def popen(argv, **kwargs):
+        if "loop-round" in argv:
+            command.extend(argv)
+            return Process()
+        return original_popen(argv, **kwargs)
+
+    monkeypatch.setattr(ed.subprocess, "Popen", popen)
+    monkeypatch.setattr(ed, "_watchdog_kill", lambda pid: True)
+    rc = ed.main(_watchdog_args_075n(destination, given))
+    assert rc == ed.EXIT_WATCHDOG_TIMEOUT, capsys.readouterr().err
+    assert command[command.index("--motor-root") + 1] == str(given)
+    assert _rondas_075n(destination)[-1]["commit_sha"] == commits[2]
+
+
+def test_075n_n09b_ruta_mala_no_lanza_hijo(tmp_path, monkeypatch, capsys) -> None:
+    """DoD n-09b: una ruta mala se valida antes de Popen.
+
+    Before: preparar un repositorio ajeno con commit.
+    During: ejecutar watchdog con esa ruta y un doble que delega Git.
+    After: no se lanza el hijo, se nombra la causa y no hay ronda.
+    """
+    destination, _linked, _given, _commits = _mundo_075n(tmp_path)
+    foreign = tmp_path / "ajena"
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "init",
+            "-q",
+            str(foreign),
+        ],
+        check=True,
+    )
+    (foreign / "x").write_text("x", encoding="ascii")
+    subprocess.run(["git", "-C", str(foreign), "add", "x"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(foreign),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "foreign",
+        ],
+        check=True,
+    )
+    calls = []
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    original_popen = ed.subprocess.Popen
+
+    def popen(argv, **kwargs):
+        if "loop-round" in argv:
+            calls.append(argv)
+            return None
+        return original_popen(argv, **kwargs)
+
+    monkeypatch.setattr(ed.subprocess, "Popen", popen)
+    assert ed.main(_watchdog_args_075n(destination, foreign)) == ed.EXIT_INVALID_INPUT
+    assert "no incluye el motor_root" in capsys.readouterr().err
+    assert calls == [] and _rondas_075n(destination) == []
+
+
+def test_075n_n09c_sin_la_opcion_el_hijo_no_la_lleva(tmp_path) -> None:
+    """DoD n-09c Before: construir Namespace sin motor_root.
+
+    During: construir argv del hijo.
+    After: argv no contiene la opcion.
+    """
+    destination, _linked, _given, _commits = _mundo_075n(tmp_path)
+    args = SimpleNamespace(
+        profile="p_chal",
+        content_file=str(tmp_path / "b"),
+        ticket="T",
+        task_type="prose",
+        rol="challenger",
+        phase="DESIGN_REVIEW",
+        loop_id="L800",
+        backend_key="BA11",
+        data_sensitivity="public",
+        ronda=1,
+        context_kind="diff",
+        commit_sha="HEAD",
+        challenge_nonce=None,
+        session_id=None,
+        project_root=str(destination),
+        watchdog_s=3,
+    )
+    assert "--motor-root" not in ed._watchdog_child_argv(args)
+
+
+def test_075n_n10_la_fila_del_nonce_no_cambia_de_formato(tmp_path, monkeypatch) -> None:
+    """DoD n-10: las claves del nonce no dependen de la opcion.
+
+    Before: emitir un nonce con y sin motor_root.
+    During: comparar las claves de ambas filas.
+    After: ambos esquemas coinciden con el contrato escrito.
+    """
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    world_a = _mundo_075n(first)
+    world_b = _mundo_075n(second)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    assert ed.main(_args_075n("emit-nonce", world_a[0], world_a[2])) == 0
+    assert ed.main(_args_075n("emit-nonce", world_b[0], None)) == 0
+    keys = {
+        "ts",
+        "issuer_role",
+        "issuer_backend_key",
+        "issued_before_ts",
+        "commit_sha",
+        "loop_id",
+        "challenge_nonce",
+        "resolved_against",
+        "unregistered_reason",
+    }
+    assert (
+        set(_nonces_075n(world_a[0])[-1]) == set(_nonces_075n(world_b[0])[-1]) == keys
+    )
+
+
+@pytest.mark.parametrize(
+    "position", ["posterior", "anterior"], ids=["posterior", "anterior"]
+)
+def test_075n_n11_loop_id_nuevo_sigue_bloqueado(
+    tmp_path, monkeypatch, capsys, position
+) -> None:
+    """DoD n-11: el guard de loop-id nuevo conserva el corte.
+
+    Before: fijar el corte y preparar commit posterior o anterior.
+    During: emitir con y sin motor_root.
+    After: posterior bloquea con 075d; anterior registra ambas filas.
+    """
+    destination, _linked, given, commits = _mundo_075n(tmp_path)
+    config = _config()
+    config["ensemble_registry"]["loop_shapes"] = {"UNI-2": {"status": "active"}}
+    monkeypatch.setattr(ed, "CUTOFF_SHA", commits[1])
+    monkeypatch.setattr(ed, "load_motor_config", lambda: config)
+    args = _args_075n(
+        "emit-nonce",
+        destination,
+        given,
+        sha=commits[2] if position == "posterior" else commits[0],
+    )
+    args[args.index("--loop-id") + 1] = "NO-REG"
+    if position == "posterior":
+        assert ed.main(args) == 1
+        error = capsys.readouterr().err
+        assert "WOT-2026-075d" in error and "es NUEVO" in error
+        assert _nonces_075n(destination) == []
+    else:
+        assert ed.main(args) == 0
+        assert _nonces_075n(destination)[-1]["commit_sha"] == commits[0]
+        args_no_option = _args_075n("emit-nonce", destination, None, sha=commits[0])
+        args_no_option[args_no_option.index("--loop-id") + 1] = "NO-REG-2"
+        assert ed.main(args_no_option) == 0
+        assert _nonces_075n(destination)[-1]["commit_sha"] == commits[0]
+        assert len(_nonces_075n(destination)) == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["sin-nonce", "nonce-de-otro-sha"], ids=["sin-nonce", "nonce-de-otro-sha"]
+)
+def test_075n_n12_el_par_de_gobierno_sigue_exigido(
+    tmp_path, monkeypatch, capsys, case
+) -> None:
+    """DoD n-12: gobierno sigue exigiendo nonce y SHA emparejados.
+
+    Before: preparar ausencia de nonce o nonce de otro commit.
+    During: ejecutar code-review con motor_root.
+    After: rc INVALID_INPUT, 066t y cero transporte.
+    """
+    destination, _linked, given, commits = _mundo_075n(tmp_path)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    calls = []
+    monkeypatch.setattr(
+        ed, "send_to" + "_profile", lambda *a, **k: calls.append(a) or "unexpected"
+    )
+    args = _args_075n("loop-round", destination, given)
+    args[args.index("--task-type") + 1] = "code-review"
+    if case == "nonce-de-otro-sha":
+        assert (
+            ed.main(_args_075n("emit-nonce", destination, given, sha=commits[1])) == 0
+        )
+        args += ["--challenge-nonce", _nonces_075n(destination)[-1]["challenge_nonce"]]
+    assert ed.main(args) == ed.EXIT_INVALID_INPUT
+    error = capsys.readouterr().err
+    assert "WOT-2026-066t" in error
+    if case == "nonce-de-otro-sha":
+        assert "fue emitido contra" in error
+    assert not [row for row in _rondas_075n(destination) if row.get("event") == "ronda"]
+    assert calls == []
