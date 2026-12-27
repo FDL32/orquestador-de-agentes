@@ -16,6 +16,28 @@ from tests import _process_probe
 from tests.conftest import _rmtree_robust
 
 
+ORIGINAL_PROCESS_ROWS = archive_tree._process_rows
+
+
+@pytest.fixture(autouse=True)
+def _lista_vacia(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: tests should not query the host process table by default.
+    During: replace the production process-row probe with an empty result.
+    After: each test starts with process-list access isolated from the host.
+    """
+    monkeypatch.setattr(archive_tree, "_process_rows", lambda: [])
+
+
+@pytest.fixture
+def lista_real(_lista_vacia: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: a test needs real process visibility and broad timeout limits.
+    During: restore the production probe and widen only its test deadlines.
+    After: the test can wait for a loaded host without changing the program.
+    """
+    monkeypatch.setattr(archive_tree, "_process_rows", ORIGINAL_PROCESS_ROWS)
+    monkeypatch.setattr(archive_tree, "PROCESS_LIST_TIMEOUTS_S", (300, 300))
+
+
 def _git(root: Path, *args: str) -> None:
     result = subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, text=True, check=False
@@ -1085,7 +1107,9 @@ def test_apply_retire_solo_despues_de_archivado(tmp_path: Path) -> None:
 @pytest.mark.skipif(
     sys.platform != "win32", reason="Requires the Windows process probe."
 )
-def test_apply_retire_aborta_con_proceso_vivo_en_origin(tmp_path: Path) -> None:
+def test_apply_retire_aborta_con_proceso_vivo_en_origin(
+    tmp_path: Path, lista_real: None
+) -> None:
     """Before: an archived origin has a live child whose cwd is inside it.
     During: wait for the production probe, then attempt retirement.
     After: retirement fails and the source plus ledger remain unchanged.
@@ -1146,7 +1170,9 @@ def test_apply_retire_falla_cerrado_si_la_sonda_de_procesos_falla(
     assert all(row.get("status") != "RETIRADO" for row in rows)
 
 
-def test_apply_retire_sin_proceso_vivo_retira_rc0(tmp_path: Path) -> None:
+def test_apply_retire_sin_proceso_vivo_retira_rc0(
+    tmp_path: Path, lista_real: None
+) -> None:
     """Before: an archived origin has no live process reference.
     During: run the normal apply-retire transition.
     After: the source is removed and the final ledger row is RETIRADO.
@@ -1167,7 +1193,9 @@ def test_apply_retire_sin_proceso_vivo_retira_rc0(tmp_path: Path) -> None:
 @pytest.mark.skipif(
     sys.platform != "win32", reason="Requires the Windows process probe."
 )
-def test_caracterizacion_limite_l1_sin_handles(tmp_path: Path) -> None:
+def test_caracterizacion_limite_l1_sin_handles(
+    tmp_path: Path, lista_real: None
+) -> None:
     """Before: a child outside origin holds an open write handle into origin.
     During: synchronize on stdout and inspect the production process probe.
     After: the child is absent, documenting that L-1 does not enumerate handles.
@@ -1180,7 +1208,7 @@ def test_caracterizacion_limite_l1_sin_handles(tmp_path: Path) -> None:
         [
             sys.executable,
             "-c",
-            "import sys,time; p=sys.stdin.readline().strip(); f=open(p, 'a'); print('ready', flush=True); time.sleep(30)",
+            "import sys; p=sys.stdin.readline().strip(); f=open(p, 'a'); print('ready', flush=True); sys.stdin.read()",
         ],
         cwd=outside,
         stdin=subprocess.PIPE,
@@ -1196,9 +1224,12 @@ def test_caracterizacion_limite_l1_sin_handles(tmp_path: Path) -> None:
         assert child.pid not in {
             pid for pid, _ in archive_tree.active_processes(origin)
         }
+        assert child.poll() is None, "l-02 L-1: el hijo murio antes de acabar de mirar"
     finally:
         child.terminate()
         child.wait(timeout=10)
+        child.stdin.close()
+        child.stdout.close()
 
 
 def test_reconciliacion_compartida_por_familia_y_precondicion(tmp_path: Path) -> None:

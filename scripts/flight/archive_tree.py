@@ -35,6 +35,8 @@ from scripts.flight import p7_common, verify_user_authorization as vua  # noqa: 
 
 
 RETIRE_STEP = 1
+# Seconds allowed for each process-list attempt.
+PROCESS_LIST_TIMEOUTS_S = (10, 30)
 CHAIN_LEDGER_NAME = "chain_authority_ledger.jsonl"
 
 
@@ -362,7 +364,7 @@ def _process_rows() -> list[tuple[int, str, str | None, int | None]]:
     script = "Get-CimInstance Win32_Process | ForEach-Object { $c=$_.CommandLine; Write-Output ($_.ProcessId.ToString()+'|'+$_.ParentProcessId.ToString()+'|'+$c) }"
     command = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
     failures: list[str] = []
-    for timeout in (10, 30):
+    for timeout in PROCESS_LIST_TIMEOUTS_S:
         try:
             proc = subprocess.run(  # noqa: S603
                 command,

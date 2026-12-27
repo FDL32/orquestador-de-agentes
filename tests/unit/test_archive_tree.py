@@ -29,19 +29,61 @@ from tests import _process_probe
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "flight" / "archive_tree.py"
+ORIGINAL_PROCESS_ROWS = archive_tree._process_rows
+
+_LAUNCHER = """import importlib.util, sys
+sys.argv = sys.argv[1:]
+s = importlib.util.spec_from_file_location("archive_tree_cli", sys.argv[0])
+m = sys.modules[s.name] = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+{cambio}
+raise SystemExit(m.main(sys.argv[1:]))"""
 
 
-def _run(*args: str, home: Path | None = None) -> subprocess.CompletedProcess[str]:
+@pytest.fixture(autouse=True)
+def _lista_vacia(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: tests should not query the host process table by default.
+    During: replace the production process-row probe with an empty result.
+    After: each test starts with process-list access isolated from the host.
+    """
+    monkeypatch.setattr(archive_tree, "_process_rows", lambda: [])
+
+
+@pytest.fixture
+def lista_original(_lista_vacia: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: a test needs the production process-row implementation.
+    During: restore the function captured when this module was imported.
+    After: the test can exercise process-list behavior with normal timeouts.
+    """
+    monkeypatch.setattr(archive_tree, "_process_rows", ORIGINAL_PROCESS_ROWS)
+
+
+@pytest.fixture
+def lista_real(lista_original: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: a test needs real process visibility and broad timeout limits.
+    During: preserve the production probe and widen only its test deadlines.
+    After: the test can wait for a loaded host without changing the program.
+    """
+    monkeypatch.setattr(archive_tree, "PROCESS_LIST_TIMEOUTS_S", (300, 300))
+
+
+def _run(
+    *args: str, home: Path | None = None, lista_real: bool = False
+) -> subprocess.CompletedProcess[str]:
     """Before: CLI arguments target only a temporary fixture.
-    During: run the script with optional isolated user-home variables.
+    During: run the script through an isolated launcher and optional real probe.
     After: return captured process evidence without changing the real environment.
     """
     environment = os.environ.copy()
     if home is not None:
         environment["USERPROFILE"] = str(home)
         environment["HOME"] = str(home)
+    cambio = (
+        "m.PROCESS_LIST_TIMEOUTS_S = (300, 300)"
+        if lista_real
+        else "m._process_rows = lambda: []"
+    )
     return subprocess.run(
-        [sys.executable, str(SCRIPT), *args],
+        [sys.executable, "-c", _LAUNCHER.format(cambio=cambio), str(SCRIPT), *args],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -1303,7 +1345,7 @@ def test_corrupt_zip_rejected_by_independent_zip_check(tmp_path: Path) -> None:
     sys.platform != "win32",
     reason="Requires the Windows process table and PEB-derived cwd contract.",
 )
-def test_real_process_cwd_guard(tmp_path: Path) -> None:
+def test_real_process_cwd_guard(tmp_path: Path, lista_real: None) -> None:
     """Before: a real child has its cwd inside a clone.
     During: inspect the Windows process table and PEB-derived cwd.
     After: the live child is detected, then terminated and reaped.
@@ -1312,22 +1354,25 @@ def test_real_process_cwd_guard(tmp_path: Path) -> None:
     clone = tmp_path / "clone"
     clone.mkdir()
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
         cwd=clone,
+        stdin=subprocess.PIPE,
     )
     try:
-        time.sleep(0.5)
+        _wait_for_process_references(clone, [child])
         assert any(pid == child.pid for pid, _ in archive_tree.active_processes(clone))
     finally:
-        child.terminate()
-        child.wait(timeout=10)
+        _kill_process_tree(child)
+        child.stdin.close()
 
 
 @pytest.mark.skipif(
     sys.platform != "win32",
     reason="Requires COMSPEC cmd.exe and live Windows command-line inspection.",
 )
-def test_real_shell_and_claude_commandline_guard(tmp_path: Path) -> None:
+def test_real_shell_and_claude_commandline_guard(
+    tmp_path: Path, lista_real: None
+) -> None:
     """Before: real cmd and a copied claude.exe reference a clone.
     During: inspect both live command lines while each process is alive.
     After: both PIDs are detected and always terminated in the cleanup block.
@@ -1339,20 +1384,23 @@ def test_real_shell_and_claude_commandline_guard(tmp_path: Path) -> None:
     command_shell = Path(os.environ["COMSPEC"])
     claude = tmp_path / "claude.exe"
     shutil.copy2(command_shell, claude)
-    command = f"echo {clone} & ping 127.0.0.1 -n 30 > nul"
+    command = f"echo {clone} & set /p x="
     children = [
-        subprocess.Popen([str(command_shell), "/c", command], cwd=clone),
-        subprocess.Popen([str(claude), "/c", command], cwd=clone),
+        subprocess.Popen(
+            [str(command_shell), "/c", command], cwd=clone, stdin=subprocess.PIPE
+        ),
+        subprocess.Popen(
+            [str(claude), "/c", command], cwd=clone, stdin=subprocess.PIPE
+        ),
     ]
     try:
-        time.sleep(0.5)
+        _wait_for_process_references(clone, children)
         found = {pid for pid, _ in archive_tree.active_processes(clone)}
         assert {child.pid for child in children} <= found
     finally:
         for child in children:
-            child.terminate()
-        for child in children:
-            child.wait(timeout=10)
+            _kill_process_tree(child)
+            child.stdin.close()
 
 
 def test_shell_and_claude_commandline_guard_is_not_excluded(
@@ -1709,7 +1757,7 @@ def test_approved_entry_without_hash_is_rejected_without_writes(tmp_path: Path) 
 
 @pytest.mark.parametrize("failure", ["returncode", "timeout", "oserror"])
 def test_windows_process_listing_fails_closed_and_retries(
-    monkeypatch: pytest.MonkeyPatch, failure: str
+    monkeypatch: pytest.MonkeyPatch, failure: str, lista_original: None
 ) -> None:
     """Before: Windows process enumeration is unavailable or reports failure.
     During: retry once with 30 seconds after the 10-second attempt.
@@ -1730,6 +1778,76 @@ def test_windows_process_listing_fails_closed_and_retries(
     with pytest.raises(archive_tree.ArchiveTreeError, match="cannot list processes"):
         archive_tree._process_rows()
     assert calls == [10, 30]
+
+
+@pytest.mark.parametrize(
+    "caso, rc",
+    [
+        ("argumento_malo", 2),
+        ("ayuda", 0),
+        ("huella_mala", 1),
+        ("en_seco_sin_destino", 4),
+    ],
+    ids=["argumento_malo", "ayuda", "huella_mala", "en_seco_sin_destino"],
+)
+def test_252e_l05_lanzador_igual_que_el_guion(
+    tmp_path: Path, caso: str, rc: int
+) -> None:
+    """Before: each CLI case has a deterministic fixture and expected status.
+    During: compare direct execution with execution through the test launcher.
+    After: return code, stdout, and stderr are identical in every case.
+    """
+    origin, archive, approved = _fixture(tmp_path)
+    list_hash = hashlib.sha256(approved.read_bytes()).hexdigest()
+    missing_archive = tmp_path / "missing-archive"
+    argumentos = {
+        "argumento_malo": (
+            "--origin",
+            str(origin),
+            "--archive-root",
+            str(archive),
+            "--no-existe",
+        ),
+        "ayuda": ("--help",),
+        "huella_mala": (
+            "--origin",
+            str(origin),
+            "--archive-root",
+            str(archive),
+            "--apply-archive",
+            "--list",
+            str(approved),
+            "--list-sha256",
+            "0" * 64,
+        ),
+        "en_seco_sin_destino": (
+            "--origin",
+            str(origin),
+            "--archive-root",
+            str(missing_archive),
+            "--list",
+            str(approved),
+            "--list-sha256",
+            list_hash,
+        ),
+    }[caso]
+    archive.mkdir()
+    directo = subprocess.run(
+        [sys.executable, str(SCRIPT), *argumentos],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=os.environ.copy(),
+        check=False,
+    )
+    lanzado = _run(*argumentos)
+    assert directo.returncode == rc, f"l-05 {caso}: rc directo {directo.returncode}"
+    assert (directo.returncode, directo.stdout, directo.stderr) == (
+        lanzado.returncode,
+        lanzado.stdout,
+        lanzado.stderr,
+    ), f"l-05 {caso}: distinto {directo!r} {lanzado!r}"
 
 
 def test_m03_direct_retirement_rejects_extra_origin_file(tmp_path: Path) -> None:
@@ -1850,7 +1968,7 @@ def test_m07_verifies_zip_before_publishing_archive_row(
     sys.platform != "win32",
     reason="Requires Windows process-table detection and taskkill cleanup.",
 )
-def test_b05_live_process_abort_keeps_origin(tmp_path: Path) -> None:
+def test_b05_live_process_abort_keeps_origin(tmp_path: Path, lista_real: None) -> None:
     """Before: a real child owns the clone as current directory.
     During: combined apply checks the process before staging.
     After: rc is nonzero and origin remains intact after child cleanup.
@@ -1877,6 +1995,7 @@ def test_b05_live_process_abort_keeps_origin(tmp_path: Path) -> None:
             str(approved),
             "--list-sha256",
             list_hash,
+            lista_real=True,
         )
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
@@ -1889,7 +2008,9 @@ def test_b05_live_process_abort_keeps_origin(tmp_path: Path) -> None:
     sys.platform != "win32",
     reason="Requires Windows process-table command-line detection and taskkill cleanup.",
 )
-def test_b03_live_process_commandline_abort_keeps_origin(tmp_path: Path) -> None:
+def test_b03_live_process_commandline_abort_keeps_origin(
+    tmp_path: Path, lista_real: None
+) -> None:
     """Before: a real child runs outside the clone but its command line names it.
     During: combined apply must reject the command-line reference before any write.
     After: rc, diagnostic, hashes, artifact absence, and child cleanup are verified.
@@ -1917,6 +2038,7 @@ def test_b03_live_process_commandline_abort_keeps_origin(tmp_path: Path) -> None
             str(approved),
             "--list-sha256",
             list_hash,
+            lista_real=True,
         )
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
@@ -1929,7 +2051,9 @@ def test_b03_live_process_commandline_abort_keeps_origin(tmp_path: Path) -> None
     sys.platform != "win32",
     reason="Requires COMSPEC cmd.exe with cwd inside the clone.",
 )
-def test_b03_real_shell_cwd_abort_keeps_origin(tmp_path: Path) -> None:
+def test_b03_real_shell_cwd_abort_keeps_origin(
+    tmp_path: Path, lista_real: None
+) -> None:
     """Before: a real cmd.exe descendant has its cwd inside the clone.
     During: combined apply must reject the shell reference before any write.
     After: rc, diagnostic, hashes, artifact absence, and the complete tree cleanup hold.
@@ -1957,6 +2081,7 @@ def test_b03_real_shell_cwd_abort_keeps_origin(tmp_path: Path) -> None:
             str(approved),
             "--list-sha256",
             list_hash,
+            lista_real=True,
         )
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
@@ -1969,7 +2094,9 @@ def test_b03_real_shell_cwd_abort_keeps_origin(tmp_path: Path) -> None:
     sys.platform != "win32",
     reason="Requires a COMSPEC copy named claude.exe with clone cwd.",
 )
-def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(tmp_path: Path) -> None:
+def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(
+    tmp_path: Path, lista_real: None
+) -> None:
     """Before: a copied COMSPEC named claude.exe has cwd inside the clone.
     During: combined apply must reject it through cwd detection before any write.
     After: rc, diagnostic, hashes, artifact absence, and the complete tree cleanup hold.
@@ -1999,6 +2126,7 @@ def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(tmp_path: Path) -> None:
             str(approved),
             "--list-sha256",
             list_hash,
+            lista_real=True,
         )
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
@@ -3402,6 +3530,7 @@ def test_189d_d05_process_failure_reasons(
     monkeypatch: pytest.MonkeyPatch,
     attempts: list[str],
     expected: str,
+    lista_original: None,
 ) -> None:
     """Before: 189d d-05 provides two failing Windows process attempts.
     During: return the requested timeout, startup, and return-code failures.
@@ -3436,6 +3565,7 @@ def test_189d_d05_process_failure_reasons(
 
 def test_189d_d05_process_stderr_is_flattened_then_trimmed(
     monkeypatch: pytest.MonkeyPatch,
+    lista_original: None,
 ) -> None:
     """Before: 189d d-05 receives multiline stderr longer than 300 characters.
     During: fail both Windows attempts with the same noisy diagnostic.
@@ -3465,7 +3595,7 @@ def test_189d_d05_process_stderr_is_flattened_then_trimmed(
     "stderr", ["missing", None, ""], ids=["missing", "none", "empty"]
 )
 def test_189d_d05_process_missing_stderr_is_plain_rc(
-    monkeypatch: pytest.MonkeyPatch, stderr: str | None
+    monkeypatch: pytest.MonkeyPatch, stderr: str | None, lista_original: None
 ) -> None:
     """Before: 189d d-05 gets absent, None, or empty stderr attributes.
     During: fail both Windows process attempts with the selected result shape.
@@ -3486,7 +3616,9 @@ def test_189d_d05_process_missing_stderr_is_plain_rc(
     assert str(excinfo.value) == "cannot list processes (10 s: rc 1; 30 s: rc 1)"
 
 
-def test_189d_d05_process_retry_can_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_189d_d05_process_retry_can_succeed(
+    monkeypatch: pytest.MonkeyPatch, lista_original: None
+) -> None:
     """Before: 189d d-05 has one failed query followed by a valid row.
     During: retry process listing and replace cwd lookup with a deterministic double.
     After: the row is returned and no error is raised.

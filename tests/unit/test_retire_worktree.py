@@ -22,8 +22,30 @@ from pathlib import Path
 import pytest
 from scripts.flight import archive_tree, p7_common, retire_worktree as retire
 
+from tests import _process_probe
+
 
 ROOT = Path(__file__).resolve().parents[2]
+ORIGINAL_PROCESS_ROWS = archive_tree._process_rows
+
+
+@pytest.fixture(autouse=True)
+def _lista_vacia(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: tests should not query the host process table by default.
+    During: replace the production process-row probe with an empty result.
+    After: each test starts with process-list access isolated from the host.
+    """
+    monkeypatch.setattr(archive_tree, "_process_rows", lambda: [])
+
+
+@pytest.fixture
+def lista_real(_lista_vacia: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: a test needs real process visibility and broad timeout limits.
+    During: restore the production probe and widen only its test deadlines.
+    After: the test can wait for a loaded host without changing the program.
+    """
+    monkeypatch.setattr(archive_tree, "_process_rows", ORIGINAL_PROCESS_ROWS)
+    monkeypatch.setattr(archive_tree, "PROCESS_LIST_TIMEOUTS_S", (300, 300))
 
 
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -255,21 +277,30 @@ def test_a_04_dead_pytest_lock_does_not_block(tmp_path: Path) -> None:
     os.name != "nt",
     reason="process cwd detection is Windows-only (archive_tree._process_rows)",
 )
-def test_a_04_real_process_block(tmp_path: Path) -> None:
+def test_a_04_real_process_block(tmp_path: Path, lista_real: None) -> None:
     """a-04: a real process whose cwd is the worktree blocks c3 on Windows."""
     motor, _root, candidate, _db = _make_repo(tmp_path)
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(20)"], cwd=candidate
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=candidate,
+        stdin=subprocess.PIPE,
     )
     try:
-        time.sleep(0.2)
+        _process_probe.wait_until_processes_visible(
+            probe=lambda: archive_tree.active_processes(candidate),
+            read_rows=archive_tree._process_rows,
+            children=[child],
+            clock=time.perf_counter,
+            pause=lambda: time.sleep(0.1),
+        )
         assert not retire.check_activity(candidate, motor)[0]
     finally:
         child.terminate()
         child.wait(timeout=10)
+        child.stdin.close()
 
 
-def test_a_04_clean_activity_positive(tmp_path: Path) -> None:
+def test_a_04_clean_activity_positive(tmp_path: Path, lista_real: None) -> None:
     """a-04: no markers, locks or live processes passes c3."""
     motor, _root, candidate, _db = _make_repo(tmp_path)
     assert retire.check_activity(candidate, motor)[0]
