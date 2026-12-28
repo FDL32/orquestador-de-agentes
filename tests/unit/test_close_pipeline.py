@@ -4639,3 +4639,347 @@ def test_582e_v09_missing_authority_warns_without_changing_rc(
     assert len(warning) == 1
     assert "memory-sheet-check-missing" in warning[0]
     assert str(state_path.parent / "HOJA_MEMORIA.md") in warning[0]
+
+
+def _ob_276d_row(identifier: str = "OD-01", **values: object) -> dict[str, object]:
+    """Before: se necesita una fila minima de obligacion diferida.
+    During: combina los campos operativos con los valores del caso.
+    After: devuelve una fila apta para la barrera OB.
+    """
+    row: dict[str, object] = {
+        "id": identifier,
+        "estado": "PENDIENTE",
+        "que": "trabajo",
+        "condicion_medible": "usuario",
+        "backlog_ref": "WOT-2026-276d",
+    }
+    row.update(values)
+    return row
+
+
+def _write_ob_276d_files(
+    destino: Path,
+    rows: list[dict[str, object]],
+    live: tuple[str, ...] = (),
+    archived: tuple[tuple[str, str], ...] = (),
+) -> Path:
+    """Before: ``destino`` es un destino temporal y ``rows`` el registro deseado.
+    During: escribe registro, backlog vivo y archivo con ocho columnas.
+    After: devuelve la ruta del registro JSONL creado.
+    """
+    collaboration = destino / ".agent" / "collaboration"
+    archive = collaboration / "_archive"
+    records = list(
+        (destino / ".agent" / "runtime" / "flight").glob(
+            "*/OBLIGACIONES_DIFERIDAS_*.jsonl"
+        )
+    )
+    record = records[0]
+    archive.mkdir(parents=True, exist_ok=True)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    (collaboration / "backlog.md").write_text(
+        "\n".join(
+            f"| Alta | {ticket} | titulo | scope | pending | - | origen | - |"
+            for ticket in live
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (archive / "backlog_done.md").write_text(
+        "\n".join(
+            f"| Alta | {ticket} | titulo | scope | {status} | - | origen | - |"
+            for ticket, status in archived
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    record.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    return record
+
+
+def _read_ob_276d_rows(record: Path) -> list[dict[str, object]]:
+    """Before: ``record`` contiene JSONL de obligaciones.
+    During: lee cada linea no vacia como objeto JSON.
+    After: devuelve las filas observables del registro.
+    """
+    return [
+        json.loads(line)
+        for line in record.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+
+
+def test_276d_d06_el_ticket_completado_cierra_la_marcada(tmp_path, capsys):
+    """Before: dos filas marcadas comparten un ticket archivado completed.
+    During: la barrera cierra solo las filas marcadas y se repite.
+    After: la primera pasada avisa y la segunda es idempotente y silenciosa.
+    """
+    _motor, destino, record, context = _ob_context(tmp_path)
+    rows = [
+        _ob_276d_row(
+            "OD-01",
+            backlog_ref="WOT-2026-700a",
+            cierra_con_ticket="WOT-2026-700a",
+            condicion_medible="ticket:WOT-2026-700a",
+        ),
+        _ob_276d_row("OD-02", backlog_ref="WOT-2026-276d"),
+        _ob_276d_row(
+            "OD-02",
+            estado="EN_CURSO",
+            backlog_ref="WOT-2026-700a",
+            cierra_con_ticket="WOT-2026-700a",
+        ),
+    ]
+    _write_ob_276d_files(
+        destino, rows, ("WOT-2026-276d",), (("WOT-2026-700a", "completed"),)
+    )
+    before_lines = record.read_bytes().splitlines(keepends=True)
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": False})
+    captured = capsys.readouterr()
+    assert (result["verdict"], result["rc"]) == ("GREEN", 0), (
+        f"d-06 veredicto: {result}"
+    )
+    written = _read_ob_276d_rows(record)
+    after_lines = record.read_bytes().splitlines(keepends=True)
+    assert after_lines[1] == before_lines[1], (
+        f"d-06 filas: {before_lines[1]!r} {after_lines[1]!r}"
+    )
+    assert [row["estado"] for row in written] == ["HECHA", "PENDIENTE", "HECHA"], (
+        f"d-06 filas: {written}"
+    )
+    assert written[1] == rows[1], f"d-06 filas: {written}"
+    assert all(
+        "WOT-2026-700a" in str(row["motivo"]) for row in (written[0], written[2])
+    ), f"d-06 filas: {written}"
+    assert (
+        "OD-01 HECHA" in captured.err
+        and "OD-02 HECHA" in captured.err
+        and "OD-01 HECHA" in result["output"]
+        and "OD-02 HECHA" in result["output"]
+    ), f"d-06 aviso: {captured.err} {result['output']}"
+    snapshot = record.read_bytes()
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": False})
+    captured = capsys.readouterr()
+    assert (
+        (result["verdict"], result["rc"]) == ("GREEN", 0)
+        and record.read_bytes() == snapshot
+        and captured.err == ""
+    ), f"d-06 repetir: {result} {captured.err}"
+
+
+def test_276d_d06_por_su_ruta(tmp_path):
+    """Before: close_pipeline se carga fuera del paquete y sin PYTHONPATH.
+    During: un subproceso monta el contexto y llama la barrera por ruta.
+    After: la ruta real cierra la fila y emite un veredicto GREEN.
+    """
+    _motor, destino, record, _context_276d = _ob_context(tmp_path)
+    ticket = "WOT-2026-700a"
+    _write_ob_276d_files(
+        destino,
+        [
+            _ob_276d_row(
+                backlog_ref=ticket,
+                cierra_con_ticket=ticket,
+                condicion_medible=f"ticket:{ticket}",
+            )
+        ],
+        (),
+        ((ticket, "completed"),),
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    script = textwrap.dedent(
+        """
+        import importlib.util
+        import sys
+        from pathlib import Path
+        root = Path(sys.argv[1])
+        path = Path(sys.argv[2])
+        sys.path[:] = [item for item in sys.path if not (Path(item or ".") / "scripts").is_dir()]
+        sys.path.insert(0, str(path.parent))
+        spec = importlib.util.spec_from_file_location("close_276d", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        context = module.PhaseContext(root, root, "ob", root / "state.json", {})
+        result = module._run_obligations_barrier(context, {"cierre_vuelo": False})
+        print(result["verdict"])
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(destino), str(cp.__file__)],
+        cwd=outside,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
+    )
+    route_row = _read_ob_276d_rows(record)[0]
+    assert (
+        result.returncode == 0
+        and result.stdout == "GREEN\n"
+        and route_row["estado"] == "HECHA"
+    ), f"d-06 ruta: stdout={result.stdout} stderr={result.stderr}"
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["superseded", "absorbed", "competed", "vivo_y_archivado"],
+    ids=["superseded", "absorbed", "mal_escrito", "vivo_y_archivado"],
+)
+def test_276d_d07_archivado_no_es_hecho(tmp_path, capsys, status):
+    """Before: una fila marcada apunta a un ticket archivado no completado.
+    During: la barrera mide el estado archivado y conserva la fila.
+    After: queda abierta y avisa, salvo si el ticket tambien esta vivo.
+    """
+    _motor, destino, record, context = _ob_context(tmp_path)
+    live = ("WOT-2026-700a",) if status == "vivo_y_archivado" else ()
+    _write_ob_276d_files(
+        destino,
+        [_ob_276d_row(backlog_ref="WOT-2026-700a", cierra_con_ticket="WOT-2026-700a")],
+        live,
+        (("WOT-2026-700a", "completed"),) if live else (("WOT-2026-700a", status),),
+    )
+    before = record.read_bytes()
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": False})
+    captured = capsys.readouterr()
+    assert (result["verdict"], result["rc"]) == ("GREEN", 0), (
+        f"d-07 veredicto: {result}"
+    )
+    assert (
+        record.read_bytes() == before
+        and _read_ob_276d_rows(record)[0]["estado"] == "PENDIENTE"
+    ), f"d-07 abierta: {record.read_bytes()}"
+    if live:
+        assert captured.err == "", f"d-07 aviso: {captured.err}"
+    else:
+        assert captured.err.count("OD-01 sigue abierta") == 1 and (
+            "OD-01 sigue abierta" in result["output"]
+        ), f"d-07 aviso: {captured.err}"
+
+
+def test_276d_d08_sin_marca_no_cierra_y_avisa(tmp_path, capsys):
+    """Before: referencias de backlog no llevan la marca de resolucion.
+    During: la barrera solo comprueba sus estados y no invoca el escritor.
+    After: conserva bytes y avisa de las referencias no vivas.
+    """
+    _motor, destino, record, context = _ob_context(tmp_path)
+    _write_ob_276d_files(
+        destino,
+        [
+            _ob_276d_row(backlog_ref="WOT-2026-700a"),
+            _ob_276d_row("OD-02", backlog_ref="WOT-2026-700a"),
+            _ob_276d_row("OD-03", backlog_ref="TR-784"),
+            _ob_276d_row("OD-04", backlog_ref="WOT-2026-276d"),
+        ],
+        ("WOT-2026-276d",),
+        (("WOT-2026-700a", "completed"),),
+    )
+    before = record.read_bytes()
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": False})
+    captured = capsys.readouterr()
+    assert (result["verdict"], result["rc"]) == ("GREEN", 0), (
+        f"d-08 veredicto: {result}"
+    )
+    assert record.read_bytes() == before, f"d-08 escribe: {record.read_bytes()}"
+    assert (
+        len([line for line in captured.err.splitlines() if "sigue abierta" in line])
+        == 3
+        and all(
+            any(
+                identifier in line and "set-state" in line and "link-ticket" in line
+                for line in captured.err.splitlines()
+            )
+            for identifier in ("OD-01", "OD-02", "OD-03")
+        )
+        and "TR-784 esta ausente" in captured.err
+        and "OD-04" not in captured.err
+        and all(
+            line in result["output"]
+            for line in captured.err.splitlines()
+            if "sigue abierta" in line
+        )
+    ), f"d-08 avisos: {captured.err}"
+
+
+def test_276d_d08_sin_marcas_no_coge_el_cerrojo(tmp_path, capsys):
+    """Before: una fila sin marca tiene un cerrojo ajeno junto al registro.
+    During: la barrera solo comprueba enlaces y evita cargar el escritor.
+    After: el cerrojo y el registro permanecen exactamente iguales.
+    """
+    _motor, destino, record, context = _ob_context(tmp_path)
+    _write_ob_276d_files(destino, [_ob_276d_row()], ("WOT-2026-276d",))
+    lock = record.with_name(record.name + ".lock")
+    lock.write_text("ajeno", encoding="utf-8")
+    before = record.read_bytes()
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": False})
+    captured = capsys.readouterr()
+    assert (
+        (result["verdict"], result["rc"]) == ("GREEN", 0)
+        and captured.err == ""
+        and lock.exists()
+        and record.read_bytes() == before
+    ), f"d-08 cerrojo: {result} {captured.err}"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["replace", "sin_backlog", "sin_archivo"],
+    ids=["replace", "sin_backlog", "sin_archivo"],
+)
+def test_276d_d09_un_fallo_no_para_el_cierre(tmp_path, capsys, monkeypatch, failure):
+    """Before: el cierre tiene dos filas marcadas o un backlog ilegible.
+    During: se fuerza cada fallo de escritura o lectura en la barrera.
+    After: el veredicto sigue GREEN, no hay escritura parcial y se avisa.
+    """
+    _motor, destino, record, context = _ob_context(tmp_path)
+    _write_ob_276d_files(
+        destino,
+        [
+            _ob_276d_row(
+                backlog_ref="WOT-2026-700a", cierra_con_ticket="WOT-2026-700a"
+            ),
+            _ob_276d_row(
+                "OD-02", backlog_ref="WOT-2026-700a", cierra_con_ticket="WOT-2026-700a"
+            ),
+        ],
+        (),
+        (("WOT-2026-700a", "completed"),),
+    )
+    before = record.read_bytes()
+    if failure == "replace":
+        monkeypatch.setattr(
+            cp.os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("disco"))
+        )
+    elif failure == "sin_backlog":
+        (destino / ".agent" / "collaboration" / "backlog.md").unlink()
+    else:
+        (destino / ".agent" / "collaboration" / "_archive" / "backlog_done.md").unlink()
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": False})
+    captured = capsys.readouterr()
+    assert (result["verdict"], result["rc"]) == ("GREEN", 0), (
+        f"d-09 veredicto: {result}"
+    )
+    cause_lines = [
+        line
+        for line in captured.err.splitlines()
+        if (
+            "no se cerro ninguna" in line
+            if failure == "replace"
+            else "ilegible" in line
+        )
+    ]
+    assert (
+        len(cause_lines) == 1
+        and ("disco" in cause_lines[0] if failure == "replace" else True)
+        and cause_lines[0] in result["output"]
+    ), f"d-09 causa: {captured.err} {result['output']}"
+    assert record.read_bytes() == before and all(
+        row["estado"] == "PENDIENTE" for row in _read_ob_276d_rows(record)
+    ), f"d-09 escribe: {record.read_bytes()}"
+    assert [item.name for item in record.parent.iterdir()] == [record.name], (
+        f"d-09 limpio: {list(record.parent.iterdir())}"
+    )

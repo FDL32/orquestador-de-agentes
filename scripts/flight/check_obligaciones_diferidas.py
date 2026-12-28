@@ -171,6 +171,34 @@ def _ticket_vivo(ticket: str, project_root: Path) -> bool:
     return False
 
 
+def ticket_state(ticket: str, project_root: Path) -> str | None:
+    """Before: ``project_root`` es el destino con backlog y archivo.
+    During: busca el ticket por celda en ambos ficheros y compara sus estados.
+    After: devuelve ``vivo``, ``completed``, ``otro``, ``ausente`` o None.
+    """
+    folder = project_root / ".agent" / "collaboration"
+    try:
+        live, archived = (
+            [
+                [cell.strip() for cell in line.split("|")[1:]]
+                for line in path.read_text(encoding="utf-8-sig").splitlines()
+                if line.startswith("|")
+            ]
+            for path in (
+                folder / "backlog.md",
+                folder / "_archive" / "backlog_done.md",
+            )
+        )
+    except (OSError, UnicodeError):
+        return None
+    if any(cells[1:2] == [ticket] for cells in live):
+        return "vivo"
+    if not any(ticket in cells[:2] for cells in archived):
+        return "ausente"
+    states = {tuple(cells[4:5]) for cells in archived if cells[1:2] == [ticket]}
+    return "completed" if states == {("completed",)} else "otro"
+
+
 def _token_done(text: str, token: str) -> bool:
     return (
         re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", text)

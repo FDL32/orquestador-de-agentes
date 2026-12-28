@@ -120,6 +120,120 @@ def test_measure_conditions_ticket_and_usuario(tmp_path: Path):
     assert unmeasured == {"OD-02"}
 
 
+def _276d_state_fixture(
+    tmp_path: Path,
+    live: tuple[str, ...] = (),
+    archived: tuple[tuple[str, str], ...] = (),
+    extra_archive: tuple[str, ...] = (),
+) -> Path:
+    """Before: tmp_path es una carpeta temporal vacia.
+    During: escribe backlog y archivo con filas tabulares y texto adicional.
+    After: devuelve el destino que contiene ambos ficheros.
+    """
+    collaboration = tmp_path / ".agent" / "collaboration"
+    archive = collaboration / "_archive"
+    archive.mkdir(parents=True)
+    (collaboration / "backlog.md").write_text(
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        + "".join(
+            f"| Alta | {ticket} | vivo | scope | pending | - | test | - |\n"
+            for ticket in live
+        ),
+        encoding="utf-8",
+    )
+    (archive / "backlog_done.md").write_text(
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        + "".join(
+            f"| Alta | {ticket} | archivado | scope | {state} | - | test | - |\n"
+            for ticket, state in archived
+        )
+        + "".join(extra_archive),
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("vivo", "vivo"),
+        ("vivo_y_archivado", "vivo"),
+        ("completed", "completed"),
+        ("superseded", "otro"),
+        ("mezcla", "otro"),
+        ("primera_celda", "otro"),
+        ("ausente", "ausente"),
+    ],
+    ids=[
+        "vivo",
+        "vivo_y_archivado",
+        "completed",
+        "superseded",
+        "mezcla",
+        "primera_celda",
+        "ausente",
+    ],
+)
+def test_276d_d05_estado(tmp_path: Path, case: str, expected: str) -> None:
+    """Before: el ticket aparece en una combinacion controlada de celdas y estados.
+    During: calcula ticket_state contra backlog.md y backlog_done.md reales.
+    After: devuelve exactamente el estado canonico esperado para el caso.
+    """
+    ticket = "WOT-2026-100a"
+    live = ()
+    archived = ()
+    extra = ()
+    if case == "vivo":
+        live = (ticket,)
+    elif case == "vivo_y_archivado":
+        live = (ticket,)
+        archived = ((ticket, "completed"),)
+    elif case == "completed":
+        archived = ((ticket, "completed"),)
+    elif case == "superseded":
+        archived = ((ticket, "superseded"),)
+    elif case == "mezcla":
+        archived = ((ticket, "completed"), (ticket, "superseded"))
+    elif case == "primera_celda":
+        extra = (f"| {ticket} | completed | nota |\n",)
+    else:
+        extra = (
+            f"| Alta | otro-id | titulo {ticket} | scope | completed | - | test | - |\n",
+            f"prosa {ticket} suelta\n",
+        )
+    destination = _276d_state_fixture(tmp_path, live, archived, extra)
+    result = od.ticket_state(ticket, destination)
+    assert result == expected, f"d-05 estado: {case} -> {result}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["sin_backlog", "sin_archivo", "no_utf8"],
+    ids=["sin_backlog", "sin_archivo", "no_utf8"],
+)
+def test_276d_d05_ilegible(tmp_path: Path, case: str) -> None:
+    """Before: falta uno de los ficheros de backlog o contiene bytes invalidos.
+    During: elimina o corrompe el fichero y consulta ticket_state.
+    After: devuelve None para distinguir lectura ilegible de ticket ausente.
+    """
+    destination = _276d_state_fixture(tmp_path, ("WOT-2026-100a",))
+    collaboration = destination / ".agent" / "collaboration"
+    if case == "sin_backlog":
+        (collaboration / "_archive" / "backlog_done.md").write_text(
+            "| Alta | WOT-2026-100a | archivado | scope | completed | - | test | - |\n",
+            encoding="utf-8",
+        )
+        (collaboration / "backlog.md").unlink()
+    elif case == "sin_archivo":
+        (collaboration / "_archive" / "backlog_done.md").unlink()
+    else:
+        (collaboration / "backlog.md").write_bytes(b"\xff")
+    result = od.ticket_state("WOT-2026-100a", destination)
+    assert result is None, f"d-05 ilegible: {case} -> {result}"
+
+
 def test_measure_conditions_ignora_en_curso(tmp_path: Path):
     archive = tmp_path / ".agent" / "collaboration" / "_archive"
     archive.mkdir(parents=True)

@@ -6,12 +6,78 @@ import datetime as dt
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from scripts.flight import registrar_od
+
+
+def _276d_row(identifier: str = "OD-01", **changes) -> dict:
+    """Before: se recibe un id y cambios opcionales para una obligacion.
+    During: construye una fila abierta con referencias y campos de prueba.
+    After: devuelve un diccionario independiente listo para serializar.
+    """
+    row = {
+        "id": identifier,
+        "estado": "PENDIENTE",
+        "que": "hacer",
+        "condicion_medible": "usuario",
+        "backlog_ref": "TR-784",
+    }
+    row.update(changes)
+    return row
+
+
+def _276d_fixture(
+    tmp_path: Path,
+    rows: list[dict],
+    live: tuple[str, ...] = ("WOT-2026-100a",),
+    archived: tuple[tuple[str, str], ...] = (),
+) -> tuple[Path, Path]:
+    """Before: tmp_path es una carpeta temporal vacia.
+    During: crea registro, backlog y archivo con tablas de ocho columnas.
+    After: devuelve el destino y el registro como ficheros reales.
+    """
+    collaboration = tmp_path / ".agent" / "collaboration"
+    archive = collaboration / "_archive"
+    archive.mkdir(parents=True)
+    backlog = (
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        + "".join(
+            f"| Alta | {ticket} | titulo | scope | pending | - | test | - |\n"
+            for ticket in live
+        )
+    )
+    (collaboration / "backlog.md").write_text(backlog, encoding="utf-8")
+    done = (
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        + "".join(
+            f"| Alta | {ticket} | archivado | scope | {state} | - | test | - |\n"
+            for ticket, state in archived
+        )
+    )
+    (archive / "backlog_done.md").write_text(done, encoding="utf-8")
+    record_dir = tmp_path / ".agent" / "runtime" / "flight" / "v"
+    record_dir.mkdir(parents=True)
+    record = record_dir / "OBLIGACIONES_DIFERIDAS_test.jsonl"
+    record.write_bytes(
+        b"".join(json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in rows)
+    )
+    return tmp_path, record
+
+
+def _276d_clean(record: Path) -> bool:
+    """Before: record vive en la carpeta temporal del caso.
+    During: enumera los nombres que quedaron junto al registro.
+    After: solo queda el registro, sin temporales ni cerrojo.
+    """
+    return sorted(item.name for item in record.parent.iterdir()) == [record.name]
 
 
 def _record(tmp_path: Path) -> Path:
@@ -557,3 +623,283 @@ def test_582b_paridad_formato_ticket() -> None:
     """
     ticket_pattern = registrar_od.od.CONDICION_RE.pattern.rsplit("|ticket:", 1)[1]
     assert ticket_pattern == registrar_od.BACKLOG_REF_RE.pattern
+
+
+def test_276d_d01_cambia_solo_su_linea(tmp_path: Path) -> None:
+    """Before: el registro mezcla CRLF, claves desordenadas y una linea sin salto.
+    During: enlaza OD-01 con un ticket vivo y examina bytes y rastro.
+    After: solo cambia la linea elegida y el directorio queda limpio.
+    """
+    first = b'{"id": "OD-09",  "z": 1, "a": "\xc3\xb1", "estado": "HECHA"}\r\n'
+    second = (
+        json.dumps(_276d_row(backlog_ref="TR-784"), sort_keys=False).encode() + b"\r\n"
+    )
+    third = json.dumps(_276d_row("OD-02"), sort_keys=False).encode()
+    before = first + second + third
+    destination, record = _276d_fixture(tmp_path, [])
+    record.write_bytes(before)
+    result = registrar_od.link_ticket(
+        record, destination, "OD-01", "WOT-2026-100a", "CO"
+    )
+    assert result == 0, f"d-01 rc: {result}"
+    lines_before = before.split(b"\n")
+    lines_after = record.read_bytes().split(b"\n")
+    row = json.loads(lines_after[1])
+    enlace = row["enlaces"][0]
+    assert (
+        lines_after[0] == lines_before[0]
+        and lines_after[2] == lines_before[2]
+        and len(lines_after) == len(lines_before)
+    ), f"d-01 ajenas: {lines_after!r}"
+    assert lines_after[1].endswith(b"\r"), f"d-01 final: {lines_after[1]!r}"
+    assert (
+        row["backlog_ref"] == "WOT-2026-100a"
+        and "cierra_con_ticket" not in row
+        and enlace["antes"] == {"backlog_ref": "TR-784", "cierra_con_ticket": None}
+        and enlace["por"] == "CO"
+        and enlace["cuando"].endswith("Z")
+        and dt.datetime.strptime(enlace["cuando"], "%Y-%m-%dT%H:%M:%SZ")
+        and len(row["enlaces"]) == 1
+    ), f"d-01 rastro: {row!r}"
+    assert _276d_clean(record), (
+        f"d-01 limpio: {sorted(item.name for item in record.parent.iterdir())}"
+    )
+
+
+def test_276d_d01_repetir_no_escribe(tmp_path: Path) -> None:
+    """Before: existe una fila ya enlazada con el mismo ticket.
+    During: repite el enlace con otro autor y compara los bytes.
+    After: ambas operaciones son exitosas y la repeticion no escribe.
+    """
+    destination, record = _276d_fixture(tmp_path, [_276d_row()])
+    first = registrar_od.link_ticket(
+        record, destination, "OD-01", "WOT-2026-100a", "CO"
+    )
+    before = record.read_bytes()
+    second = registrar_od.link_ticket(
+        record, destination, "OD-01", "WOT-2026-100a", "OTRA"
+    )
+    assert first == 0 and second == 0, f"d-01 rc: {first}, {second}"
+    assert record.read_bytes() == before, f"d-01 repetir: {record.read_bytes()!r}"
+    assert _276d_clean(record), (
+        f"d-01 limpio: {sorted(item.name for item in record.parent.iterdir())}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "prosa",
+        "depende",
+        "archivado",
+        "mal_escrito",
+        "autor_vacio",
+        "cerrada",
+        "inexistente",
+        "repetido",
+    ],
+    ids=[
+        "prosa",
+        "depende",
+        "archivado",
+        "mal_escrito",
+        "autor_vacio",
+        "cerrada",
+        "inexistente",
+        "repetido",
+    ],
+)
+def test_276d_d02_rechaza(tmp_path: Path, case: str) -> None:
+    """Before: cada variante impide enlazar una obligacion abierta.
+    During: prepara el defecto y llama a link_ticket sin permitir escritura.
+    After: devuelve uno, conserva bytes y no deja temporales.
+    """
+    rows = [_276d_row()]
+    live = ["WOT-2026-100a"]
+    archived = []
+    ticket = "WOT-2026-100a"
+    identifier = "OD-01"
+    author = "CO"
+    if case in {"prosa", "depende"}:
+        ticket = "WOT-2026-999a"
+    elif case == "archivado":
+        archived.append(("WOT-2026-200a", "completed"))
+        ticket = "WOT-2026-200a"
+    elif case == "mal_escrito":
+        live.append("WOT_276d")
+        ticket = "WOT_276d"
+    elif case == "autor_vacio":
+        author = "   "
+    elif case == "cerrada":
+        rows = [_276d_row(estado="HECHA")]
+    elif case == "inexistente":
+        identifier = "OD-77"
+    else:
+        rows = [_276d_row(), _276d_row()]
+    destination, record = _276d_fixture(tmp_path, rows, tuple(live), tuple(archived))
+    if case == "prosa":
+        (destination / ".agent/collaboration/backlog.md").write_text(
+            (destination / ".agent/collaboration/backlog.md")
+            .read_text(encoding="utf-8")
+            .replace("titulo", "titulo WOT-2026-999a"),
+            encoding="utf-8",
+        )
+    if case == "depende":
+        (destination / ".agent/collaboration/backlog.md").write_text(
+            (destination / ".agent/collaboration/backlog.md")
+            .read_text(encoding="utf-8")
+            .replace("| - | test |", "| WOT-2026-999a | test |"),
+            encoding="utf-8",
+        )
+    before = record.read_bytes()
+    result = registrar_od.link_ticket(record, destination, identifier, ticket, author)
+    assert result == 1, f"d-02 rc: {result}"
+    assert record.read_bytes() == before, f"d-02 escribe: {record.read_bytes()!r}"
+    assert _276d_clean(record), (
+        f"d-02 limpio: {sorted(item.name for item in record.parent.iterdir())}"
+    )
+
+
+def test_276d_d02_linea_elige_solo_esa(tmp_path: Path) -> None:
+    """Before: dos filas abiertas comparten id en lineas fisicas distintas.
+    During: selecciona la tercera linea y la enlaza con resuelve.
+    After: la segunda queda igual y solo la tercera recibe la marca.
+    """
+    destination, record = _276d_fixture(tmp_path, [])
+    first = b"\n"
+    second = json.dumps(_276d_row()).encode() + b"\n"
+    third = json.dumps(_276d_row()).encode() + b"\n"
+    record.write_bytes(first + second + third)
+    before_second = second[:-1]
+    result = registrar_od.link_ticket(
+        record, destination, "OD-01", "WOT-2026-100a", "CO", resolves=True, line=3
+    )
+    lines = record.read_bytes().split(b"\n")
+    assert result == 0, f"d-02 rc: {result}"
+    assert lines[1] == before_second, f"d-02 linea: {lines[1]!r}"
+    assert json.loads(lines[2])["cierra_con_ticket"] == "WOT-2026-100a", (
+        f"d-02 linea: {lines[2]!r}"
+    )
+
+
+def test_276d_d03_la_marca_es_la_del_ultimo_enlace(tmp_path: Path) -> None:
+    """Before: una obligacion abierta puede recibir enlaces sucesivos.
+    During: primero la marca como resolutoria y despues la enlaza sin resolver.
+    After: queda el ultimo ticket, sin marca vieja y con dos entradas de historial.
+    """
+    destination, record = _276d_fixture(
+        tmp_path, [_276d_row()], ("WOT-2026-100a", "WOT-2026-200a")
+    )
+    assert (
+        registrar_od.link_ticket(
+            record, destination, "OD-01", "WOT-2026-100a", "CO", resolves=True
+        )
+        == 0
+    ), "d-03 pone: no se puso la marca"
+    first_row = json.loads(record.read_text(encoding="utf-8"))
+    assert first_row["cierra_con_ticket"] == "WOT-2026-100a", (
+        f"d-03 pone: {first_row!r}"
+    )
+    assert (
+        registrar_od.link_ticket(record, destination, "OD-01", "WOT-2026-200a", "OTRA")
+        == 0
+    ), "d-03 quita: no se cambio el enlace"
+    row = json.loads(record.read_text(encoding="utf-8"))
+    assert row["backlog_ref"] == "WOT-2026-200a" and "cierra_con_ticket" not in row, (
+        f"d-03 quita: {row!r}"
+    )
+    assert len(row["enlaces"]) == 2 and row["enlaces"][1]["antes"] == {
+        "backlog_ref": "WOT-2026-100a",
+        "cierra_con_ticket": "WOT-2026-100a",
+    }, f"d-03 rastro: {row!r}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["u2028", "u0085", "no_objeto", "replace", "cerrojo"],
+    ids=["u2028", "u0085", "no_objeto", "replace", "cerrojo"],
+)
+def test_276d_d04_un_fallo_no_escribe(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: una entrada o el sistema de archivos contiene un fallo controlado.
+    During: intenta enlazar y conserva una copia exacta del registro.
+    After: devuelve dos, no escribe y deja el cerrojo ajeno cuando corresponde.
+    """
+    destination, record = _276d_fixture(tmp_path, [_276d_row()])
+    if case == "u2028":
+        record.write_bytes(json.dumps(_276d_row(que="a\u2028b")).encode() + b"\n")
+    elif case == "no_objeto":
+        record.write_bytes(record.read_bytes() + b"[1]\n")
+    before = record.read_bytes()
+    if case == "u0085":
+        result = registrar_od.link_ticket(
+            record, destination, "OD-01", "WOT-2026-100a", "a\u0085b", resolves=True
+        )
+    elif case == "replace":
+        monkeypatch.setattr(
+            registrar_od.os,
+            "replace",
+            lambda *_args: (_ for _ in ()).throw(OSError("replace failed")),
+        )
+        result = registrar_od.link_ticket(
+            record, destination, "OD-01", "WOT-2026-100a", "CO", resolves=True
+        )
+    elif case == "cerrojo":
+        lock = record.with_name(record.name + ".lock")
+        lock.write_text("", encoding="utf-8")
+        monkeypatch.setattr(registrar_od, "STALE_LOCK_SECONDS", float("inf"))
+        result = registrar_od.link_ticket(
+            record, destination, "OD-01", "WOT-2026-100a", "CO", resolves=True
+        )
+    else:
+        result = registrar_od.link_ticket(
+            record, destination, "OD-01", "WOT-2026-100a", "CO", resolves=True
+        )
+    assert result == 2, f"d-04 rc: {result}"
+    assert record.read_bytes() == before, f"d-04 escribe: {record.read_bytes()!r}"
+    if case == "cerrojo":
+        assert sorted(item.name for item in record.parent.iterdir()) == sorted(
+            [record.name, record.name + ".lock"]
+        ), f"d-04 limpio: {sorted(item.name for item in record.parent.iterdir())}"
+    else:
+        assert _276d_clean(record), (
+            f"d-04 limpio: {sorted(item.name for item in record.parent.iterdir())}"
+        )
+
+
+def test_276d_d10_la_orden_por_su_ruta(tmp_path: Path) -> None:
+    """Before: la orden se ejecuta desde una carpeta que no es el repositorio.
+    During: invoca registrar_od.py por su ruta y sin PYTHONPATH heredado.
+    After: el proceso termina cero y deja la marca resolutoria solicitada.
+    """
+    destination, record = _276d_fixture(tmp_path, [_276d_row()])
+    other = tmp_path / "otra"
+    other.mkdir()
+    command = [
+        sys.executable,
+        "-B",
+        str(Path(registrar_od.__file__).resolve()),
+        "link-ticket",
+        "--registro",
+        str(record),
+        "--project-root",
+        str(destination),
+        "--id",
+        "OD-01",
+        "--ticket",
+        "WOT-2026-100a",
+        "--por",
+        "CO",
+        "--resuelve",
+    ]
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    result = subprocess.run(command, cwd=other, env=env, capture_output=True, text=True)
+    row = json.loads(record.read_text(encoding="utf-8"))
+    assert result.returncode == 0, (
+        f"d-10 rc: {result.returncode}, stderr={result.stderr}"
+    )
+    assert (
+        row["cierra_con_ticket"] == "WOT-2026-100a"
+        and row["backlog_ref"] == "WOT-2026-100a"
+    ), f"d-10 marca: {row!r}"

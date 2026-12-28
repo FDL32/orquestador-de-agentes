@@ -1529,6 +1529,54 @@ def _run_push_verification(  # noqa: C901
     }
 
 
+def _close_linked_obligations(
+    record: Path, rows: list[dict[str, Any]], project_root: Path
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Before: ``rows`` son las filas ya leidas de ``record``.
+    During: cierra las marcadas cuyo ticket consta completado y revisa las abiertas.
+    After: devuelve las filas vigentes y los avisos; nunca bloquea el cierre.
+    """
+    notices: list[str] = []
+    is_open = [
+        row for row in rows if od.normalized_state(row) in {"PENDIENTE", "EN_CURSO"}
+    ]
+    if any(row.get("cierra_con_ticket") for row in is_open):
+        try:
+            path = Path(__file__).resolve().with_name("registrar_od.py")
+            spec = importlib.util.spec_from_file_location("_close_registrar_od", path)
+            if spec is None or spec.loader is None:
+                raise ImportError("no se pudo cargar registrar_od.py")
+            registrar_od = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(registrar_od)
+            closed = registrar_od.close_resolved(record, project_root)
+            notices += [
+                f"AVISO OB: {item} HECHA, su ticket se completo" for item in closed
+            ]
+            rows = od.read_rows(record)
+        except (ImportError, OSError, ValueError) as exc:
+            notices.append(f"AVISO OB: no se cerro ninguna obligacion enlazada: {exc}")
+    unread = False
+    states: dict[str, str | None] = {}
+    for row in rows:
+        ticket = str(row.get("backlog_ref") or "")
+        if not ticket or od.normalized_state(row) not in {"PENDIENTE", "EN_CURSO"}:
+            continue
+        if ticket not in states:
+            states[ticket] = od.ticket_state(ticket, project_root)
+        status = states[ticket]
+        unread = unread or status is None
+        if status not in {None, "vivo"}:
+            notices.append(
+                f"AVISO OB: {row.get('id', '<sin-id>')} sigue abierta y {ticket} esta "
+                f"{status}: cierrala con registrar_od.py set-state o enlazala con link-ticket"
+            )
+    if unread:
+        notices.append(
+            "AVISO OB: backlog.md o su archivo ilegible; enlaces no comprobados"
+        )
+    return rows, notices
+
+
 def _run_obligations_barrier(  # noqa: C901 - gate legacy + opt-in explicito
     context: PhaseContext, state: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -1549,6 +1597,9 @@ def _run_obligations_barrier(  # noqa: C901 - gate legacy + opt-in explicito
             "output": "OB NO MEDIDO: registro ausente, duplicado o ilegible",
             "reason": "NO_MEDIDO",
         }
+    rows, notices = _close_linked_obligations(record, rows, context.project_root)
+    for notice in notices:
+        print(notice, file=sys.stderr)
     cierre_vuelo = state is not None and state.get("cierre_vuelo")
     if cierre_vuelo:
         proposed_states = {"PENDIENTE", "EN_CURSO"}
@@ -1642,7 +1693,7 @@ def _run_obligations_barrier(  # noqa: C901 - gate legacy + opt-in explicito
     return {
         "verdict": "GREEN",
         "rc": 0,
-        "output": "OB GREEN: sin obligaciones incumplidas",
+        "output": "\n".join(["OB GREEN: sin obligaciones incumplidas", *notices]),
     }
 
 

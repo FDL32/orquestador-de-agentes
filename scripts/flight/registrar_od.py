@@ -218,6 +218,176 @@ def set_state(
                 pass
 
 
+OPEN_STATES = {"PENDIENTE", "EN_CURSO"}
+LINK_FIELDS = ("backlog_ref", "cierra_con_ticket")
+
+
+def _utc_now() -> str:
+    """Before: no se necesita una hora local para el registro.
+    During: obtiene la hora actual en UTC y la formatea con sufijo Z.
+    After: devuelve una marca ISO de segundos que representa UTC.
+    """
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _rewrite(path: Path, change: Any) -> int:
+    """Before: ``change`` recibe numero de linea y fila, y devuelve una fila o None.
+    During: mantiene el cerrojo y reemplaza solo las lineas que cambian.
+    After: devuelve el numero cambiado y conserva intactas las demas lineas.
+    """
+    lock, fd = _locked(path)
+    os.close(fd)
+    try:
+        od.read_rows(path)
+        lines = path.read_bytes().split(b"\n")
+        changed = 0
+        for index, raw in enumerate(lines):
+            if not raw.strip():
+                continue
+            row = change(index + 1, json.loads(raw))
+            if row is None:
+                continue
+            text = json.dumps(row, ensure_ascii=False, sort_keys=True)
+            if len(text.splitlines()) != 1:
+                raise ValueError("el registro quedaria ilegible")
+            lines[index] = text.encode("utf-8") + (
+                b"\r" if raw.endswith(b"\r") else b""
+            )
+            changed += 1
+        if changed:
+            handle, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                with os.fdopen(handle, "wb") as stream:
+                    stream.write(b"\n".join(lines))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(name, path)
+            except Exception:
+                Path(name).unlink(missing_ok=True)
+                raise
+        return changed
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+def link_ticket(
+    path: Path,
+    project_root: Path,
+    identifier: str,
+    ticket: str,
+    author: str,
+    *,
+    resolves: bool = False,
+    line: int | None = None,
+) -> int:
+    """Before: ``identifier`` es una obligacion abierta y ``ticket`` una fila viva.
+    During: valida ambos registros y anade el enlace y su historial.
+    After: devuelve rc 0 si enlaza, 1 si rechaza o 2 si no puede leer o escribir.
+    """
+    try:
+        od.read_rows(path)
+        rows = [
+            (number, json.loads(raw))
+            for number, raw in enumerate(path.read_bytes().split(b"\n"), 1)
+            if raw.strip()
+        ]
+        found = [
+            number
+            for number, row in rows
+            if row.get("id") == identifier
+            and od.normalized_state(row) in OPEN_STATES
+            and line in (None, number)
+        ]
+        if len(found) != 1:
+            if not found:
+                print(
+                    f"{identifier}: no hay ninguna abierta con ese id y linea",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"{identifier}: hay varias abiertas en las lineas {found}; "
+                    "usa --linea",
+                    file=sys.stderr,
+                )
+            return 1
+        if (
+            not author.strip()
+            or not _is_valid_backlog_ref(ticket)
+            or od.ticket_state(ticket, project_root) != "vivo"
+        ):
+            print(
+                f"{ticket}: no es un ticket con fila viva, o falta --por",
+                file=sys.stderr,
+            )
+            return 1
+
+        def change(number: int, row: dict[str, Any]) -> dict[str, Any] | None:
+            """Before: ``number`` y ``row`` proceden de la linea bajo cerrojo.
+            During: aplica el enlace solicitado solo a la linea elegida.
+            After: devuelve la fila actualizada o None para las demas lineas.
+            """
+            if number != found[0]:
+                return None
+            if (
+                row.get("id") != identifier
+                or od.normalized_state(row) not in OPEN_STATES
+            ):
+                raise ValueError("el registro ha cambiado")
+            before = {key: row.get(key) for key in LINK_FIELDS}
+            after = {
+                "backlog_ref": ticket,
+                "cierra_con_ticket": ticket if resolves else None,
+            }
+            if before == after:
+                return None
+            row.update(after)
+            if not resolves:
+                del row["cierra_con_ticket"]
+            row["enlaces"] = [
+                *(row.get("enlaces") or []),
+                {"antes": before, "por": author, "cuando": _utc_now()},
+            ]
+            return row
+
+        _rewrite(path, change)
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"no se ha escrito: {exc}", file=sys.stderr)
+        return 2
+
+
+def close_resolved(path: Path, project_root: Path) -> list[str]:
+    """Before: ``path`` es el registro y ``project_root`` el destino.
+    During: pasa a HECHA las abiertas cuyo ticket marcado consta completado.
+    After: devuelve los ids cerrados y propaga cualquier fallo sin escribir a medias.
+    """
+    closed: list[str] = []
+
+    def change(_number: int, row: dict[str, Any]) -> dict[str, Any] | None:
+        """Before: ``row`` es una fila del registro bajo cerrojo.
+        During: comprueba la marca resolutoria y actualiza las filas completadas.
+        After: devuelve la fila HECHA o None si no corresponde cerrarla.
+        """
+        ticket = row.get("cierra_con_ticket")
+        if (
+            not ticket
+            or od.normalized_state(row) not in OPEN_STATES
+            or od.ticket_state(ticket, project_root) != "completed"
+        ):
+            return None
+        closed.append(str(row.get("id")))
+        row["estado"] = "HECHA"
+        row["motivo"] = f"HECHA: {ticket} completado; cierre automatico {_utc_now()}"
+        return row
+
+    _rewrite(path, change)
+    return closed
+
+
 def migrate(
     path: Path, project_root: Path, motor_root: Path, repo_roots: dict[str, Path]
 ) -> int:
@@ -263,7 +433,7 @@ def migrate(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Before: CLI selecciona add, set-state o migrate.
+    """Before: CLI selecciona add, set-state, migrate o link-ticket.
     During: delega en la operación atómica correspondiente.
     After: propaga su código de salida.
     """
@@ -285,7 +455,25 @@ def main(argv: list[str] | None = None) -> int:
     migrate_parser.add_argument("--project-root", type=Path, required=True)
     migrate_parser.add_argument("--motor-root", type=Path, required=True)
     migrate_parser.add_argument("--repo-root", action="append", default=[])
+    link_parser = sub.add_parser("link-ticket")
+    link_parser.add_argument("--registro", type=Path, required=True)
+    link_parser.add_argument("--project-root", type=Path, required=True)
+    link_parser.add_argument("--id", required=True)
+    link_parser.add_argument("--linea", type=int)
+    link_parser.add_argument("--ticket", required=True)
+    link_parser.add_argument("--por", required=True)
+    link_parser.add_argument("--resuelve", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "link-ticket":
+        return link_ticket(
+            args.registro,
+            args.project_root,
+            args.id,
+            args.ticket,
+            args.por,
+            resolves=args.resuelve,
+            line=args.linea,
+        )
     if args.command == "add":
         values = {field: getattr(args, field) for field in NEW_FIELDS}
         values["backlog_ref"] = args.backlog_ref
