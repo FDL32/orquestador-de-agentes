@@ -27,8 +27,6 @@ from scripts.prefix_resolver import (
 
 
 _KNOWN_SITES = {
-    ("scripts/flight/build_ticket.py", "_clone_at_tip"): (1, "g-01/g-02"),
-    ("scripts/flight/start_ticket.py", "_clone_at_tip"): (1, "g-01/g-02"),
     ("scripts/flight/nightly_copy.py", "copia_repo"): (1, "480u; test_nightly_copy.py"),
     ("scripts/flight/nightly_copy.py", "recupera"): (1, "480u; test_nightly_copy.py"),
     ("scripts/probe_landed_guard_unpushed.py", "build_repo"): (2, "g-01"),
@@ -122,30 +120,6 @@ def _make_repo(root: Path, name: str) -> tuple[Path, str]:
     return repo, _git_ok(["rev-parse", "HEAD"], repo)
 
 
-def _add_commit(repo: Path, name: str, content: str) -> str:
-    """Add one explicitly identified commit to a toy repository.
-
-    Before: repo is an existing toy checkout and name is a relative file name.
-    During: writes, stages, and commits the requested content using -c identity.
-    After: returns the new HEAD hash.
-    """
-    (repo / name).write_text(content, encoding="utf-8")
-    _git_ok(["add", "-A"], repo)
-    _git_ok(
-        [
-            "-c",
-            "user.name=Toy User",
-            "-c",
-            "user.email=toy@example.com",
-            "commit",
-            "-m",
-            name,
-        ],
-        repo,
-    )
-    return _git_ok(["rev-parse", "HEAD"], repo)
-
-
 def _foreign_snapshot(repo: Path) -> dict[str, Any]:
     """Capture the foreign repository bytes and Git-visible state.
 
@@ -190,16 +164,14 @@ def _set_redirecting_env(monkeypatch: pytest.MonkeyPatch, foreign: Path) -> None
 
 
 def _import_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Import the four route-launched modules after isolating sys.path mutation.
+    """Import the two probe modules after isolating sys.path mutation.
 
     Before: monkeypatch is active and module imports have not been performed by this test.
     During: copies sys.path before importing modules that bootstrap their repository root.
-    After: returns the four modules keyed by their source basename.
+    After: returns the two probes keyed by their source basename.
     """
     monkeypatch.setattr(sys, "path", list(sys.path))
     return {
-        "build": importlib.import_module("scripts.flight.build_ticket"),
-        "start": importlib.import_module("scripts.flight.start_ticket"),
         "landed": importlib.import_module("scripts.probe_landed_guard_unpushed"),
         "ascension": importlib.import_module("scripts.probe_sandbox_git_ascension"),
     }
@@ -885,34 +857,23 @@ def _set_two_redirecting_vars(monkeypatch: pytest.MonkeyPatch, foreign: Path) ->
 
 @pytest.mark.parametrize(
     "site",
-    ["build_clone", "start_clone", "build_repo", "build_parent", "build_fixture"],
-    ids=["build_clone", "start_clone", "build_repo", "build_parent", "build_fixture"],
+    ["build_repo", "build_parent", "build_fixture"],
+    ids=["build_repo", "build_parent", "build_fixture"],
 )
 def test_201c_g01_foreign_repository_is_unchanged(
     site: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Prove each Python site creates or uses its requested repo, not the foreign one.
 
-    Before: two complete toy repos are created before GIT_DIR and GIT_INDEX_FILE are set.
+    Before: a complete foreign toy repo is created before GIT_DIR and GIT_INDEX_FILE are set.
     During: invokes the selected production helper and compares the foreign state snapshot.
     After: the foreign repo is byte/state-identical and the requested result has its own Git state.
     """
     modules = _import_modules(monkeypatch)
     foreign, _ = _make_repo(tmp_path, "foreign")
-    source, tip = _make_repo(tmp_path, "source")
     before = _foreign_snapshot(foreign)
     _set_two_redirecting_vars(monkeypatch, foreign)
-    if site == "build_clone":
-        clone = tmp_path / "build-clone"
-        modules["build"]._clone_at_tip(subprocess.run, source, clone, tip)
-        assert (clone / ".git").is_dir()
-        assert _git_ok(["rev-parse", "HEAD"], clone) == tip
-    elif site == "start_clone":
-        clone = tmp_path / "start-clone"
-        modules["start"]._clone_at_tip(subprocess.run, source, clone, tip)
-        assert (clone / ".git").is_dir()
-        assert _git_ok(["rev-parse", "HEAD"], clone) == tip
-    elif site == "build_repo":
+    if site == "build_repo":
         repo, sha = modules["landed"].build_repo(tmp_path / "landed")
         assert (repo / ".git").is_dir()
         assert _git_ok(["cat-file", "-e", f"{sha}^{{commit}}"], repo) == ""
@@ -937,39 +898,13 @@ def test_201c_g01_foreign_repository_is_unchanged(
     assert _foreign_snapshot(foreign) == before
 
 
-def test_201c_g02_existing_clones_are_refreshed_without_foreign_mutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Prove both clone helpers refresh an existing checkout under hostile vars.
-
-    Before: source and foreign repos plus an old-tip clone are complete before env mutation.
-    During: adds a source tip, invokes both production clone helpers on existing directories.
-    After: both clones point to the new tip and the foreign snapshot is unchanged.
-    """
-    modules = _import_modules(monkeypatch)
-    foreign, _ = _make_repo(tmp_path, "foreign")
-    source, _ = _make_repo(tmp_path, "source")
-    old_clone_build = tmp_path / "old-build"
-    old_clone_start = tmp_path / "old-start"
-    _git_ok(["clone", "--no-hardlinks", str(source), str(old_clone_build)])
-    _git_ok(["clone", "--no-hardlinks", str(source), str(old_clone_start)])
-    tip = _add_commit(source, "three.txt", "three\n")
-    before = _foreign_snapshot(foreign)
-    _set_two_redirecting_vars(monkeypatch, foreign)
-    modules["build"]._clone_at_tip(subprocess.run, source, old_clone_build, tip)
-    modules["start"]._clone_at_tip(subprocess.run, source, old_clone_start, tip)
-    assert _git_ok(["rev-parse", "HEAD"], old_clone_build) == tip
-    assert _git_ok(["rev-parse", "HEAD"], old_clone_start) == tip
-    assert _foreign_snapshot(foreign) == before
-
-
 def test_201c_g03_only_the_ten_repo_substituting_names_are_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Prove every routed subprocess receives exactly the intended env difference.
 
-    Before: a foreign toy repo and all fake-runner directories exist before ten vars are set.
-    During: records both clone modes, a non-Git start command, and both probe entry points.
+    Before: a foreign toy repo exists before the ten vars are set.
+    During: records both probe entry points.
     After: every env equals os.environ minus the ten names and os.environ itself is unchanged.
     """
     modules = _import_modules(monkeypatch)
@@ -978,118 +913,21 @@ def test_201c_g03_only_the_ten_repo_substituting_names_are_removed(
     expected = dict(os.environ)
     for name in _GIT_REPO_SUBSTITUTING_ENV:
         expected.pop(name, None)
-    new_build_calls: list[tuple[list[str], dict[str, str] | None]] = []
-    new_start_calls: list[tuple[list[str], dict[str, str] | None]] = []
-    existing_build_calls: list[tuple[list[str], dict[str, str] | None]] = []
-    existing_start_calls: list[tuple[list[str], dict[str, str] | None]] = []
-    start_calls: list[tuple[list[str], dict[str, str] | None]] = []
     probe_calls: list[tuple[list[str], dict[str, str] | None]] = []
     before_env = dict(os.environ)
-    modules["build"]._clone_at_tip(
-        _fake_runner(new_build_calls, tip), foreign, tmp_path / "build-new", tip
-    )
-    modules["start"]._clone_at_tip(
-        _fake_runner(new_start_calls, tip), foreign, tmp_path / "start-new", tip
-    )
-    (tmp_path / "build-existing").mkdir()
-    (tmp_path / "start-existing").mkdir()
-    modules["build"]._clone_at_tip(
-        _fake_runner(existing_build_calls, tip),
-        foreign,
-        tmp_path / "build-existing",
-        tip,
-    )
-    modules["start"]._clone_at_tip(
-        _fake_runner(existing_start_calls, tip),
-        foreign,
-        tmp_path / "start-existing",
-        tip,
-    )
-    modules["start"]._run(
-        _fake_runner(start_calls, tip), ["echo", "marker"], cwd=tmp_path
-    )
     monkeypatch.setattr(
         modules["landed"].subprocess, "run", _fake_runner(probe_calls, tip)
     )
     modules["landed"].run(["echo", "marker"])
     modules["ascension"]._git("status", cwd=tmp_path)
-    expected_commands = {
-        "build-new": [
-            [
-                "git",
-                "clone",
-                "--no-hardlinks",
-                str(foreign),
-                str(tmp_path / "build-new"),
-            ],
-            ["git", "-C", str(tmp_path / "build-new"), "fetch", str(foreign)],
-            ["git", "-C", str(tmp_path / "build-new"), "checkout", "--detach", tip],
-            ["git", "-C", str(tmp_path / "build-new"), "rev-parse", "HEAD"],
-        ],
-        "start-new": [
-            [
-                "git",
-                "clone",
-                "--no-hardlinks",
-                str(foreign),
-                str(tmp_path / "start-new"),
-            ],
-            ["git", "-C", str(tmp_path / "start-new"), "checkout", "--detach", tip],
-            ["git", "-C", str(tmp_path / "start-new"), "rev-parse", "HEAD"],
-        ],
-        "build-existing": [
-            ["git", "-C", str(tmp_path / "build-existing"), "fetch", str(foreign)],
-            [
-                "git",
-                "-C",
-                str(tmp_path / "build-existing"),
-                "checkout",
-                "--detach",
-                tip,
-            ],
-            ["git", "-C", str(tmp_path / "build-existing"), "rev-parse", "HEAD"],
-        ],
-        "start-existing": [
-            ["git", "-C", str(tmp_path / "start-existing"), "fetch", str(foreign)],
-            [
-                "git",
-                "-C",
-                str(tmp_path / "start-existing"),
-                "checkout",
-                "--detach",
-                tip,
-            ],
-            ["git", "-C", str(tmp_path / "start-existing"), "rev-parse", "HEAD"],
-        ],
-    }
-    recorded = {
-        "build-new": new_build_calls,
-        "start-new": new_start_calls,
-        "build-existing": existing_build_calls,
-        "start-existing": existing_start_calls,
-    }
     # Los asserts no reciben entornos porque pytest los imprimiria con sus claves.
-    for label, entries in recorded.items():
-        commands = [command for command, _env in entries]
-        expected_order = expected_commands[label]
-        assert commands == expected_order, f"orden que falla: {label}"
-    start_commands = [command for command, _env in start_calls]
     probe_commands = [command for command, _env in probe_calls]
-    assert start_commands == [["echo", "marker"]], "orden que falla: start no-git"
     assert len(probe_commands) == 2, "orden que falla: probes"
     assert probe_commands[0] == ["echo", "marker"], "orden que falla: landed.run"
     assert probe_commands[1][-1] == "status", "orden que falla: ascension._git"
-    all_calls = [
-        *new_build_calls,
-        *new_start_calls,
-        *existing_build_calls,
-        *existing_start_calls,
-        *start_calls,
-        *probe_calls,
-    ]
-    anotadas = len(all_calls)
+    anotadas = len(probe_calls)
     assert anotadas > 0, "no se anoto ninguna orden"
-    for label, (command, env) in enumerate(all_calls):
+    for label, (command, env) in enumerate(probe_calls):
         recibido = env is not None
         distintas = sorted(
             name

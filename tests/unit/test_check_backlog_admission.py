@@ -49,14 +49,12 @@ from scripts import (
     validate_batch_dag,
 )
 from scripts.flight import (
-    build_ticket,
     check_latido_alert_wiring,
     check_pilares_views_fresh,
     close_pipeline,
     cola_apta,
     flight_stall_check,
     registry_ops,
-    verify_delivery,
 )
 from scripts.prepush_check import run_backlog_admission_check
 
@@ -184,39 +182,6 @@ STRICT_ID_CONSUMERS = (
         "source": _REPO_ROOT / "scripts/flight/check_latido_alert_wiring.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
         "current_patterns": (r"\d{3}[a-z]{0,2}",),
-    },
-    {
-        "module": "scripts.flight.build_ticket",
-        "attribute": "CURRENT_TICKET_RE",
-        "regex": build_ticket.CURRENT_TICKET_RE,
-        "match": "fullmatch",
-        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
-        "rejected": ("WOT-2026-089zab",),
-        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
-        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
-        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
-    },
-    {
-        "module": "scripts.flight.build_ticket",
-        "attribute": "FOREIGN_TICKET_RE",
-        "regex": build_ticket.FOREIGN_TICKET_RE,
-        "match": "search",
-        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
-        "rejected": ("WOT-2026-089zab",),
-        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
-        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
-        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
-    },
-    {
-        "module": "scripts.flight.build_ticket",
-        "attribute": "build_bundle.ticket fullmatch inline",
-        "regex": None,
-        "match": "source-call-site",
-        "accepted": ("WOT-2026-089za",),
-        "rejected": ("WOT-2026-089zab",),
-        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
-        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
-        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
     },
     {
         "module": "scripts.preflight_flight",
@@ -353,17 +318,6 @@ STRICT_ID_CONSUMERS = (
         "source": _REPO_ROOT / "scripts/flight/flight_stall_check.py",
         "legacy_patterns": (r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])",),
     },
-    {
-        "module": "scripts.flight.verify_delivery",
-        "attribute": "backlog row end match",
-        "regex": None,
-        "match": "production-call",
-        "current_patterns": (r"WOT-\d{4}-\d+[a-z]{1,2}",),
-        "accepted": ("| x | WOT-2026-089za |",),
-        "rejected": ("| x | WOT-2026-089zab |",),
-        "source": _REPO_ROOT / "scripts/flight/verify_delivery.py",
-        "legacy_patterns": (r"WOT-\d{4}-\d+[a-z]",),
-    },
 )
 
 
@@ -438,40 +392,6 @@ def test_277d_d03_im_tr_ticket_accepts_two_letter_slot() -> None:
 def test_277d_d04_im_tr_ticket_rejects_three_and_zero_letters(slot: str) -> None:
     """d-04: fail-closed ante 3+ letras; sin regresion de dominio en 0 letras."""
     assert flight_stall_check._im_tr_ticket({"slot": slot}) is None
-
-
-def test_277d_d05_backlog_row_boundary_recognizes_two_letter_next_ticket(
-    tmp_path: Path,
-) -> None:
-    """d-05: ampliado, el limite de fila reconoce un siguiente ticket de dos letras."""
-    backlog = tmp_path / "backlog.md"
-    backlog.write_text(
-        "| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n"
-        "| x | WOT-2026-089za | FUGA_NO_DEBE_APARECER |\n",
-        encoding="utf-8",
-    )
-    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
-    assert "FUGA_NO_DEBE_APARECER" not in result
-
-
-@pytest.mark.parametrize(
-    "next_row",
-    (
-        "| x | WOT-2026-089zab | FUGA_RESIDUO_DECLARADO |",
-        "| x | WOT-2026-275 | FUGA_RESIDUO_DECLARADO |",
-    ),
-)
-def test_277d_d06_backlog_row_boundary_still_misses_three_and_zero_letter_next_ticket(
-    tmp_path: Path, next_row: str
-) -> None:
-    """d-06: gap preexistente de 3 y 0 letras, declarado como residuo, no se corrige."""
-    backlog = tmp_path / "backlog.md"
-    backlog.write_text(
-        f"| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n{next_row}\n",
-        encoding="utf-8",
-    )
-    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
-    assert "FUGA_RESIDUO_DECLARADO" in result
 
 
 def _consumer_match(entry: dict, value: str):
@@ -588,7 +508,7 @@ def test_277b_b06_consumer_matrix_has_no_silent_divergence(monkeypatch):
     lax_no_change = [
         entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "lax-no-change"
     ]
-    assert len(in_scope) == 22
+    assert len(in_scope) == 18
     assert len(out_of_scope) == 1
     assert len(lax_no_change) == 2
     for entry in STRICT_ID_CONSUMERS:

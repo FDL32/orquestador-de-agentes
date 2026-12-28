@@ -28,7 +28,7 @@ P2.lock=obligatorio
 P2.re_ejecucion=lentes_fallidas_antes_de_retirar
 P2.ttl=solo_clones_futuros_tras_archivo
 P2.clones_actuales=solo_adjudicados_y_archivados
-P2.origen_clones=scripts/flight/start_ticket.py
+P2.origen_clones=ninguna_herramienta_los_crea
 ENTREGABLE.ruta=docs/protocol/rotacion_disco_vuelo.md
 P3.compresion_ntfs=diferida_por_u_r2
 P6.statev2=no_poda_manual
@@ -106,17 +106,17 @@ Frase literal de la clausula: El diseno especifica: clon ligero (git worktree o 
 
 - Mutantes: m-03a en copia borra la ancla P2.archivo=obligatorio, el conteo cae a 0 y la comprobacion FALLA; m-03b en copia cambia el valor de la ancla P2.ttl a aplica_a_todos_los_clones, el valor no coincide y FALLA.
 
-- scripts/flight/start_ticket.py: `_clone_at_tip` L63-83; `git clone --no-hardlinks` L74.
+- Ninguna herramienta del motor crea hoy clones de lente.
 
 ### m-08 Superficie de origen y entregable
 
-Los clones de lente nacen en el origen de arranque del ticket. run_ticket_lenses es un nombre
+Ninguna herramienta del motor crea los clones de lente. run_ticket_lenses es un nombre
 conceptual de dossiers, no un fichero. ensemble_dispatch.py solo resuelve el cwd del lens repo.
 Este documento es el entregable fijo del motor.
 
-Frase literal de la clausula: El diseno declara que los clones de lente nacen en scripts/flight/start_ticket.py (`_clone_at_tip`, lineas 63-83; `git clone --no-hardlinks` en la linea 74; el nombre run_ticket_lenses de los dossiers es conceptual y NO existe como fichero) y que ensemble_dispatch.py solo resuelve el cwd (resolve_lens_repo_root) (N4). El entregable es docs/protocol/rotacion_disco_vuelo.md (ruta fija de esta ficha).
+Frase literal de la clausula: El diseno declara que los clones de lente no los crea ninguna herramienta del motor (el nombre run_ticket_lenses de los dossiers es conceptual y NO existe como fichero) y que ensemble_dispatch.py solo resuelve el cwd (resolve_lens_repo_root) (N4). El entregable es docs/protocol/rotacion_disco_vuelo.md (ruta fija de esta ficha).
 
-- scripts/flight/start_ticket.py: `_clone_at_tip` L63-83; `git clone --no-hardlinks` L74.
+- Ninguna herramienta del motor crea hoy clones de lente.
 - scripts/ensemble_dispatch.py: resolve_lens_repo_root L2211 (def), L2334 (uso).
 - run_ticket_lenses: NO existe como fichero (nombre conceptual de los dossiers).
 
@@ -253,7 +253,7 @@ archivo fuera de P7. La regla de reutilizacion se refleja en estas herramientas 
 |---|---|---|---|---|
 | Documentacion del vuelo | local mientras es citada | copia nocturna en D: (m-13) | por rotacion, 7 diarias y 4 semanales | `nightly_copy.py` y `rotate_archive.py` |
 | Salidas raw y grep_hits | 14 dias | compresion a 14 dias inactivos | lista P7 tras copia verificada; archivo propuesto 90 dias | por crear o ampliar rotate_kilo_logs |
-| Clones y sandboxes | ronda viva | veredicto, ficheros y manifiesto | TTL 7 dias via P7; SAFE via prune_git_recoverable | start_ticket.py + P7 + prune_git_recoverable |
+| Clones y sandboxes | ronda viva | veredicto, ficheros y manifiesto | TTL 7 dias via P7; SAFE via prune_git_recoverable | P7 + prune_git_recoverable |
 | Sesiones de Claude | 14 dias; cleanupPeriodDays NO se toca | zip o compresion local; nube solo con escaneo de secretos y autorizacion por categoria | tras archivo y export, via P7 | por crear, hija P5 |
 | Logs de Kilo | 7 dias | comprimido | 30 dias | rotate_kilo_logs.py |
 | Reviews, packets, backups y notificaciones | ultimos 20, 20, 10 y 20 | n/a de conteo | resto | prune_runtime_retention.py |

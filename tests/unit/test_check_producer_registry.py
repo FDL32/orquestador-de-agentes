@@ -48,7 +48,6 @@ def test_m01_m02_registry_has_documentation_and_sandboxes() -> None:
     data = yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))
     routes = " ".join(str(item["ruta_o_patron"]) for item in data["productores"])
     assert "OPERACION_EN_CURSO" in routes and "LATIDO" in routes
-    assert "sandbox" in routes.lower() or "clone" in routes.lower()
     assert all(
         item.get("dueno") and item.get("ticket_deuda")
         for item in data["productores"]
@@ -73,9 +72,6 @@ def test_m01_doc_family_without_script_cites_versioned_norm_with_tipo_sesion() -
 def test_m03_m04_m05_m06_registry_covers_known_runtime_producers() -> None:
     data = yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))
     routes = [str(item["ruta_o_patron"]) for item in data["productores"]]
-    assert any(
-        "start_ticket.py" in str(item["script_linea"]) for item in data["productores"]
-    )
     assert any("run_history.jsonl" in route for route in routes)
     assert any("last-run" in route for route in routes)
     assert any("integration_receipts" in route for route in routes)

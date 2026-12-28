@@ -47,25 +47,6 @@ productores:
       ticket: "WOT-2026-158c"
       criterio_salida: "archivado de la documentacion del vuelo, pendiente en 158c; sin rotacion propia hasta entonces"
 
-  - ruta_o_patron: ".agent/runtime/sandboxes/**|.agent/runtime/mutation-clones/**"
-    script_linea: "scripts/flight/start_ticket.py:74"
-    script_contiene: "--no-hardlinks"
-    dueno: "start_ticket.py"
-    clase: efimero
-    ticket_deuda:
-      ticket: "T-e"
-      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; TTL 7 dias via P7 + prune_git_recoverable pendiente de aplicar (docs/protocol/rotacion_disco_vuelo.md m-10), sin alta de backlog"
-
-  - ruta_o_patron: ".t3/**/implantador-*|.agent/runtime/ensemble/**"
-    script_linea: "scripts/flight/start_ticket.py:74"
-    script_contiene: "--no-hardlinks"
-    dueno: "start_ticket.py"
-    clase: rotacion
-    rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:76"
-      herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:76)"
-
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
     script_linea: "scripts/run_pytest_safe.py:4342"
     script_contiene: "path.write_text"
