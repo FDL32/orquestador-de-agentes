@@ -129,6 +129,43 @@ def _prepare_main(
     return runtime / "last-run.json"
 
 
+def _prepare_370m_canonical(
+    module,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rc: int,
+) -> tuple[Path, list[list[str]]]:
+    """Prepare canonical main with a recording pytest double for m-04 to m-08."""
+    last_run = _prepare_main(module, root, monkeypatch, dry_run=False)
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--level", "all"])
+    import scripts.flight.suite_preflight as suite_preflight
+
+    monkeypatch.setattr(
+        suite_preflight, "run_preflight", lambda *args, **kwargs: {"verdict": "GREEN"}
+    )
+    calls: list[list[str]] = []
+
+    def _stream(command: list[str]) -> tuple[int, list[str], list[str], bool]:
+        calls.append(command)
+        return rc, [], [], False
+
+    monkeypatch.setattr(module, "stream_pytest", _stream)
+    monkeypatch.setattr(module, "parse_run_metrics", lambda text: {})
+    monkeypatch.setattr(
+        module,
+        "_parse_junit_report",
+        lambda *args, **kwargs: {
+            "failed_test_ids": [],
+            "error_test_ids": [],
+            "failure_details": {},
+            "enumeration_status": "complete",
+        },
+    )
+    monkeypatch.setattr(module, "_read_last_run_log_text", lambda: "1 passed")
+    return last_run, calls
+
+
 @pytest.mark.parametrize(
     ("argv", "dry_run"),
     [
@@ -382,5 +419,220 @@ def test_370o_o04_gate_report_is_persisted(
     assert summary["suite_preflight"] == {
         **gate,
         "present": True,
-        "info": "suite preflight gate ejecutado",
+        "info": "suite preflight gate informativo; la suite canonica continua",
     }
+
+
+def test_370m_m01_gate_never_calls_run_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """m-01: the gate does not call the preflight launcher."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m01")
+    import scripts.flight.suite_preflight as suite_preflight
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        suite_preflight,
+        "run_preflight",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {"verdict": "GREEN"},
+    )
+
+    report = module.run_suite_preflight_gate()
+
+    assert calls == []
+    assert report["verdict"] == "NO MIRADO"
+
+
+def test_370m_m02_report_is_not_looked_at_and_never_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """m-02: the gate returns the exact non-blocking sentinel shape."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m02")
+    calls: list[object] = []
+    import scripts.flight.suite_preflight as suite_preflight
+
+    monkeypatch.setattr(
+        suite_preflight,
+        "run_preflight",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {"verdict": "GREEN"},
+    )
+
+    report = module.run_suite_preflight_gate()
+
+    assert set(report) == {"verdict", "blocked", "present", "reason", "info"}
+    assert report["verdict"] == "NO MIRADO"
+    assert report["blocked"] is False
+    assert report["present"] is True
+    assert calls == []
+
+
+def test_370m_m03_reason_names_who_covers_it_and_how_to_look(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """m-03: the sentinel explains its coverage and inspection command."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m03")
+    calls: list[object] = []
+    import scripts.flight.suite_preflight as suite_preflight
+
+    monkeypatch.setattr(
+        suite_preflight,
+        "run_preflight",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {"verdict": "GREEN"},
+    )
+    reason = module.run_suite_preflight_gate()["reason"]
+
+    assert "WOT-2026-428a" in reason
+    assert "ensayo en paralelo" in reason
+    assert "python scripts/flight/suite_preflight.py --preflight --no-run" in reason
+    assert "\n" not in reason
+    assert calls == []
+
+
+def test_370m_m04_main_launches_the_suite_and_returns_its_rc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m-04: a NO MIRADO gate still launches the canonical suite."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m04")
+    last_run, calls = _prepare_370m_canonical(module, tmp_path / "m04", monkeypatch, 3)
+
+    rc = module.main()
+
+    assert len(calls) == 1
+    assert rc == 3
+    assert json.loads(last_run.read_text(encoding="utf-8"))["exit_code"] == 3
+
+
+@pytest.mark.parametrize(
+    ("report", "expected_reason"),
+    [
+        ({"verdict": "PARCIAL", "blocked": False}, "evidencia sin SHA completo"),
+        (
+            {
+                "verdict": "NO MIRADO",
+                "blocked": True,
+                "blocking_reasons": ["bloqueo de prueba"],
+            },
+            "bloqueo de prueba",
+        ),
+    ],
+    ids=["sin-sha", "no-mirado-bloqueado"],
+)
+def test_370m_m05_other_reports_are_still_checked(
+    report: dict[str, object],
+    expected_reason: str,
+) -> None:
+    """m-05: blocked and non-sentinel reports retain evidence validation."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m05")
+
+    current, reason = module.suite_preflight_evidence_current(report)
+
+    assert current is False
+    assert reason == expected_reason
+
+
+def test_370m_m06_screen_says_it_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """m-06: the applicable gate is announced once on screen."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m06_screen")
+    _last_run, _calls = _prepare_370m_canonical(
+        module, tmp_path / "m06-screen", monkeypatch, 0
+    )
+
+    assert module.main() == 0
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    lines = [line for line in output.splitlines() if "NO MIRADO" in line]
+    assert len(lines) == 1
+    assert "python scripts/flight/suite_preflight.py --preflight --no-run" in lines[0]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--level", "all", "--dry-run"],
+        ["--level", "all", "--status"],
+        ["--level", "all", "--cleanup-only"],
+        ["--level", "all", "--", "tests/unit/test_run_pytest_safe.py"],
+    ],
+    ids=["dry-run", "status", "cleanup-only", "ficheros"],
+)
+def test_370m_m06_silent_when_the_gate_does_not_apply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    """m-06: non-canonical lanes do not print the gate sentinel."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m06_silent")
+    _prepare_main(module, tmp_path / "m06-silent", monkeypatch, dry_run=True)
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", *argv])
+    monkeypatch.setattr(module, "stream_pytest", lambda command: (0, [], [], False))
+
+    assert module.main() == 0
+    captured = capsys.readouterr()
+    assert "NO MIRADO" not in captured.out + captured.err
+
+
+def test_370m_m07_last_run_json_keeps_the_gate_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m-07: last-run.json retains the informational gate report."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m07")
+    last_run, _calls = _prepare_370m_canonical(module, tmp_path / "m07", monkeypatch, 0)
+
+    assert module.main() == 0
+    report = json.loads(last_run.read_text(encoding="utf-8"))["suite_preflight"]
+    assert report["verdict"] == "NO MIRADO"
+    assert report["present"] is True
+    assert (
+        "python scripts/flight/suite_preflight.py --preflight --no-run"
+        in report["reason"]
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["main", "informe-sin-info"], ids=["main", "informe-sin-info"]
+)
+def test_370m_m08_info_never_says_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """m-08: persisted informational text never claims execution."""
+    module = _load_runner_module("run_pytest_safe_wot_370m_m08")
+    if case == "main":
+        last_run, _calls = _prepare_370m_canonical(
+            module, tmp_path / "m08", monkeypatch, 0
+        )
+        assert module.main() == 0
+        info = json.loads(last_run.read_text(encoding="utf-8"))["suite_preflight"][
+            "info"
+        ]
+    else:
+        info = module.emit_suite_preflight_report(
+            {"verdict": "PARCIAL", "blocked": False}
+        )["info"]
+    assert isinstance(info, str) and info
+    assert "ejecutado" not in info
+
+
+def test_370m_m09_registry_citation_is_unique_and_does_not_block() -> None:
+    """m-09: the producer registry cites the unique fsync write."""
+    from scripts.flight.check_producer_registry import (
+        load_registry,
+        resolve_registry_citations,
+    )
+
+    registry_path = PROJECT_ROOT / ".agent" / "config" / "producer_registry.yaml"
+    registry = load_registry(registry_path)
+    blocking, _warnings = resolve_registry_citations(registry, PROJECT_ROOT)
+    entry = next(
+        item
+        for item in registry["productores"]
+        if item["ruta_o_patron"] == ".agent/runtime/pytest-safe/last-run.*"
+    )
+    script_text = entry["script_contiene"]
+    lines = RUNNER_PATH.read_text(encoding="utf-8").splitlines()
+
+    assert blocking == []
+    assert sum(script_text in line for line in lines) == 1

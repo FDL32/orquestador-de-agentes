@@ -4551,52 +4551,35 @@ def _write_pre_suite_consumer_block(args, report: dict) -> int:
 
 
 def run_suite_preflight_gate() -> dict[str, object]:
-    """Run the mandatory consumer gate before the canonical pytest suite.
+    """Return the informational sentinel for the canonical suite gate.
 
-    Before: the caller has identified the canonical default-discovery lane and
-        no canonical pytest process has started.
-    During: invoke preflight in gate mode with a wall-clock budget and re-check
-        its SHA/fingerprint evidence before returning.
-    After: return structured evidence; failures are blocking, never fail-open.
+    Before: the canonical default-discovery lane has been selected and no
+        pytest process has started.
+    During: report that this gate does not launch tests and point to the
+        integrations and manual candidate-inspection command that cover it.
+    After: return exactly five fields with a non-blocking ``NO MIRADO`` verdict.
     """
-    try:
-        from scripts.flight import suite_preflight
-
-        report = suite_preflight.run_preflight(
-            Path(PROJECT_ROOT),
-            execute=True,
-            budget_seconds=SUITE_PREFLIGHT_BUDGET_SECONDS,
-            gate=True,
-        )
-        payload = dict(report)
-        current, reason = suite_preflight.evidence_is_current(
-            Path(PROJECT_ROOT), payload
-        )
-        if not current:
-            payload["blocked"] = True
-            payload.setdefault("blocking_reasons", []).append(reason)
-            payload.setdefault("execution", {})["status"] = "tree_changed"
-            payload["execution"]["cause"] = reason
-        payload["present"] = True
-        payload["info"] = "suite preflight gate ejecutado"
-        return payload
-    except Exception as exc:
-        return {
-            "schema_version": 1,
-            "is_gate": True,
-            "verdict": "PARCIAL",
-            "blocked": True,
-            "blocking_reasons": [f"puerta no evaluable: {exc}"],
-            "execution": {"status": "selection_timeout", "first_red": None},
-            "present": False,
-            "info": f"suite preflight no verificable: {exc}",
-        }
+    return {
+        "verdict": "NO MIRADO",
+        "blocked": False,
+        "present": True,
+        "reason": "la puerta no lanza pruebas; los consumidores del cambio los cubren WOT-2026-428a en cada integracion y el ensayo en paralelo del cierre; para ver candidatos: python scripts/flight/suite_preflight.py --preflight --no-run",
+        "info": "suite preflight gate informativo; la suite canonica continua",
+    }
 
 
 def suite_preflight_evidence_current(report: dict[str, object]) -> tuple[bool, str]:
-    """Re-check the gate's SHA and working-tree fingerprint at suite entry."""
+    """Re-check gate evidence at suite entry.
+
+    Before: a gate report is available immediately before suite execution.
+    During: reject blocked reports, accept the informational sentinel, and
+        otherwise verify the report's SHA and working-tree fingerprint.
+    After: return whether the report is current and the reason for that result.
+    """
     if report.get("blocked"):
         return False, "; ".join(report.get("blocking_reasons") or ["puerta bloqueada"])
+    if report.get("verdict") == "NO MIRADO":
+        return True, "puerta informativa sin evidencia de ejecucion"
     try:
         from scripts.flight import suite_preflight
 
@@ -4612,14 +4595,17 @@ def emit_suite_preflight_report(
 
     Before: the caller has completed the run and provides canonical gate
         evidence when the default full-suite lane was used.
-    During: preserve gate evidence exactly, or return the fixed informative
-        sentinel without importing or executing the preflight module.
+    During: preserve the report's ``info`` value and set the fixed informative
+        value only when it is missing, or return the fixed sentinel without
+        importing or executing the preflight module.
     After: return a summary suitable for ``last-run.json``.
     """
     if gate_report is not None:
         payload = dict(gate_report)
         payload["present"] = True
-        payload["info"] = "suite preflight gate ejecutado"
+        payload.setdefault(
+            "info", "suite preflight gate informativo; la suite canonica continua"
+        )
         return payload
     return {
         "present": False,
@@ -6489,6 +6475,11 @@ def main() -> int:  # noqa: C901
             return pre_suite_exit
     if _canonical_suite_gate_applies(args):
         suite_preflight_gate = run_suite_preflight_gate()
+        print(
+            f"[pytest-safe] Puerta de la suite completa: "
+            f"{suite_preflight_gate.get('verdict', 'sin veredicto')}: "
+            f"{suite_preflight_gate.get('reason', 'sin motivo')}"
+        )
         if suite_preflight_gate.get("blocked"):
             print(
                 "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): puerta de "
