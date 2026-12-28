@@ -9,15 +9,17 @@ rama del wrapper tiene su control: el mismo mundo con evidencia integra, sin ell
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -216,19 +218,23 @@ def test_mutation_evidence_fixture_ineligible_keys_raise_error() -> None:
         _assert_keys_eligible((EVIDENCE_BACKEND_KEYS[0], ineligible_key), data)
 
 
-def _world(
-    tmp_path: Path,
+def _build_world(
+    root: Path,
     *,
-    evidence: bool = True,
-    views: bool = True,
-    stale_views: bool = False,
-    ticket_payload: str | None = None,
-    base_secret: str | None = None,
-    source_content: str = "# fuente\n",
-    extra_base_files: dict[str, str] | None = None,
-) -> World:
-    """Motor (rama del vuelo) + worktree candidato con 2 commits del ticket + destino."""
-    motor = tmp_path / "motor"
+    views: bool,
+    stale_views: bool,
+    ticket_payload: str | None,
+    base_secret: str | None,
+    source_content: str,
+    extra_base_files: dict[str, str] | None,
+) -> tuple[str, str]:
+    """Motor (rama del vuelo) + worktree candidato con 2 commits del ticket + destino.
+
+    Before: root is an empty directory for a toy integration world.
+    During: build the motor, candidate worktree, and destination repositories.
+    After: return the motor base and candidate tip commit identifiers; evidence is not written here.
+    """
+    motor = root / "motor"
     motor.mkdir()
     _git(motor, "init", "-q")
     # La vista guarda el digest de los BYTES del canon y el checkout temporal debe
@@ -287,13 +293,13 @@ def _world(
     if extra_base_files:
         for rel, content in extra_base_files.items():
             base = _commit(motor, rel, content, f"fixture base: {rel}")
-    cand = tmp_path / "cand"
+    cand = root / "cand"
     _git(motor, "worktree", "add", "-q", "-b", "candidate", str(cand))
     _commit(cand, "src/a.py", "x = 1", f"{TICKET}: paso 1")
     tip = _commit(cand, "src/b.py", "x = 2", f"{TICKET}: paso 2")
     if ticket_payload is not None:
         tip = _commit(cand, "src/secret.txt", ticket_payload, f"{TICKET}: payload")
-    destino = tmp_path / "destino"
+    destino = root / "destino"
     (destino / ".agent" / "collaboration").mkdir(parents=True)
     (destino / ".agent" / "collaboration" / "work_plan.md").write_text(
         f"# Work Plan\n\n## Metadata\n- **ID:** {TICKET}\n"
@@ -313,13 +319,164 @@ def _world(
     _git(destino, "add", "-A")
     _git(destino, "commit", "-q", "-m", "destino base")
     _git(destino, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return base, tip
+
+
+class _WorldTemplate(NamedTuple):
+    """Before: a built world has a stable root and commit identifiers.
+    During: store the root, content manifest, and base and tip commits.
+    After: expose immutable metadata for copying a world fixture.
+    """
+
+    root: Path
+    manifest: dict[str, str]
+    base: str
+    tip: str
+
+
+_WORLD_TEMPLATES: dict[tuple[Any, ...], _WorldTemplate] = {}
+
+
+def _world_manifest(root: Path) -> dict[str, str]:
+    """Before: root contains a completed world fixture.
+    During: hash the content of every file below root using relative POSIX paths.
+    After: return the complete content manifest.
+    """
+    manifest = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest[path.relative_to(root).as_posix()] = digest
+    return manifest
+
+
+def _world_template(
+    *,
+    views: bool,
+    stale_views: bool,
+    ticket_payload: str | None,
+    base_secret: str | None,
+    source_content: str,
+    extra_base_files: dict[str, str] | None,
+) -> _WorldTemplate:
+    """Before: the requested world key may be absent from the process cache.
+    During: reuse a cached template or build and manifest one under the session root.
+    After: return the template, or let a build failure escape without caching it.
+    """
+    from tests.conftest import SESSION_RUNTIME_ROOT
+
+    key = (
+        views,
+        stale_views,
+        ticket_payload,
+        base_secret,
+        source_content,
+        tuple((extra_base_files or {}).items()),
+    )
+    template = _WORLD_TEMPLATES.get(key)
+    if template is not None:
+        return template
+    factory = SESSION_RUNTIME_ROOT / "factory"
+    factory.mkdir(parents=True, exist_ok=True)
+    # dir keeps the template under the session root instead of tempfile.tempdir.
+    root = Path(tempfile.mkdtemp(prefix="w601a-", dir=factory))
+    base, tip = _build_world(
+        root,
+        views=views,
+        stale_views=stale_views,
+        ticket_payload=ticket_payload,
+        base_secret=base_secret,
+        source_content=source_content,
+        extra_base_files=extra_base_files,
+    )
+    template = _WorldTemplate(root, _world_manifest(root), base, tip)
+    _WORLD_TEMPLATES[key] = template
+    return template
+
+
+def _assert_world_template_unchanged(template: _WorldTemplate) -> None:
+    """Before: template contains the manifest captured after construction.
+    During: compare the saved manifest with the current template tree.
+    After: raise an assertion listing every missing, extra, or changed path.
+    """
+    current = _world_manifest(template.root)
+    missing = sorted(set(template.manifest) - set(current))
+    extra = sorted(set(current) - set(template.manifest))
+    changed = sorted(
+        path
+        for path in set(template.manifest) & set(current)
+        if template.manifest[path] != current[path]
+    )
+    if missing or extra or changed:
+        details = []
+        if missing:
+            details.append(f"missing={missing}")
+        if extra:
+            details.append(f"extra={extra}")
+        if changed:
+            details.append(f"changed={changed}")
+        raise AssertionError("world template drift: " + "; ".join(details))
+
+
+def _copy_world(template: _WorldTemplate, tmp_path: Path) -> World:
+    """Before: template is an unchanged world fixture and tmp_path is empty.
+    During: copy all repositories and repair the candidate worktree pointers.
+    After: return independent motor, candidate, and destination repositories.
+    """
+    for name in ("motor", "cand", "destino"):
+        shutil.copytree(template.root / name, tmp_path / name)
+    motor = tmp_path / "motor"
+    cand = tmp_path / "cand"
+    # Writing over cand/.git gives PermissionError on Windows, so remove it first.
+    (cand / ".git").unlink()
+    admin = motor / ".git" / "worktrees" / "cand"
+    (cand / ".git").write_text(
+        f"gitdir: {admin.resolve().as_posix()}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (admin / "gitdir").write_text(
+        f"{(cand / '.git').resolve().as_posix()}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return World(motor, cand, tmp_path / "destino", template.base, template.tip)
+
+
+def _world(
+    tmp_path: Path,
+    *,
+    evidence: bool = True,
+    views: bool = True,
+    stale_views: bool = False,
+    ticket_payload: str | None = None,
+    base_secret: str | None = None,
+    source_content: str = "# fuente\n",
+    extra_base_files: dict[str, str] | None = None,
+) -> World:
+    """Motor (rama del vuelo) + worktree candidato con 2 commits del ticket + destino.
+
+    Before: callers request a toy integration world with fixture options.
+    During: obtain an unchanged cached template, copy it, and optionally add evidence.
+    After: return an independent world with the historical base and tip commits.
+    """
+    template = _world_template(
+        views=views,
+        stale_views=stale_views,
+        ticket_payload=ticket_payload,
+        base_secret=base_secret,
+        source_content=source_content,
+        extra_base_files=extra_base_files,
+    )
+    _assert_world_template_unchanged(template)
+    w = _copy_world(template, tmp_path)
     if evidence:
         _write_family_evidence(
-            destino,
-            tip,
+            w.destino,
+            w.tip,
             [("nan_api", "deepseek-v4-flash"), ("kilo", "nan/glm5.3-flash")],
         )
-    return World(motor, cand, destino, base, tip)
+    return World(w.motor, w.cand, tmp_path / "destino", template.base, template.tip)
 
 
 def _write_default_gitleaks_config(motor: Path) -> None:
@@ -451,6 +608,360 @@ def _family_world(tmp_path: Path, lenses: list[tuple[str, str]]) -> World:
     )
     _write_family_evidence(w.destino, w.tip, lenses)
     return w
+
+
+_601A_DEFAULT = {
+    "views": True,
+    "stale_views": False,
+    "ticket_payload": None,
+    "base_secret": None,
+    "source_content": "# fuente\n",
+    "extra_base_files": None,
+}
+
+
+def _601a_copy(tmp_path: Path, **changes: Any) -> World:
+    """Before: tmp_path is available for an isolated world copy.
+    During: merge requested fixture changes into the six default template options.
+    After: return a copied world without inherited evidence files.
+    """
+    options = {**_601A_DEFAULT, **changes}
+    return _world(tmp_path, evidence=False, **options)
+
+
+def _601a_seeded_template(monkeypatch, tmp_path: Path) -> _WorldTemplate:
+    """Before: the shared process cache can contain the default template.
+    During: obtain that template and seed a private cache with its matching entry.
+    After: return the template selected by the private cache.
+    """
+    template = _world_template(**_601A_DEFAULT)
+    private = {k: t for k, t in _WORLD_TEMPLATES.items() if t is template}
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_WORLD_TEMPLATES",
+        private,
+    )
+    return template
+
+
+def test_601a_w04_copy_is_its_own_repository(tmp_path: Path) -> None:
+    """Before: the default world template may already be in the process cache.
+    During: copy the default world and inspect its Git worktree pointers.
+    After: the copy names only its own repositories and common Git directory.
+    """
+    template = _world_template(**_601A_DEFAULT)
+    w = _601a_copy(tmp_path)
+    listed = _git(w.motor, "worktree", "list", "--porcelain")
+    worktree_paths = {
+        Path(line.removeprefix("worktree ")).resolve()
+        for line in listed.splitlines()
+        if line.startswith("worktree ")
+    }
+    expected_paths = {w.motor.resolve(), w.cand.resolve()}
+    assert worktree_paths == expected_paths, "w-04 arboles: " + repr(
+        sorted(path.as_posix() for path in worktree_paths)
+    )
+    forbidden = []
+    for root in (w.motor / ".git", w.destino / ".git", w.cand / ".git"):
+        paths = [root] if root.is_file() else root.rglob("*")
+        for path in paths:
+            if path.is_file():
+                raw = path.read_bytes().lower()
+                needles = (
+                    str(template.root).encode().lower(),
+                    str(template.root).replace("/", "\\").encode().lower(),
+                    str(template.root).replace("\\", "/").encode().lower(),
+                    str(template.root).replace("\\", "\\\\").encode().lower(),
+                )
+                if any(value in raw for value in needles):
+                    forbidden.append(path.relative_to(tmp_path).as_posix())
+    assert forbidden == [], "w-04 rutas: " + repr(forbidden)
+    common = _git(w.cand, "rev-parse", "--git-common-dir")
+    assert Path(common).resolve() == (w.motor / ".git").resolve(), (
+        "w-04 comun: common dir inesperado: " + common
+    )
+
+
+def test_601a_w05_using_a_copy_leaves_template_and_others_as_built(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before: the private world template cache is empty.
+    During: mutate one copy, then request another copy of the same key.
+    After: the template and both copies retain their independent expected state.
+    """
+    monkeypatch.setattr(sys.modules[__name__], "_WORLD_TEMPLATES", {})
+    used = _601a_copy(tmp_path / "used")
+    older = _601a_copy(tmp_path / "older")
+    template = next(iter(_WORLD_TEMPLATES.values()))
+    built_manifest = dict(template.manifest)
+    assert used.motor.parent != template.root, "w-05 plantilla: " + str(used.motor)
+    flight_base = _commit(used.motor, "README.md", "# cambiado\n", "cambia motor")
+    current_template = _world_manifest(template.root)
+    template_drift = sorted(set(built_manifest) ^ set(current_template)) + sorted(
+        path
+        for path in set(built_manifest) & set(current_template)
+        if built_manifest[path] != current_template[path]
+    )
+    assert template_drift == [], "w-05 plantilla: " + repr(template_drift)
+    _git(used.cand, "rebase", flight_base)
+    _commit(used.cand, "src/a.py", "x = 2", "cambia cand")
+    _commit(used.destino, "resultado.txt", "ok\n", "cambia destino")
+    _201e_local_identity(used.motor, "user.email", "a@b")
+    _git(used.cand, "checkout", "--detach", "-q")
+    _git(used.motor, "branch", "-D", "candidate")
+    current_template = _world_manifest(template.root)
+    template_drift = sorted(set(built_manifest) ^ set(current_template)) + sorted(
+        path
+        for path in set(built_manifest) & set(current_template)
+        if built_manifest[path] != current_template[path]
+    )
+    assert template_drift == [], "w-05 plantilla: " + repr(template_drift)
+    newer = _601a_copy(tmp_path / "newer")
+    expected_drift = {"cand/.git", "motor/.git/worktrees/cand/gitdir"}
+    for copy in (older, newer):
+        current = _world_manifest(copy.motor.parent)
+        missing = set(built_manifest) - set(current)
+        extra = set(current) - set(built_manifest)
+        changed = {
+            path
+            for path in set(built_manifest) & set(current)
+            if built_manifest[path] != current[path]
+        }
+        drift = missing | extra | changed
+        assert drift == expected_drift, "w-05 copia: " + repr(drift)
+        heads = (
+            _git(copy.motor, "rev-parse", "HEAD"),
+            _git(copy.cand, "rev-parse", "HEAD"),
+        )
+        assert heads == (template.base, template.tip), "w-05 cabezas: " + repr(heads)
+        branch = _git(copy.cand, "branch", "--show-current")
+        assert branch == "candidate", "w-05 rama: " + repr(branch)
+        identity = _git(copy.motor, "config", "user.email")
+        assert identity == "t@e.com", "w-05 identidad: " + repr(identity)
+        content = (
+            (copy.motor / "README.md").read_text(),
+            (copy.cand / "src/a.py").read_text(),
+        )
+        assert content == ("# vuelo", "x = 1"), "w-05 contenido: " + repr(content)
+
+
+@pytest.mark.parametrize(
+    "kind", ["contenido", "borrado", "anadido"], ids=["contenido", "borrado", "anadido"]
+)
+def test_601a_w06_changed_template_is_noticed(
+    kind: str, tmp_path: Path, monkeypatch
+) -> None:
+    """Before: the cache contains a manifest for a cloned default template.
+    During: change, remove, or add one template file without running Git.
+    After: requesting the template raises an assertion naming the drifted path.
+    """
+    template = _601a_seeded_template(monkeypatch, tmp_path)
+    clone = tmp_path / "template"
+    shutil.copytree(template.root, clone)
+    template = template._replace(root=clone, manifest=_world_manifest(clone))
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_WORLD_TEMPLATES",
+        {key: template for key in _WORLD_TEMPLATES},
+    )
+    baseline = _601a_copy(tmp_path / "baseline")
+    assert baseline.motor.is_dir(), "w-06 inicial: " + str(baseline.motor)
+    path = template.root / "motor" / "docs" / "fuente.md"
+    if kind == "contenido":
+        before = path.stat()
+        path.write_text("# cambio\n", encoding="utf-8")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
+        assert (after.st_size, after.st_mtime_ns) == (
+            before.st_size,
+            before.st_mtime_ns,
+        ), "w-06 aviso: tamano/fecha: " + repr((after.st_size, after.st_mtime_ns))
+    elif kind == "borrado":
+        path.unlink()
+    else:
+        new_path = template.root / "motor" / "docs" / "nuevo.md"
+        new_path.write_text("nuevo\n", encoding="utf-8")
+    expected_path = (
+        "motor/docs/nuevo.md" if kind == "anadido" else "motor/docs/fuente.md"
+    )
+    error = ""
+    try:
+        _601a_copy(tmp_path / "copy")
+    except AssertionError as exc:
+        error = str(exc)
+    assert expected_path in error, "w-06 aviso: " + error
+
+
+def _601a_read_content(field: str, world: World) -> Any:
+    """Before: world is a copy made for one cache-key parameter.
+    During: read the literal content represented by that parameter from disk.
+    After: return text, None, a boolean, or ordered fixture commit names.
+    """
+    if field == "views":
+        path = world.motor / "prompts" / "vuelo_pilares_views" / "vista_CO.md"
+        return path.exists()
+    if field == "stale_views":
+        path = world.motor / "prompts" / "vuelo_pilares_views" / "vista_CO.md"
+        return path.exists() and path.read_text().startswith("corrupted")
+    if field == "ticket_payload":
+        path = world.cand / "src" / "secret.txt"
+        return path.read_text() if path.exists() else None
+    if field == "base_secret":
+        return (world.motor / "README.md").read_text()
+    if field == "source_content":
+        return (world.motor / "docs" / "fuente.md").read_text()
+    messages = _git(world.motor, "log", "--format=%s", "--reverse").splitlines()
+    found = [
+        m.removeprefix("fixture base: ")
+        for m in messages
+        if m.startswith("fixture base: ")
+    ]
+    return found
+
+
+@pytest.mark.parametrize(
+    "field, variant, expected_calls, expected_values",
+    [
+        ("views", False, 1, (True, False, True, False)),
+        ("stale_views", True, 1, (False, True, False, True)),
+        ("ticket_payload", "w07\n", 1, (None, "w07\n", None, "w07\n")),
+        (
+            "base_secret",
+            "w07",
+            1,
+            ("# vuelo", "# vuelo\nw07", "# vuelo", "# vuelo\nw07"),
+        ),
+        ("source_content", "w07\n", 1, ("# fuente\n", "w07\n", "# fuente\n", "w07\n")),
+        ("extra_base_files", {"a": "1"}, 1, ([], ["a"], [], ["a"])),
+        (
+            "orden",
+            {"b": "2", "a": "1"},
+            2,
+            (["a", "b"], ["b", "a"], ["a", "b"], ["b", "a"]),
+        ),
+    ],
+    ids=[
+        "views",
+        "stale_views",
+        "ticket_payload",
+        "base_secret",
+        "source_content",
+        "extra_base_files",
+        "orden",
+    ],
+)
+def test_601a_w07_each_key_has_its_template(
+    field: str,
+    variant: Any,
+    expected_calls: int,
+    expected_values: tuple[Any, Any, Any, Any],
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Before: the shared default template is available to seed a private cache.
+    During: request equal and variant configurations for one cache-key field.
+    After: the expected number of builds and literal copied contents are observed.
+    """
+    _601a_seeded_template(monkeypatch, tmp_path)
+    calls = 0
+    original = _build_world
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sys.modules[__name__], "_build_world", counted)
+    first = dict(_601A_DEFAULT)
+    if field == "orden":
+        first["extra_base_files"] = {"a": "1", "b": "2"}
+    variant_options = dict(_601A_DEFAULT)
+    variant_options["extra_base_files" if field == "orden" else field] = variant
+    worlds = [
+        _601a_copy(tmp_path / "default1", **first),
+        _601a_copy(tmp_path / "variant1", **variant_options),
+        _601a_copy(tmp_path / "default2", **first),
+        _601a_copy(tmp_path / "variant2", **variant_options),
+    ]
+    assert calls == expected_calls, "w-07 construcciones: " + str(calls)
+    seen = tuple(_601a_read_content(field, world) for world in worlds)
+    assert seen == expected_values, "w-07 contenido: " + repr(seen)
+
+
+def test_601a_w08_evidence_is_not_inherited(tmp_path: Path, monkeypatch) -> None:
+    """Before: the requested world key has no cached template.
+    During: request one copy with evidence and another without evidence.
+    After: evidence exists only in the first copied destination.
+    """
+    monkeypatch.setattr(sys.modules[__name__], "_WORLD_TEMPLATES", {})
+    with_evidence = _world(tmp_path / "with", evidence=True)
+    without_evidence = _world(tmp_path / "without", evidence=False)
+    ensemble = with_evidence.destino / ".agent" / "runtime" / "ensemble"
+    assert sorted(p.name for p in ensemble.iterdir()) == [
+        "emitted_nonces.jsonl",
+        "scorecard.jsonl",
+    ], "w-08 con: " + repr(sorted(p.name for p in ensemble.iterdir()))
+    absent = (
+        list((without_evidence.destino / ".agent" / "runtime" / "ensemble").glob("*"))
+        if (without_evidence.destino / ".agent" / "runtime" / "ensemble").exists()
+        else []
+    )
+    assert absent == [], "w-08 sin: " + repr(absent)
+
+
+def test_601a_w09_failed_build_is_red_and_retried(tmp_path: Path, monkeypatch) -> None:
+    """Before: the world cache is empty and construction can fail once.
+    During: fail the first build after creating part of its root, then retry it.
+    After: the first error is visible and the second request returns a complete world.
+    """
+    monkeypatch.setattr(sys.modules[__name__], "_WORLD_TEMPLATES", {})
+    original = _build_world
+    calls = 0
+
+    def failing_once(root, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            (root / "motor").mkdir(parents=True)
+            raise RuntimeError("w09 a medias")
+        return original(root, **kwargs)
+
+    monkeypatch.setattr(sys.modules[__name__], "_build_world", failing_once)
+    try:
+        _world(tmp_path / "first", evidence=False)
+    except (Exception, pytest.skip.Exception) as exc:
+        assert str(exc) == "w09 a medias", "w-09 rojo: error inesperado: " + str(exc)
+    else:
+        raise AssertionError("w-09 rojo: la primera construccion no fallo")
+    try:
+        second = _world(tmp_path / "second", evidence=False)
+        second_error = ""
+    except Exception as exc:
+        second = None
+        second_error = repr(exc)
+    assert calls == 2, "w-09 llamadas: " + str(calls)
+    assert isinstance(second, World), "w-09 segunda: " + (second_error or repr(second))
+    template = next(iter(_WORLD_TEMPLATES.values()))
+    heads = (
+        _git(second.motor, "rev-parse", "HEAD"),
+        _git(second.cand, "rev-parse", "HEAD"),
+    )
+    assert heads == (template.base, template.tip), "w-09 cabezas: " + repr(heads)
+    subject = _git(second.destino, "log", "-1", "--format=%s")
+    assert subject == "destino base", "w-09 destino: " + repr(subject)
+
+
+def test_601a_w10_template_lives_in_the_session_root() -> None:
+    """Before: the default world template may already be in the process cache.
+    During: build the default template through the session-aware factory.
+    After: the template parent is SESSION_RUNTIME_ROOT/factory.
+    """
+    from tests.conftest import SESSION_RUNTIME_ROOT
+
+    template = _world_template(**_601A_DEFAULT)
+    assert template.root.parent == SESSION_RUNTIME_ROOT / "factory", (
+        "w-10 raiz: " + str(template.root)
+    )
 
 
 def _eq_world(tmp_path: Path) -> tuple[World, str]:
