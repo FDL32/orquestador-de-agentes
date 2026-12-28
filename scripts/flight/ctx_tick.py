@@ -817,7 +817,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         )
         alert_status = {0: "ok", 10: "limitado", 2: "fallido"}.get(alert_rc, "fallido")
         if alert_rc == 2:
-            state, reason = "FALLO", "entrega_aviso_fallida"
+            # El limite medido vale aunque el aviso no salga: sin el no hay relevo.
+            if (state, reason, identity_source) != ("HITO", "umbral_hito", "identidad"):
+                state, reason = "FALLO", "entrega_aviso_fallida"
             _notify_user(args, "No se pudo entregar el aviso de contexto")
     if state in {"OK", "PREPARA", "HITO"} and identity_source == "marker":
         state, reason = "DEGRADADO", "marker_degradado"

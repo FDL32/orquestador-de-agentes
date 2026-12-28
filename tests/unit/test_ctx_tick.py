@@ -10,9 +10,10 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from scripts.flight import registry_ops
+from scripts.flight import paquete_relevo, registry_ops
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "scripts" / "flight" / "ctx_tick.py"
@@ -1350,3 +1351,121 @@ def test_226m_hito_con_identidad_guarda_el_limite_del_relevo(
         == first["limite_persistido"]["generacion"]
     )
     assert second["limite_persistido"]["ts"] != first["limite_persistido"]["ts"]
+
+
+def _226n_case(
+    tmp_path: Path, usage: int
+) -> tuple[list[str], Path, Path, dict[str, object]]:
+    """Before: tmp_path vacio y el uso que debe medir la sesion s1.
+    During: monta la identidad y un estado con el limite guardado de OTRA.
+    After: devuelve argumentos sin marcador, el estado, la transcripcion y las sesiones.
+    """
+    roster, registry, database, claude_home = _identity_setup(tmp_path)
+    roster.write_text(
+        json.dumps({"ctx_umbrales": {"prepare_at": 400_000}}), encoding="utf-8"
+    )
+    transcript = next((claude_home / "projects").rglob("*.jsonl"))
+    text = transcript.read_text(encoding="utf-8")
+    assert text.count('"input_tokens": 1000,') == 1, "n-00 input token fixture"
+    transcript.write_text(
+        text.replace('"input_tokens": 1000,', f'"input_tokens": {usage},'),
+        encoding="utf-8",
+    )
+    initial = json.loads(json.dumps(_226L_INITIAL_STATE))
+    state = tmp_path / "ops" / "ctx_tick_state.json"
+    state.write_text(json.dumps(initial), encoding="utf-8")
+    args = _identity_args(roster, registry, tmp_path, database, claude_home)
+    return args[: args.index("--marker")], state, transcript, initial["sessions"]
+
+
+def test_226n_el_limite_se_guarda_aunque_falle_el_aviso(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: s1 llega al limite, medido por identidad, y el aviso no se entrega.
+    During: un tick con el aviso fallido y otro, en otra franja, con el aviso bueno.
+    After: el relevo acepta el limite desde el primero; el segundo confirma la entrega
+        y conserva la generacion.
+    """
+    args, state, _transcript, sessions = _226n_case(tmp_path, 600_000)
+    notified: list[str] = []
+    monkeypatch.setattr(
+        ctx_tick, "_notify_user", lambda _a, text: notified.append(text)
+    )
+    relevo_args = SimpleNamespace(
+        ops_dir=state.parent, limite_declarado=None, orden_usuario=None, prueba=None
+    )
+    entries = []
+    for alert_rc, now in ((2, "2026-12-10T12:01:00"), (0, "2026-12-10T12:20:00")):
+        monkeypatch.setattr(ctx_tick, "_alert", lambda *_args, rc=alert_rc: rc)
+        assert ctx_tick.main([*args, "--now", now]) == 0, "n-01 rc"
+        output = capsys.readouterr().out
+        assert "estado=HITO" in output, f"n-01 {output}"
+        assert "motivo=umbral_hito" in output, f"n-01 {output}"
+        assert f"aviso={'ok' if alert_rc == 0 else 'fallido'} " in output, (
+            f"n-02 {output}"
+        )
+        data = json.loads(state.read_text(encoding="utf-8"))["sessions"]
+        assert data["OTRA"] == sessions["OTRA"], f"n-01 {data['OTRA']}"
+        assert paquete_relevo._limit(relevo_args, ("s1",)) == (
+            "umbral_hito",
+            "600000",
+        ), "n-01 relevo"
+        entries.append(data["s1"])
+        assert len(notified) == 1, f"n-02 {notified}"
+    first, second = entries
+    assert first["entrega_confirmada"] is False, f"n-02 {first}"
+    assert second["entrega_confirmada"] is True, f"n-03 {second}"
+    assert (
+        second["limite_persistido"]["generacion"]
+        == first["limite_persistido"]["generacion"]
+    ), "n-03 generacion"
+
+
+@pytest.mark.parametrize(
+    "case", ["ok", "prepara", "obsoleta", "discrepa", "cache", "marcador"]
+)
+def test_226n_las_demas_lecturas_siguen_en_fallo(
+    tmp_path: Path, capsys, monkeypatch, case: str
+) -> None:
+    """Before: el aviso no se entrega y la lectura no es un limite fiable.
+    During: un tick por cada forma de no serlo.
+    After: sale FALLO, se avisa en local y las sesiones guardadas no cambian.
+    """
+    usage = {"ok": 1_000, "prepara": 450_000}.get(case, 600_000)
+    args, state, transcript, sessions = _226n_case(tmp_path, usage)
+    now = "2026-12-10T14:01:00" if case == "obsoleta" else "2026-12-10T12:01:00"
+    source = "identidad"
+    if case == "discrepa":
+        args += ["--marker", "CO-299"]
+    elif case == "cache":
+        source = "cache"
+        args[args.index("thread-1")] = "thread-ausente"
+        data = json.loads(state.read_text(encoding="utf-8"))
+        data["identity_cache"]["s1"] = {
+            "native_id": transcript.stem,
+            "transcript_path": str(transcript),
+            "project_dir": str(transcript.parent),
+            "verified_at": datetime.fromisoformat(now)
+            .astimezone(timezone.utc)
+            .isoformat(),
+        }
+        state.write_text(json.dumps(data), encoding="utf-8")
+    elif case == "marcador":
+        source = "marker"
+        args[args.index("thread-1")] = "thread-ausente"
+        args += ["--marker", "RELEVO APLICADO", "--project-dir", str(transcript.parent)]
+        moment = datetime.fromisoformat(now).timestamp()
+        os.utime(transcript, (moment, moment))
+    notified: list[str] = []
+    monkeypatch.setattr(
+        ctx_tick, "_notify_user", lambda _a, text: notified.append(text)
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *_args: 2)
+    assert ctx_tick.main([*args, "--now", now]) == 0, "n-04 rc"
+    output = capsys.readouterr().out
+    assert f"fuente={source} " in output, f"n-04 {output}"
+    assert "estado=FALLO" in output, f"n-04 {output}"
+    assert "motivo=entrega_aviso_fallida" in output, f"n-04 {output}"
+    assert len(notified) == 1, f"n-04 {notified}"
+    data = json.loads(state.read_text(encoding="utf-8"))["sessions"]
+    assert data == sessions, f"n-04 {data}"
