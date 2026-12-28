@@ -1872,6 +1872,46 @@ class TestFailedTestIdsInSummary:
         assert data["baseline_commit"] == base
         assert data["baseline_declared"] is True
 
+    @pytest.mark.parametrize(
+        ("previous", "expected"),
+        [
+            pytest.param({"xdist": True, "leaks": [{"kind": "env"}]}, [], id="fugas"),
+            pytest.param({"xdist": True}, [], id="sin_campo"),
+            pytest.param({"xdist": True, "leaks": None}, [], id="null"),
+            pytest.param({"xdist": True, "leaks": []}, ["F"], id="paralela_limpia"),
+            pytest.param({"xdist": False}, ["F"], id="serie"),
+            pytest.param({"xdist": True, "level": "unit"}, ["F"], id="parcial"),
+        ],
+    )
+    def test_baseline_ignores_a_parallel_run_with_leaks(
+        self, tmp_path: Path, monkeypatch, capsys, previous: dict, expected: list
+    ) -> None:
+        """Before: the previous run tested the declared base and one test failed.
+
+        During: declare that commit as the baseline.
+        After: its failures are inherited only if that run is known leak-free.
+        """
+        mod = load_runner_module()
+        base = "bbb2222222222222222222222222222222222222"
+        data = self._stub_main(
+            mod,
+            tmp_path,
+            monkeypatch,
+            (0, [], [], False),
+            previous_payload={
+                "status": "finished",
+                "tested_commit_sha": base,
+                "failed_test_ids": ["F"],
+                "level": "all",
+                "args_mode": mod.DEFAULT_ARGS_MODE,
+                **previous,
+                "xdist": {"enabled": previous["xdist"], "workers": 4},
+            },
+            argv=["run_pytest_safe.py", "--baseline-base", base, "--level", "all"],
+        )
+        assert data["baseline_failed_test_ids"] == expected, "linea base con fugas"
+        assert ("fugas" in capsys.readouterr().out) is (expected == [])
+
     def test_baseline_resets_without_previous_anchor(
         self, tmp_path: Path, monkeypatch, capsys
     ) -> None:
@@ -3339,7 +3379,11 @@ class TestRunHistoryInSummary:
 
         assert "suite_regression" in summary
         assert "suite_preflight" in summary
-        existing_keys = set(summary) - {"suite_regression", "suite_preflight"}
+        existing_keys = set(summary) - {
+            "suite_regression",
+            "suite_preflight",
+            "huellas",
+        }
         assert existing_keys == {
             "started_at",
             "interpreter_kind",

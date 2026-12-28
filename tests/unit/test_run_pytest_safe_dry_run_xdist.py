@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import subprocess
 import sys
@@ -177,6 +178,59 @@ def test_rehearsal_persists_only_private_artifacts(monkeypatch, tmp_path: Path) 
     # The sandbox root is private to the run, outside the repo, and removed.
     assert runner._PROJECT_ROOT not in sandbox_roots[0].parents
     assert not sandbox_roots[0].exists()
+
+
+@pytest.mark.parametrize("present", [False, True], ids=["missing", "present"])
+def test_rehearsal_measurement_records_huellas(
+    monkeypatch, tmp_path: Path, present: bool
+) -> None:
+    """m-06: normal rehearsal evidence always carries the source fingerprints."""
+    if present:
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "scripts").mkdir()
+        (tmp_path / "tests" / "conftest.py").write_bytes(b"conftest")
+        (tmp_path / "scripts" / "run_pytest_safe.py").write_bytes(b"runner")
+    runtime, _roots = _patch_rehearsal(monkeypatch, tmp_path)
+    assert runner._run_parallel_rehearsal(_args()) == 0, "m-06 rehearsal succeeds"
+    (run,) = (runtime.parent / "pytest-rehearsal").iterdir()
+    measurement = json.loads((run / "measurement.json").read_text("utf-8"))
+    assert set(measurement["huellas"]) == set(runner._TREE_FINGERPRINT_KEYS), (
+        "m-06 rehearsal fingerprint keys"
+    )
+    if not present:
+        assert measurement["huellas"]["tests/conftest.py"] is None, (
+            "m-06 missing conftest fingerprint"
+        )
+        assert measurement["huellas"]["scripts/run_pytest_safe.py"] is None, (
+            "m-06 missing runner fingerprint"
+        )
+    else:
+        assert (
+            measurement["huellas"]["tests/conftest.py"]
+            == hashlib.sha256(b"conftest").hexdigest()
+        ), "m-06 rehearsal conftest fingerprint"
+        assert (
+            measurement["huellas"]["scripts/run_pytest_safe.py"]
+            == hashlib.sha256(b"runner").hexdigest()
+        ), "m-06 rehearsal runner fingerprint"
+
+
+def test_rehearsal_abort_measurement_retains_huellas(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """m-06: an aborted rehearsal still records the measured fingerprints."""
+    runtime, _roots = _patch_rehearsal(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        runner,
+        "_capture_shard_collection",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("synthetic abort")),
+    )
+    assert runner._run_parallel_rehearsal(_args()) == 1, "m-06 aborted rehearsal rc"
+    (run,) = (runtime.parent / "pytest-rehearsal").iterdir()
+    measurement = json.loads((run / "measurement.json").read_text("utf-8"))
+    assert set(measurement["huellas"]) == set(runner._TREE_FINGERPRINT_KEYS), (
+        "m-06 aborted fingerprint keys"
+    )
 
 
 @pytest.mark.parametrize(

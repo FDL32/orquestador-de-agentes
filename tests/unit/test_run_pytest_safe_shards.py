@@ -7,8 +7,10 @@ import hashlib
 import importlib.metadata
 import inspect
 import json
+import os
 import subprocess
 import sys
+import time
 import types
 from collections.abc import Callable
 from pathlib import Path
@@ -370,6 +372,7 @@ def test_serial_default_is_byte_equivalent_to_base_shape(
         "test_statuses",
         "junit_sha256",
         "xdist",
+        "huellas",
         "runner",
     }
 
@@ -501,6 +504,11 @@ def _trial_measurement(sha: str, *, parallel: bool) -> dict[str, object]:
         "skipped": 0,
         "failed_count": 0,
         "errors": 0,
+        "huellas": {
+            "tests/conftest.py": _sha256(b"tests/conftest.py"),
+            "scripts/run_pytest_safe.py": _sha256(b"scripts/run_pytest_safe.py"),
+            "pytest_xdist_version": _XDIST_VERSION,
+        },
         "collection_hash": rps.collection_hash(nodeids),
         "nodeids": nodeids,
         "statuses": {nodeids[0]: "passed"},
@@ -576,11 +584,1175 @@ def extended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _ExtendedAccept
     return acceptance
 
 
+_CANONICAL_CHILD = r"""
+import json
+import os
+import sys
+from pathlib import Path
+from xml.etree import ElementTree
+
+dump = Path(os.environ["HIJO_ENV_DUMP"])
+dump.write_text(json.dumps({
+    key: value for key, value in os.environ.items()
+    if key.startswith("PYTEST_SAFE_")
+}), encoding="utf-8")
+mode = os.environ.get("HIJO_MODO", "")
+result = os.environ.get("HIJO_RESULT", "green")
+state = os.environ.get("PYTEST_SAFE_STATE_REPORT")
+if state:
+    state_path = Path(state)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    runtime_root = os.environ.get("PYTEST_SAFE_REHEARSAL_ROOT", "")
+    if mode == "foreign-root":
+        runtime_root = os.environ["HIJO_FOREIGN_ROOT"]
+    leak = {"kind": "synthetic_leak"} if mode == "test-leak" else None
+    payload = {
+        "process_role": "controller",
+        "tests": [{"nodeid": "tests/test_child.py::test_child", "leaks": [leak] if leak else []}],
+        "runtime_root": str(Path(runtime_root) / "sandbox" / "test_runtime"),
+        "xdist_inherit_attempts": [],
+        "sys_path_restored": [],
+    }
+    (state_path.parent / "state-controller-1.json").write_text(json.dumps(payload), encoding="utf-8")
+    if mode != "missing-worker":
+        worker = dict(payload)
+        worker["process_role"] = "worker"
+        worker["sys_path_restored"] = [{"nodeid": "tests/test_child.py::test_child"}]
+        (state_path.parent / "state-gw0-1.json").write_text(json.dumps(worker), encoding="utf-8")
+    if mode == "new-runtime":
+        Path(os.environ["HIJO_CANONICAL_RUNTIME"], "child-new.json").write_text("new", encoding="utf-8")
+    elif mode == "rewrite-last-run":
+        Path(os.environ["HIJO_LAST_JSON"]).write_text("{}", encoding="utf-8")
+    elif mode == "rewrite-last-log":
+        Path(os.environ["HIJO_LAST_LOG"]).write_text("child rewrite\n", encoding="utf-8")
+
+junit = next((token.split("=", 1)[1] for token in sys.argv[1:] if token.startswith("--junitxml=")), None)
+if junit:
+    report = Path(junit)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    root = ElementTree.Element("testsuites")
+    suite = ElementTree.SubElement(root, "testsuite")
+    cases = int(os.environ.get("HIJO_CASOS", "1"))
+    for index in range(cases):
+        testcase = ElementTree.SubElement(
+            suite,
+            "testcase",
+            {"classname": "tests/test_child.py", "name": f"test_child_{index}"},
+        )
+        if result == "red":
+            ElementTree.SubElement(testcase, "failure", {"message": "synthetic"})
+    ElementTree.ElementTree(root).write(report, encoding="utf-8", xml_declaration=True)
+if result == "red":
+    print("FAILED tests/test_child.py::test_child")
+    print(f"{os.environ.get('HIJO_CASOS', '1')} failed in 0.10s")
+    raise SystemExit(1)
+print(f"{os.environ.get('HIJO_CASOS', '1')} passed in 0.10s")
+"""
+
+
+class _CanonicalMainHarness:
+    """Run the production entrypoint against one real child and mini repo."""
+
+    def __init__(
+        self,
+        extended: _ExtendedAcceptance,
+        monkeypatch: pytest.MonkeyPatch,
+        base: Path,
+    ) -> None:
+        self.extended = extended
+        self.repo = extended.repo
+        self.runtime = self.repo / ".agent" / "runtime" / "pytest-safe"
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        base.mkdir(parents=True, exist_ok=True)
+        (self.repo / ".gitignore").write_text(
+            ".agent/runtime/\n__pycache__/\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=WOT test",
+                "-c",
+                "user.email=wot@example.invalid",
+                "add",
+                ".",
+            ],
+            cwd=self.repo,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=WOT test",
+                "-c",
+                "user.email=wot@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+            cwd=self.repo,
+            check=True,
+        )
+        self.child = base / "synthetic_child.py"
+        self.child.write_text(_CANONICAL_CHILD, encoding="utf-8")
+        self.env_dump = base / "child-env.json"
+        self.orders: list[list[str]] = []
+        self.run_dirs: list[Path] = []
+        self.commands: list[list[str]] = []
+        self.kwargs: list[dict] = []
+        self.launches = 0
+        self.preflight_current = True
+        self.preflight_gate_blocked = False
+        self.probe_pytest = True
+        self.lock_releases = 0
+        self.shared_releases = 0
+        self._patch = monkeypatch
+        self.real_run_suite_preflight_gate = rps.run_suite_preflight_gate
+        self.real_suite_preflight_evidence_current = (
+            rps.suite_preflight_evidence_current
+        )
+        self.real_emit_suite_preflight_report = rps.emit_suite_preflight_report
+
+        for name in tuple(os.environ):
+            if name.startswith("PYTEST_SAFE_"):
+                monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+        private_temp = base / "temp"
+        private_temp.mkdir()
+        monkeypatch.setenv("TEMP", str(private_temp))
+        monkeypatch.setenv("HIJO_ENV_DUMP", str(self.env_dump))
+        monkeypatch.setenv("HIJO_CANONICAL_RUNTIME", str(self.runtime))
+        monkeypatch.setenv("HIJO_LAST_JSON", str(self.runtime / "last-run.json"))
+        monkeypatch.setenv("HIJO_LAST_LOG", str(self.runtime / "last-run.log"))
+        monkeypatch.setenv("HIJO_FOREIGN_ROOT", str(base / "foreign-root"))
+        monkeypatch.setattr(rps, "PROJECT_ROOT", self.repo)
+        monkeypatch.setattr(rps, "_PROJECT_ROOT", self.repo)
+        monkeypatch.setattr(rps, "_AGENT_DIR", self.repo / ".agent")
+        monkeypatch.setattr(rps, "_delivery_repo_root", lambda: self.repo)
+        monkeypatch.setattr(rps, "resolve_test_interpreter", lambda: sys.executable)
+        monkeypatch.setattr(rps, "_evaluate_role_gate", lambda _root: (True, "ok"))
+        monkeypatch.setattr(rps, "_abort_on_mismatch", lambda: None)
+        monkeypatch.setattr(rps, "_collect_environment", lambda: {})
+        monkeypatch.setattr(rps, "_apply_sleep_preflight", lambda *_a, **_k: None)
+        monkeypatch.setattr(rps, "_emit_env_preflight", lambda *_a, **_k: None)
+        monkeypatch.setattr(
+            rps,
+            "_start_clock_gap_monitor",
+            lambda *_a, **_k: types.SimpleNamespace(stop=lambda: None),
+        )
+        monkeypatch.setattr(rps, "_probe_foreign_pytest", lambda: (None, []))
+        monkeypatch.setattr(rps, "_read_cpu_counters", lambda: None)
+        monkeypatch.setattr(rps, "_espera_disarm", lambda *_a, **_k: None)
+        monkeypatch.setattr(
+            rps, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+        )
+        monkeypatch.setattr(
+            rps,
+            "run_suite_preflight_gate",
+            lambda: {
+                "is_gate": True,
+                "blocked": self.preflight_gate_blocked,
+                "blocking_reasons": ["synthetic gate block"]
+                if self.preflight_gate_blocked
+                else [],
+            },
+        )
+        monkeypatch.setattr(
+            rps,
+            "suite_preflight_evidence_current",
+            lambda _report: (
+                self.preflight_current,
+                "stale synthetic" if not self.preflight_current else "fresh",
+            ),
+        )
+        monkeypatch.setattr(rps, "emit_suite_preflight_report", lambda *_a: {})
+        monkeypatch.setattr(rps, "emit_suite_regression_report", lambda: {})
+        monkeypatch.setattr(
+            rps,
+            "ensure_cross_worktree_slot",
+            lambda **_kwargs: (None, rps.CrossWorktreeLockResult(acquired=True)),
+        )
+
+        def release_shared() -> None:
+            self.shared_releases += 1
+
+        monkeypatch.setattr(rps, "release_cross_worktree_lock", release_shared)
+        real_release = rps.release_lock
+
+        def release_lock() -> None:
+            self.lock_releases += 1
+            real_release()
+
+        monkeypatch.setattr(rps, "release_lock", release_lock)
+        monkeypatch.setattr(rps, "RUNTIME_DIR", self.runtime)
+        monkeypatch.setattr(rps, "LOCK_FILE", self.runtime / "pytest.lock")
+        monkeypatch.setattr(rps, "LAST_RUN_JSON", self.runtime / "last-run.json")
+        monkeypatch.setattr(rps, "LAST_RUN_LOG", self.runtime / "last-run.log")
+        monkeypatch.setattr(
+            rps, "RUN_HISTORY_JSONL", self.runtime / "run_history.jsonl"
+        )
+        monkeypatch.setattr(rps, "TELEMETRY_DIR", self.runtime / "telemetry")
+
+        real_select = rps.select_test_runner
+
+        def select(
+            interpreter: str,
+            pytest_args: list[str],
+            xdist_flags: list[str],
+            run_dir: Path,
+            **kwargs,
+        ) -> tuple[list[str], str]:
+            order, runner = real_select(
+                interpreter,
+                pytest_args,
+                xdist_flags,
+                run_dir,
+                _probe=self.probe_pytest,
+                **kwargs,
+            )
+            self.orders.append(order)
+            self.run_dirs.append(run_dir)
+            return [sys.executable, str(self.child), *order[3:]], runner
+
+        monkeypatch.setattr(rps, "select_test_runner", select)
+        real_stream = rps.stream_pytest
+
+        def stream(command: list[str], **kwargs):
+            self.launches += 1
+            self.commands.append(list(command))
+            self.kwargs.append(dict(kwargs))
+            return real_stream(command, **kwargs)
+
+        monkeypatch.setattr(rps, "stream_pytest", stream)
+
+    def run(
+        self,
+        *,
+        workers: str | None = None,
+        registry: bool = True,
+        red: bool = False,
+        mode: str | None = None,
+        probe_pytest: bool | None = True,
+        preflight_current: bool = True,
+        gate_blocked: bool = False,
+        cases: int = 1,
+    ) -> dict[str, object]:
+        """Run ``main`` and return the persisted evidence."""
+        self.probe_pytest = probe_pytest
+        self.preflight_current = preflight_current
+        self.preflight_gate_blocked = gate_blocked
+        self._patch.setenv("HIJO_RESULT", "red" if red else "green")
+        self._patch.setenv("HIJO_CASOS", str(cases))
+        if mode is None:
+            self._patch.delenv("HIJO_MODO", raising=False)
+        else:
+            self._patch.setenv("HIJO_MODO", mode)
+        args = ["run_pytest_safe.py", "--level", "all"]
+        if workers is not None:
+            args += ["--xdist-workers", workers]
+        if registry:
+            self.extended.verdict()
+            args += ["--shard-acceptance-registry", str(self.extended.path)]
+        self._patch.setattr(sys, "argv", args)
+        rc = rps.main()
+        summary = (
+            json.loads((self.runtime / "last-run.json").read_text(encoding="utf-8"))
+            if (self.runtime / "last-run.json").exists()
+            else {}
+        )
+        history = (
+            [
+                json.loads(line)
+                for line in (self.runtime / "run_history.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            if (self.runtime / "run_history.jsonl").exists()
+            else []
+        )
+        child_env = (
+            json.loads(self.env_dump.read_text(encoding="utf-8"))
+            if self.env_dump.exists()
+            else {}
+        )
+        return {
+            "rc": rc,
+            "summary": summary,
+            "history": history,
+            "child_env": child_env,
+        }
+
+    def normalised_order(self, index: int) -> list[str]:
+        order = [str(value) for value in self.orders[index]]
+        run_dir = str(self.run_dirs[index])
+        return [value.replace(run_dir, "<run>") for value in order]
+
+
+@pytest.fixture
+def canonical(
+    extended: _ExtendedAcceptance,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> _CanonicalMainHarness:
+    """The one canonical main harness used by m-01 through m-06."""
+    return _CanonicalMainHarness(extended, monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "absent"])
+def test_m01_main_without_xdist_is_serial_and_keeps_red_rc(
+    canonical: _CanonicalMainHarness,
+    registered: bool,
+) -> None:
+    """m-01: main's no-option route stays serial for green and red children."""
+    harness = canonical
+    extended = canonical.extended
+    green = harness.run(registry=registered)
+    assert green["rc"] == 0, "m-01 green serial rc"
+    assert not green["summary"]["xdist"]["enabled"], "m-01 green is serial"
+    assert green["child_env"] == {}, "m-01 serial has no rehearsal env"
+    assert not (extended.repo / ".agent" / "runtime" / "pytest-rehearsal").exists(), (
+        "m-01 no rehearsal artifacts"
+    )
+    assert "-n" not in harness.orders[0], "m-01 serial has no worker flag"
+    assert "--dist" not in harness.orders[0], "m-01 serial has no distribution flag"
+    red = harness.run(registry=registered, red=True)
+    assert red["rc"] == 1, "m-01 red rc propagates"
+    assert red["summary"]["exit_code"] == 1, "m-01 red exit is recorded"
+    assert harness.normalised_order(0) == harness.normalised_order(1), (
+        "m-01 orders match"
+    )
+    assert harness.kwargs == [{}, {}], "m-01 serial launches have no special kwargs"
+
+
+def test_m02_main_parallel_publishes_isolation_and_history(
+    canonical: _CanonicalMainHarness,
+) -> None:
+    """m-02: main launches the real isolated child and persists its seal."""
+    harness = canonical
+    extended = canonical.extended
+    result = harness.run(workers="4")
+    summary = result["summary"]
+    assert result["rc"] == 0, "m-02 parallel rc"
+    assert "-n" in harness.orders[0] and "4" in harness.orders[0], "m-02 worker count"
+    assert "--dist" in harness.orders[0] and "loadfile" in harness.orders[0], (
+        "m-02 loadfile distribution"
+    )
+    assert harness.kwargs[0]["terminate_tree"] is True, "m-02 tree termination enabled"
+    assert set(result["child_env"]) == {
+        "PYTEST_SAFE_REHEARSAL_ROOT",
+        "PYTEST_SAFE_GIT_GUARD_RUN_ID",
+        "PYTEST_SAFE_HEARTBEAT_DIR",
+        "PYTEST_SAFE_PROCESS_ROLE",
+        "PYTEST_SAFE_STATE_REPORT",
+        "PYTEST_SAFE_LIVE_STATE_GUARD_DIR",
+    }, "m-02 isolation environment"
+    assert not Path(result["child_env"]["PYTEST_SAFE_REHEARSAL_ROOT"]).exists(), (
+        "m-02 rehearsal root cleaned"
+    )
+    assert summary["status"] == "finished", "m-02 finished status"
+    assert summary["exit_code"] == 0, "m-02 recorded exit"
+    assert (
+        summary["tested_commit_sha"]
+        == subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=extended.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    ), "m-02 tested commit sha"
+    assert summary["stamp_scope"] == "revalidated_at_window_close", "m-02 stamp scope"
+    assert summary["stamp_tree_dirty"] is False, "m-02 clean tree stamp"
+    assert "audit_window_invalidated" not in summary, "m-02 audit window remains valid"
+    assert summary["xdist"]["enabled"] is True, "m-02 summary xdist"
+    assert result["history"][-1]["xdist"]["enabled"] is True, "m-02 history xdist"
+    assert result["history"][-1]["xdist"]["dist"] == "loadfile", (
+        "m-02 history distribution"
+    )
+    assert (
+        "1 passed"
+        in (
+            extended.repo / ".agent" / "runtime" / "pytest-safe" / "last-run.log"
+        ).read_text()
+    ), "m-02 child output"
+    assert not (harness.runtime / "pytest.lock").exists(), "m-02 lock released"
+    assert harness.lock_releases == harness.shared_releases == 1, (
+        "m-02 both locks released once"
+    )
+
+
+def test_m02_stream_terminate_tree_kills_real_grandchild(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """m-02: the real stream timeout terminates a child process tree."""
+    pid_file = tmp_path / "grandchild.pid"
+    script = tmp_path / "tree.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        f"p=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
+        f"tmp=r'{pid_file}.tmp'\n"
+        f"open(tmp, 'w').write(str(p.pid))\n"
+        f"__import__('os').replace(tmp, r'{pid_file}')\n"
+        "time.sleep(600)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAX_RUNTIME_SECONDS", "30")
+    real_popen = rps.subprocess.Popen
+
+    class _WaitForPidPopen(real_popen):
+        communicate_calls = 0
+
+        def communicate(self, *args, **kwargs):
+            is_tree_fixture = (
+                self.communicate_calls == 0
+                and len(self.args) > 1
+                and self.args[0] == sys.executable
+                and self.args[1] == str(script)
+            )
+            if is_tree_fixture:
+                deadline = time.monotonic() + 30
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.communicate_calls += 1
+                raise subprocess.TimeoutExpired(self.args, kwargs.get("timeout"))
+            return super().communicate(*args, **kwargs)
+
+    monkeypatch.setattr(rps.subprocess, "Popen", _WaitForPidPopen)
+    try:
+        _rc, _failed, _errors, timed_out = rps.stream_pytest(
+            [sys.executable, str(script)],
+            log_path=tmp_path / "tree.log",
+            terminate_tree=True,
+        )
+        assert timed_out is True, "m-02 stream reports timeout"
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 30
+        while rps.is_pid_running(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not rps.is_pid_running(pid), "m-02 grandchild is terminated"
+    finally:
+        if pid_file.exists() and rps.is_pid_running(int(pid_file.read_text())):
+            subprocess.run(
+                ["taskkill", "/PID", pid_file.read_text(), "/T", "/F"], check=False
+            )
+
+
+@pytest.mark.parametrize(
+    ("mode", "workers"),
+    [
+        ("dos_sesiones", "4"),
+        ("no_mode", "4"),
+        ("loadfile", "auto"),
+        ("loadfile", "2"),
+        ("unittest", "4"),
+    ],
+)
+def test_m03_main_falls_back_to_serial_for_noncanonical_registry_or_runner(
+    extended: _ExtendedAcceptance,
+    canonical: _CanonicalMainHarness,
+    mode: str,
+    workers: str,
+) -> None:
+    """m-03: main records the serial fallback and still launches one child."""
+    if mode in {"dos_sesiones", "loadfile"}:
+        extended.payload["modo"] = "dos_sesiones"
+        if mode == "loadfile":
+            extended.payload["modo"] = "loadfile"
+    elif mode == "no_mode":
+        for key in (
+            "modo",
+            "procesos",
+            "lista_serie",
+            "huellas",
+            "medido_en",
+            "ensayos",
+        ):
+            extended.payload.pop(key, None)
+    harness = canonical
+    result = harness.run(workers=workers, probe_pytest=mode != "unittest")
+    assert result["rc"] == 0, "m-03 serial fallback rc"
+    assert result["summary"]["xdist"]["enabled"] is False, "m-03 xdist disabled"
+    assert "default_discovery" in result["summary"]["xdist"]["fallback_reason"], (
+        "m-03 fallback reason"
+    )
+    assert "-n" not in harness.commands[0], "m-03 no worker flag"
+    assert harness.kwargs[0] == {}, "m-03 no parallel kwargs"
+    if mode == "unittest":
+        assert result["summary"]["runner"] == "unittest", "m-03 unittest runner"
+        assert "unittest" not in harness.commands[0], (
+            "m-03 child command remains adapted"
+        )
+    if mode == "dos_sesiones":
+        assert extended.verdict() == "ok", (
+            "m-03 invalid mode accepted by registry validator"
+        )
+
+
+def test_m03_main_without_registry_blocks_before_child(
+    canonical: _CanonicalMainHarness,
+) -> None:
+    """m-03: all-level xdist without a registry returns 79 before launch."""
+    harness = canonical
+    result = harness.run(workers="2", registry=False)
+    assert result["rc"] == rps.EX_SHARDS_BLOCKED, "m-03 missing registry rc"
+    assert harness.launches == 0, "m-03 missing registry has no child"
+
+
+def test_m04_main_parallel_publishes_clean_worker_evidence(
+    canonical: _CanonicalMainHarness,
+) -> None:
+    """m-04: a clean real child produces no leaks and publishes restoration."""
+    harness = canonical
+    result = harness.run(workers="4")
+    assert result["rc"] == 0, "m-04 clean child rc"
+    assert result["summary"]["leaks"] == [], "m-04 clean leak list"
+    assert result["summary"]["sys_path_restored_total"] == 1, "m-04 restoration count"
+    assert result["summary"]["sys_path_restored"], "m-04 restoration evidence"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("test-leak", {"kind": "synthetic_leak"}),
+        ("foreign-root", {"kind": "sandbox_root"}),
+        (
+            "new-runtime",
+            {"kind": "canonical_runtime_write", "path": "child-new.json"},
+        ),
+        (
+            "rewrite-last-run",
+            {"kind": "canonical_runtime_write", "path": "last-run.json"},
+        ),
+        (
+            "rewrite-last-log",
+            {"kind": "canonical_runtime_write", "path": "last-run.log"},
+        ),
+        ("missing-worker", {"kind": "missing_state_report"}),
+    ],
+    ids=[
+        "test-leak",
+        "foreign-root",
+        "new-runtime",
+        "rewrite-last-run",
+        "rewrite-last-log",
+        "missing-worker",
+    ],
+)
+def test_m04_main_rejects_each_real_leak_kind(
+    canonical: _CanonicalMainHarness,
+    mode: str,
+    expected: dict[str, str],
+) -> None:
+    """m-04: each child leak is surfaced in summary and fugas.json."""
+    harness = canonical
+    result = harness.run(workers="4", mode=mode)
+    assert result["rc"] == 1, "m-04 leak rc"
+    assert result["summary"]["leaks"], "m-04 leak summary"
+    evidence = list((harness.runtime.parent / "pytest-rehearsal").glob("*/fugas.json"))
+    assert evidence, "m-04 rehearsal leak evidence"
+    leaks = json.loads(evidence[-1].read_text(encoding="utf-8"))
+    assert leaks == result["summary"]["leaks"], "m-04 leak evidence matches summary"
+    assert any(
+        all(item.get(key) == value for key, value in expected.items()) for item in leaks
+    ), "m-04 expected leak kind"
+
+
+def _started_parallel(sha: str) -> dict[str, object]:
+    return {
+        "status": "started",
+        "exit_code": None,
+        "tested_commit_sha": sha,
+        "level": "all",
+        "args_mode": "default_discovery",
+        "xdist": {"enabled": True, "workers": 4, "dist": "loadfile"},
+    }
+
+
+def test_m05_main_blocks_same_sha_red_and_allows_series_then_new_sha(
+    canonical: _CanonicalMainHarness,
+) -> None:
+    """m-05: retry policy is exercised through main and preserves artifacts."""
+    harness = canonical
+    extended = canonical.extended
+    first = harness.run(workers="4", red=True)
+    last_bytes = (harness.runtime / "last-run.json").read_bytes()
+    history_bytes = (harness.runtime / "run_history.jsonl").read_bytes()
+    retry = harness.run(workers="4")
+    assert first["rc"] == 1, "m-05 first red parallel rc"
+    assert retry["rc"] == rps.EX_SHARDS_BLOCKED, "m-05 same-sha retry blocked"
+    assert harness.launches == 1, "m-05 blocked retry has no launch"
+    assert (harness.runtime / "last-run.json").read_bytes() == last_bytes, (
+        "m-05 last-run preserved"
+    )
+    assert (harness.runtime / "run_history.jsonl").read_bytes() == history_bytes, (
+        "m-05 history preserved"
+    )
+    assert not (harness.runtime / "pytest.lock").exists(), "m-05 retry releases lock"
+    series = harness.run(workers=None)
+    assert series["rc"] == 0, "m-05 series remains allowed"
+    assert harness.launches == 2, "m-05 series launches"
+    same_sha_parallel = harness.run(workers="4")
+    assert same_sha_parallel["rc"] == rps.EX_SHARDS_BLOCKED, (
+        "m-05 parallel remains blocked after series"
+    )
+    assert harness.launches == 2, "m-05 blocked second parallel has no launch"
+
+    (extended.repo / ".gitignore").write_text(
+        ".agent/runtime/\n__pycache__/\n*.tmp\n", encoding="utf-8"
+    )
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=WOT test",
+            "-c",
+            "user.email=wot@example.invalid",
+            "add",
+            ".gitignore",
+        ],
+        cwd=extended.repo,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=WOT test",
+            "-c",
+            "user.email=wot@example.invalid",
+            "commit",
+            "-qm",
+            "new-sha",
+        ],
+        cwd=extended.repo,
+        check=True,
+    )
+    new_sha = harness.run(workers="4")
+    assert new_sha["rc"] == 0, "m-05 new sha parallel rc"
+    assert harness.launches == 3, "m-05 new sha launches"
+
+
+@pytest.mark.parametrize(
+    "mode", ["dead", "dead_preflight"], ids=["dead", "dead_preflight"]
+)
+def test_m05_main_dead_parallel_is_reconciled_before_retry(
+    canonical: _CanonicalMainHarness,
+    mode: str,
+) -> None:
+    """m-05: a dead started parallel row blocks the next parallel launch."""
+    harness = canonical
+    extended = canonical.extended
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=extended.repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (harness.runtime / "last-run.json").write_text(
+        json.dumps(_started_parallel(sha)), encoding="utf-8"
+    )
+    result = harness.run(
+        workers="4",
+        preflight_current=True,
+        gate_blocked=mode == "dead_preflight",
+    )
+    if mode == "dead_preflight":
+        assert result["rc"] == rps.EX_PRE_SUITE_BLOCKED, "m-05 dead preflight gate rc"
+        result = harness.run(workers="4")
+    else:
+        assert result["rc"] == rps.EX_SHARDS_BLOCKED, "m-05 dead parallel retry rc"
+    assert harness.launches == 0, "m-05 dead retry has no launch"
+    rows = [
+        json.loads(line)
+        for line in (harness.runtime / "run_history.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert any(
+        row["status"] == "aborted" and row["xdist"]["enabled"] for row in rows
+    ), "m-05 aborted row retains xdist"
+
+
+def test_m05_obsolete_preflight_allows_next_parallel_but_not_serial_relabeling(
+    canonical: _CanonicalMainHarness,
+) -> None:
+    """m-05: stale parallel evidence is stamped blocked before a fresh run."""
+    harness = canonical
+    blocked = harness.run(workers="4", preflight_current=False)
+    assert blocked["rc"] == rps.EX_PRE_SUITE_BLOCKED, "m-05 stale preflight rc"
+    assert blocked["summary"]["status"] == "pre_suite_blocked", (
+        "m-05 stale preflight status"
+    )
+    fresh = harness.run(workers="4")
+    assert fresh["rc"] == 0, "m-05 fresh preflight rc"
+    assert harness.launches == 1, "m-05 fresh run launches"
+
+
+@pytest.mark.parametrize("registry", [True, False], ids=["registered", "absent"])
+def test_m05_obsolete_preflight_blocks_serial_without_relabeling(
+    canonical: _CanonicalMainHarness,
+    registry: bool,
+) -> None:
+    """m-05: stale evidence blocks a serial run without the parallel relabel."""
+    harness = canonical
+    blocked = harness.run(preflight_current=False, registry=registry)
+    assert blocked["rc"] == rps.EX_PRE_SUITE_BLOCKED, "m-05 stale serial preflight rc"
+    assert blocked["summary"]["status"] == "started", "m-05 stale serial status"
+    assert harness.launches == 0, "m-05 stale serial has no launch"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tested_commit_sha": None},
+        {"tested_commit_sha": "sha", "status": "finished"},
+        {"tested_commit_sha": "sha", "status": "finished", "exit_code": []},
+    ],
+    ids=["sin_sha", "sin_rc", "rc_lista"],
+)
+def test_m05_retry_reader_rejects_malformed_evidence_without_raising(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+) -> None:
+    """m-05: malformed retry records and unhashable exit codes fail closed."""
+    history = tmp_path / "history.jsonl"
+    last = tmp_path / "last.json"
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", last)
+    if payload.get("tested_commit_sha") is None:
+        assert rps._canonical_parallel_retry_block(None), (
+            "m-05 missing sha fails closed"
+        )
+        return
+    row = _started_parallel("sha")
+    row.update(payload)
+    history.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    last.write_text(json.dumps(row), encoding="utf-8")
+    assert rps._canonical_parallel_retry_block("sha"), (
+        "m-05 malformed evidence fails closed"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [b"{\xff", b"[]\n", b'{"x":1}\n[]\n'],
+    ids=["no_utf8", "no_objeto", "segunda_no_objeto"],
+)
+def test_m05_retry_reader_handles_bad_files_and_missing_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: bytes
+) -> None:
+    """m-05: missing and malformed files return diagnostics, never exceptions."""
+    history = tmp_path / "history.jsonl"
+    last = tmp_path / "last.json"
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", last)
+    assert rps._canonical_parallel_retry_block("sha") is None, (
+        "m-05 missing files do not block"
+    )
+    history.write_bytes(bad)
+    assert rps._canonical_parallel_retry_block("sha"), "m-05 bad history fails closed"
+
+
+def test_m05_retry_reader_handles_broken_last_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m-05: malformed last-run JSON is a diagnostic, never an exception."""
+    history = tmp_path / "history.jsonl"
+    last = tmp_path / "last.json"
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", last)
+    last.write_bytes(b"not-json")
+    assert rps._canonical_parallel_retry_block("sha"), "m-05 bad last-run fails closed"
+
+
+@pytest.mark.parametrize(
+    ("status", "exit_code", "xdist_enabled", "tested_sha", "blocks"),
+    [
+        ("dry-run", 1, True, "sha", False),
+        ("pre_suite_blocked", 78, True, "sha", False),
+        ("finished", 0, True, "sha", False),
+        ("finished", 1, True, "sha", True),
+        ("aborted", None, True, "sha", True),
+        ("started", None, True, "sha", True),
+        ("finished", 1, False, "sha", False),
+        ("finished", 1, True, "other-sha", False),
+    ],
+)
+def test_m05_retry_history_only_uses_canonical_status_sha_and_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    exit_code: int | None,
+    xdist_enabled: bool,
+    tested_sha: str,
+    blocks: bool,
+) -> None:
+    """m-05: history-only retry decisions distinguish every exempt state."""
+    history = tmp_path / "history.jsonl"
+    last = tmp_path / "last.json"
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", last)
+    row = _started_parallel(tested_sha)
+    row.update(status=status, exit_code=exit_code)
+    row["xdist"]["enabled"] = xdist_enabled
+    history.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    result = rps._canonical_parallel_retry_block("sha")
+    assert (result is not None) is blocks, "m-05 retry status matrix"
+
+
+def test_m05_retry_last_run_only_blocks_a_red_canonical_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """m-05: a red row present only in last-run.json still blocks."""
+    history = tmp_path / "history.jsonl"
+    last = tmp_path / "last.json"
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", last)
+    row = _started_parallel("sha")
+    row.update(status="finished", exit_code=1)
+    last.write_text(json.dumps(row), encoding="utf-8")
+    assert "ya existe un rojo paralelo" in (
+        rps._canonical_parallel_retry_block("sha") or ""
+    ), "m-05 canonical last-run reports the parallel red reason"
+
+
+def test_m06_main_persists_tree_fingerprints_in_series_and_parallel(
+    canonical: _CanonicalMainHarness,
+) -> None:
+    """m-06: both main routes publish the two source hashes and xdist version."""
+    harness = canonical
+    extended = canonical.extended
+    serial = harness.run()
+    parallel = harness.run(workers="4")
+    expected = rps._tree_fingerprints()
+    assert serial["summary"]["huellas"] == expected, "m-06 serial fingerprints"
+    assert parallel["summary"]["huellas"] == expected, "m-06 parallel fingerprints"
+
+    (extended.repo / "tests" / "conftest.py").unlink()
+    missing = harness.run(registry=False)
+    assert missing["rc"] == 0, "m-06 missing tree fingerprint rc"
+    assert missing["summary"]["huellas"]["tests/conftest.py"] is None, (
+        "m-06 missing conftest is null"
+    )
+    assert (
+        missing["summary"]["huellas"]["scripts/run_pytest_safe.py"]
+        == expected["scripts/run_pytest_safe.py"]
+    ), "m-06 runner fingerprint remains available"
+
+
+def test_m08_loaded_registry_uses_real_parallel_lane(
+    extended: _ExtendedAcceptance,
+) -> None:
+    """m-08: the lane is read from the persisted registry, not fabricated."""
+    extended.payload["parallel_lane"] = ["tests"]
+    assert extended.verdict() == "ok", "m-08 registered parallel lane validates"
+    loaded = rps.load_shard_acceptance_registry(extended.path)
+    assert loaded is not None, "m-08 registry loads"
+    assert loaded.parallel_files == ("tests",), "m-08 lane is tests"
+    workers, meta = rps.resolve_xdist(
+        "4",
+        "all",
+        rps.EXPLICIT_ARGS_MODE,
+        acceptance=loaded,
+        requested_files=["tests/unit/test_x.py"],
+    )
+    assert workers is None, "m-08 explicit file stays serial"
+    assert meta["enabled"] is False, "m-08 explicit file disables xdist"
+
+
+@pytest.mark.parametrize("allowed", [True, False], ids=["limpio", "hallazgo"])
+def test_i1_gitleaks_runs_before_the_parallel_seal(
+    canonical: _CanonicalMainHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: bool,
+) -> None:
+    """Before: a canonical parallel run is ready for its pre-suite gates.
+
+    During: exercise the real gitleaks gate with a controlled decision.
+    After: verify the gate call, return code, launch count and seal evidence.
+    """
+    from scripts.flight import check_presuite, verify_user_authorization
+
+    calls: list[tuple[Path, str]] = []
+    monkeypatch.setattr(verify_user_authorization, "is_motor_push", lambda _root: True)
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda _root: "RANGO-FIJO")
+
+    def decide(root: Path, window: str):
+        calls.append((root, window))
+        return types.SimpleNamespace(
+            allowed=allowed,
+            reason="gitleaks-empty-range" if allowed else "hallazgo",
+            detail="limpio" if allowed else "synthetic finding",
+        )
+
+    monkeypatch.setattr(
+        verify_user_authorization, "ticket_window_gitleaks_gate", decide
+    )
+    result = canonical.run(workers="4")
+    assert calls == [(canonical.repo, "RANGO-FIJO")], (
+        "i-1 gitleaks receives repo and range"
+    )
+    assert result["rc"] == (0 if allowed else rps.EX_PRE_SUITE_BLOCKED), "i-1 gate rc"
+    assert canonical.launches == (1 if allowed else 0), "i-1 launch count follows gate"
+    if allowed:
+        assert result["summary"]["xdist"]["enabled"] is True, (
+            "i-1 clean run seals xdist"
+        )
+    else:
+        assert result["summary"]["pre_suite"]["gate"] == "gitleaks_window", (
+            "i-1 finding is gitleaks gate"
+        )
+        assert result["history"] == [], "i-1 finding leaves history empty"
+        assert canonical.lock_releases == 0, "i-1 finding requests no local lock"
+        assert canonical.shared_releases == 0, "i-1 finding requests no shared lock"
+
+
+def test_i1_dead_parallel_survives_a_gitleaks_block(
+    canonical: _CanonicalMainHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: last-run.json contains a dead canonical parallel run.
+
+    During: block once in gitleaks, then allow the next parallel attempt.
+    After: the dead row is reconciled and the retry remains blocked at 79.
+    """
+    from scripts.flight import check_presuite, verify_user_authorization
+
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=canonical.repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (canonical.runtime / "last-run.json").write_text(
+        json.dumps(_started_parallel(sha)), encoding="utf-8"
+    )
+    allowed = False
+    monkeypatch.setattr(verify_user_authorization, "is_motor_push", lambda _root: True)
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda _root: "RANGO-FIJO")
+    monkeypatch.setattr(
+        verify_user_authorization,
+        "ticket_window_gitleaks_gate",
+        lambda _root, _window: types.SimpleNamespace(
+            allowed=allowed, reason="hallazgo", detail="synthetic finding"
+        ),
+    )
+    blocked = canonical.run(workers="4")
+    assert blocked["rc"] == rps.EX_PRE_SUITE_BLOCKED, "i-1 blocked dead-run gate rc"
+    history_path = canonical.runtime / "run_history.jsonl"
+    rows = (
+        [
+            json.loads(line)
+            for line in history_path.read_text().splitlines()
+            if line.strip()
+        ]
+        if history_path.exists()
+        else []
+    )
+    assert any(
+        row["status"] == "aborted" and row["xdist"]["enabled"] for row in rows
+    ), "i-1 dead row is reconciled"
+    allowed = True
+    retried = canonical.run(workers="4")
+    assert retried["rc"] == rps.EX_SHARDS_BLOCKED, "i-1 reconciled retry is 79"
+    assert canonical.launches == 0, "i-1 dead retry launches no child"
+
+
+@pytest.mark.parametrize("minimum", [4, 5], ids=["llega", "falta"])
+def test_i2_floor_counts_every_test_of_the_parallel_run(
+    canonical: _CanonicalMainHarness,
+    minimum: int,
+) -> None:
+    """Before: the child reports four collected test cases.
+
+    During: apply the real suite floor to a canonical parallel run.
+    After: collection evidence records four cases and the minimum verdict.
+    """
+    floor = canonical.repo / rps.SUITE_FLOOR_RELATIVE
+    floor.parent.mkdir(parents=True, exist_ok=True)
+    floor.write_text(json.dumps({"min_collected_all": minimum}), encoding="utf-8")
+    result = canonical.run(workers="4", cases=4)
+    evidence = result["summary"].get("collection_floor")
+    assert result["summary"]["xdist"]["enabled"] is True, "i-2 xdist is enabled"
+    assert result["rc"] == (0 if minimum == 4 else 1), "i-2 floor rc"
+    assert result["summary"]["exit_code"] == (0 if minimum == 4 else 1), (
+        "i-2 recorded exit code"
+    )
+    assert result["summary"]["status"] == (
+        "finished" if minimum == 4 else "below-minimum-collected"
+    ), "i-2 floor status"
+    assert evidence is not None, "i-2 collection floor evidence exists"
+    assert evidence["collected"] == 4, "i-2 collected count includes every child case"
+    assert evidence["met"] is (minimum == 4), "i-2 minimum verdict"
+    if minimum == 5:
+        retry = canonical.run(workers="4", cases=4)
+        assert retry["rc"] == rps.EX_SHARDS_BLOCKED, (
+            "i-2 failed floor blocks parallel retry"
+        )
+
+
+def test_i3_unconfirmed_pytest_stops_the_parallel_run(
+    canonical: _CanonicalMainHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: pytest probing is inconclusive on the first attempt.
+
+    During: run once with an unconfirmed probe and once with a present probe.
+    After: the first attempt blocks at 78 and the second parallel run succeeds.
+    """
+    probes = iter(
+        [
+            rps.PytestProbe("sin_confirmar", "detalle de prueba", "rc"),
+            rps.PytestProbe("presente", "pytest presente", None),
+        ]
+    )
+    monkeypatch.setattr(rps, "probe_pytest_state", lambda _interpreter: next(probes))
+    first = canonical.run(workers="4", probe_pytest=None)
+    assert first["rc"] == rps.EX_PRE_SUITE_BLOCKED, "i-3 unconfirmed probe rc"
+    assert (
+        "probe_pytest: detalle de prueba" in first["summary"]["pre_suite"]["reason"]
+    ), "i-3 probe detail"
+    assert canonical.launches == 0, "i-3 unconfirmed probe has no launch"
+    assert first["history"] == [], "i-3 unconfirmed probe leaves history empty"
+    assert canonical.lock_releases == 1, "i-3 local lock released once"
+    assert canonical.shared_releases == 1, "i-3 shared lock released once"
+    second = canonical.run(workers="4", probe_pytest=None)
+    assert second["rc"] == 0, "i-3 confirmed retry rc"
+    assert second["summary"]["xdist"]["enabled"] is True, (
+        "i-3 confirmed retry is parallel"
+    )
+
+
+def test_i4_parallel_order_only_adds_the_xdist_flags(
+    canonical: _CanonicalMainHarness,
+) -> None:
+    """Before: serial and parallel canonical orders use the same test args.
+
+    During: build both orders through the production runner selection.
+    After: only ``-n 4 --dist loadfile`` appears after ``-m pytest``.
+    """
+    canonical.run()
+    canonical.run(workers="4")
+    serial = canonical.normalised_order(0)
+    parallel = canonical.normalised_order(1)
+    assert serial[1:3] == ["-m", "pytest"], "i-4 serial runner module"
+    assert "-m" in serial and "not eval" in serial, "i-4 serial filter"
+    assert parallel[:3] == serial[:3], "i-4 parallel prefix"
+    assert parallel[3:5] == ["-n", "4"], "i-4 xdist worker flags"
+    assert parallel[5:7] == ["--dist", "loadfile"], "i-4 xdist distribution flags"
+    assert parallel[7:] == serial[3:], "i-4 parallel preserves serial args"
+
+
+def test_i5_preflight_gate_stays_informative_in_parallel(
+    canonical: _CanonicalMainHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: the real preflight helpers were captured before harness patches.
+
+    During: run the parallel route while spying on the external preflight call.
+    After: the run succeeds without calling ``suite_preflight.run_preflight``.
+    """
+    import scripts.flight.suite_preflight as suite_preflight
+
+    monkeypatch.setattr(
+        rps, "run_suite_preflight_gate", canonical.real_run_suite_preflight_gate
+    )
+    monkeypatch.setattr(
+        rps,
+        "suite_preflight_evidence_current",
+        canonical.real_suite_preflight_evidence_current,
+    )
+    monkeypatch.setattr(
+        rps, "emit_suite_preflight_report", canonical.real_emit_suite_preflight_report
+    )
+    calls: list[object] = []
+    monkeypatch.setattr(
+        suite_preflight,
+        "run_preflight",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    result = canonical.run(workers="4")
+    assert result["rc"] == 0, "i-5 parallel rc"
+    assert canonical.launches == 1, "i-5 one child launch"
+    assert calls == [], "i-5 external preflight is not invoked"
+    assert result["summary"]["suite_preflight"]["verdict"] == "NO MIRADO", (
+        "i-5 informative verdict"
+    )
+
+
 def test_consistent_extended_registry_is_accepted(
     extended: _ExtendedAcceptance,
 ) -> None:
     """Positive control: without it every mutant below could fail for free."""
     assert extended.verdict() == "ok"
+
+
+@pytest.mark.parametrize(
+    ("side", "key"),
+    [
+        (side, key)
+        for side in ("serie", "paralelo")
+        for key in rps._TREE_FINGERPRINT_KEYS
+    ],
+)
+def test_m07_trial_fingerprint_difference_on_each_side_and_key(
+    side: str, key: str, extended: _ExtendedAcceptance
+) -> None:
+    """m-07: every side/key fingerprint is independently required."""
+    extended.trial(
+        2,
+        lambda artifact: artifact[side]["huellas"].__setitem__(key, "0" * 64),
+    )
+    assert "huellas de ensayo divergentes" in extended.verdict(), (
+        "m-07 changed fingerprint is rejected"
+    )
+
+
+@pytest.mark.parametrize("side", ["serie", "paralelo"])
+@pytest.mark.parametrize("shape", ["missing", "non_object"])
+def test_m07_trial_fingerprint_shape_is_required(
+    side: str, shape: str, extended: _ExtendedAcceptance
+) -> None:
+    """m-07: each side rejects missing and non-object fingerprint payloads."""
+
+    def mutate(artifact: dict) -> None:
+        if shape == "missing":
+            del artifact[side]["huellas"]
+        else:
+            artifact[side]["huellas"] = []
+
+    extended.trial(2, mutate)
+    assert "huellas de ensayo divergentes" in extended.verdict(), (
+        "m-07 malformed fingerprint shape is rejected"
+    )
+
+
+@pytest.mark.parametrize(
+    ("side", "key"),
+    [
+        (side, key)
+        for side in ("serie", "paralelo")
+        for key in rps._TREE_FINGERPRINT_KEYS
+    ],
+)
+def test_m07_trial_fingerprint_none_is_not_accepted(
+    side: str, key: str, extended: _ExtendedAcceptance
+) -> None:
+    """m-07: a present ``None`` value is invalid, too."""
+    extended.trial(
+        2,
+        lambda artifact: artifact[side]["huellas"].__setitem__(key, None),
+    )
+    assert "huellas de ensayo divergentes" in extended.verdict(), (
+        "m-07 null fingerprint is rejected"
+    )
 
 
 @pytest.mark.parametrize(

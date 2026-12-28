@@ -143,6 +143,23 @@ class ShardAcceptanceRegistry:
     processes: int | None = None
 
 
+_TREE_FINGERPRINT_KEYS = (
+    "tests/conftest.py",
+    "scripts/run_pytest_safe.py",
+    "pytest_xdist_version",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ParallelIsolation:
+    """Private paths and environment shared by parallel executions."""
+
+    canonical_before: dict[str, tuple[int, int]]
+    directory: Path
+    sandbox_root: Path
+    env_overrides: dict[str, str]
+
+
 def shard_acceptance_registry_path(path: str | Path | None = None) -> Path:
     """Resolve the acceptance registry from CLI, environment, or default.
 
@@ -340,6 +357,17 @@ def _validate_rehearsal_trials(payload: dict, registry_path: Path) -> str | None
             # A string would be loaded as a path: evidence outside the hash.
             if not isinstance(serial, dict) or not isinstance(parallel, dict):
                 return "ensayo sin mediciones serie/paralelo"
+            expected_fingerprints = payload.get("huellas")
+            if not isinstance(expected_fingerprints, dict):
+                return "huellas de ensayo divergentes"
+            for measurement in (serial, parallel):
+                trial_fingerprints = measurement.get("huellas")
+                if not isinstance(trial_fingerprints, dict) or any(
+                    not isinstance(trial_fingerprints.get(key), str)
+                    or trial_fingerprints.get(key) != expected_fingerprints.get(key)
+                    for key in _TREE_FINGERPRINT_KEYS
+                ):
+                    return "huellas de ensayo divergentes"
             reasons = compare_measurements(
                 serial,
                 parallel,
@@ -425,6 +453,29 @@ def _validate_current_extended_fingerprints(payload: dict) -> str | None:
         return "huella divergente: lista_serie"
 
     return _validate_xdist_version(root, fingerprints.get("pytest_xdist_version"))
+
+
+def _tree_fingerprints() -> dict[str, str | None]:
+    """Return the guarded source and installed xdist fingerprints.
+
+    Before: the current project root and its dependency environment are
+        available, but one or more files or distributions may be absent.
+    During: hash each guarded file independently and read the installed xdist
+        version, degrading only the affected key to ``None``.
+    After: return all three canonical keys and never raise an exception.
+    """
+    fingerprints: dict[str, str | None] = {key: None for key in _TREE_FINGERPRINT_KEYS}
+    root = Path(PROJECT_ROOT)
+    for relative in _TREE_FINGERPRINT_KEYS[:2]:
+        with contextlib.suppress(Exception):
+            fingerprints[relative] = hashlib.sha256(
+                (root / relative).read_bytes()
+            ).hexdigest()
+    with contextlib.suppress(Exception):
+        fingerprints["pytest_xdist_version"] = importlib.metadata.version(
+            "pytest-xdist"
+        )
+    return fingerprints
 
 
 def validate_shard_acceptance_registry(payload: object) -> tuple[bool, str]:
@@ -2086,6 +2137,7 @@ def _reconcile_dead_run() -> None:
         "reconciled_reason": "dead_pid" if not assumed_dead else "assumed_dead",
         "lock_pid": lock_pid,
         "assumed_dead": assumed_dead,
+        "xdist": prev.get("xdist"),
     }
 
     # Append to run_history (fail-open)
@@ -4318,8 +4370,9 @@ def parse_args() -> argparse.Namespace:
             "WOT-2026-011e: opt-in local de paralelizacion con pytest-xdist. "
             "Con --level unit solo aplica al descubrimiento por defecto. Con "
             "--level all exige un registro de aceptacion valido (WOT-2026-069h; "
-            "sin el, falla) y solo paraleliza ficheros explicitos de su lista. "
-            "Fuera de ese contrato cae a serial con razon auditable."
+            "sin el, falla); en descubrimiento por defecto exige modo loadfile "
+            "y N igual a procesos del registro. Fuera de ese contrato cae a "
+            "serial con razon auditable."
         ),
     )
     parser.add_argument(
@@ -4933,11 +4986,40 @@ def canonical_suite_warning(level: str, args_mode: str) -> str | None:
     )
 
 
+def _canonical_parallel_rejection(
+    requested: str, acceptance: ShardAcceptanceRegistry | None
+) -> str | None:
+    """Explain why a default all-level request is not canonically parallel.
+
+    Before: ``requested`` is the raw worker option and ``acceptance`` is the
+        validated registry, or ``None`` when no registry was admitted.
+    During: compare only the loadfile mode and the declared process count.
+    After: return ``None`` only for the exact accepted worker request.
+    """
+    if not isinstance(requested, str):
+        return "workers solicitados no verificables"
+    if acceptance is None:
+        return "sin registro de aceptacion vigente"
+    if acceptance.mode != "loadfile":
+        return f"modo de registro no loadfile ({acceptance.mode!r})"
+    if requested.strip().lower() == "auto":
+        return "auto no coincide con procesos declarados"
+    if requested.strip() != str(acceptance.processes):
+        return (
+            f"workers solicitados {requested.strip()!r} no coinciden con "
+            f"procesos={acceptance.processes}"
+        )
+    return None
+
+
 def _resolve_all_level_lane(
     args_mode: str,
     registry_lane: tuple[str, ...],
     requested_files: Iterable[str] | None,
     meta: dict,
+    *,
+    requested: str,
+    acceptance: ShardAcceptanceRegistry | None,
 ) -> list[str] | None:
     """Validate and select the explicit all-level lane before enabling xdist.
 
@@ -4945,17 +5027,26 @@ def _resolve_all_level_lane(
         have been resolved by the caller.
     During: invokes both lane guards and records a serial fallback reason for
         discovery, missing targets, or mixed/out-of-lane selections.
-    After: returns only the selected parallel files, or ``None`` for serial.
+    After: returns the selected parallel files; an empty list when the whole suite by default discovery runs in parallel; ``None`` for serial.
     """
+    if args_mode == DEFAULT_ARGS_MODE:
+        rejection = _canonical_parallel_rejection(requested, acceptance)
+        if rejection is None:
+            return []
+        meta["fallback_reason"] = (
+            "level=all default_discovery remains serial: "
+            + rejection
+            + (
+                "; xdist only for level=unit unless level=all has a current "
+                "acceptance lane"
+                if acceptance is None
+                else ""
+            )
+        )
+        return None
     if not registry_lane:
         meta["fallback_reason"] = (
             "xdist only for level=unit unless level=all has a current acceptance lane"
-        )
-        return None
-    if args_mode == DEFAULT_ARGS_MODE:
-        meta["fallback_reason"] = (
-            "level=all default_discovery remains serial, even with "
-            "an acceptance registry"
         )
         return None
     candidates = list(requested_files or [])
@@ -5011,11 +5102,10 @@ def resolve_xdist(
     """Decide whether xdist runs, with an auditable fallback (WOT-2026-011e).
 
     Before: ``requested`` is the raw --xdist-workers value (None == not asked).
-    During: xdist is enabled for the historic unit/default-discovery contract,
-        or for level=all only when a validated aligerado registry declares a
-        non-empty lane and the explicit requested files are contained in it.
-        The all-level registry path selects loadfile only for that subset;
-        default discovery and mixed/out-of-lane targets stay serial.
+    During: xdist is enabled for the historic unit/default-discovery contract, or
+        for level=all only when a validated loadfile registry matches the
+        requested process count. Explicit all-level files retain lane validation;
+        default discovery distributes the whole collection, not parallel files.
     After: returns (workers or None, metadata dict). workers is None == serial.
         Never silently pass-opens: the metadata always carries why.
     """
@@ -5040,6 +5130,8 @@ def resolve_xdist(
             registry_lane,
             requested_files,
             meta,
+            requested=requested,
+            acceptance=acceptance,
         )
         if selected_lane is None:
             return None, meta
@@ -5065,6 +5157,108 @@ def resolve_xdist(
         meta["dist"] = "loadfile"
         meta["parallel_files"] = selected_lane or []
     return workers, meta
+
+
+def _is_canonical_parallel(record: object) -> bool:
+    """Return whether one summary or history row is canonical parallel.
+
+    Before: ``record`` may be a summary, history row, or arbitrary object.
+    During: require all-level default discovery and enabled xdist metadata.
+    After: return a boolean without I/O or mutation.
+    """
+    if not isinstance(record, dict):
+        return False
+    xdist = record.get("xdist")
+    return bool(
+        record.get("level") == "all"
+        and record.get("args_mode") == DEFAULT_ARGS_MODE
+        and isinstance(xdist, dict)
+        and xdist.get("enabled") is True
+    )
+
+
+def _previous_run_leaks(previous: dict) -> str | None:
+    """Return why the previous run's failures cannot become a baseline.
+
+    Before: ``previous`` is the last-run.json that this run will overwrite.
+    During: read ``leaks``; only a canonical parallel run must carry it.
+    After: return None when its failures are usable, otherwise the reason. A
+        test may have failed, or passed, because of what another left behind.
+    """
+    if "leaks" not in previous and not _is_canonical_parallel(previous):
+        return None
+    leaks = previous.get("leaks")
+    if not isinstance(leaks, list):
+        return "la corrida previa, en paralelo, no dice si hubo fugas"
+    return f"la corrida previa tuvo {len(leaks)} fugas" if leaks else None
+
+
+def _read_retry_records(path: Path, *, history: bool) -> tuple[list[dict], str | None]:
+    """Read retry evidence and reject malformed existing files.
+
+    Before: ``path`` names one local retry artifact and ``history`` selects
+        JSON-lines versus one JSON object.
+    During: read UTF-8 and validate every non-empty decoded value as an object.
+    After: return records or a diagnostic; missing files are valid empty input.
+    """
+    try:
+        if not path.exists():
+            return [], None
+        text = path.read_text(encoding="utf-8")
+        if history:
+            records = []
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    return [], f"historial ilegible: registro no es objeto en {path}"
+                records.append(value)
+            return records, None
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            return [], f"last-run ilegible: el registro no es objeto en {path}"
+        return [value], None
+    except Exception as exc:
+        return [], f"evidencia de reintento ilegible en {path}: {exc}"
+
+
+def _canonical_parallel_retry_block(sha: str | None) -> str | None:
+    """Reject a parallel retry after an executed red run on the same SHA.
+
+    Before: ``sha`` identifies the delivery tree selected for the new run.
+    During: read the local history and last-run seal fail-closed, then inspect
+        only canonical parallel rows that were not dry-run or preflight-only.
+    After: return a diagnostic reason or ``None`` when the retry is allowed;
+        never raise on malformed evidence.
+    """
+    if not isinstance(sha, str) or not sha.strip():
+        return "reintento paralelo rechazado: SHA no verificable"
+    records: list[dict] = []
+    for path, is_history in (
+        (Path(RUN_HISTORY_JSONL), True),
+        (Path(LAST_RUN_JSON), False),
+    ):
+        loaded, error = _read_retry_records(path, history=is_history)
+        if error:
+            return f"reintento paralelo rechazado: {error}"
+        records.extend(loaded)
+    for record in records:
+        if not _is_canonical_parallel(record):
+            continue
+        if record.get("tested_commit_sha") != sha:
+            continue
+        status = record.get("status")
+        if status == "dry-run" or status == "pre_suite_blocked":
+            continue
+        exit_code = record.get("exit_code")
+        if not isinstance(exit_code, bool) and exit_code == 0:
+            continue
+        return (
+            "reintento paralelo rechazado: ya existe un rojo paralelo ejecutado "
+            f"para {sha}; relanza en serie, sin --xdist-workers"
+        )
+    return None
 
 
 def normalize_pytest_args(raw_args: list[str], level: str) -> list[str]:
@@ -5966,6 +6160,108 @@ def _rehearsal_artifact_root() -> Path:
     return directory
 
 
+def _open_parallel_isolation() -> _ParallelIsolation:
+    """Open the shared private isolation used by rehearsal and seal runs.
+
+    Before: no child process has been started for the current parallel route.
+    During: snapshot canonical runtime files, create the evidence directory
+        and sandbox, and prepare the six inherited isolation variables.
+    After: return immutable route metadata whose sandbox remains caller-owned.
+    """
+    canonical_before = _canonical_runtime_files()
+    directory = _rehearsal_artifact_root()
+    sandbox_root = _create_rehearsal_sandbox_root()
+    env_overrides = {
+        "PYTEST_SAFE_REHEARSAL_ROOT": str(sandbox_root),
+        "PYTEST_SAFE_GIT_GUARD_RUN_ID": uuid.uuid4().hex,
+        "PYTEST_SAFE_HEARTBEAT_DIR": str(directory / "heartbeats"),
+        "PYTEST_SAFE_PROCESS_ROLE": "controller",
+        "PYTEST_SAFE_STATE_REPORT": str(directory / "state.json"),
+        "PYTEST_SAFE_LIVE_STATE_GUARD_DIR": str(directory / "live-state-guard"),
+    }
+    return _ParallelIsolation(
+        canonical_before=canonical_before,
+        directory=directory,
+        sandbox_root=sandbox_root,
+        env_overrides=env_overrides,
+    )
+
+
+def _collect_parallel_evidence(isolation: _ParallelIsolation) -> dict[str, object]:
+    """Collect and persist all shared parallel isolation evidence.
+
+    Before: the child has finished and its state reports are in the private
+        evidence directory.
+    During: combine process leaks, sandbox mismatches, canonical writes, xdist
+        inheritance attempts, and sys.path restoration reports.
+    After: write the two evidence JSON files and return the four summary fields.
+    """
+    leaks = [
+        *_rehearsal_leaks(isolation.directory),
+        *_rehearsal_sandbox_mismatches(isolation.directory, isolation.sandbox_root),
+        *_canonical_runtime_writes(isolation.canonical_before),
+    ]
+    inherit_attempts = _rehearsal_evidence(
+        isolation.directory, "xdist_inherit_attempts"
+    )
+    restored = _rehearsal_evidence(isolation.directory, "sys_path_restored")
+    write_json(isolation.directory / "fugas.json", leaks, fsync=True)
+    write_json(
+        isolation.directory / "intentos-herencia-xdist.json",
+        inherit_attempts,
+        fsync=True,
+    )
+    return {
+        "leaks": leaks,
+        "xdist_inherit_attempts": inherit_attempts,
+        "sys_path_restored_total": len(restored),
+        "sys_path_restored": restored,
+    }
+
+
+def _stream_canonical_parallel(
+    command: list[str], summary: dict[str, object]
+) -> tuple[int, list[str], list[str], bool]:
+    """Stream a canonical parallel run through the rehearsal isolation.
+
+    Before: ``command`` is the selected pytest command and ``summary`` already
+        identifies the canonical parallel run.
+    During: stream to private evidence, publish evidence before canonical log
+        copying, and fail closed on detected leaks.
+    After: return the same four-tuple as :func:`stream_pytest`; remove the
+        sandbox after copying the fresh log and retain the evidence directory.
+    """
+    isolation = _open_parallel_isolation()
+    private_log = isolation.directory / "pytest.log"
+    result: tuple[int, list[str], list[str], bool] | None = None
+    try:
+        result = stream_pytest(
+            command,
+            log_path=private_log,
+            env_overrides=isolation.env_overrides,
+            terminate_tree=True,
+        )
+        evidence = _collect_parallel_evidence(isolation)
+        summary.update(evidence)
+        summary["parallel_evidence_dir"] = str(isolation.directory)
+        if evidence["leaks"]:
+            print(
+                f"[pytest-safe] FUGAS PARALELAS: {len(evidence['leaks'])} "
+                f"en {isolation.directory}"
+            )
+            if result[0] == 0:
+                result = (1, result[1], result[2], result[3])
+        return result
+    finally:
+        try:
+            if private_log.exists():
+                shutil.copyfile(private_log, LAST_RUN_LOG)
+            elif Path(LAST_RUN_LOG).exists():
+                Path(LAST_RUN_LOG).unlink()
+        finally:
+            _remove_rehearsal_sandbox_root(isolation.sandbox_root)
+
+
 def _create_rehearsal_sandbox_root() -> Path:
     """Create the per-run sandbox root of a rehearsal, outside the repository.
 
@@ -6160,6 +6456,7 @@ def _run_parallel_rehearsal(args) -> int:
     After: return pytest's result code (or a fail-closed diagnostic code). Any
         file written under the canonical ``pytest-safe`` meanwhile is a leak.
     """
+    fingerprints = _tree_fingerprints()
     if args.level != "all":
         print("--parallel-rehearsal requiere --level all", file=sys.stderr)
         return 2
@@ -6181,23 +6478,15 @@ def _run_parallel_rehearsal(args) -> int:
     if lock_exit is not None:
         return lock_exit
 
-    canonical_before = _canonical_runtime_files()
-    directory = _rehearsal_artifact_root()
     interpreter = resolve_test_interpreter()
     pytest_args = normalize_pytest_args([], "all")
     command: list[str] = []
-    sandbox_root = _create_rehearsal_sandbox_root()
+    isolation = _open_parallel_isolation()
+    directory = isolation.directory
     # pytest EMPTIES --basetemp when it starts: it must never be the evidence
     # directory, where the lock, the heartbeats and the reports already live.
-    run_dir = sandbox_root / "run"
-    env_overrides = {
-        "PYTEST_SAFE_REHEARSAL_ROOT": str(sandbox_root),
-        "PYTEST_SAFE_GIT_GUARD_RUN_ID": uuid.uuid4().hex,
-        "PYTEST_SAFE_HEARTBEAT_DIR": str(directory / "heartbeats"),
-        "PYTEST_SAFE_PROCESS_ROLE": "controller",
-        "PYTEST_SAFE_STATE_REPORT": str(directory / "state.json"),
-        "PYTEST_SAFE_LIVE_STATE_GUARD_DIR": str(directory / "live-state-guard"),
-    }
+    run_dir = isolation.sandbox_root / "run"
+    env_overrides = isolation.env_overrides
     try:
         captured_environment = {name: os.environ.get(name) for name in env_overrides}
         os.environ.update(env_overrides)
@@ -6234,13 +6523,9 @@ def _run_parallel_rehearsal(args) -> int:
         )
         if safe_xml is not None:
             (directory / "junit-sanitized.xml").write_bytes(safe_xml)
-        leaks = [
-            *_rehearsal_leaks(directory),
-            *_rehearsal_sandbox_mismatches(directory, sandbox_root),
-            *_canonical_runtime_writes(canonical_before),
-        ]
-        inherit_attempts = _rehearsal_evidence(directory, "xdist_inherit_attempts")
-        restored = _rehearsal_evidence(directory, "sys_path_restored")
+        evidence = _collect_parallel_evidence(isolation)
+        leaks = evidence["leaks"]
+        inherit_attempts = evidence["xdist_inherit_attempts"]
         measurement = {
             "tested_commit_sha": collection["head_sha"],
             "interpreter_kind": classify_interpreter_kind(
@@ -6264,18 +6549,18 @@ def _run_parallel_rehearsal(args) -> int:
             "xdist": _xdist_measurement_from_command(command),
             "leaks": leaks,
             "xdist_inherit_attempts": inherit_attempts,
-            "sys_path_restored_total": len(restored),
-            "sys_path_restored": restored,
+            "sys_path_restored_total": evidence["sys_path_restored_total"],
+            "sys_path_restored": evidence["sys_path_restored"],
+            "huellas": fingerprints,
         }
         write_json(directory / "measurement.json", measurement, fsync=True)
-        write_json(directory / "fugas.json", leaks, fsync=True)
-        write_json(
-            directory / "intentos-herencia-xdist.json", inherit_attempts, fsync=True
-        )
-        restored_files = {str(r.get("nodeid")).split("::")[0] for r in restored}
+        restored_files = {
+            str(r.get("nodeid")).split("::")[0] for r in evidence["sys_path_restored"]
+        }
         print(
             f"[pytest-safe] ensayo paralelo: {len(leaks)} fugas; sys.path restaurado "
-            f"tras {len(restored)} tests de {len(restored_files)} ficheros"
+            f"tras {evidence['sys_path_restored_total']} tests de "
+            f"{len(restored_files)} ficheros"
         )
         print(f"[pytest-safe] ensayo paralelo: evidencia en {directory}")
         return int(exit_code or (1 if leaks else 0))
@@ -6287,13 +6572,14 @@ def _run_parallel_rehearsal(args) -> int:
                 "exit_code": 1,
                 "error": str(exc),
                 "xdist": _xdist_measurement_from_command(command),
+                "huellas": fingerprints,
             },
             fsync=True,
         )
         print(f"[pytest-safe] ensayo no verificable: {exc}", file=sys.stderr)
         return 1
     finally:
-        _remove_rehearsal_sandbox_root(sandbox_root)
+        _remove_rehearsal_sandbox_root(isolation.sandbox_root)
 
 
 _RUNTIME_SNAPSHOT_EXCLUDED_DIRS: frozenset[str] = frozenset({"pytest-safe"})
@@ -6527,6 +6813,8 @@ def main() -> int:  # noqa: C901
     _abort_on_mismatch()
     ensure_runtime_dir()
     if _runs_suite(args):
+        if _is_canonical_parallel(read_json(Path(LAST_RUN_JSON))):
+            _reconcile_dead_run()
         pre_suite_exit = _pre_suite_env_gate(args)
         if pre_suite_exit is not None:
             return pre_suite_exit
@@ -6629,6 +6917,34 @@ def main() -> int:  # noqa: C901
         return cross_exit
 
     lock = acquire_lock(force_unlock=args.force_unlock)
+    if args.xdist_workers is not None:
+        try:
+            pre_args_mode = pytest_args_mode(raw_pytest_args)
+            pre_requested_files = explicit_test_files(raw_pytest_args)
+            _, pre_xdist_meta = resolve_xdist(
+                args.xdist_workers,
+                args.level,
+                pre_args_mode,
+                acceptance=acceptance,
+                requested_files=pre_requested_files,
+            )
+            if _is_canonical_parallel(
+                {
+                    "level": args.level,
+                    "args_mode": pre_args_mode,
+                    "xdist": pre_xdist_meta,
+                }
+            ):
+                retry_reason = _canonical_parallel_retry_block(_delivery_head_sha())
+                if retry_reason:
+                    release_lock()
+                    release_cross_worktree_lock()
+                    print(f"[pytest-safe] {retry_reason}", file=sys.stderr)
+                    return EX_SHARDS_BLOCKED
+        except Exception:
+            release_lock()
+            release_cross_worktree_lock()
+            raise
     run_dir = make_run_dir()
 
     args_mode = pytest_args_mode(raw_pytest_args)
@@ -6676,6 +6992,18 @@ def main() -> int:  # noqa: C901
         )
     except PytestProbeError as exc:
         return _block_unconfirmed_pytest(args, args_mode, str(exc))
+    if _runner == "unittest" and _is_canonical_parallel(
+        {"level": args.level, "args_mode": args_mode, "xdist": xdist_meta}
+    ):
+        xdist_meta = {
+            **xdist_meta,
+            "enabled": False,
+            "workers": None,
+            "dist": "serial",
+            "fallback_reason": (
+                "level=all default_discovery remains serial: unittest runner"
+            ),
+        }
     if _runner == "unittest":
         print(unittest_fallback_reason(_chosen_interpreter))
 
@@ -6772,7 +7100,14 @@ def main() -> int:  # noqa: C901
         if _prev_baseline_norm == _explicit_base:
             _baseline_failed = list(_prev.get("baseline_failed_test_ids") or [])
         elif _prev_tested_norm == _explicit_base:
-            _baseline_failed = list(_prev.get("failed_test_ids") or [])
+            _leaks_reason = _previous_run_leaks(_prev)
+            if _leaks_reason is None:
+                _baseline_failed = list(_prev.get("failed_test_ids") or [])
+            else:
+                print(
+                    f"[pytest-safe] baseline declared: {_leaks_reason} -> "
+                    "baseline vacio (fail-closed)"
+                )
         else:
             print(
                 "[pytest-safe] baseline declared sin fuente heredable -> "
@@ -6878,6 +7213,7 @@ def main() -> int:  # noqa: C901
         # WOT-2026-011e: xdist request/enablement metadata so review can see
         # whether parallelization ran, with how many workers, or why it fell back.
         "xdist": xdist_meta,
+        "huellas": _tree_fingerprints(),
         "command": command,
         "cleanup_before": cleanup,
         "run_id": uuid.uuid4().hex,
@@ -6949,6 +7285,8 @@ def main() -> int:  # noqa: C901
                 suite_preflight_gate["blocked"] = True
                 suite_preflight_gate.setdefault("blocking_reasons", []).append(reason)
                 summary["suite_preflight"] = suite_preflight_gate
+                if _is_canonical_parallel(summary):
+                    summary["status"] = "pre_suite_blocked"
                 print(
                     "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): la evidencia "
                     f"de consumidores quedo obsoleta: {reason}",
@@ -6960,7 +7298,13 @@ def main() -> int:  # noqa: C901
             _cpu_counters_start = _read_cpu_counters()
         except Exception:
             _cpu_counters_start = None
-        exit_code, failed_ids, error_ids, timed_out = stream_pytest(command)
+        canonical_parallel = _is_canonical_parallel(summary)
+        if canonical_parallel:
+            exit_code, failed_ids, error_ids, timed_out = _stream_canonical_parallel(
+                command, summary
+            )
+        else:
+            exit_code, failed_ids, error_ids, timed_out = stream_pytest(command)
         # WOT-2026-109a: load averaged over the pytest window and the foreign
         # pytest sessions alive when it ended. Fail-open: telemetry only.
         # Declared up front so a failing probe leaves an explicit None, not a

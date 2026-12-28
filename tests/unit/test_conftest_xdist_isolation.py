@@ -632,13 +632,87 @@ def test_real_system_temp_prefers_the_value_of_the_shard_coordinator(
     assert captured("") == private.resolve()
 
 
-@pytest.mark.parametrize("root", ["", "relative/root", str(ROOT / "inside")])
+@pytest.mark.parametrize(
+    "root",
+    ["", "relative/root", str(ROOT / "inside")],
+    ids=["empty", "relative", "in_repository"],
+)
 def test_unusable_rehearsal_root_fails_instead_of_running_serial(root: str) -> None:
     """A blank, relative or in-repository root must abort, not fall back."""
     result = _import_conftest("pass", PYTEST_SAFE_REHEARSAL_ROOT=root)
 
     assert result.returncode != 0
     assert "RuntimeError: " in result.stderr, result.stderr
+
+
+def test_m09_collect_ids_are_path_independent_in_a_clean_subprocess(
+    outside: Path,
+) -> None:
+    """m-09: fixed ids collect without leaking the clone or heartbeat writes."""
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")
+    }
+    environment["TEMP"] = str(conftest.REAL_SYSTEM_TEMP)
+    environment["PYTEST_SAFE_REHEARSAL_ROOT"] = str(outside)
+    canonical_heartbeats = ROOT / ".agent" / "runtime" / "pytest-safe"
+    before_heartbeats = (
+        {
+            path.name: path.stat().st_mtime_ns
+            for path in canonical_heartbeats.glob("heartbeat-*.jsonl")
+        }
+        if canonical_heartbeats.exists()
+        else {}
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            str(Path(__file__)),
+        ],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, "m-09 clean collection rc: " + result.stderr
+    output = result.stdout + result.stderr
+    outside_heartbeats = list((outside / "heartbeats").glob("heartbeat-*.jsonl"))
+    assert outside_heartbeats, "m-09 rehearsal root receives a heartbeat"
+    after_heartbeats = {
+        path.name: (canonical_heartbeats / path.name).stat().st_mtime_ns
+        for path in outside_heartbeats
+        if (canonical_heartbeats / path.name).exists()
+    }
+    assert set(after_heartbeats) <= set(before_heartbeats), (
+        "m-09 the child heartbeat is not written in pytest-safe"
+    )
+    assert all(
+        before_heartbeats[name] == mtime for name, mtime in after_heartbeats.items()
+    ), "m-09 the child heartbeat kept its canonical mtime"
+    expected = (
+        "test_unusable_rehearsal_root_fails_instead_of_running_serial[empty]",
+        "test_unusable_rehearsal_root_fails_instead_of_running_serial[relative]",
+        "test_unusable_rehearsal_root_fails_instead_of_running_serial[in_repository]",
+    )
+    nodeid_lines = [line for line in output.splitlines() if "::" in line]
+    for nodeid in expected:
+        assert any(nodeid in line for line in nodeid_lines), (
+            "m-09 fixed id missing: " + output
+        )
+    for form in (
+        str(ROOT),
+        str(ROOT).replace("\\", "/"),
+        str(ROOT).replace("\\", "\\\\"),
+    ):
+        assert all(form not in line for line in nodeid_lines), (
+            "m-09 clone path leaked: " + form
+        )
 
 
 def test_run_guard_token_is_shared_within_a_run_and_never_reused(
