@@ -713,59 +713,6 @@ def _phase_snapshot(  # noqa: C901
     return journal, routes, (actor_code, actor_thread)
 
 
-def _lock_file(args: argparse.Namespace) -> Path:
-    """Resuelve el cerrojo del corredor desde el repositorio motor."""
-    module = importlib.import_module("scripts.run_pytest_safe")
-    return Path(module.resolve_coordination_paths(args.motor_root).cross_worktree_lock)
-
-
-def _suite_holder(args: argparse.Namespace) -> Any:
-    """Lee el cerrojo antes de llamar a su lector que puede borrarlo."""
-    path = _lock_file(args)
-    if not path.exists():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise RelevoError(f"NO_MEDIDO cerrojo pytest ilegible: {exc}") from exc
-    pid = payload.get("pid") if isinstance(payload, dict) else None
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        raise RelevoError("NO_MEDIDO cerrojo pytest sin pid entero positivo")
-    module = importlib.import_module("scripts.run_pytest_safe")
-    return module.read_live_cross_worktree_holder(path)
-
-
-def _queue_reason(args: argparse.Namespace) -> str | None:
-    """Comprueba la cola sin pausar ni reanudarla."""
-    module = importlib.import_module("scripts.flight.cola_pytest")
-    return module.rechazo_de_cola(args.motor_root, "", "", None)
-
-
-def _wait_turn(
-    args: argparse.Namespace, phase: str, deadline: dt.datetime | None = None
-) -> None:
-    """Espera hasta que el cerrojo de pytest y, en A, la cola esten libres."""
-    warned_queue = False
-    while True:
-        now = _now(args.entorno)
-        if deadline is not None and now >= deadline:
-            raise RelevoError("tope alcanzado esperando el turno de pytest")
-        holder = _suite_holder(args)
-        queue = _queue_reason(args) if phase == "A" else None
-        if queue and "no comprobable" in queue.lower():
-            raise RelevoError(queue)
-        if queue and not warned_queue:
-            print(
-                "cola viva; ejecuta "
-                f"{sys.executable} {_python(args, 'flight/cola_pytest.py')} pausar "
-                f"--flight-dir {args.flight_dir}"
-            )
-            warned_queue = True
-        if holder is None and queue is None:
-            return
-        args.entorno.dormir(3)
-
-
 def _rotator_args(
     args: argparse.Namespace,
     ids: tuple[str, ...],
@@ -818,6 +765,11 @@ def _rotator_args(
         argv.append("--rollback")
     else:
         argv += ["--apply-phase", mode]
+    if mode != "rehearsal":
+        argv += [
+            "--force-rotacion-con-suite-viva",
+            "el relevo solo depende del limite de contexto",
+        ]
     return argv
 
 
@@ -888,7 +840,7 @@ def _ensayar(args: argparse.Namespace, ids: tuple[str, ...]) -> None:
 
 
 def _phase(args: argparse.Namespace, ids: tuple[str, ...], phase: str) -> None:  # noqa: C901
-    """Aplica una fase despues de dos comprobaciones identicas."""
+    """Aplica una fase sin esperar a la cola ni a pytest."""
     if phase == "B":
         journal = _journal(args.flight_dir)
         _validate_journal_options(args, journal)
@@ -900,20 +852,11 @@ def _phase(args: argparse.Namespace, ids: tuple[str, ...], phase: str) -> None: 
         deadline = dt.datetime.fromisoformat(journal["ack_deadline"])
         if deadline.tzinfo is None:
             deadline = deadline.replace(tzinfo=dt.timezone.utc)
-        if journal.get("state") == "B_INTENT":
-            deadline = _now(args.entorno) + dt.timedelta(minutes=args.tope_min)
-        elif _now(args.entorno) >= deadline:
+        if journal.get("state") != "B_INTENT" and _now(args.entorno) >= deadline:
             raise RelevoError("plazo de fase B vencido (900 s)")
         routes, _ = _prepared(args, ids)
-        _wait_turn(args, phase, deadline)
-        if _now(args.entorno) >= deadline:
-            raise RelevoError("plazo de fase B vencido (900 s)")
         actor = _journal_identities(journal)[4:]
     else:
-        journal, routes, actor = _phase_snapshot(args, ids)
-        _wait_turn(
-            args, phase, _now(args.entorno) + dt.timedelta(minutes=args.tope_min)
-        )
         journal, routes, actor = _phase_snapshot(args, ids)
         protected_before = {
             name: (args.flight_dir / name).read_bytes()
@@ -1581,7 +1524,7 @@ def _parser() -> argparse.ArgumentParser:
         "--tope-min",
         type=int,
         default=50,
-        help="minutos maximos que esperan espera, fase A y fase B en B_INTENT",
+        help="minutos maximos del paso espera",
     )
     parser.add_argument(
         "--limite-declarado",

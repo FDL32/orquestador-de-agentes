@@ -19,11 +19,6 @@ Antes de operar, la sesion confirma su identidad y rol contra el flight roster:
 
 <!-- ACTIVIDAD: A-01 | derivar el latido | TIPIFICADA | dueno=aqui | programa=scripts/flight/render_latido.py | control=scripts/flight/flight_stall_check.py#tick-fuera-de-guion | deuda=ninguna -->
 Tras tomar posesion (Fase B), definir la primera accion y activar el latido:
-- **Primero la plantilla (AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k):**
-  el latido se genera desde la plantilla (via 2), tambien cuando hay predecesor.
-  Del predecesor solo se toman datos medidos (ids, hilos, pendientes, remisiones),
-  nunca reglas ni patrones; la fuente original se lee antes del traspaso. En
-  conflicto entre un documento de predecesor y la plantilla, manda la plantilla.
 - **Contenido del prompt (WOT-2026-232b, 2026-11-25):** el contenido del latido se
   deriva de `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`, nunca se redacta
   a mano reinterpretando P2/P8/P9/P21/P27 en prosa propia (X-09, skill apunta/prompt
@@ -35,7 +30,7 @@ Tras tomar posesion (Fase B), definir la primera accion y activar el latido:
      `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`.
      `--parity` valida solo la forma del documento: pasos, marcadores, esqueleto y addendum; no su semántica ni su wiring vivo: sin `--roster-path`, parity-only ejecuta únicamente `run_parity` y no `run_check`; el wiring vivo comprueba scripts tracked, igualdad con `HEAD` e intérprete fijado.
   2. Si no existe predecesor valido (hueco de cadena, migracion o primera
-     coordinadora), y tambien si existe (via unica interina), usar
+     coordinadora), y tambien si existe (via unica), usar
      `scripts/flight/render_latido.py --from-template` para sustituir los
      marcadores de la plantilla directamente. Sin predecesor valido, DECLARAR el
      hueco en la cabecera del documento resultante (nunca fabricar una cadena de
@@ -98,8 +93,7 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
   en este orden, son: `dia` (solo si ha cambiado el dia UTC), `preparar`, `ensayar`,
   `espera`, `fase A`, `mensaje A`, `ack`, `fase B`, `latidos`, `mensaje B`.
   `volver` se usa si no llega el ACK en plazo. `estado` dice cual toca.
-- Las opciones se consultan en `--help`; la cola de pytest se pausa antes de `fase A`
-  y se reanuda tras `fase B`.
+- Las opciones se consultan en `--help`.
 - Rotar por otra via sale en el tick de la entrante como `relevo-fuera-de-guion`.
   El HANDOFF BORRADOR lo sigue escribiendo la saliente.
 - Consultar `docs/protocol/flight_supervision.md` para el protocolo formal.

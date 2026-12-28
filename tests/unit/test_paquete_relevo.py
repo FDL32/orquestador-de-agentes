@@ -1613,223 +1613,225 @@ def test_232v_v09d_orden_usuario_valida_con_store_real(
         )
 
 
-@pytest.mark.parametrize("release", [True, False], ids=["libera", "tope"])
-def test_232v_v06_cerrojo_motor_espera_y_reintenta(
-    tmp_path: Path, monkeypatch, capsys, release: bool
-) -> None:
-    """El cerrojo REAL del motor se espera y se comprueba de nuevo."""
+def test_586e_e01_cola_viva_no_frena_la_fase_a(tmp_path: Path, monkeypatch) -> None:
+    """Una cola viva no retrasa la fase A.
+
+    Before: una cola externa mantiene su cerrojo real.
+    During: fase A se ejecuta sin dormir y mide el proceso hijo.
+    After: el rotador aplica y el hijo sigue vivo hasta el finally.
+    """
     motor, _destino, flight = _world(tmp_path)
     executor = ToyExecutor(flight)
     _e3_ready(monkeypatch, flight, motor, executor)
-    lock = _canonical_lock(motor)
-    start = dt.datetime(2026, 12, 26, tzinfo=dt.timezone.utc)
-    current = [start]
+    child, release = _queue_holder(motor, tmp_path)
+    sleeps: list[float] = []
+    try:
+        rc = _phase_a(monkeypatch, flight, motor, executor, sleep=sleeps.append)
+        visto = (
+            rc,
+            len(sleeps),
+            sum("--apply-phase" in call for call in executor.calls),
+            child.poll() is None,
+        )
+        assert visto == (0, 0, 1, True), f"e-01 cola viva: {visto}"
+    finally:
+        release.write_text("release", encoding="utf-8")
+        child.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "phase,level",
+    [("A", "unit"), ("A", "all"), ("B", "unit"), ("B", "all")],
+    ids=["A-unit", "A-all", "B-unit", "B-all"],
+)
+def test_586e_e02_pytest_vivo_no_frena_la_fase(
+    tmp_path: Path, monkeypatch, phase: str, level: str
+) -> None:
+    """Un cerrojo vivo no retrasa ninguna fase.
+
+    Before: un cerrojo real del motor declara pytest vivo.
+    During: la fase se ejecuta con el cerrojo presente y sin dormir.
+    After: la rotacion termina y el cerrojo conserva exactamente sus bytes.
+    """
+    motor, _destino, flight = _world(tmp_path)
+    executor = ToyExecutor(flight)
+    if phase == "A":
+        _e3_ready(monkeypatch, flight, motor, executor)
+    else:
+        _b_ready(monkeypatch, flight, motor, executor)
+    lock = _canonical_lock(
+        motor,
+        payload={
+            "pid": os.getpid(),
+            "started_at": "2026-12-26T06:00:00+00:00",
+            "worktree": "C:/otro",
+            "cwd": "C:/otro",
+            "level": level,
+        },
+    )
+    before = lock.read_bytes()
     sleeps: list[float] = []
 
     def now() -> dt.datetime:
-        return current[0]
+        return dt.datetime(2026, 12, 26, 6, 9, tzinfo=dt.timezone.utc)
 
-    def sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-        if release:
-            if len(sleeps) == 2:
-                lock.unlink()
-        else:
-            current[0] += dt.timedelta(minutes=2)
-
-    result = _phase_a(
-        monkeypatch,
-        flight,
-        motor,
-        executor,
-        sleep=sleep,
-        now=now,
-        tope_min="1",
-    )
-    if release:
-        assert result == 0
-        assert len(sleeps) == 2
-        assert any("--apply-phase" in call for call in executor.calls)
-    else:
-        assert result == 2
-        assert len(sleeps) == 1
-        assert not any("--apply-phase" in call for call in executor.calls)
-        assert "tope alcanzado" in capsys.readouterr().out
-    lock.unlink(missing_ok=True)
+    try:
+        rc = _invoke(
+            monkeypatch,
+            flight,
+            motor,
+            executor,
+            "fase",
+            phase,
+            sleep=sleeps.append,
+            now=now,
+        )
+        visto = (
+            rc,
+            len(sleeps),
+            sum("--apply-phase" in call for call in executor.calls),
+            lock.exists() and lock.read_bytes() == before,
+        )
+        assert visto == (0, 0, 1, True), f"e-02 {phase} {level}: {visto}"
+    finally:
+        lock.unlink(missing_ok=True)
 
 
-def test_232v_v06b_cerrojo_en_destino_no_bloquea(tmp_path: Path, monkeypatch) -> None:
-    """Un cerrojo homonimo en el destino no sustituye al del motor."""
-    motor, destino, flight = _world(tmp_path)
+@pytest.mark.parametrize(
+    "case", ["A", "B", "volver", "ensayo"], ids=["A", "B", "volver", "ensayo"]
+)
+def test_586e_e03_opcion_que_recibe_el_rotador(
+    tmp_path: Path, monkeypatch, case: str
+) -> None:
+    """Las fases pasan al rotador la opcion de salida prevista.
+
+    Before: cada caso parte del estado normal que necesita su paso.
+    During: se ejecuta la entrada normal y se inspecciona su llamada marcada.
+    After: solo las rotaciones reales llevan la opcion y su motivo literal.
+    """
+    motor, _destino, flight = _world(tmp_path)
     executor = ToyExecutor(flight)
-    _e3_ready(monkeypatch, flight, motor, executor)
-    foreign = destino / ".git" / "agent-runtime" / "pytest-canonical.lock"
-    foreign.parent.mkdir(parents=True, exist_ok=True)
-    foreign.write_text(
-        json.dumps({"pid": os.getpid(), "level": "all"}), encoding="utf-8"
+
+    def now():
+        return dt.datetime(2026, 12, 26, 6, 30, tzinfo=dt.timezone.utc)
+
+    if case == "A":
+        _e3_ready(monkeypatch, flight, motor, executor)
+        rc = _phase_a(monkeypatch, flight, motor, executor)
+        marker = "--apply-phase"
+    elif case == "B":
+        _b_ready(monkeypatch, flight, motor, executor)
+
+        def now():
+            return dt.datetime(2026, 12, 26, 6, 9, tzinfo=dt.timezone.utc)
+
+        rc = _invoke(monkeypatch, flight, motor, executor, "fase", "B", now=now)
+        marker = "--apply-phase"
+    elif case == "volver":
+        _b_ready(monkeypatch, flight, motor, executor)
+        rc = _invoke(monkeypatch, flight, motor, executor, "volver", now=now)
+        marker = "--rollback"
+    else:
+        rc = _rehearse(monkeypatch, flight, motor, executor)
+        marker = "--rehearsal"
+    calls = [call for call in executor.calls if marker in call]
+    values = []
+    for call in calls:
+        if "--force-rotacion-con-suite-viva" in call:
+            index = call.index("--force-rotacion-con-suite-viva")
+            values.append(call[index + 1 : index + 2])
+        else:
+            values.append([])
+    esperado = (
+        [["el relevo solo depende del limite de contexto"]]
+        if case != "ensayo"
+        else [[]]
     )
-    sleeps: list[float] = []
-    assert _phase_a(monkeypatch, flight, motor, executor, sleep=sleeps.append) == 0
-    assert sleeps == []
-    assert any("--apply-phase" in call for call in executor.calls)
+    visto = (rc, values)
+    assert visto == (0, esperado), f"e-03 {case}: {visto}"
+
+
+@pytest.mark.parametrize(
+    "motive",
+    [None, "el relevo solo depende del limite de contexto"],
+    ids=["sin-motivo", "con-motivo"],
+)
+def test_586e_e04_el_rotador_respeta_la_salida(
+    tmp_path: Path, motive: str | None
+) -> None:
+    """El rotador exige motivo para atravesar una suite viva.
+
+    Before: una suite all viva protege el cerrojo del destino.
+    During: el coordinador intenta iniciar el relevo con o sin motivo.
+    After: la salida y el cerrojo prueban rechazo o entrada coherentes.
+    """
+    from types import SimpleNamespace
+
+    _motor, destino, flight = _world(tmp_path)
+    module = importlib.import_module("scripts.flight.rotate_coordinator_real")
+    lock = _canonical_lock(
+        destino,
+        payload={
+            "pid": os.getpid(),
+            "started_at": "2026-12-26T06:00:00+00:00",
+            "worktree": "C:/otro",
+            "cwd": "C:/otro",
+            "level": "all",
+        },
+    )
+    before = lock.read_bytes()
+    args = SimpleNamespace(
+        force_rotacion_con_suite_viva=motive,
+        out_code=OUT,
+        in_code=IN,
+    )
+    resultado = None
+    nota = None
+    paths = None
+    try:
+        try:
+            paths, override = module._start_relevo(flight, "A", ACTOR, args)
+            resultado = "entra"
+            nota = override.get("motivo") if override is not None else None
+        except module.RotationRejectedError as exc:
+            resultado = (
+                "suite canonica viva" if "suite canonica viva" in str(exc) else str(exc)
+            )
+        visto = (resultado, nota, lock.exists() and lock.read_bytes() == before)
+        esperado = (
+            ("suite canonica viva", None, True)
+            if motive is None
+            else ("entra", motive, True)
+        )
+        assert visto == esperado, (
+            f"e-04 {'sin-motivo' if motive is None else 'con-motivo'}: {visto}"
+        )
+    finally:
+        if paths is not None:
+            module._finish_relevo(paths)
+        lock.unlink(missing_ok=True)
 
 
 def test_232v_v06d_registro_cambia_esperando_y_rotador_restaurado(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """Un registro cambiado antes del rotador no falsea la restauracion."""
+    """Un registro cambiado antes de la fase A no se toma por una fase sin restaurar.
+
+    Before: el registro cambia tras el ensayo y antes de la fase A.
+    During: el rotador falla sin escribir diario y no hay espera intermedia.
+    After: la fase informa que queda restaurada y se intento una rotacion.
+    """
     motor, _destino, flight = _world(tmp_path)
     executor = ToyExecutor(flight, phase_rc=1, phase_journal=False)
     _e3_ready(monkeypatch, flight, motor, executor)
-    lock = _canonical_lock(motor)
-    changed = False
-
-    def sleep(_seconds: float) -> None:
-        nonlocal changed
-        if not changed:
-            changed = True
-            _write(flight / "session_registry.json", {"cambio": "durante-espera"})
-            lock.unlink()
-
-    assert _phase_a(monkeypatch, flight, motor, executor, sleep=sleep) == 2
-    assert "FASE A fallida y restaurada" in capsys.readouterr().out
-    assert any("--apply-phase" in call for call in executor.calls)
-    lock.unlink(missing_ok=True)
-
-
-def test_232v_v06e_segunda_snapshot_entrega_rutas_nuevas(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """El rotador recibe ARRANQUE y ensayo sustituidos durante la espera."""
-    motor, _destino, flight = _world(tmp_path)
-    executor = ToyExecutor(flight)
-    _e3_ready(monkeypatch, flight, motor, executor)
-    lock = _canonical_lock(motor)
-    changed = False
-    new_arranque = flight / "diseno" / "ARRANQUE_nuevo.md"
-    new_arranque.write_text("ARRANQUE inicial\n", encoding="utf-8", newline="\n")
-
-    def sleep(_seconds: float) -> None:
-        nonlocal changed
-        if changed:
-            return
-        changed = True
-        records = [
-            json.loads(line)
-            for line in (flight / "ops" / "relevo_pasos.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-        ]
-        sha = hashlib.sha256(new_arranque.read_bytes()).hexdigest()[:12]
-        for item in records:
-            if item.get("paso") in {"preparar", "ensayar"}:
-                item.setdefault("rutas", {})["arranque"] = str(new_arranque)
-                item.setdefault("sha12", {})["arranque"] = sha
-        (flight / "ops" / "relevo_pasos.jsonl").write_text(
-            "\n".join(json.dumps(item) for item in records) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        lock.unlink()
-
-    assert _phase_a(monkeypatch, flight, motor, executor, sleep=sleep) == 0
-    phase_call = next(call for call in executor.calls if "--apply-phase" in call)
-    assert str(new_arranque) in phase_call
-    lock.unlink(missing_ok=True)
-
-
-@pytest.mark.parametrize(
-    "payload,raw",
-    [
-        (None, "{"),
-        ({"started_at": "x", "level": "unit"}, None),
-        ({"pid": 0}, None),
-        ({"pid": True}, None),
-    ],
-    ids=["json-roto", "sin-pid", "pid-cero", "pid-bool"],
-)
-def test_232v_v07_cerrojo_motor_ilegible_no_mueve(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
-    payload: dict[str, object] | None,
-    raw: str | None,
-) -> None:
-    """Cada cerrojo ilegible produce NO_MEDIDO sin dormir ni aplicar."""
-    motor, _destino, flight = _world(tmp_path)
-    executor = ToyExecutor(flight)
-    _e3_ready(monkeypatch, flight, motor, executor)
-    lock = _canonical_lock(motor, payload=payload)
-    if raw is not None:
-        lock.write_text(raw, encoding="utf-8")
-    before = lock.read_bytes()
-    sleeps: list[float] = []
-    assert _phase_a(monkeypatch, flight, motor, executor, sleep=sleeps.append) == 2
-    assert "NO_MEDIDO cerrojo pytest" in capsys.readouterr().out
-    assert lock.read_bytes() == before
-    assert sleeps == []
-    assert not any("--apply-phase" in call for call in executor.calls)
-    lock.unlink(missing_ok=True)
-
-
-def test_232v_v18a_cola_real_imprime_orden_y_espera(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    """La cola viva real se espera, imprime una orden completa y reintenta."""
-    motor, _destino, flight = _world(tmp_path)
-    executor = ToyExecutor(flight)
-    _e3_ready(monkeypatch, flight, motor, executor)
-    child, release_path = _queue_holder(motor, tmp_path)
-    start = dt.datetime(2026, 12, 26, 6, tzinfo=dt.timezone.utc)
-    current = [start]
-    sleeps: list[float] = []
-
-    def sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-        if len(sleeps) == 3:
-            release_path.write_text("release", encoding="utf-8")
-
-    try:
-        result = _phase_a(
-            monkeypatch,
-            flight,
-            motor,
-            executor,
-            sleep=sleep,
-            now=lambda: current[0],
-            tope_min="1",
-        )
-    finally:
-        release_path.write_text("release", encoding="utf-8")
-        child.wait(timeout=5)
-    output = capsys.readouterr().out
-    assert result == 0
-    assert len(sleeps) == 3
-    command = (
-        f"cola viva; ejecuta {sys.executable} "
-        f"{motor / 'scripts' / 'flight' / 'cola_pytest.py'} pausar "
-        f"--flight-dir {flight}"
+    _write(flight / "session_registry.json", {"cambio": "antes-de-la-fase"})
+    rc = _phase_a(monkeypatch, flight, motor, executor)
+    visto = (
+        rc,
+        sum("--apply-phase" in call for call in executor.calls),
+        "FASE A fallida y restaurada" in capsys.readouterr().out,
     )
-    assert output.count(command + "\n") == 1
-    assert any("--apply-phase" in call for call in executor.calls)
-
-
-def test_232v_v18b_cola_ilegible_no_duerme(tmp_path: Path, monkeypatch, capsys) -> None:
-    """Una carpeta en lugar del cerrojo de cola es NO VERIFICABLE."""
-    motor, _destino, flight = _world(tmp_path)
-    executor = ToyExecutor(flight)
-    _e3_ready(monkeypatch, flight, motor, executor)
-    runner = importlib.import_module("scripts.run_pytest_safe")
-    queue_lock = (
-        runner.resolve_coordination_paths(motor).cross_worktree_lock.parent
-        / "cola_pytest.lock"
-    )
-    queue_lock.mkdir(parents=True, exist_ok=True)
-    sleeps: list[float] = []
-    assert _phase_a(monkeypatch, flight, motor, executor, sleep=sleeps.append) == 2
-    assert "NO VERIFICABLE cerrojo de la cola" in capsys.readouterr().out
-    assert sleeps == []
-    queue_lock.rmdir()
+    assert visto == (2, 1, True), f"v06d restaurada: {visto}"
 
 
 @pytest.mark.parametrize(
@@ -1846,65 +1848,66 @@ def test_232v_v18b_cola_ilegible_no_duerme(tmp_path: Path, monkeypatch, capsys) 
 def test_232v_v18c_cambio_durante_espera_invalida_fase_a(
     tmp_path: Path, monkeypatch, capsys, change: str, needle: str
 ) -> None:
-    """La segunda comprobacion ve cualquier cambio hecho durante la espera."""
+    """La fase A rechaza cambios observados antes de su ejecucion.
+
+    Before: los datos cambian antes de invocar la fase A.
+    During: el snapshot comprueba el estado cambiado sin esperar.
+    After: la fase rechaza el cambio sin llamar al rotador.
+    """
     motor, _destino, flight = _world(tmp_path)
     executor = ToyExecutor(flight)
     _e3_ready(monkeypatch, flight, motor, executor)
-    child, release_path = _queue_holder(motor, tmp_path)
-    changed = False
+    if change == "commit":
+        (motor / "nuevo.txt").write_text("nuevo\n", encoding="utf-8")
+        _git(motor, "add", "nuevo.txt")
+        _git(motor, "commit", "-qm", "antes", "--no-verify")
+    elif change == "supervisor":
+        original = pr._actor_and_incoming
 
-    def sleep(_seconds: float) -> None:
-        nonlocal changed
-        if not changed:
-            changed = True
-            if change == "commit":
-                (motor / "nuevo.txt").write_text("nuevo\n", encoding="utf-8")
-                _git(motor, "add", "nuevo.txt")
-                _git(motor, "commit", "-qm", "durante", "--no-verify")
-            elif change == "supervisor":
-                roster = json.loads((flight / "flight_roster.json").read_text())
-                roster["active_roles"]["supervisor"]["threadId"] = "cambio"
-                _write(flight / "flight_roster.json", roster)
-            elif change == "arranque":
-                route = next((flight / "diseno").glob("ARRANQUE_*.md"))
-                route.write_text(
-                    route.read_text(encoding="utf-8") + "x", encoding="utf-8"
-                )
-            elif change == "limite":
-                _write(
-                    flight / "ops" / "ctx_tick_state.json",
-                    {
-                        "sessions": {
-                            OUT: {
-                                "pico": 503421,
-                                "limite_persistido": {"motivo": "marker_degradado"},
-                            }
-                        }
-                    },
-                )
-            else:
-                _write(
-                    flight / "relevo_journal.json",
-                    {
-                        "relevo_id": "CO-10->CO-11:toy",
-                        "out_code": OUT,
-                        "out_thread": OUT_THREAD,
-                        "in_code": IN,
-                        "in_thread": IN_THREAD,
-                        "actor_code": ACTOR,
-                        "actor_thread": ACTOR_THREAD,
-                        "state": "A_DONE",
-                    },
-                )
-            release_path.write_text("release", encoding="utf-8")
+        def wrapped(args):
+            value = original(args)
+            roster = json.loads((flight / "flight_roster.json").read_text())
+            roster["active_roles"]["supervisor"]["threadId"] = "cambio"
+            _write(flight / "flight_roster.json", roster)
+            return value
 
-    try:
-        assert _phase_a(monkeypatch, flight, motor, executor, sleep=sleep) == 2
-    finally:
-        release_path.write_text("release", encoding="utf-8")
-        child.wait(timeout=5)
-    assert needle in capsys.readouterr().out
-    assert not any("--apply-phase" in call for call in executor.calls)
+        monkeypatch.setattr(pr, "_actor_and_incoming", wrapped)
+    elif change == "arranque":
+        route = next((flight / "diseno").glob("ARRANQUE_*.md"))
+        route.write_text(route.read_text(encoding="utf-8") + "x", encoding="utf-8")
+    elif change == "limite":
+        _write(
+            flight / "ops" / "ctx_tick_state.json",
+            {
+                "sessions": {
+                    OUT: {
+                        "pico": 503421,
+                        "limite_persistido": {"motivo": "marker_degradado"},
+                    }
+                }
+            },
+        )
+    else:
+        _write(
+            flight / "relevo_journal.json",
+            {
+                "relevo_id": "CO-10->CO-11:toy",
+                "out_code": OUT,
+                "out_thread": OUT_THREAD,
+                "in_code": IN,
+                "in_thread": IN_THREAD,
+                "actor_code": ACTOR,
+                "actor_thread": ACTOR_THREAD,
+                "state": "A_DONE",
+            },
+        )
+    result = _phase_a(monkeypatch, flight, motor, executor)
+    visto = (
+        result,
+        sum("--apply-phase" in call for call in executor.calls),
+        needle in capsys.readouterr().out,
+    )
+    assert visto == (2, 0, True), f"e-06 {change}: {visto}"
 
 
 @pytest.mark.parametrize("receipt", [True, False], ids=["con-recibo", "sin-recibo"])
@@ -2206,37 +2209,6 @@ def _b_with_clock(
     return motor, flight, executor, now, sleep, sleeps
 
 
-def test_232v_v08_fase_b_llega_al_tope_sin_llamar(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    """Un cerrojo persistente consume el plazo sin invocar el rotador."""
-    motor, flight, executor, now, sleep, sleeps = _b_with_clock(
-        tmp_path, monkeypatch, release_at=None
-    )
-    assert (
-        _invoke(monkeypatch, flight, motor, executor, "fase", "B", now=now, sleep=sleep)
-        == 2
-    )
-    assert sleeps
-    assert not any("--apply-phase" in call for call in executor.calls)
-    assert "tope alcanzado" in capsys.readouterr().out
-
-
-def test_232v_v08a_fase_b_suelta_cerrojo_antes_del_tope(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """Al soltar el cerrojo antes del plazo B ejecuta una sola vez."""
-    motor, flight, executor, now, sleep, sleeps = _b_with_clock(
-        tmp_path, monkeypatch, release_at=1
-    )
-    assert (
-        _invoke(monkeypatch, flight, motor, executor, "fase", "B", now=now, sleep=sleep)
-        == 0
-    )
-    assert sleeps == [3]
-    assert sum("--apply-phase" in call for call in executor.calls) == 1
-
-
 def test_232v_v08c_fase_b_ya_pasada_no_duerme(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -2439,35 +2411,6 @@ def test_232v_v08d_volver_rc0_sin_rb_done(tmp_path: Path, monkeypatch, capsys) -
 
     assert _invoke(monkeypatch, flight, motor, executor, "volver", now=now) == 2
     assert "sin RB_DONE" in capsys.readouterr().out
-
-
-def test_232v_restante_espera_corta_en_la_50(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    """El reloj parado nunca permite una espera infinita en las pruebas."""
-    motor, _destino, flight = _world(tmp_path)
-    executor = ToyExecutor(flight)
-    _e3_ready(monkeypatch, flight, motor, executor)
-    _canonical_lock(motor)
-    sleeps: list[float] = []
-
-    def now():
-        return dt.datetime(2026, 12, 26, 6, 0, tzinfo=dt.timezone.utc)
-
-    assert (
-        _phase_a(
-            monkeypatch,
-            flight,
-            motor,
-            executor,
-            sleep=sleeps.append,
-            now=now,
-            tope_min="50",
-        )
-        == 2
-    )
-    assert "espera sin fin" in capsys.readouterr().out
-    assert len(sleeps) == 49
 
 
 def test_232v_v05i_volver_deja_fase_a_repetible(

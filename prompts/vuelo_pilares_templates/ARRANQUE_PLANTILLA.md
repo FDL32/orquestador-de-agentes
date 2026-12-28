@@ -7,7 +7,7 @@
    y la coordinadora es {{ID_COORDINADORA}} ({{HILO_COORDINADORA}}); cascada:
    {{CASCADA_CONTEXTO}}.
 
-0b. PRIMER PRINCIPIO (AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k):
+0b. PRIMER PRINCIPIO:
    el traspaso son datos medidos y remisiones a la fuente original (ruta, linea,
    literal); nunca reglas, patrones, habitos ni lecciones de una coordinadora,
    propios o heredados. La fuente se lee ANTES de actuar y manda en conflicto.
@@ -25,13 +25,9 @@
    {{MOTOR_ROOT}}, {{OPS_DIR}}, {{PYTHON}} y la cadencia {{CADENCIA_MIN}}.
 
 3. Objetivo propio: {{OBJETIVO_TEXTO}}.
-   AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k: este hueco admite
-   solo datos (ids de ticket o «ninguno»); nunca reglas, condiciones de relevo
-   ni lecciones, y no es condicion de relevo. Los objetivos son los del backlog.
+   Los objetivos son los del backlog.
 
-3a. Relevo por medicion (AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k;
-   fuente: {{FLIGHT_DIR}}/diseno/PROPUESTA_RELEVO_POR_TOKENS_v3_FINAL_20261209_CO289.md,
-   secciones 1, 4, 5 y 10).
+3a. Relevo por medicion.
    Sin GO, sin ventana de no-relevo y sin objetivo: el relevo se dispara solo por
    LIMITE. La linea de coordinadoras no termina.
    Medida: now del tramo = input + cache_read + cache_creation del ultimo
@@ -71,8 +67,7 @@
 
 5. PRIMEROS PASOS en este orden: medir el estado y tu contexto, primera accion,
    y despues el latido propio. Aplica P24 (RATIFICADA, vinculante) y verifica
-   con `t3_thread_list`. AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k:
-   no se exige GO ni objetivo (paso 3a).
+   con `t3_thread_list`.
 
    Asiento de coordinadoras relevadas (paso manual aprobado por el usuario,
    mensaje 9d79ca0c-e8e5-472b-8b1d-1b4536f4dacf). En los primeros pasos asienta
@@ -98,7 +93,7 @@
     materializada es `{{MANIFEST_PATH}}`; su SHA-256 se recomputa del fichero
     materializado y es `{{MANIFEST_SHA256}}`, nunca un hash copiado.
 
-6. Lecciones (AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k): viven en
+6. Lecciones: viven en
    la memoria versionada y en el backlog; expandelas con
    `memory_context.py --recall`. El ARRANQUE derivado no lleva lecciones ni
    errores de predecesores.

@@ -215,12 +215,8 @@ def extract_relevo_block(text: str) -> str:
 RETIRED_CONDITION_NEGATIONS = (
     "No hay GO, objetivo ni ventana de no-relevo.",
     "Sin GO, sin ventana de no-relevo y sin objetivo:",
-    "no se exige GO ni objetivo (paso 3a).",
 )
 RETIRED_ANYWHERE_RE = re.compile(
-    r"\bGO\b|GO_MENSAJE|\bP(?:4|6|23)\b|350(?:[ .]?000|k\b)"
-)
-LATIDO_RETIRED_ANYWHERE_RE = re.compile(
     r"\bGO\b|GO_MENSAJE|\bP(?:4|6|23)\b|350(?:[ .]?000|k\b)|"
     r"AJUSTE INTERINO|PROPUESTA_RELEVO_POR_TOKENS"
 )
@@ -266,8 +262,6 @@ def extract_block(text: str, start_marker: str, end_marker: str) -> str:
 def assert_no_retired_relevo_conditions(
     text: str,
     relevo_blocks: tuple[tuple[str, str], ...] = (),
-    *,
-    retired_anywhere_re: re.Pattern[str] = RETIRED_ANYWHERE_RE,
 ) -> None:
     """Reject the retired GO, objective, window and 350000 relevo conditions.
 
@@ -280,7 +274,7 @@ def assert_no_retired_relevo_conditions(
     if header is None:
         raise ValueError("template is missing marker header")
     body = text[header.end() :]
-    scanned = [(retired_anywhere_re, " ".join(body.split()))]
+    scanned = [(RETIRED_ANYWHERE_RE, " ".join(body.split()))]
     for start_marker, end_marker in relevo_blocks:
         block = extract_block(body, start_marker, end_marker)
         if not block:
@@ -298,8 +292,6 @@ def assert_relevo_is_by_measurement(
     text: str,
     relevo_blocks: tuple[tuple[str, str], ...],
     required: tuple[str, ...],
-    *,
-    retired_anywhere_re: re.Pattern[str] = RETIRED_ANYWHERE_RE,
 ) -> None:
     """Require the current relevo rule inside its step and no retired condition.
 
@@ -312,9 +304,7 @@ def assert_relevo_is_by_measurement(
     for literal in required:
         if literal not in block:
             raise ValueError(f"relevo rule is missing: {literal}")
-    assert_no_retired_relevo_conditions(
-        text, relevo_blocks, retired_anywhere_re=retired_anywhere_re
-    )
+    assert_no_retired_relevo_conditions(text, relevo_blocks)
 
 
 RELEVO_RULES = {
@@ -326,15 +316,7 @@ RELEVO_RULES = {
 @pytest.mark.parametrize("name", RELEVO_RULES)
 def test_real_template_relevo_is_by_measurement(name: str) -> None:
     path, blocks, required = RELEVO_RULES[name]
-    retired_anywhere_re = (
-        LATIDO_RETIRED_ANYWHERE_RE if name == "latido" else RETIRED_ANYWHERE_RE
-    )
-    assert_relevo_is_by_measurement(
-        path.read_text(encoding="utf-8"),
-        blocks,
-        required,
-        retired_anywhere_re=retired_anywhere_re,
-    )
+    assert_relevo_is_by_measurement(path.read_text(encoding="utf-8"), blocks, required)
 
 
 def test_real_handoff_has_no_retired_relevo_conditions() -> None:
@@ -396,12 +378,7 @@ def test_reintroduced_latido_interim_dependency_fails(reintroduced: str) -> None
         path.read_text(encoding="utf-8"), "Si no, OK.", f"Si no, OK. {reintroduced}"
     )
     with pytest.raises(ValueError, match="retired relevo condition"):
-        assert_relevo_is_by_measurement(
-            candidate,
-            blocks,
-            required,
-            retired_anywhere_re=LATIDO_RETIRED_ANYWHERE_RE,
-        )
+        assert_relevo_is_by_measurement(candidate, blocks, required)
 
 
 def test_relevo_rule_outside_step_nine_fails_on_real_template() -> None:
@@ -869,6 +846,23 @@ def test_arranque_canon_pins_predecessor_and_template_flags() -> None:
     assert_arranque_canon_latido_protocol(
         ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
     )
+
+
+def test_586e_e07_canon_sin_nota_interina_ni_pausa() -> None:
+    """The canon omits retired interim notes and queue-pause instructions.
+
+    Before: the canonical ARRANQUE protocol is read from its real path.
+    During: normalize whitespace and collect each retired literal in order.
+    After: return with no retired note or queue-pause phrase present.
+    """
+    texto = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    texto = " ".join(texto.split())
+    restos = [
+        literal
+        for literal in ("AJUSTE INTERINO", "la cola de pytest se pausa")
+        if literal in texto
+    ]
+    assert restos == [], f"e-07 canon: {restos}"
 
 
 def test_arranque_canon_does_not_use_arranque_validation_for_predecessor() -> None:
