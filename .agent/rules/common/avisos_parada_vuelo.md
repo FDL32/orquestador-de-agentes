@@ -168,7 +168,9 @@ C:/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInterac
 
 Retirada manual: borrar la clave del estado de `comms_alert` se hace con `--resolve`; sin bloqueo
 o sin poder leer, el aviso sale igual, el estado no se escribe, la fila del libro lleva
-`estado=no_guardado` y el aviso puede repetirse en el tick siguiente.
+`estado=no_guardado` y el aviso puede repetirse en el tick siguiente. Si el aviso llego a
+Telegram, el cierre a mano manda alli, sin sonido, «CERRADO (clave): texto»; si ese envio falla, el
+aviso queda cerrado igual, con su fila `TELEGRAM_FALLIDO`. Los cierres de los vigilantes no lo mandan.
 
 ## Filtro de avisos de escritorio
 

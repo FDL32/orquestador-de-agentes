@@ -267,8 +267,8 @@ m(
 m(
     "N29",
     "1A",
-    '        update_state(lambda s: s.pop("event:" + key, None))',
-    '        update_state(lambda s: s.get("event:" + key, None))',
+    '            update_state(lambda s: removed.append(s.pop("event:" + key, None)))',
+    '            update_state(lambda s: removed.append(s.get("event:" + key, None)))',
 )
 m(
     "N30",
@@ -531,7 +531,7 @@ m(
 m(
     "N50",
     "1B",
-    "        if a.resolve:\n            return resolve(a.resolve, a.dry_run)",
+    "        if a.resolve:\n            return resolve(a.resolve, a.dry_run, tell=True)",
     "        if a.resolve:\n            return ack(a.resolve, a.dry_run)",
 )
 m("N51", "1B", 'owner="manual"', "owner=None")

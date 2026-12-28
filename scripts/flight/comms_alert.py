@@ -1073,7 +1073,14 @@ def _load_identity_sources():
 
 
 def _urllib_telegram_transport(
-    *, token, chat_id, text, reply_markup=None, timeout=TELEGRAM_TIMEOUT_S, **_kwargs
+    *,
+    token,
+    chat_id,
+    text,
+    reply_markup=None,
+    timeout=TELEGRAM_TIMEOUT_S,
+    silent=False,
+    **_kwargs,
 ):
     """Envía un ``sendMessage`` mediante urllib sin escribir la URL en diagnósticos.
 
@@ -1083,7 +1090,7 @@ def _urllib_telegram_transport(
         que ``notify_telegram`` los convierta en un fallo seguro.
     """
     base = f"https://api.telegram.org/bot{urllib_parse.quote(token, safe=':_-')}"
-    payload = {"chat_id": chat_id, "text": text, "disable_notification": False}
+    payload = {"chat_id": chat_id, "text": text, "disable_notification": silent}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1352,7 +1359,9 @@ def _authority_phrase(text):
     return any(pattern.search(raw) for pattern in AUTHORITY_PHRASE_PATTERNS)
 
 
-def _send_one_telegram(config, chat_id, text, reply_markup, *, transport, sleep_fn):
+def _send_one_telegram(
+    config, chat_id, text, reply_markup, *, transport, sleep_fn, silent=False
+):
     """Envía a un chat con reintentos acotados y respeto de ``retry_after``.
 
     Before: ``config`` contiene el token validado y ``text`` está redactado.
@@ -1370,6 +1379,7 @@ def _send_one_telegram(config, chat_id, text, reply_markup, *, transport, sleep_
                     text=text,
                     reply_markup=reply_markup,
                     timeout=TELEGRAM_TIMEOUT_S,
+                    **({"silent": True} if silent else {}),
                 )
             except TypeError:
                 response = transport(
@@ -1412,6 +1422,7 @@ def notify_telegram(
     sleep_fn=None,
     record=True,
     expires_at=None,
+    silent=False,
 ):
     """Envía una notificación Telegram fail-soft y registra el resultado del canal.
 
@@ -1464,6 +1475,7 @@ def notify_telegram(
             reply_markup,
             transport=transport,
             sleep_fn=sleep_fn,
+            silent=silent,
         )
         if ok:
             message_ids.append(message_id)
@@ -2175,7 +2187,16 @@ def _record(st, key, level, now, owner):
         "acked": False,
         "owner": owner or (rec or {}).get("owner"),
         "toast": True,
+        "telegram": (rec or {}).get("telegram", ""),
     }
+
+
+def _note_telegram(st, key, what):
+    """Keep in the alert record the text that did reach Telegram."""
+    rec = _rec(st.get("event:" + key))
+    if rec is not None:
+        rec["telegram"] = redact_telegram(what)[:200]
+        st["event:" + key] = rec
 
 
 def event(  # noqa: C901
@@ -2284,6 +2305,11 @@ def event(  # noqa: C901
             first_error = exc
         if level == "URGENTE" and not _skip_telegram and telegram_activation_present():
             telegram = notify_telegram(what, level=level)
+            if telegram.get("message_ids") and not state_not_saved:
+                try:
+                    update_state(lambda s: _note_telegram(s, key, what))
+                except StateNotSavedError as exc:
+                    print(f"cierre sin texto para {key}: {exc}", file=sys.stderr)
             if not telegram.get("inactive"):
                 telegram_error = telegram.get("error", "")
                 telegram_row = _ledger_row(
@@ -2375,14 +2401,56 @@ def ack(key, dry=False):
     return 0
 
 
-def resolve(key, dry=False):
+def _close_row(key, result, note, error=""):
+    """Write a ledger row about a close that already happened.
+
+    Before: the alert record is already out of the state.
+    During: appends one row; an unwritable ledger is reported on stderr.
+    After: returns None and never raises ``OSError``: the close stands.
+    """
+    try:
+        ledger_append(_ledger_row(key, result, note, error))
+    except OSError as exc:
+        print(f"cerrada {key}, sin fila en el libro: {exc}", file=sys.stderr)
+
+
+def _tell_closed(key, rec):
+    """Tell Telegram, silently, that an alert it received is closed.
+
+    Before: ``rec`` is the record just removed; ``telegram`` holds the sent text.
+    During: one silent message; alerts that never reached Telegram send nothing.
+    After: leaves its ledger row; a failure is printed and never undoes the close.
+    """
+    text = (rec or {}).get("telegram")
+    if not isinstance(text, str) or not text:
+        return
+    try:
+        sent = notify_telegram(f"CERRADO ({key}): {text}", level="AVISO", silent=True)
+    except OSError as exc:  # el aviso de canal roto tambien escribe en el libro
+        sent = {"ok": False, "error": str(exc)}
+    if sent.get("inactive"):
+        return
+    ok = bool(sent.get("ok"))
+    _close_row(
+        key,
+        "TELEGRAM_OK" if ok else "TELEGRAM_FALLIDO",
+        "resolve: aviso de cierre",
+        sent.get("error", ""),
+    )
+    if not ok:
+        print(f"cerrada {key}, pero Telegram no lo sabe", file=sys.stderr)
+
+
+def resolve(key, dry=False, tell=False):
     """Resolve a valid alert record, preserving unreadable evidence.
 
     Before: ``key`` identifies a detector-owned alert record.
     During: valida el registro persistido antes de quitarlo; uno ilegible es un error operativo,
         no prueba de que la condicion se resolvio.
     After: quita un registro valido y su toast, o devuelve un codigo distinto de cero sin
-        destruir evidencia si falla la persistencia.
+        destruir evidencia si falla la persistencia. Con ``tell`` (solo el cierre a mano) lo dice
+        en Telegram, con el texto del registro quitado bajo el bloqueo; una vez quitado, ni
+        Telegram ni el libro cambian el rc.
     """
     state = load_state()
     if "event:" + key not in state:
@@ -2393,8 +2461,9 @@ def resolve(key, dry=False):
         print(f"resolve FALLO: registro ilegible para {key}", file=sys.stderr)
         return 2
     if not dry:
+        removed = []
         try:
-            update_state(lambda s: s.pop("event:" + key, None))
+            update_state(lambda s: removed.append(s.pop("event:" + key, None)))
         except StateNotSavedError as exc:
             print(f"resolve FALLO: {exc}", file=sys.stderr)
             return 2
@@ -2403,11 +2472,9 @@ def resolve(key, dry=False):
             and rec.get("toast") is True
             and not remove_toast(key, dry=False)
         ):
-            ledger_append(
-                _ledger_row(
-                    key, "TOAST_REMOVE_FALLIDO", "resolve: limpieza fail-soft", ""
-                )
-            )
+            _close_row(key, "TOAST_REMOVE_FALLIDO", "resolve: limpieza fail-soft")
+        if tell:
+            _tell_closed(key, _rec(removed[0]))
     print(f"resuelta {key}")
     return 0
 
@@ -3141,14 +3208,14 @@ def main(argv=None):  # noqa: C901 - CLI dispatch keeps legacy and GO paths expl
                 )
                 return 2
             if a.resolve and not a.flight_dir:
-                return resolve(a.resolve, a.dry_run)
+                return resolve(a.resolve, a.dry_run, tell=True)
             if a.resolve:
                 return go_resolve(
                     a.resolve, a.flight_dir, a.owner, a.dry_run, a.sin_efecto
                 )
             return go_request(a.go_id, a.what, a.flight_dir, a.owner, a.dry_run)
         if a.resolve:
-            return resolve(a.resolve, a.dry_run)
+            return resolve(a.resolve, a.dry_run, tell=True)
         if a.ack:
             return ack(a.ack, a.dry_run)
         if a.scan:

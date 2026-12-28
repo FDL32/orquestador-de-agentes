@@ -4170,7 +4170,11 @@ def test_wot248a_event_telegram_fallido_no_cambia_alerta_ni_limitador(
 
     assert failed[0] == ok[0] == 0
     assert failed[1] == ok[1]
-    assert failed[2] == ok[2]
+    assert {key: value for key, value in failed[2].items() if key != "telegram"} == {
+        key: value for key, value in ok[2].items() if key != "telegram"
+    }, "t-08 estado sin telegram igual"
+    assert ok[2]["telegram"] == "parada", "t-08 estado bueno conserva telegram"
+    assert failed[2]["telegram"] == "", "t-08 estado fallido deja telegram vacio"
     assert [row["resultado"] for row in ok[3]] == ["ALERT", "TELEGRAM_OK"]
     assert [row["resultado"] for row in failed[3]] == ["ALERT", "TELEGRAM_FALLIDO"]
 
@@ -6005,3 +6009,499 @@ def test_248m_c11_event_con_todo_ilegible(telegram_env, monkeypatch):
     assert ca.m.STATE.read_bytes() == state_previous
     assert channel_path.read_bytes() == channel_previous
     assert sent_path.read_bytes() == sent_previous
+
+
+def _248n_canal(env, monkeypatch, chat_ids=(111,)):
+    """Prepara un transporte sintetico con chats que pueden fallar."""
+    calls = _248m_telegram_setup(env, monkeypatch, chat_ids)
+    monkeypatch.setattr(env.m, "_telegram_sleep", lambda _seconds: None)
+    caidos = set()
+
+    def transport(**kwargs):
+        calls.append(kwargs)
+        if str(kwargs["chat_id"]) in {str(value) for value in caidos}:
+            raise urllib.error.URLError("down")
+        return {"ok": True, "result": {"message_id": len(calls)}}
+
+    env.m.TELEGRAM_TRANSPORT = transport
+    return calls, caidos
+
+
+def _248n_cli(env, *args):
+    """Ejecuta la CLI real sobre el ops-dir temporal del caso."""
+    return env.m.main(["--ops-dir", str(env.dir), *args])
+
+
+def _248n_rompe_libro(env):
+    """Sustituye el libro por una carpeta para forzar un error de apertura."""
+    env.m.LEDGER.unlink(missing_ok=True)
+    env.m.LEDGER.mkdir()
+
+
+def test_248n_t01_el_cierre_a_mano_se_dice(telegram_env, monkeypatch, capsys):
+    """El cierre manual envia una nota silenciosa y deja fila en el libro."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env,
+            "--event",
+            "k-uno",
+            "--level",
+            "URGENTE",
+            "--what",
+            "faltan dos frases del push",
+        )
+        == 0
+    ), "t-01 rc del aviso"
+    before = len(calls)
+    assert _248n_cli(env, "--resolve", "k-uno") == 0, "t-01 rc del cierre"
+    assert len(calls) == before + 1, "t-01 mensaje adicional"
+    assert calls[-1]["text"] == "CERRADO (k-uno): faltan dos frases del push", (
+        "t-01 texto de cierre"
+    )
+    rows = _rows(env)
+    assert rows[-1]["a"] == "k-uno", "t-01 fila de k-uno"
+    assert rows[-1]["resultado"] == "TELEGRAM_OK", "t-01 fila telegram ok"
+    assert rows[-1]["nota"] == "resolve: aviso de cierre", "t-01 nota de cierre"
+    assert capsys.readouterr().err == "", "t-01 sin error"
+
+
+def test_248n_t02_va_sin_sonido(telegram_env, monkeypatch):
+    """El transporte real recibe silencio solo para el mensaje de cierre."""
+    env = telegram_env
+    _activate_telegram(env)
+    env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    env.m.TELEGRAM_TRANSPORT = None
+    bodies = []
+
+    class Response:
+        """Respuesta HTTP sintetica para el transporte real."""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"ok":true,"result":{"message_id":1}}'
+
+    def urlopen(request, timeout):
+        bodies.append(json.loads(request.data))
+        return Response()
+
+    monkeypatch.setattr(env.m.urllib_request, "urlopen", urlopen)
+    assert (
+        _248n_cli(env, "--event", "silent", "--level", "URGENTE", "--what", "parada")
+        == 0
+    ), "t-02 rc aviso real"
+    assert _248n_cli(env, "--resolve", "silent") == 0, "t-02 rc cierre real"
+    assert [body["disable_notification"] for body in bodies] == [False, True], (
+        "t-02 flags de sonido"
+    )
+    assert bodies[1]["text"].startswith("CERRADO (silent):"), (
+        "t-02 texto del segundo cuerpo"
+    )
+
+
+def test_248n_t03_un_aviso_no_se_cierra_alli(telegram_env, monkeypatch):
+    """Un aviso AVISO no conserva texto de Telegram para cerrar."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(env, "--event", "aviso", "--level", "AVISO", "--what", "parada") == 0
+    ), "t-03 rc aviso"
+    assert _248n_cli(env, "--resolve", "aviso") == 0, "t-03 rc cierre"
+    assert len(calls) == 0, "t-03 ningun mensaje"
+    assert "event:aviso" not in env.m.load_state(), "t-03 clave quitada"
+
+
+def test_248n_t03_un_envio_fallido_no_se_cierra_alli(telegram_env, monkeypatch):
+    """Un urgente no entregado no obtiene nota de cierre."""
+    env = telegram_env
+    calls, caidos = _248n_canal(env, monkeypatch)
+    caidos.add(111)
+    assert (
+        _248n_cli(env, "--event", "caido", "--level", "URGENTE", "--what", "parada")
+        == 0
+    ), "t-03 rc aviso fallido"
+    caidos.clear()
+    before = len(calls)
+    assert _248n_cli(env, "--resolve", "caido") == 0, "t-03 rc cierre fallido"
+    assert len(calls) == before, "t-03 ningun cierre"
+    assert "event:caido" not in env.m.load_state(), "t-03 clave quitada"
+
+
+def test_248n_t03_dos_chats_y_uno_caido_si_llego(telegram_env, monkeypatch):
+    """Un chat entregado basta para conservar texto y cerrar a ambos chats."""
+    env = telegram_env
+    calls, caidos = _248n_canal(env, monkeypatch, (111, 222))
+    caidos.add(222)
+    assert (
+        _248n_cli(env, "--event", "dos", "--level", "URGENTE", "--what", "parada") == 0
+    ), "t-03 rc aviso mixto"
+    caidos.clear()
+    start = len(calls)
+    assert _248n_cli(env, "--resolve", "dos") == 0, "t-03 rc cierre mixto"
+    assert [call["chat_id"] for call in calls[start:]] == ["111", "222"], (
+        "t-03 cierre a dos chats"
+    )
+    assert [call["text"] for call in calls[start:]] == [
+        "CERRADO (dos): parada",
+        "CERRADO (dos): parada",
+    ], "t-03 texto en los dos cierres"
+
+
+@pytest.mark.parametrize("modo", ["directa", "go"], ids=["directa", "go"])
+def test_248n_t04_los_vigilantes_callan(telegram_env, monkeypatch, modo):
+    """Los cierres de vigilante y cola GO no mandan una nota."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    if modo == "directa":
+        key = "vigilante"
+        assert (
+            _248n_cli(env, "--event", key, "--level", "URGENTE", "--what", "parada")
+            == 0
+        ), "t-04 rc aviso"
+        before = len(calls)
+        assert before == 1, "t-04 un mensaje directo"
+        assert "event:" + key in env.m.load_state(), "t-04 clave directa presente"
+        assert env.m.resolve(key) == 0, "t-04 rc directa"
+    else:
+        key = "go-248n"
+        flight = env.dir / "flight"
+        (flight / "diseno").mkdir(parents=True)
+        (flight / "diseno" / "COLA_PARA_USUARIO.md").write_text("")
+        assert (
+            _248n_cli(
+                env,
+                "--go-id",
+                "go-248n",
+                "--what",
+                "parada",
+                "--flight-dir",
+                str(flight),
+                "--owner",
+                "IM-1",
+            )
+            == 0
+        ), "t-04 rc go request"
+        before = len(calls)
+        assert before == 1, "t-04 un mensaje go"
+        assert "event:" + key in env.m.load_state(), "t-04 clave go presente"
+        assert (
+            _248n_cli(
+                env,
+                "--resolve",
+                "go-248n",
+                "--flight-dir",
+                str(flight),
+                "--owner",
+                "IM-1",
+            )
+            == 0
+        ), "t-04 rc go resolve"
+    assert len(calls) == before, "t-04 ningun mensaje adicional"
+    assert "event:" + key not in env.m.load_state(), "t-04 clave propia quitada"
+
+
+def test_248n_t05_el_segundo_cierre_no_manda_nada(telegram_env, monkeypatch):
+    """El segundo cierre devuelve diez sin tocar mensajes ni artefactos."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env, "--event", "dos-cierres", "--level", "URGENTE", "--what", "parada"
+        )
+        == 0
+    ), "t-05 rc aviso"
+    assert _248n_cli(env, "--resolve", "dos-cierres") == 0, "t-05 rc primer cierre"
+    state = env.m.STATE.read_bytes()
+    ledger = env.m.LEDGER.read_bytes()
+    sent = len(calls)
+    assert _248n_cli(env, "--resolve", "dos-cierres") == 10, "t-05 rc segundo cierre"
+    assert len(calls) == sent, "t-05 sin mensaje segundo"
+    assert env.m.STATE.read_bytes() == state, "t-05 estado estable"
+    assert env.m.LEDGER.read_bytes() == ledger, "t-05 libro estable"
+
+
+def test_248n_t05_el_ensayo_no_toca_nada(telegram_env, monkeypatch):
+    """El cierre en ensayo no envia ni escribe estado o libro."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(env, "--event", "ensayo", "--level", "URGENTE", "--what", "parada")
+        == 0
+    ), "t-05 rc aviso"
+    state = env.m.STATE.read_bytes()
+    ledger = env.m.LEDGER.read_bytes()
+    sent = len(calls)
+    assert _248n_cli(env, "--resolve", "ensayo", "--dry-run") == 0, "t-05 rc dry run"
+    assert len(calls) == sent, "t-05 dry run sin mensaje"
+    assert env.m.STATE.read_bytes() == state, "t-05 dry run estado"
+    assert env.m.LEDGER.read_bytes() == ledger, "t-05 dry run libro"
+
+
+def test_248n_t06_telegram_caido_no_deshace_el_cierre(
+    telegram_env, monkeypatch, capsys
+):
+    """Un Telegram caido no deshace el cierre manual."""
+    env = telegram_env
+    _calls, caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env, "--event", "telegram-caido", "--level", "URGENTE", "--what", "parada"
+        )
+        == 0
+    ), "t-06 rc aviso"
+    caidos.add(111)
+    assert _248n_cli(env, "--resolve", "telegram-caido") == 0, "t-06 rc cierre"
+    assert "event:telegram-caido" not in env.m.load_state(), "t-06 clave quitada"
+    assert "Telegram no lo sabe" in capsys.readouterr().err, "t-06 stderr telegram"
+    assert _rows(env)[-1]["resultado"] == "TELEGRAM_FALLIDO", "t-06 fila fallida"
+
+
+def test_248n_t06_libro_caido_no_deshace_el_cierre(telegram_env, monkeypatch, capsys):
+    """Un libro roto no deshace un cierre ya entregado."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env, "--event", "libro-caido", "--level", "URGENTE", "--what", "parada"
+        )
+        == 0
+    ), "t-06 rc aviso"
+    _248n_rompe_libro(env)
+    assert _248n_cli(env, "--resolve", "libro-caido") == 0, "t-06 rc cierre libro"
+    assert "event:libro-caido" not in env.m.load_state(), "t-06 clave quitada libro"
+    assert calls[-1]["text"].startswith("CERRADO (libro-caido):"), (
+        "t-06 cierre entregado"
+    )
+    assert "sin fila en el libro" in capsys.readouterr().err, "t-06 stderr libro"
+
+
+def test_248n_t06_toast_y_libro_caidos_se_dice_igual(telegram_env, monkeypatch, capsys):
+    """Fallos de toast y libro siguen permitiendo decir el cierre."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env, "--event", "toast-libro", "--level", "URGENTE", "--what", "parada"
+        )
+        == 0
+    ), "t-06 rc aviso"
+    env.m.remove_toast = lambda *_args, **_kwargs: False
+    _248n_rompe_libro(env)
+    assert _248n_cli(env, "--resolve", "toast-libro") == 0, "t-06 rc cierre toast libro"
+    assert "event:toast-libro" not in env.m.load_state(), (
+        "t-06 clave quitada toast libro"
+    )
+    assert calls[-1]["text"].startswith("CERRADO (toast-libro):"), (
+        "t-06 cierre entregado toast libro"
+    )
+    assert "sin fila en el libro" in capsys.readouterr().err, "t-06 stderr toast libro"
+
+
+def test_248n_t06_canal_que_se_rompe_con_libro_caido(telegram_env, monkeypatch, capsys):
+    """Un canal que se rompe durante el cierre conserva el cierre manual."""
+    env = telegram_env
+    _calls, caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env, "--event", "canal-roto", "--level", "URGENTE", "--what", "parada"
+        )
+        == 0
+    ), "t-06 rc aviso"
+    env.m._channel_state_path().write_text(json.dumps({"fallos_consecutivos": 2}))
+    caidos.add(111)
+    _248n_rompe_libro(env)
+    assert _248n_cli(env, "--resolve", "canal-roto") == 0, "t-06 rc cierre canal"
+    assert "event:canal-roto" not in env.m.load_state(), "t-06 clave quitada canal"
+    assert "Telegram no lo sabe" in capsys.readouterr().err, "t-06 stderr canal roto"
+
+
+def test_248n_t07_el_texto_sobrevive_a_una_repeticion(telegram_env, monkeypatch):
+    """El texto entregado primero sobrevive a una repeticion fallida."""
+    env = telegram_env
+    calls, caidos = _248n_canal(env, monkeypatch)
+    monkeypatch.setattr(env.m, "_real_time", FakeClock())
+    assert (
+        _248n_cli(
+            env, "--event", "repite", "--level", "URGENTE", "--what", "texto primero"
+        )
+        == 0
+    ), "t-07 rc primero"
+    caidos.add(111)
+    assert (
+        _248n_cli(
+            env,
+            "--event",
+            "repite",
+            "--level",
+            "URGENTE",
+            "--what",
+            "texto segundo",
+            "--force",
+        )
+        == 0
+    ), "t-07 rc repeticion"
+    caidos.clear()
+    start = len(calls)
+    assert _248n_cli(env, "--resolve", "repite") == 0, "t-07 rc cierre"
+    assert len(calls) == start + 1, "t-07 mensaje de cierre presente"
+    assert calls[start]["text"] == "CERRADO (repite): texto primero", (
+        "t-07 texto conservado"
+    )
+
+
+def test_248n_t09_el_guardado_del_texto_falla(telegram_env, monkeypatch, capsys):
+    """El fallo al guardar el texto no rompe la fila de Telegram."""
+    env = telegram_env
+    _248n_canal(env, monkeypatch)
+    monkeypatch.setattr(env.m, "_real_time", FakeClock())
+    _248m_replace_destination(env, monkeypatch, env.m.STATE, lambda count: count >= 2)
+    assert (
+        _248n_cli(
+            env, "--event", "texto-falla", "--level", "URGENTE", "--what", "parada"
+        )
+        == 0
+    ), "t-09 rc evento"
+    rows = _rows(env)
+    alert = next(row for row in rows if row["resultado"] == "ALERT")
+    assert [row["resultado"] for row in rows] == ["ALERT", "TELEGRAM_OK"], "t-09 filas"
+    assert not alert["nota"].startswith("estado=no_guardado"), (
+        "t-09 alerta sin estado no guardado"
+    )
+    assert "cierre sin texto" in capsys.readouterr().err, "t-09 stderr texto"
+    assert env.m.load_state()["event:texto-falla"]["telegram"] == "", (
+        "t-09 registro sin telegram"
+    )
+
+
+def test_248n_t10_una_clave_ya_cerrada_no_vuelve(telegram_env, monkeypatch):
+    """Una carrera que quita la clave no la vuelve a crear."""
+    env = telegram_env
+    _activate_telegram(env)
+    env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    calls = []
+
+    def transport(**kwargs):
+        calls.append(kwargs)
+        env.m.update_state(lambda state: state.pop("event:carrera", None))
+        return {"ok": True, "result": {"message_id": 1}}
+
+    env.m.TELEGRAM_TRANSPORT = transport
+    assert (
+        _248n_cli(env, "--event", "carrera", "--level", "URGENTE", "--what", "parada")
+        == 0
+    ), "t-10 rc evento"
+    assert "event:carrera" not in env.m.load_state(), "t-10 clave no vuelve"
+
+
+def test_248n_t11_dice_el_texto_quitado_bajo_el_bloqueo(telegram_env, monkeypatch):
+    """El cierre usa el texto que quita bajo el bloqueo."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env, "--event", "bloqueado", "--level", "URGENTE", "--what", "texto viejo"
+        )
+        == 0
+    ), "t-11 rc aviso"
+    real_update = env.m.update_state
+    changed = {"done": False}
+
+    def update(fn):
+        if not changed["done"]:
+            changed["done"] = True
+            real_update(
+                lambda state: state["event:bloqueado"].update(telegram="texto nuevo")
+            )
+        return real_update(fn)
+
+    monkeypatch.setattr(env.m, "update_state", update)
+    start = len(calls)
+    assert _248n_cli(env, "--resolve", "bloqueado") == 0, "t-11 rc cierre"
+    assert calls[start]["text"] == "CERRADO (bloqueado): texto nuevo", (
+        "t-11 texto bajo bloqueo"
+    )
+
+
+def test_248n_t11_lo_que_cerro_otro_no_se_repite(telegram_env, monkeypatch):
+    """Si otro proceso quita la clave no se repite el cierre."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(
+            env, "--event", "otro-cierra", "--level", "URGENTE", "--what", "parada"
+        )
+        == 0
+    ), "t-11 rc aviso"
+    real_update = env.m.update_state
+    changed = {"done": False}
+
+    def update(fn):
+        if not changed["done"]:
+            changed["done"] = True
+            real_update(lambda state: state.pop("event:otro-cierra", None))
+        return real_update(fn)
+
+    monkeypatch.setattr(env.m, "update_state", update)
+    start = len(calls)
+    assert _248n_cli(env, "--resolve", "otro-cierra") == 0, "t-11 rc cierre carrera"
+    assert len(calls) == start, "t-11 ningun cierre repetido"
+
+
+def test_248n_t12_si_no_se_guarda_no_se_dice_cerrado(telegram_env, monkeypatch):
+    """Si no se puede quitar la clave el cierre no se envia."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    monkeypatch.setattr(env.m, "_real_time", FakeClock())
+    assert (
+        _248n_cli(env, "--event", "no-guarda", "--level", "URGENTE", "--what", "parada")
+        == 0
+    ), "t-12 rc aviso"
+    state = env.m.STATE.read_bytes()
+    ledger = env.m.LEDGER.read_bytes()
+    _248m_replace_destination(env, monkeypatch, env.m.STATE)
+    assert _248n_cli(env, "--resolve", "no-guarda") == 2, "t-12 rc cierre fallido"
+    assert len(calls) == 1, "t-12 ningun mensaje de cierre"
+    assert env.m.STATE.read_bytes() == state, "t-12 estado intacto"
+    assert env.m.LEDGER.read_bytes() == ledger, "t-12 libro intacto"
+    assert "event:no-guarda" in env.m.load_state(), "t-12 clave sigue"
+
+
+def test_248n_t13_canal_inactivo_ni_envio_ni_fila(telegram_env, monkeypatch):
+    """Un canal inactivo cierra localmente sin mensaje ni fila nueva."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    assert (
+        _248n_cli(env, "--event", "inactivo", "--level", "URGENTE", "--what", "parada")
+        == 0
+    ), "t-13 rc aviso"
+    env.dir.joinpath("telegram_activo.json").unlink()
+    before = len(_rows(env))
+    sent = len(calls)
+    assert _248n_cli(env, "--resolve", "inactivo") == 0, "t-13 rc cierre"
+    assert "event:inactivo" not in env.m.load_state(), "t-13 clave quitada"
+    assert len(calls) == sent, "t-13 sin envio"
+    assert len(_rows(env)) == before, "t-13 sin fila"
+
+
+def test_248n_t14_el_secreto_sale_tachado_y_a_200(telegram_env, monkeypatch):
+    """El texto del registro se tacha y recorta antes de cerrar."""
+    env = telegram_env
+    calls, _caidos = _248n_canal(env, monkeypatch)
+    secret = "ghp_" + "A1b2C3d4E5f6" * 2
+    text = secret + " " + ("relleno " * 80)
+    assert len(text) > 300, "t-14 texto supera 300"
+    assert (
+        _248n_cli(env, "--event", "secreto", "--level", "URGENTE", "--what", text) == 0
+    ), "t-14 rc aviso"
+    record = env.m.load_state()["event:secreto"]["telegram"]
+    assert len(record) == 200, "t-14 registro de 200"
+    assert secret not in record, "t-14 secreto fuera del registro"
+    assert "<secreto>" in record, "t-14 secreto tachado"
+    assert _248n_cli(env, "--resolve", "secreto") == 0, "t-14 rc cierre"
+    assert secret not in calls[-1]["text"], "t-14 secreto fuera del cierre"
