@@ -4550,6 +4550,63 @@ def _write_pre_suite_consumer_block(args, report: dict) -> int:
     return EX_PRE_SUITE_BLOCKED
 
 
+def _pre_suite_gitleaks_gate(args) -> int | None:
+    """Escanea la ventana del push antes de gastar la suite (WOT-2026-424a).
+
+    Before: la invocacion es canonica y no se ha tomado ningun cerrojo.
+    During: reutiliza el rango y el gate del push sobre el repo de entrega.
+    After: None si la ventana esta limpia, vacia o no es del motor; si no, 78 y sello.
+    """
+    detail = ""
+    try:
+        from scripts.flight import check_presuite, verify_user_authorization
+
+        root = _delivery_repo_root()
+        if not verify_user_authorization.is_motor_push(root):
+            print("[pytest-safe] gitleaks de la ventana: no aplica (no es motor)")
+            return None
+        decision = verify_user_authorization.ticket_window_gitleaks_gate(
+            root, check_presuite._range_spec(root)
+        )
+        reason = decision.reason
+        detail = decision.detail
+        if decision.allowed or reason == "gitleaks-empty-range":
+            print(f"[pytest-safe] gitleaks de la ventana: {reason}")
+            return None
+    except Exception as exc:
+        reason, detail = "exception", f"{type(exc).__name__}: {exc}"
+    remedio = (
+        "Ejecuta git fetch origin y relanza."
+        if reason == "gitleaks-range-invalid"
+        else "Corrige la causa o exceptua el hallazgo, haz commit y relanza."
+    )
+    partes = [f"gitleaks-window: {reason}.", detail, remedio]
+    mensaje = " ".join(parte for parte in partes if parte)
+    print(
+        f"[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): {mensaje}",
+        file=sys.stderr,
+    )
+    stamp = {
+        "status": "pre_suite_blocked",
+        "exit_code": EX_PRE_SUITE_BLOCKED,
+        "level": args.level,
+        "started_at": iso_now(),
+        "finished_at": iso_now(),
+        "pre_suite": {
+            "blocked": True,
+            "gate": "gitleaks_window",
+            "reason": f"gitleaks-window: {reason}",
+            "allow_env": False,
+        },
+        "gitleaks_window": {"reason": reason, "detail": detail},
+    }
+    try:
+        write_json(LAST_RUN_JSON, stamp, fsync=True)
+    except OSError as exc:
+        print(f"[pytest-safe] AVISO: no se pudo escribir el bloqueo: {exc}")
+    return EX_PRE_SUITE_BLOCKED
+
+
 def run_suite_preflight_gate() -> dict[str, object]:
     """Return the informational sentinel for the canonical suite gate.
 
@@ -6492,6 +6549,9 @@ def main() -> int:  # noqa: C901
                 file=sys.stderr,
             )
             return _write_pre_suite_consumer_block(args, suite_preflight_gate)
+        gitleaks_exit = _pre_suite_gitleaks_gate(args)
+        if gitleaks_exit is not None:
+            return gitleaks_exit
     if args.status:
         print_status(build_status_payload())
         return 0
