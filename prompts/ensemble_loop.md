@@ -101,7 +101,7 @@ Invoca `scripts/flight/review_level.py` y remite su criterio y parada a `.agent/
 - `codex` es el refuter: cuenta como lente independiente si su ronda es sustantiva y supera los filtros
   del checker (no es el emisor del nonce ni una sustitucion por `BA01`; ver seccion 4).
 - El mismo `backend_key` repetido NO son dos lentes.
-- La composicion de un bucle exige al menos una lente con `lens_class=verificadora` de familia distinta del autor; una lente `texto` nunca puede ser la unica. Verifica esta condicion con `check_loop_lenses` en `scripts/ensemble_dispatch.py` antes de gastar la ronda.
+- La composicion de un bucle exige al menos una lente con `lens_class=verificadora` de familia distinta del autor; una lente `texto` nunca puede ser la unica. La familia la comprueba sola la orden, al despachar en `loop-round` y al integrar; que haya una lente `verificadora` no lo mira ninguna de las dos: compruebalo a mano con `check_loop_lenses` en `scripts/ensemble_dispatch.py` antes de gastar la ronda.
 
 ### 3.3 Preparar el bundle
 
@@ -240,10 +240,13 @@ tests contra `ensemble_dispatch`):
    en los commits del ticket), `python scripts/check_process_decision_search.py <artefacto>`
    (si el artefacto se autodeclara `DECISION DE PROCESO:`) y
    `python scripts/filter_lens_output.py --lens-output <salida de la lente> --root <root>`
-   (ruido y citas), solo sobre las salidas de `loop-round`. El formato que exige se le pide a la lente en el
-   encargo, con el apartado "Formato de respuesta lens-answer/v1" de `prompts/_shared/encargo_corto_template.md`.
-   A las lentes ejecutadas por una sesion T3 no se les pasa este filtro: se registran segun la seccion 4.1 de
-   `docs/protocol/sistema_agnostico_celdas_y_lentes.md`, y sus citas las comprueba contra el arbol quien adjudica.
+   (ruido y citas), solo sobre las salidas de `loop-round`. `record` y `loop-round` miden la cita,
+   la apuntan en `cita`, avisan por stderr con `AVISO CITA: <estado>` y el acumulado `CITAS ...`,
+   y no descartan ni cambian el rc. En `loop-round` el formato lo anade la orden en las rondas con
+   commit y nonce, salvo `exploracion`; en el resto, lo aporta el apartado "Formato de respuesta lens-answer/v1" de
+   `prompts/_shared/encargo_corto_template.md`. La seccion 4.1 de
+   `docs/protocol/sistema_agnostico_celdas_y_lentes.md` rige el registro de las lentes ejecutadas
+   por una sesion T3. Quien adjudica comprueba que la cita prueba lo que dice.
    La restriccion de rol de qwen3.6/gemma4 en el panel P34/P35 vive en
    `docs/protocol/sistema_agnostico_celdas_y_lentes.md`, seccion 8.1 (X-09).
    **Declarado: estas tres comprobaciones NO detectan el caso de anclaje** -- una

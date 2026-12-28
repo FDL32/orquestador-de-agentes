@@ -28,13 +28,18 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_MOTOR_ROOT = _SCRIPTS_DIR.parent
+if str(_MOTOR_ROOT) not in sys.path:
+    sys.path.append(str(_MOTOR_ROOT))
 
 
 def _load_receipt_validator():
@@ -152,6 +157,15 @@ _CITE_QUOTE_RE = re.compile(r"^(?:[-*+]\s+)?quote:\s*(.+)$", re.MULTILINE)
 # linea y convertiria la verificacion en un sello de goma (hueco cazado por
 # Codex en el CF-audit).
 _MIN_QUOTE_LEN = 8
+
+FORMATO_CITA = """## Formato de respuesta lens-answer/v1
+La respuesta lleva al menos una cita de lo que se ha juzgado, tambien si aprueba. Cambia cada marcador entre angulos por el dato real: ruta relativa a la raiz del repo, un solo numero de linea y texto copiado caracter a caracter de esa linea, de 8 caracteres o mas.
+
+```cite
+path: <ruta relativa a la raiz del repo>
+line: <numero de linea>
+quote: <texto copiado de esa linea>
+```"""
 
 
 def _strip_negated_markers(text: str) -> str:
@@ -445,11 +459,10 @@ def _resolve_cited_path(rel: str, root: Path) -> tuple[Path | None, str | None]:
 
 def _validate_one_cite(block: str, root: Path) -> str | None:
     """Valida UN bloque cite. Retorna el problema, o None si verifica."""
-    path_m = _CITE_PATH_RE.search(block)
-    line_m = _CITE_LINE_RE.search(block)
-    quote_m = _CITE_QUOTE_RE.search(block)
-    if not (path_m and line_m and quote_m):
+    fields = _cita_campos(block)
+    if fields is None:
         return "cite block incompleto: exige path:, line: y quote:"
+    path_m, line_m, quote_m = fields
 
     rel = path_m.group(1).strip()
     resolved, problem = _resolve_cited_path(rel, root)
@@ -468,7 +481,51 @@ def _validate_one_cite(block: str, root: Path) -> str | None:
             "casaria con cualquier linea"
         )
 
-    lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+    texto = resolved.read_text(encoding="utf-8", errors="replace")
+    return _validar_linea_quote(texto, rel, lineno, quote)
+
+
+def _cita_campos(block: str) -> tuple[re.Match, re.Match, re.Match] | None:
+    """Extrae path, line y quote del cuerpo de una cita.
+
+    Before: `block` es el cuerpo de un bloque cite.
+    During: busca las tres claves con las expresiones del formato existente.
+    After: devuelve sus coincidencias o `None` si falta alguna.
+    """
+    path_m = _CITE_PATH_RE.search(block)
+    line_m = _CITE_LINE_RE.search(block)
+    quote_m = _CITE_QUOTE_RE.search(block)
+    if not (path_m and line_m and quote_m):
+        return None
+    return path_m, line_m, quote_m
+
+
+def _cita_incompleta(block: str) -> bool:
+    """Indica si una cita carece de una clave o valor valido.
+
+    Before: `block` contiene el cuerpo de una cita candidata.
+    During: valida claves, numero de linea y longitud minima del quote.
+    After: devuelve `True` para una cita incompleta y `False` para una completa.
+    """
+    fields = _cita_campos(block)
+    if fields is None:
+        return True
+    _path_m, line_m, quote_m = fields
+    try:
+        int(line_m.group(1).strip())
+    except ValueError:
+        return True
+    return len(quote_m.group(1).strip()) < _MIN_QUOTE_LEN
+
+
+def _validar_linea_quote(texto: str, rel: str, lineno: int, quote: str) -> str | None:
+    """Devuelve el mismo diagnostico historico para linea y quote.
+
+    Before: `texto` es el contenido de una cita y los otros argumentos ya pasaron su parseo.
+    During: comprueba rango y coincidencia literal en la linea solicitada.
+    After: devuelve `None` si verifica o el mensaje historico del problema.
+    """
+    lines = texto.splitlines()
     if not (1 <= lineno <= len(lines)):
         return f"line {lineno} out of range in {rel} ({len(lines)} lines)"
     if quote not in lines[lineno - 1]:
@@ -477,6 +534,189 @@ def _validate_one_cite(block: str, root: Path) -> str | None:
             "existe pero no dice lo que la lente afirma)"
         )
     return None
+
+
+def _git_bytes_cita(raiz: Path, args: list[str]) -> bytes | None:
+    """Lee bytes de Git con el entorno de repositorio saneado.
+
+    Before: `raiz` es un repositorio candidato y `args` describe una lectura.
+    During: ejecuta Git sin reemplazo de objetos y con timeout de 15 segundos.
+    After: devuelve stdout si el rc es cero; en otro caso devuelve `None`.
+    """
+    from scripts.prefix_resolver import _git_env_without_repo_identity
+
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "-C",
+                str(raiz),
+                "--no-replace-objects",
+                *args,
+            ],
+            env=_git_env_without_repo_identity(),
+            timeout=15,
+            check=False,
+            capture_output=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _repo_del_commit(commit_sha: str, raices_git: Sequence[Path]) -> Path | None:
+    """Encuentra la primera raiz que contiene un commit.
+
+    Before: `commit_sha` es un SHA candidato y `raices_git` esta ordenado.
+    During: prueba el objeto commit en cada raiz sin propagar fallos de Git.
+    After: devuelve la primera raiz verificable o `None`.
+    """
+    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", commit_sha):
+        return None
+    for raiz in raices_git:
+        if (
+            _git_bytes_cita(raiz, ["cat-file", "-e", f"{commit_sha}^{{commit}}"])
+            is not None
+        ):
+            return raiz
+    return None
+
+
+def _ruta_cita_posix(rel: str) -> str | None:
+    """Normaliza y valida una ruta relativa para un blob de Git.
+
+    Before: `rel` es la ruta escrita en una cita.
+    During: rechaza absolutos, unidades Windows y componentes `..`.
+    After: devuelve una ruta POSIX segura o `None`.
+    """
+    candidate = rel.strip().replace("\\", "/")
+    if not candidate or candidate.startswith("/") or re.match(r"^[A-Za-z]:", candidate):
+        return None
+    if ".." in candidate.split("/"):
+        return None
+    return PurePosixPath(candidate).as_posix()
+
+
+def _es_la_salida(raiz: Path, ruta: str, salida: Path | None) -> bool:
+    """Comprueba si la cita apunta al propio informe.
+
+    Before: `raiz` y `ruta` identifican la cita y `salida` puede ser el informe.
+    During: compara rutas resueltas y, si existen, su identidad fisica.
+    After: devuelve `True` solo si ambos caminos son el mismo fichero.
+    """
+    if salida is None:
+        return False
+    try:
+        left = (raiz / Path(ruta)).resolve()
+        right = Path(salida).resolve()
+    except (OSError, ValueError):
+        return False
+    if left == right:
+        return True
+    if left.exists() and right.exists():
+        try:
+            return os.path.samefile(left, right)
+        except OSError:
+            return False
+    return False
+
+
+def _cita_verifica(
+    block: str,
+    commit_sha: str,
+    repo: Path | None,
+    raices: Sequence[Path],
+    salida: Path | None,
+) -> bool:
+    """Verifica una cita contra el commit y los arboles admisibles.
+
+    Before: `block` es una cita y `repo` la raiz del commit si fue legible.
+    During: comprueba primero el blob y despues cada arbol, excluyendo la salida.
+    After: devuelve `True` si una comprobacion completa coincide.
+    """
+    fields = _cita_campos(block)
+    if fields is None:
+        return False
+    path_m, line_m, quote_m = fields
+    rel = path_m.group(1).strip()
+    posix_rel = _ruta_cita_posix(rel)
+    try:
+        lineno = int(line_m.group(1).strip())
+    except ValueError:
+        return False
+    quote = quote_m.group(1).strip()
+    if len(quote) < _MIN_QUOTE_LEN:
+        return False
+    if (
+        repo is not None
+        and posix_rel is not None
+        and not _es_la_salida(repo, posix_rel, salida)
+    ):
+        raw = _git_bytes_cita(repo, ["cat-file", "blob", f"{commit_sha}:{posix_rel}"])
+        if (
+            raw is not None
+            and _validar_linea_quote(
+                raw.decode("utf-8", errors="replace"), posix_rel, lineno, quote
+            )
+            is None
+        ):
+            return True
+    for raiz in raices:
+        if _es_la_salida(raiz, rel, salida):
+            continue
+        if _validate_one_cite(block, raiz) is None:
+            return True
+    return False
+
+
+def con_formato_cita(material: str) -> str:
+    """Anade la plantilla de cita al material de una lente.
+
+    Before: `material` es el texto del encargo.
+    During: concatena material, una linea vacia y `FORMATO_CITA`.
+    After: devuelve el material ampliado con un salto final.
+    """
+    return f"{material}\n\n{FORMATO_CITA}\n"
+
+
+def aviso_cita(estado: str) -> str:
+    """Construye el aviso de cita.
+
+    Before: `estado` es la clasificacion de la medicion.
+    During: concatena el estado y la definicion unica del formato.
+    After: devuelve el aviso sin salto final adicional.
+    """
+    return f"AVISO CITA: {estado}\n{FORMATO_CITA}"
+
+
+def medir_cita(
+    texto: str,
+    *,
+    commit_sha: str,
+    raices_git: Sequence[Path],
+    raices: Sequence[Path],
+    salida: Path | None = None,
+) -> str:
+    """Clasifica la medibilidad de las citas de una respuesta.
+
+    Before: `texto` contiene la respuesta y las raices son los arboles admisibles.
+    During: busca bloques, resuelve el commit y verifica cada bloque.
+    After: devuelve `sin_bloque`, `ok`, `no_medible` o `no_verifica`.
+    """
+    bloques = _CITE_FENCE_RE.findall(texto)
+    if not bloques:
+        return "sin_bloque"
+    repo = _repo_del_commit(commit_sha, raices_git)
+    malas = [
+        bloque
+        for bloque in bloques
+        if not _cita_verifica(bloque, commit_sha, repo, raices, salida)
+    ]
+    if not malas:
+        return "ok"
+    if repo is None and not any(_cita_incompleta(bloque) for bloque in malas):
+        return "no_medible"
+    return "no_verifica"
 
 
 def filter_lens_output(

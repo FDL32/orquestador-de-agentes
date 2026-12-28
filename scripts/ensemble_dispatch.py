@@ -131,6 +131,7 @@ if str(_AGENT_DIR) not in sys.path:
 from agents_config import load_agents_config  # noqa: E402
 from bus.redact import redact  # noqa: E402
 from bus.subprocess_env import build_backend_env  # noqa: E402
+from scripts import filter_lens_output as lens_cites  # noqa: E402
 from scripts.flight.verify_user_authorization import (  # noqa: E402
     LEVEL_GATE_VERSION,
     ChainAuthorityLedger,
@@ -306,6 +307,8 @@ SCORECARD_FIELDS = [
     "requested_backend_key",
     # WOT-2026-580c: distingue rondas de ficha de revisiones de codigo.
     "objeto",
+    # WOT-2026-088a: estado de verificacion de la cita de la lente.
+    "cita",
 ]
 
 _LEVEL_ORDER = {"base": 0, "medio": 1, "alto": 2, "premium": 3}
@@ -4354,6 +4357,86 @@ def read_scorecard_unified(project_root: Path) -> Iterator[dict]:
     return iter(_scorecard_snapshot_rows(project_root))
 
 
+def medir_cita_ronda(
+    texto: str,
+    *,
+    motor_root: Path,
+    project_root: Path,
+    commit_sha: str,
+    salida: Path | None = None,
+) -> str:
+    """Mide una cita de ronda sin impedir el registro ante fallos.
+
+    Before: `texto` es la respuesta y las raices identifican motor y destino.
+    During: resuelve la salida y delega la verificacion en el filtro de citas.
+    After: devuelve el estado de cita o `no_medible` si la medicion falla.
+    """
+    try:
+        salida_resuelta = salida.resolve() if salida is not None else None
+        raices = [motor_root, project_root]
+        if salida_resuelta is not None:
+            raices.append(salida_resuelta.parent)
+        return lens_cites.medir_cita(
+            texto,
+            commit_sha=commit_sha,
+            raices_git=(motor_root, project_root),
+            raices=raices,
+            salida=salida_resuelta,
+        )
+    except Exception:
+        return "no_medible"
+
+
+def _lineas_citas(filas: Iterator[dict] | Sequence[dict]) -> list[str]:
+    """Resume las citas acumuladas por total y por backend.
+
+    Before: `filas` contiene filas de scorecard, posiblemente con campos ausentes.
+    During: cuenta solo estados de cita no nulos y ordena las claves de backend.
+    After: devuelve las lineas exactas del resumen de citas.
+    """
+    rows = [fila for fila in filas if fila.get("cita") is not None]
+    keys = sorted({fila.get("backend_key") or "-" for fila in rows})
+
+    def counts(selected: Sequence[dict]) -> str:
+        total = len(selected)
+        con_bloque = sum(fila.get("cita") in {"ok", "no_verifica"} for fila in selected)
+        sin_bloque = sum(fila.get("cita") == "sin_bloque" for fila in selected)
+        no_verifica = sum(fila.get("cita") == "no_verifica" for fila in selected)
+        no_medible = sum(fila.get("cita") == "no_medible" for fila in selected)
+        return (
+            f"vistas={total} con_bloque={con_bloque} sin_bloque={sin_bloque} "
+            f"no_verifica={no_verifica} no_medible={no_medible}"
+        )
+
+    lines = [f"CITAS total: {counts(rows)}"]
+    lines.extend(
+        f"CITAS {key}: {counts([fila for fila in rows if (fila.get('backend_key') or '-') == key])}"
+        for key in keys
+    )
+    return lines
+
+
+def avisar_cita(project_root: Path, cita: str | None) -> None:
+    """Emite el aviso de cita y el acumulado por stderr.
+
+    Before: `cita` es el estado de la ronda recien registrada o `None`.
+    During: imprime el formato para estados no validos y siempre intenta sumar filas.
+    After: no propaga excepciones de lectura ni de formateo del scorecard.
+    """
+    if cita is None:
+        return
+    try:
+        if cita != "ok":
+            print(lens_cites.aviso_cita(cita), file=sys.stderr)
+        for line in _lineas_citas(read_scorecard_unified(project_root)):
+            print(line, file=sys.stderr)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            print(
+                f"AVISO CITAS: no se pudo sumar ({type(exc).__name__})", file=sys.stderr
+            )
+
+
 def _scorecard_sha256_unified(project_root: Path) -> str:
     """Formula del `sha` combinado (D10) bajo el mismo protocolo D11.
 
@@ -6952,6 +7035,46 @@ def run_lens_sequence(
     return completed, pending, exhausted
 
 
+def _ronda_pide_cita(
+    task_type: str, commit_sha: str | None, challenge_nonce: str | None
+) -> bool:
+    """Determina si una ronda debe pedir y medir una cita.
+
+    Before: se reciben el tipo de tarea y el par opcional de trazabilidad.
+    During: exige ambos valores y excluye las rondas de exploracion.
+    After: devuelve si la ronda cuenta para el contrato de citas.
+    """
+    return bool(commit_sha and challenge_nonce) and task_type != "exploracion"
+
+
+def _cita_de_la_respuesta(
+    reply: str | None,
+    *,
+    project_root: Path,
+    commit_sha: str,
+    motor_root: str | Path | None = None,
+) -> str | None:
+    """Mide la cita de una respuesta si contiene texto de modelo medible.
+
+    Before: `reply` es la respuesta cruda y `commit_sha` identifica la ronda.
+    During: sanea ruido de shell y excluye respuestas vacias, fallidas o mudas.
+    After: devuelve el estado de cita medido o `None` si no corresponde medir.
+    """
+    texto = _strip_leading_shell_noise((reply or "").strip())
+    if (
+        not texto
+        or texto.startswith(_TRANSPORT_FAILED_PREFIX)
+        or _event_stream_has_no_model_text(texto)
+    ):
+        return None
+    return medir_cita_ronda(
+        texto,
+        motor_root=Path(motor_root) if motor_root is not None else MOTOR_ROOT,
+        project_root=project_root,
+        commit_sha=commit_sha,
+    )
+
+
 def _record_round(
     project_root: Path,
     *,
@@ -6976,6 +7099,7 @@ def _record_round(
     bundle_sha256_value: str | None = None,
     requested_profile: str | None = None,
     requested_backend_key: str | None = None,
+    cita: str | None = None,
 ) -> None:
     # WOT-2026-039c: `outcome_override` permite registrar una salida DESCARTADA
     # por el filtro de lente sin vaciar `reply` -- vaciarlo para forzar el
@@ -7077,6 +7201,7 @@ def _record_round(
             # este registrador. None cuando la fila no llego a leer un bundle
             # (usage-error, missing-nonce).
             "bundle_sha256": bundle_sha256_value,
+            "cita": cita,
             **(profile.get("_level_gate_receipt") or {}),
             **(
                 {"post_round_incident": True}
@@ -7144,20 +7269,24 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         par NO es opcional -- `_validated_governance_pair` lo exige VALIDO
         (sha que resuelve + nonce en el ledger para ESE sha, emitido ANTES) y
         normaliza `commit_sha` a sha40 antes de registrarlo. `motor_root`, si
-        se proporciona, sale del caller y se valida antes del gasto; sin el,
-        se usa el motor del enlace.
+        se proporciona, sale del caller y se valida antes del gasto; la cita se
+        mide en esa raiz; sin el, el par se valida con el motor del enlace y la
+        cita se mide en `MOTOR_ROOT`.
     During: tras `_validated_governance_pair`, hace la comprobacion de familia
-        previa al gasto (WOT-2026-200a), antes de `send_to_profile` y de
-        cualquier `_record_round`; lo no verificable avisa `familia no
+        previa al gasto (WOT-2026-200a); DESPUES decide si la ronda pide cita y
+        amplia el material enviado cuando corresponde, todo antes de
+        `send_to_profile` y de cualquier `_record_round`; lo no verificable avisa `familia no
         verificable` por stderr y la ronda sigue. Despacha por
         `send_to_profile` (el preflight de privacidad corre alli, fail-closed)
         cronometrando con `time.perf_counter()`; luego
-        APPENDEA exactamente UNA fila via `_record_round`, copiando
+        APPENDEA exactamente UNA fila via `_record_round`, midiendo la cita
+        de la respuesta normal y copiando
         `challenge_nonce` al receipt para que `check_loop_execution` pruebe que
         esta ronda respondio a ESE challenge. Una respuesta vacia se registra
         como `no-aportacion`, nunca como fila ausente.
     After: retorna el texto del backend tal cual (el consolidador es el chat,
-        nivel 0: esta funcion no interpreta ni adjudica). Propaga
+        nivel 0: esta funcion no interpreta ni adjudica); la cita queda registrada
+        y avisada sin alterar rc, stdout ni el valor devuelto. Propaga
         `DispatchBlockedError` con `[BLOCKED]` y rc 1 si la familia bloquea,
         sin fila ni llamada; si el preflight bloquea -- en ese caso SI
         deja fila con `failure_mode="privacy_preflight_blocked: ..."` o
@@ -7282,16 +7411,19 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
     # Se registra y se RE-LANZA (igual que `_cmd_loop_round`): el caller (los
     # scripts de bucle) sigue viendo la excepcion y no puede confundir un
     # fallo con una respuesta valida; la fila es ADITIVA, no la sustituye.
-    # WOT-2026-044l: el hash se calcula UNA vez sobre el `content` que de verdad
-    # se envia (identico en las 3 ramas de abajo: exito, bloqueo, excepcion).
+    pide_cita = _ronda_pide_cita(task_type, commit_sha, challenge_nonce)
+    enviado = lens_cites.con_formato_cita(content) if pide_cita else content
+
+    # WOT-2026-044l: el hash se calcula UNA vez sobre el `enviado` que de verdad
+    # se envia en la ronda normal; los reintentos conservan el `content` original.
     from bus.payload_redaction import redact_payload_text
 
-    _bundle_sha = bundle_sha256(redact_payload_text(content))
+    _bundle_sha = bundle_sha256(redact_payload_text(enviado))
     _t0 = time.perf_counter()
     try:
         reply = send_to_profile(
             profile_name,
-            [{"role": "user", "content": content}],
+            [{"role": "user", "content": enviado}],
             config=config,
             sensitivity=sensitivity,
             transport=transport,
@@ -7317,7 +7449,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             backend_version=_backend_version(config["backends"][profile["backend"]]),
             ronda=ronda,
             reply="",
-            input_bytes=len(content.encode("utf-8")),
+            input_bytes=len(enviado.encode("utf-8")),
             context_kind=context_kind,
             failure_mode=f"{_block_label}: {_block_exc}"[:300],
             session_id=session_id,
@@ -7360,7 +7492,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             backend_version=_backend_version(config["backends"][profile["backend"]]),
             ronda=ronda,
             reply="",
-            input_bytes=len(content.encode("utf-8")),
+            input_bytes=len(enviado.encode("utf-8")),
             context_kind=context_kind,
             failure_mode=f"{clase}: {exc_type_name}: {exc}"[:300],
             session_id=session_id,
@@ -7481,6 +7613,14 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
                     "challenge_nonce": challenge_nonce,
                 },
             )
+    cita = None
+    if pide_cita:
+        cita = _cita_de_la_respuesta(
+            reply,
+            project_root=project_root,
+            commit_sha=commit_sha,
+            motor_root=motor_root,
+        )
     _record_round(
         project_root,
         ticket=ticket,
@@ -7490,7 +7630,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         backend_version=_backend_version(config["backends"][profile["backend"]]),
         ronda=ronda,
         reply=reply,
-        input_bytes=len(content.encode("utf-8")),
+        input_bytes=len(enviado.encode("utf-8")),
         context_kind=context_kind,
         session_id=session_id,
         latency_ms=latency_ms,
@@ -7502,7 +7642,11 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         bundle_sha256_value=_bundle_sha,
         requested_profile=requested_profile,
         requested_backend_key=requested_backend_key,
+        cita=cita,
     )
+
+    if pide_cita:
+        avisar_cita(project_root, cita)
 
     _reply_stripped = reply.strip()
     # WOT-2026-034a (Revisor H1): el canal `agent` NO lanza ante rc!=0 (cuota

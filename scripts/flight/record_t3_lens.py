@@ -32,8 +32,10 @@ from scripts.check_loop_execution import (  # noqa: E402
 from scripts.encoding_guard import find_mojibake  # noqa: E402
 from scripts.ensemble_dispatch import (  # noqa: E402
     append_scorecard,
+    avisar_cita,
     derive_usage,
     load_motor_config,
+    medir_cita_ronda,
     read_emitted_nonces,
 )
 from scripts.filter_lens_output import (  # noqa: E402
@@ -338,9 +340,11 @@ def _level_receipt(config: dict, backend_key: str, candidate: dict) -> dict:
 def record(args: argparse.Namespace) -> int:
     """Before: todos los argumentos del subcomando están presentes.
     During: valida nonce, shape, salida, candidato y nivel, y contrasta el
-        veredicto solicitado con el declarado por la salida antes del append.
+        veredicto solicitado con el declarado por la salida, mide la cita y
+        anexa una sola fila.
     After: añade una sola fila conforme o devuelve rc 1/2 sin escribir; un
-        rechazo de veredicto nombra lo declarado, lo pedido y la forma valida.
+        rechazo de veredicto nombra lo declarado, lo pedido y la forma valida;
+        el aviso de cita se emite despues del registro.
     """
     project_root = args.project_root.resolve()
     try:
@@ -392,6 +396,13 @@ def record(args: argparse.Namespace) -> int:
                 "VEREDICTO: <APPROVE|CHANGES|BLOQUEA>"
             )
         objeto, aviso = _objeto_ronda(project_root, args.ticket, args.commit_sha)
+        cita = medir_cita_ronda(
+            content,
+            motor_root=MOTOR_ROOT,
+            project_root=project_root,
+            commit_sha=args.commit_sha,
+            salida=args.salida,
+        )
         row = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "event": "ronda",
@@ -414,6 +425,7 @@ def record(args: argparse.Namespace) -> int:
                 "thread_id": args.thread_id,
             },
             **receipt,
+            "cita": cita,
         }
         append_scorecard(project_root, row)
     except UnreadableError as exc:
@@ -424,6 +436,7 @@ def record(args: argparse.Namespace) -> int:
         return 1
     _print_record_notice(aviso)
     print("ronda registrada")
+    avisar_cita(project_root, cita)
     return 0
 
 

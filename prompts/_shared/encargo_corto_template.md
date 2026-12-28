@@ -18,10 +18,10 @@ Ejemplo de uso: completa las cuatro claves antes de enviar el encargo y conserva
 
 ## Formato de respuesta lens-answer/v1
 
-CUÁNDO: copia este apartado en el encargo solo si la respuesta va a pasar por `scripts/filter_lens_output.py`: en `loop-round` (`prompts/ensemble_loop.md`, sección 3.6, punto 5). Con `ensemble_dispatch.py run` no hay encargo: si el pipeline declara `lens_output_filter`, quien prepara el material lo añade ahí, porque el filtro se aplica al challenger desde la ronda 1. En los demás casos no se copia.
+CUÁNDO: copia este apartado en todo encargo de lente cuya respuesta se vaya a registrar con `record_t3_lens.py record` (sección 4.1 de `docs/protocol/sistema_agnostico_celdas_y_lentes.md`). En `loop-round` con commit y nonce, salvo `exploracion` (`prompts/ensemble_loop.md`, sección 3.6, punto 5), no se copia: lo añade la orden y saldría dos veces. Con `ensemble_dispatch.py run` no hay encargo: si el pipeline declara `lens_output_filter`, quien prepara el material lo añade ahí, porque el filtro se aplica al challenger desde la ronda 1. En los demás casos no se copia.
 QUIÉN MANDA: el filtro. Esto es un ejemplo, no otra definición.
-RESPUESTA ACOTADA sigue vigente: la primera línea es `SI`, `NO` o `NO VERIFICABLE`. Debajo van la objeción y la cita, dentro del mismo tope de palabras.
-OBJECIÓN: empieza por `Incorrecto:` y di qué has releído y qué falla. Si no tienes objeción, no la inventes: el filtro descartará la respuesta, y eso no es un error de formato.
+RESPUESTA ACOTADA sigue vigente: la primera línea es `SI`, `NO` o `NO VERIFICABLE`. Si el encargo pide `VEREDICTO:` (LECTURA LARGA o lo que se registra con `record`), la primera línea es la del veredicto y no `SI`/`NO`. Debajo van la objeción y la cita, dentro del mismo tope de palabras.
+OBJECIÓN: empieza por `Incorrecto:` y di qué has releído y qué falla. Si no tienes objeción, no la inventes: `scripts/filter_lens_output.py` pasado a mano o el filtro `lens_output_filter` de `run` descartará la respuesta; en `record` y `loop-round`, un `APPROVE` sin objeción vale igual y lleva también su cita.
 CITA: `path` relativo a la raíz del repo, `line` con un solo número y `quote` copiado carácter a carácter de esa línea, con sus tildes y sin comillas ni acentos graves añadidos.
 RIESGO RESIDUAL: el filtro comprueba que la cita existe, no que demuestre la objeción. Una cita real con una premisa falsa pasa; eso lo comprueba quien adjudica.
 

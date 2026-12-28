@@ -102,6 +102,11 @@ El encargo a la lente DEBE pedir que la salida incluya una linea
 `VEREDICTO: <APPROVE|CHANGES|BLOQUEA>` (tambien puede usar `DECISION:` con el
 mismo valor). Sin una linea declarada no se puede registrar `APPROVE`.
 
+El encargo DEBE llevar ademas el apartado «Formato de respuesta lens-answer/v1»
+de `prompts/_shared/encargo_corto_template.md`. `record` mide la cita, la apunta
+en `cita` (`ok`, `sin_bloque`, `no_verifica`, `no_medible`) y avisa por stderr;
+hoy no descarta ni cambia el rc.
+
 En `lentes_p34`, `<clave-del-panel>` es el `backend_key` literal (por ejemplo,
 `BA273`). `registro_backend_key` se usa en otro bloque de `.agent/config/agents.json`,
 el de candidatos con `"tipo": "t3_session"`, fuera de `lentes_p34`.

@@ -68,6 +68,7 @@ def _copy_motor_runtime(root: Path) -> None:
     files = (
         "scripts/check_loop_execution.py",
         "scripts/ensemble_dispatch.py",
+        "scripts/filter_lens_output.py",
         "scripts/prefix_resolver.py",
         "scripts/__init__.py",
         "scripts/flight/__init__.py",

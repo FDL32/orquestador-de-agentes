@@ -13,7 +13,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from scripts import check_loop_execution as cle, ensemble_dispatch as ed
+from scripts import (
+    check_loop_execution as cle,
+    ensemble_dispatch as ed,
+    filter_lens_output as flo,
+)
 from scripts.filter_lens_output import has_substantive_remainder
 from scripts.flight import record_t3_lens as rtl, resolver_asignacion
 
@@ -1907,3 +1911,502 @@ def test_580e_c10_re_registro_con_id_arregla_sin_emitir(tmp_path: Path) -> None:
     assert verdict["distinct_backends"] == sorted(["BA273", second_key])
     assert verdict["orphan_nonces"] == []
     assert path.read_bytes().startswith(before)
+
+
+def _088a_git_repo(root: Path, subject: str) -> tuple[str, str]:
+    """Before: `root` es una carpeta temporal vacia.
+    During: crea un repositorio con dos ficheros, comitea uno y lo borra del arbol.
+    After: devuelve el SHA y el texto largo que queda solo en el blob.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / "src").mkdir()
+    blob_text = "Juzgado: linea con tilde \u00e1\n"
+    (root / "src" / "juzgado.txt").write_text(blob_text, encoding="utf-8")
+    (root / "src" / "vivo.txt").write_text(
+        "Vivo: contenido verificable\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(root), "add", "src"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=088a",
+            "-c",
+            "user.email=088a@example.invalid",
+            "commit",
+            "-qm",
+            subject,
+        ],
+        check=True,
+    )
+    sha = _git(root, "rev-parse", "HEAD")
+    (root / "src" / "juzgado.txt").unlink()
+    return sha, blob_text.rstrip("\n")
+
+
+def _088a_world(
+    tmp_path: Path, *, destination_commit: bool = False
+) -> tuple[Path, Path, str, str]:
+    """Before: `tmp_path` es el sandbox de una prueba de record.
+    During: prepara motor y destino Git con el commit en la raiz solicitada.
+    After: devuelve motor, destino, SHA y quote del blob comiteado.
+    """
+    motor = tmp_path / "motor"
+    destination = tmp_path / "destino"
+    if destination_commit:
+        sha, quote = _088a_git_repo(destination, "WOT-2026-143e: codigo")
+        _088a_git_repo(motor, "WOT-2026-999z: motor")
+    else:
+        sha, quote = _088a_git_repo(motor, "WOT-2026-143e: codigo")
+        destination.mkdir()
+    return motor, destination, sha, quote
+
+
+def _088a_cite(path: str, line: int, quote: str | None) -> str:
+    """Before: recibe los tres valores de una cita de prueba.
+    During: los serializa en el fence `cite` del formato lens-answer/v1.
+    After: devuelve un bloque de cita listo para la salida de record.
+    """
+    body = f"path: {path}\nline: {line}\n"
+    if quote is not None:
+        body += f"quote: {quote}\n"
+    return f"```cite\n{body}```"
+
+
+def _088a_record(
+    destination: Path,
+    output: Path,
+    *,
+    commit: str,
+    nonce: str,
+    content: str,
+    candidato: str = "BA273",
+) -> tuple[int, list[dict]]:
+    """Before: destino, salida y nonce describen una ronda emitida.
+    During: ejecuta `rtl.main` con los mismos flags del CLI productivo.
+    After: devuelve rc y las filas persistidas.
+    """
+    _emit(destination, commit=commit, nonce=nonce)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(content, encoding="utf-8")
+    rc = rtl.main(
+        [
+            "record",
+            "--project-root",
+            str(destination),
+            "--ticket",
+            "WOT-2026-143e",
+            "--commit-sha",
+            commit,
+            "--loop-id",
+            LOOP_ID,
+            "--nonce",
+            nonce,
+            "--candidato",
+            candidato,
+            "--veredicto",
+            "APPROVE",
+            "--salida",
+            str(output),
+            "--thread-id",
+            "mcp:088a",
+        ]
+    )
+    return rc, _read_rows(destination)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ok", "sin_bloque", "no_verifica", "no_medible"],
+    ids=["ok", "sin_bloque", "no_verifica", "no_medible"],
+)
+def test_088a_a05_record_escribe_cita_y_nada_mas(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """Before: una salida de record representa uno de cuatro estados de cita.
+    During: registra la ronda y compara sus campos estables con los cuatro casos.
+    After: rc, outcome, failure_mode y stdout conservan el contrato de hoy.
+    """
+    motor, destination, sha, quote = _088a_world(tmp_path)
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    nonce = f"nonce-088a-a05-{case}"
+    blocks = {
+        "ok": _088a_cite("src/juzgado.txt", 1, quote),
+        "sin_bloque": "",
+        "no_verifica": _088a_cite("src/ausente.txt", 1, "cita inventada larga"),
+        "no_medible": _088a_cite("src/ausente.txt", 1, "cita inventada larga"),
+    }
+    commit = "a" * 40 if case == "no_medible" else sha
+    content = f"Incorrecto: hallazgo para {nonce}.\nVEREDICTO: APPROVE\n{blocks[case]}"
+    rc, rows = _088a_record(
+        destination,
+        destination / "informes" / "lente.md",
+        commit=commit,
+        nonce=nonce,
+        content=content,
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, f"a-05 rc visto: {rc}"
+    assert len(rows) == 1, f"a-05 filas vistas: {len(rows)}"
+    row = rows[0]
+    assert row["cita"] == case, f"a-05 cita vista: {row['cita']}"
+    assert row["outcome"] == "APPROVE", f"a-05 outcome visto: {row['outcome']}"
+    assert row["failure_mode"] is None, (
+        f"a-05 failure_mode visto: {row['failure_mode']}"
+    )
+    expected_stdout = "ronda registrada\n"
+    if case == "no_medible":
+        expected_stdout = "AVISO: ronda SIN COMMIT: aaaaaaaaaaaa no se encuentra en el motor ni en el destino; no acredita. Registrala otra vez, con el mismo nonce, desde un arbol que tenga el commit\nronda registrada\n"
+    assert captured.out == expected_stdout, f"a-05 stdout visto: {captured.out!r}"
+    candidate, info = rtl._find_candidate(rtl._load_config(), "BA273")
+    expected = {
+        "event": "ronda",
+        "ticket": "WOT-2026-143e",
+        "rol": "challenger",
+        "task_type": "code-review",
+        "backend": info["backend"],
+        "model": info["model"],
+        "backend_version": None,
+        "ronda": None,
+        "outcome": "APPROVE",
+        "finding_confirmed_by": None,
+        "adjudication_evidence": None,
+        "input_bytes": None,
+        "context_kind": None,
+        "failure_mode": None,
+        "session_id": None,
+        "latency_ms": None,
+        "adjudicator_backend": None,
+        "adjudicator_model": None,
+        "phase": "MANAGER_REVIEW",
+        "loop_id": LOOP_ID,
+        "backend_key": "BA273",
+        "model_reported": None,
+        "lens_scope": None,
+        "channel": None,
+        "bundle_sha256": None,
+        "procedencia_stall": None,
+        "requested_profile": None,
+        "requested_backend_key": None,
+    }
+    expected.update(rtl._level_receipt(rtl._load_config(), "BA273", candidate))
+    excluded = {
+        "ts",
+        "evidencia",
+        "output_chars",
+        "commit_sha",
+        "objeto",
+        "challenge_nonce",
+        "cita",
+    }
+    stable = {key: row[key] for key in row if key not in excluded}
+    assert stable == expected, f"a-05 fila vista: {stable}"
+
+
+def test_088a_a07_sin_bloque_sigue_contando(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Before: dos lentes distintas reciben una salida sin bloque.
+    During: registra ambas rondas con el mismo commit y nonce emitido.
+    After: el recuento conserva las dos lentes aunque cita sea `sin_bloque`.
+    """
+    motor, destination, sha, _quote = _088a_world(tmp_path)
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    nonce = "nonce-088a-a07"
+    _emit(destination, commit=sha, nonce=nonce)
+    keys = ("BA273", _distinct_registered_lens_key(rtl._load_config()))
+    for index, key in enumerate(keys):
+        output = destination / f"a07-{index}.md"
+        output.write_text(
+            f"Incorrecto: salida {nonce}.\nVEREDICTO: APPROVE", encoding="utf-8"
+        )
+        rc = rtl.main(
+            [
+                "record",
+                "--project-root",
+                str(destination),
+                "--ticket",
+                "WOT-2026-143e",
+                "--commit-sha",
+                sha,
+                "--loop-id",
+                LOOP_ID,
+                "--nonce",
+                nonce,
+                "--candidato",
+                key,
+                "--veredicto",
+                "APPROVE",
+                "--salida",
+                str(output),
+                "--thread-id",
+                "mcp:088a",
+            ]
+        )
+        assert rc == 0, f"a-07 rc visto: {rc}"
+    rows = _read_rows(destination)
+    assert len(rows) == 2, f"a-07 filas vistas: {len(rows)}"
+    counted = cle.counted_lenses_for_commit(destination, sha, LOOP_ID, git_root=motor)
+    assert {row["backend_key"] for row in counted} == set(keys), (
+        f"a-07 claves: {counted}"
+    )
+    assert all(row["cita"] == "sin_bloque" for row in rows), f"a-07 citas: {rows}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["medir", "sumar", "ilegible", "incompleta"],
+    ids=["medir", "sumar", "ilegible", "incompleta"],
+)
+def test_088a_a08_record_registra_aunque_falle(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """Before: medir, sumar, commit o forma pueden fallar en una ronda.
+    During: fuerza cada fallo aislado y ejecuta el registro productivo.
+    After: siempre queda una fila rc 0 con el estado contractual de cita.
+    """
+    motor, destination, sha, quote = _088a_world(tmp_path)
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    nonce = f"nonce-088a-a08-{case}"
+    if case == "medir":
+        monkeypatch.setattr(
+            ed.lens_cites,
+            "medir_cita",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("medir")),
+        )
+    if case == "sumar":
+        monkeypatch.setattr(
+            ed,
+            "read_scorecard_unified",
+            lambda _root: (_ for _ in ()).throw(RuntimeError("sumar")),
+        )
+    commit = "b" * 40 if case in {"ilegible", "incompleta"} else sha
+    cite = (
+        _088a_cite("src/juzgado.txt", 1, quote)
+        if case in {"medir", "sumar"}
+        else (
+            _088a_cite("src/ausente.txt", 1, "ausente largo")
+            if case == "ilegible"
+            else _088a_cite("src/ausente.txt", 1, None)
+        )
+    )
+    rc, rows = _088a_record(
+        destination,
+        destination / "a08.md",
+        commit=commit,
+        nonce=nonce,
+        content=f"Incorrecto: caso {nonce}.\nVEREDICTO: APPROVE\n{cite}",
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, f"a-08 rc visto: {rc}"
+    assert len(rows) == 1, f"a-08 filas vistas: {len(rows)}"
+    expected = {
+        "medir": "no_medible",
+        "sumar": "ok",
+        "ilegible": "no_medible",
+        "incompleta": "no_verifica",
+    }[case]
+    assert rows[0]["cita"] == expected, f"a-08 cita vista: {rows[0]['cita']}"
+    expected_stdout = "ronda registrada\n"
+    if case in {"ilegible", "incompleta"}:
+        expected_stdout = f"AVISO: ronda SIN COMMIT: {commit[:12]} no se encuentra en el motor ni en el destino; no acredita. Registrala otra vez, con el mismo nonce, desde un arbol que tenga el commit\nronda registrada\n"
+    assert captured.out == expected_stdout, f"a-08 stdout visto: {captured.out!r}"
+    if case == "sumar":
+        assert "AVISO CITAS: no se pudo sumar (RuntimeError)" in captured.err, (
+            f"a-08 stderr visto: {captured.err}"
+        )
+
+
+@pytest.mark.parametrize("case", ["motor", "destino"], ids=["motor", "destino"])
+def test_088a_a09_record_lee_el_blob(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """Before: juzgado.txt existe solo en el blob del motor o destino.
+    During: registra una cita con tilde contra la raiz que contiene el commit.
+    After: la cita es `ok` aunque el fichero no exista en el arbol.
+    """
+    motor, destination, sha, quote = _088a_world(
+        tmp_path, destination_commit=case == "destino"
+    )
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    nonce = f"nonce-088a-a09-{case}"
+    rc, rows = _088a_record(
+        destination,
+        destination / "a09.md",
+        commit=sha,
+        nonce=nonce,
+        content=f"Incorrecto: blob {case} para {nonce}.\nVEREDICTO: APPROVE\n{_088a_cite('src/juzgado.txt', 1, quote)}",
+    )
+    capsys.readouterr()
+    assert rc == 0, f"a-09 rc visto: {rc}"
+    assert len(rows) == 1, f"a-09 filas vistas: {len(rows)}"
+    assert rows[0]["cita"] == "ok", f"a-09 cita vista: {rows[0]['cita']}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["inventada", "ausente", "absoluta", "fuera", "salida_carpeta", "salida_destino"],
+    ids=[
+        "inventada",
+        "ausente",
+        "absoluta",
+        "fuera",
+        "salida_carpeta",
+        "salida_destino",
+    ],
+)
+def test_088a_a10_record_no_da_por_buena(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """Before: cada caso apunta a una cita que no debe acreditar la ronda.
+    During: ejecuta record con rutas inventadas, externas o del propio informe.
+    After: toda ruta no admisible queda como `no_verifica`.
+    """
+    motor, destination, sha, _quote = _088a_world(tmp_path)
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    output = destination / "informes" / "lente.md"
+    external = tmp_path / "fuera.txt"
+    external.write_text("Externo: contenido real\n", encoding="utf-8")
+    values = {
+        "inventada": ("src/vivo.txt", 1, "texto que no existe"),
+        "ausente": ("src/ausente.txt", 1, "ausente real largo"),
+        "absoluta": (str(external), 1, "Externo: contenido real"),
+        "fuera": ("../fuera.txt", 1, "Externo: contenido real"),
+        "salida_carpeta": ("lente.md", 1, "Informe propio: esta linea"),
+        "salida_destino": ("informes/lente.md", 1, "Informe propio: esta linea"),
+    }
+    path, line, quote = values[case]
+    nonce = f"nonce-088a-a10-{case}"
+    content = f"Informe propio: esta linea\nIncorrecto: caso {case} para {nonce}.\nVEREDICTO: APPROVE\n{_088a_cite(path, line, quote)}"
+    validation = None
+    if case in {"salida_carpeta", "salida_destino"}:
+        validation_root = output.parent if case == "salida_carpeta" else destination
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(content, encoding="utf-8")
+        validation = flo.validate_lens_cites(
+            _088a_cite(path, line, quote), validation_root
+        )
+    rc, rows = _088a_record(
+        destination, output, commit=sha, nonce=nonce, content=content
+    )
+    capsys.readouterr()
+    assert rc == 0, f"a-10 rc visto: {rc}"
+    assert len(rows) == 1, f"a-10 filas vistas: {len(rows)}"
+    if validation is not None:
+        assert validation[0] is True, f"a-10 regla de hoy vista: {validation}"
+    assert rows[0]["cita"] == "no_verifica", f"a-10 cita vista: {rows[0]['cita']}"
+
+
+@pytest.mark.parametrize("case", ["arbol", "blob"], ids=["arbol", "blob"])
+def test_088a_a10_puntos_dentro_de_la_raiz(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """Before: la ruta contiene `..` pero permanece dentro de una raiz.
+    During: contrasta el arbol actual con el blob del commit y registra la ronda.
+    After: el arbol verifica la ruta y el blob la rechaza como ruta no POSIX segura.
+    """
+    motor, destination, sha, quote = _088a_world(tmp_path)
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    nonce = f"nonce-088a-a10-puntos-{case}"
+    path = "src/../src/vivo.txt" if case == "arbol" else "src/../src/juzgado.txt"
+    cited_quote = "Vivo: contenido verificable" if case == "arbol" else quote
+    commit = sha
+    text = _088a_cite(path, 1, cited_quote)
+    content = f"Incorrecto: puntos para {nonce}.\nVEREDICTO: APPROVE\n{text}"
+    rc, rows = _088a_record(
+        destination,
+        destination / "a10-puntos.md",
+        commit=commit,
+        nonce=nonce,
+        content=content,
+    )
+    capsys.readouterr()
+    assert rc == 0, f"a-10 puntos rc visto: {rc}"
+    assert len(rows) == 1, f"a-10 puntos filas vistas: {len(rows)}"
+    expected = "ok" if case == "arbol" else "no_verifica"
+    assert rows[0]["cita"] == expected, f"a-10 puntos cita vista: {rows[0]['cita']}"
+
+
+def test_088a_a11_approve_sin_objecion_es_ok(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Before: APPROVE puede llevar prosa sustantiva sin marcador de objecion.
+    During: registra una cita valida contra el blob del commit.
+    After: la forma no es `objection` y la cita sigue siendo `ok`.
+    """
+    motor, destination, sha, quote = _088a_world(tmp_path)
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    nonce = "nonce-088a-a11"
+    content = f"Fixture base: analisis sustantivo para {nonce}.\nVEREDICTO: APPROVE\n{_088a_cite('src/juzgado.txt', 1, quote)}"
+    rc, rows = _088a_record(
+        destination, destination / "a11.md", commit=sha, nonce=nonce, content=content
+    )
+    capsys.readouterr()
+    assert rc == 0, f"a-11 rc visto: {rc}"
+    assert len(rows) == 1, f"a-11 filas vistas: {len(rows)}"
+    assert rtl.classify_verdict(content) != "objection", (
+        f"a-11 forma: {rtl.classify_verdict(content)}"
+    )
+    assert rows[0]["cita"] == "ok", f"a-11 cita vista: {rows[0]['cita']}"
+
+
+@pytest.mark.parametrize("case", ["malo", "ok"], ids=["malo", "ok"])
+def test_088a_a14_record_avisa_por_stderr(
+    tmp_path: Path, monkeypatch, capsys, case: str
+) -> None:
+    """Before: record tiene una cita mala o valida.
+    During: captura stdout y stderr del aviso despues de persistir la fila.
+    After: el formato del aviso solo aparece en stderr y el acumulado es exacto.
+    """
+    motor, destination, sha, quote = _088a_world(tmp_path)
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+    nonce = f"nonce-088a-a14-{case}"
+    cite = "" if case == "malo" else _088a_cite("src/juzgado.txt", 1, quote)
+    content = f"Incorrecto: aviso {nonce}.\nVEREDICTO: APPROVE\n{cite}"
+    rc, rows = _088a_record(
+        destination, destination / "a14.md", commit=sha, nonce=nonce, content=content
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, f"a-14 rc visto: {rc}"
+    assert len(rows) == 1, f"a-14 filas vistas: {len(rows)}"
+    if case == "malo":
+        expected = f"AVISO CITA: sin_bloque\n{ed.lens_cites.FORMATO_CITA}\nCITAS total: vistas=1 con_bloque=0 sin_bloque=1 no_verifica=0 no_medible=0\nCITAS BA273: vistas=1 con_bloque=0 sin_bloque=1 no_verifica=0 no_medible=0\n"
+    else:
+        expected = "CITAS total: vistas=1 con_bloque=1 sin_bloque=0 no_verifica=0 no_medible=0\nCITAS BA273: vistas=1 con_bloque=1 sin_bloque=0 no_verifica=0 no_medible=0\n"
+    assert captured.err == expected, f"a-14 stderr visto: {captured.err!r}"
+    assert "CITA" not in captured.out, f"a-14 stdout visto: {captured.out!r}"
+
+
+def test_088a_a15_acumulado_suma_activo_y_rotado(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Before: el scorecard contiene estados en activo y archivos rotados.
+    During: fuerza rotacion y emite el acumulado de avisos de citas.
+    After: el resumen incluye ambas fuentes y sus cifras exactas.
+    """
+    monkeypatch.setattr(ed, "SCORECARD_ROTATION_THRESHOLD_BYTES", 1)
+    rows = [
+        {"backend_key": "BA273", "cita": "ok"},
+        {"backend_key": "BA273", "cita": "sin_bloque"},
+        {"backend_key": "BA273", "cita": "no_verifica"},
+        {"backend_key": "BA273", "cita": "no_medible"},
+        {"backend_key": "BA273", "cita": None},
+        {"backend_key": "ZZ999", "cita": "ok"},
+    ]
+    for row in rows:
+        ed.append_scorecard(tmp_path, row)
+    active = list(
+        ed._read_scorecard_source_bytes(tmp_path / ed.SCORECARD_REL).splitlines()
+    )
+    all_rows = list(ed.read_scorecard_unified(tmp_path))
+    assert len(all_rows) == 6, f"a-15 filas totales: {len(all_rows)}"
+    assert len(active) < len(all_rows), (
+        f"a-15 activo/total: {len(active)}/{len(all_rows)}"
+    )
+    ed.avisar_cita(tmp_path, "ok")
+    captured = capsys.readouterr()
+    expected = "CITAS total: vistas=5 con_bloque=3 sin_bloque=1 no_verifica=1 no_medible=1\nCITAS BA273: vistas=4 con_bloque=2 sin_bloque=1 no_verifica=1 no_medible=1\nCITAS ZZ999: vistas=1 con_bloque=1 sin_bloque=0 no_verifica=0 no_medible=0\n"
+    assert captured.err == expected, f"a-15 stderr visto: {captured.err!r}"

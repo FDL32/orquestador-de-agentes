@@ -939,3 +939,45 @@ def test_368a_altered_template_example_is_discarded(case, mutate, expected):
 
     result = flo.filter_lens_output(altered, _MOTOR_ROOT, cite_only=True)
     assert result[:2] == expected, f"d-02 razon: {case} -> {result[:2]}"
+
+
+def test_088a_a04_copiar_el_formato_no_da_ok():
+    """Before: el material contiene la plantilla sin datos reales.
+    During: mide la respuesta contra el motor.
+    After: la cita resulta `no_verifica`.
+    """
+    text = flo.con_formato_cita("material")
+    result = flo.medir_cita(
+        text,
+        commit_sha="a" * 40,
+        raices_git=(_MOTOR_ROOT,),
+        raices=(_MOTOR_ROOT,),
+    )
+    assert result == "no_verifica", f"a-04 estado visto: {result}"
+
+
+def test_088a_a18_apartado_y_aviso_usan_la_constante(monkeypatch):
+    """Before: el formato se define en una constante unica.
+    During: sustituye la constante y observa apartado, aviso y copias.
+    After: ambos consumidores reflejan el centinela y solo queda una definicion.
+    """
+    sentinel = "CENTINELA FORMATO"
+    monkeypatch.setattr(flo, "FORMATO_CITA", sentinel)
+    assert flo.con_formato_cita("material") == f"material\n\n{sentinel}\n", (
+        f"a-18 apartado visto: {flo.con_formato_cita('material')}"
+    )
+    assert flo.aviso_cita("sin_bloque") == f"AVISO CITA: sin_bloque\n{sentinel}", (
+        f"a-18 aviso visto: {flo.aviso_cita('sin_bloque')}"
+    )
+    scripts = list(_MOTOR_ROOT.joinpath("scripts").rglob("*.py"))
+    definitions = [
+        line
+        for path in scripts
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("FORMATO_CITA =")
+    ]
+    occurrences = sum(
+        path.read_text(encoding="utf-8").count("```cite\npath:") for path in scripts
+    )
+    assert len(definitions) == 1, f"a-18 definiciones: {len(definitions)}"
+    assert occurrences == 1, f"a-18 apariciones: {occurrences}"

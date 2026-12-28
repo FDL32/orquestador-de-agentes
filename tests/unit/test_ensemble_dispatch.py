@@ -905,6 +905,7 @@ def test_scorecard_fields_prefix_is_frozen():
         "requested_profile",
         "requested_backend_key",
         "objeto",
+        "cita",
     ], "los campos nuevos deben ir DESPUES del prefijo frozen (D1)"
     # WOT-2026-037b review (mimo lens): append_scorecard normaliza via
     # {k: row.get(k) for k in SCORECARD_FIELDS}; una clave DUPLICADA se
@@ -914,6 +915,21 @@ def test_scorecard_fields_prefix_is_frozen():
         "SCORECARD_FIELDS no puede tener claves duplicadas: append_scorecard "
         "las colapsaria silenciosamente (dict-comprehension)."
     )
+
+
+def test_088a_a16_cita_se_persiste(tmp_path: Path) -> None:
+    """Before: el scorecard recibe una fila con estado de cita.
+    During: persiste y vuelve a leer la fila unificada.
+    After: `cita` queda como ultima clave y conserva su valor.
+    """
+    ed.append_scorecard(tmp_path, {"cita": "ok"})
+    rows = list(ed.read_scorecard_unified(tmp_path))
+    assert len(rows) == 1, f"a-16 filas vistas: {len(rows)}"
+    assert ed.SCORECARD_FIELDS[-1] == "cita", (
+        f"a-16 ultimo campo visto: {ed.SCORECARD_FIELDS[-1]}"
+    )
+    assert list(rows[0])[-1] == "cita", f"a-16 ultima clave: {list(rows[0])[-1]}"
+    assert rows[0]["cita"] == "ok", f"a-16 cita vista: {rows[0]['cita']}"
 
 
 # --------------------------------------------------------------------------- #
@@ -15609,3 +15625,97 @@ def test_075n_n12_el_par_de_gobierno_sigue_exigido(
         assert "fue emitido contra" in error
     assert not [row for row in _rondas_075n(destination) if row.get("event") == "ronda"]
     assert calls == []
+
+
+@pytest.mark.parametrize("case", ["con-ruta", "sin-ruta"], ids=["con_ruta", "sin_ruta"])
+def test_088a_a09_motor_root_dado_no_toca_el_enlace(
+    tmp_path, monkeypatch, case
+) -> None:
+    """DoD a-09: la cita se mide en la raiz seleccionada por la ronda.
+
+    Before: crear un commit con ``frase.txt`` solo en el blob compartido y
+        preparar el enlace como la raiz por defecto.
+    During: emitir nonce y ejecutar ``loop-round`` con o sin ``--motor-root``.
+    After: la cita es ``ok`` y Git consulta la raiz esperada en cada caso.
+    """
+    destination, linked, given, _commits = _mundo_075n(tmp_path)
+    phrase = given / "frase.txt"
+    phrase.write_text("linea solo del commit\n", encoding="ascii")
+    subprocess.run(
+        ["git", "-C", str(given), "add", "frase.txt"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(given),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "frase",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sha = subprocess.run(
+        ["git", "-C", str(given), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    phrase.unlink()
+    monkeypatch.setattr(ed, "MOTOR_ROOT", linked)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    reply = (
+        "objecion\n```cite\npath: frase.txt\nline: 1\nquote: linea solo del commit\n```"
+    )
+    monkeypatch.setattr(ed, "send_to" + "_profile", lambda *a, **k: reply)
+    motor_root = given if case == "con-ruta" else None
+    emit_rc = ed.main(_args_075n("emit-nonce", destination, motor_root, sha=sha))
+    if emit_rc != 0:
+        raise AssertionError(f"a-09 emit-nonce rc={emit_rc}")
+    nonce = _nonces_075n(destination)[-1]["challenge_nonce"]
+    seen = _spy_git_075n(monkeypatch)
+    args = _args_075n("loop-round", destination, motor_root, sha=sha)
+    args[args.index("--task-type") + 1] = "code-review"
+    args += ["--challenge-nonce", nonce]
+    rc = ed.main(args)
+    assert rc == 0, f"a-09 rc={rc}"
+    rows = _rondas_075n(destination)
+    assert len(rows) == 1, f"a-09 filas={len(rows)}"
+    linked_norm = os.path.normcase(os.path.realpath(linked))
+    given_norm = os.path.normcase(os.path.realpath(given))
+    git_roots = []
+    cat_roots = []
+    for entry in seen:
+        command = entry[1]
+        if command:
+            candidate = (
+                command[command.index("-C") + 1] if "-C" in command else entry[2]
+            )
+            if candidate:
+                git_roots.append(os.path.normcase(os.path.realpath(candidate)))
+        if "cat-file" not in command:
+            continue
+        candidate = command[command.index("-C") + 1] if "-C" in command else entry[2]
+        if candidate:
+            cat_roots.append(os.path.normcase(os.path.realpath(candidate)))
+    if case == "con-ruta":
+        assert not any(root == linked_norm for root in git_roots), (
+            f"a-09 enlace={git_roots}"
+        )
+        assert any(root == given_norm for root in cat_roots), f"a-09 dado={cat_roots}"
+    else:
+        assert any(root == linked_norm for root in cat_roots), f"a-09 motor={cat_roots}"
+        assert not any(root == given_norm for root in cat_roots), (
+            f"a-09 dado={cat_roots}"
+        )
+    assert rows[-1]["cita"] == "ok", f"a-09 cita={rows[-1].get('cita')}"
