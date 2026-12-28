@@ -101,10 +101,10 @@ if str(MOTOR_ROOT) not in sys.path:
 if str(MOTOR_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(MOTOR_ROOT / "scripts"))
 
+import ensemble_dispatch as _dispatch  # noqa: E402
 from bus.ticket_id import TICKET_ID_PATTERN, TICKET_ID_RE  # noqa: E402
 from ensemble_dispatch import (  # noqa: E402
     _read_scorecard,
-    load_motor_config,
     read_emitted_nonces,
     resolve_governed_commit_sha,
     selectable_profiles,
@@ -113,6 +113,14 @@ from scripts.flight.verify_user_authorization import (  # noqa: E402
     INTEGRATION_CUTOFF,
     LEVEL_GATE_VERSION as _LEVEL_GATE_VERSION,
 )
+
+
+def load_motor_config() -> dict:
+    """Before: ``ensemble_dispatch`` is loaded, maybe with a test double in place.
+    During: look the loader up at call time instead of keeping an import-time copy.
+    After: return the config that ``ensemble_dispatch`` would return right now.
+    """
+    return _dispatch.load_motor_config()
 
 
 # N minimo de lentes distintas por deliverable_type. El 1->9->2 canonico son 9

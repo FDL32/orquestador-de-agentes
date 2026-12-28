@@ -4387,6 +4387,122 @@ def test_timeouts_logged_before_the_nonce_was_issued_do_not_activate(monkeypatch
     assert _rs_not_eligible(v) == {"BA254": "reserve_not_activated"}
 
 
+def _251g_run_child(mode):
+    """Before: the parent process may already have imported the target module.
+    During: run the requested load-order scene in a fresh Python child process.
+    After: return the child's JSON result, or expose its stderr on failure.
+    """
+    script = """
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root / "scripts"), str(root)]
+import ensemble_dispatch as ed
+
+truth = ed.load_motor_config
+if "scripts.check_loop_execution" in sys.modules:
+    raise AssertionError("module already loaded")
+
+mode = sys.argv[2]
+first = {"first": "double"}
+ed.load_motor_config = lambda: first
+import scripts.check_loop_execution as cle
+ed.load_motor_config = truth
+
+if mode == "o01":
+    module_config = cle.load_motor_config()
+    truth_config = truth()
+    result = {
+        "module": module_config,
+        "truth": truth_config,
+        "module_keys": sorted(module_config),
+        "truth_keys": sorted(truth_config),
+    }
+elif mode == "o02":
+    second = {"second": "double"}
+    ed.load_motor_config = lambda: second
+    module_config = cle.load_motor_config()
+    result = {
+        "module": module_config,
+        "double": second,
+        "module_keys": sorted(module_config),
+        "double_keys": sorted(second),
+    }
+else:
+    config = cle.load_motor_config()
+    panel_key = "MANAGER_REVIEW:repo_motor"
+    phase, delivery_authority = panel_key.split(":")
+    entry, reason, key = cle.load_eligible_coverage(
+        config, phase, delivery_authority
+    )
+    plan = cle._coverage_plan(
+        coverage_entry=entry,
+        coverage_reason=reason,
+        coverage_key=key,
+        exempt=False,
+        cfg=config,
+        phase=phase,
+        delivery_authority=delivery_authority,
+        deliverable_type="code",
+        min_distinct=None,
+        policy_min=cle.min_distinct_for("code"),
+    )
+    truth_config = truth()
+    expected = truth_config["ensemble_registry"]["eligible_coverage"][panel_key][
+        "min_distinct"
+    ]
+    result = {"applied_min": plan["applied_min"], "expected_min": expected, "key": key}
+
+print(json.dumps(result, sort_keys=True))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(PROJECT_ROOT), mode],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    if completed.returncode:
+        raise AssertionError(completed.stderr)
+    return json.loads(completed.stdout)
+
+
+def test_251g_o01_el_doble_no_se_queda():
+    """Before: the loader module may have been imported with a double installed.
+    During: compare its result after removing the double with the real loader.
+    After: require both configurations to be equal in full, not only in their keys.
+    """
+    result = _251g_run_child("o01")
+    assert result["module"] == result["truth"], (
+        f"o-01 module_keys={result['module_keys']} truth_keys={result['truth_keys']}"
+    )
+
+
+def test_251g_o02_el_doble_vale_mientras_esta_puesto():
+    """Before: the target module is loaded and the first double is removed.
+    During: install a second double and call the module-level loader.
+    After: require the module to observe that second double's configuration.
+    """
+    result = _251g_run_child("o02")
+    assert result["module"] == result["double"], (
+        f"o-02 module_keys={result['module_keys']} double_keys={result['double_keys']}"
+    )
+
+
+def test_251g_o03_el_minimo_no_depende_del_orden():
+    """Before: the target module uses the real motor configuration.
+    During: build the manager-review coverage plan from that configuration.
+    After: require the applied minimum to equal the panel declaration.
+    """
+    result = _251g_run_child("o03")
+    assert result["applied_min"] == result["expected_min"], (
+        f"o-03 key={result['key']} applied_min={result['applied_min']} "
+        f"expected_min={result['expected_min']}"
+    )
+
+
 # ---------------------------------------------------------------- ronda 2 (152t)
 def _rs_pairs(v):
     return [
