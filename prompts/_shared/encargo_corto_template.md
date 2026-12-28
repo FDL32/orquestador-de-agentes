@@ -10,6 +10,9 @@ TAREA: Una frase que describa una tarea concreta, sin ambigüedad de alcance.
 RESPUESTA ACOTADA: Vocabulario cerrado: `SI` / `NO` / `NO VERIFICABLE`. Tope: 200 palabras.
 El Inicio/Fin UTC lo estampa siempre quien despacha la lente, mediante `date -u`, nunca la propia lente.
 SOLO LECTURA: no ejecutes `agent_controller.py` con ninguna opcion (tampoco `--mark-ready` ni `--validate`) ni ningun guion de cierre, integracion o registro; lo unico que escribes es tu informe.
+LECTURA LARGA: si el encargo trae más de una pieza, o pide cotejar cifras, se responde por partes. La lente crea el informe en cuanto acaba la primera, con `VEREDICTO: SIN TERMINAR` en la primera línea; añade el apartado de cada pieza antes de pensar la siguiente, y lo último que hace es cambiar esa línea por su veredicto. Un informe que sigue en SIN TERMINAR no cuenta.
+TURNO SIN INFORME: pasa a menudo, porque la lente lo piensa todo de una vez y su respuesta se corta. No se relanza ni se le manda releer: un mensaje en el mismo hilo, «No vuelvas a leer ni a analizar: ya lo tienes pensado. Crea AHORA <ruta del informe>, en una sola escritura, con la forma del encargo».
+TAMAÑO: ningún fichero de más de 45 KB. OpenCode corta la lectura a los 50 KB; parte el paquete en varios ficheros y nómbralos todos.
 
 Ejemplo de uso: completa las cuatro claves antes de enviar el encargo y conserva las rutas tal como fueron declaradas.
 

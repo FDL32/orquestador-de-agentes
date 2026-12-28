@@ -1783,7 +1783,10 @@ con el nombre exacto de su prueba, la situación de partida, el valor esperado y
 es el cambio en el código que lo pone rojo. Una rotura puede valer para varios casos; el caso
 que no la tenga lleva escrito el motivo. Con la lista van tres guiones de la IM, que el Builder
 ejecuta y no edita: el primero cuenta pruebas y casos por nombre; el segundo los llama sin
-pytest, en carpetas temporales; el tercero aplica cada rotura en una copia, da rc 0 solo si
+pytest, con las fixtures automáticas del fichero y con el temporal que pone
+`tests/conftest.py` (`SESSION_RUNTIME_ROOT`, en `tempfile.tempdir`, `TEMP`, `TMP` y `TMPDIR`), no
+con el de Windows: es más largo, y con el otro sale verde lo que en pytest es rojo; el tercero
+aplica cada rotura en una copia, da rc 0 solo si
 cada caso cae con la suya y nombra aparte los que no tienen rotura. Si el encargo prohíbe
 pytest, dice que esos tres guiones sí se ejecutan. No vale el caso que no comprueba un
 resultado del código: `assert True`, `callable(...)`, un `is not None` a secas o comparar un
