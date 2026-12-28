@@ -1129,6 +1129,78 @@ def test_229x_x07_los_demas_puestos_igual(tmp_path, puesto):
 
 
 @pytest.mark.parametrize(
+    "puesto",
+    ["im.v1", "lente_de_cierre"],
+    ids=["im.v1", "lente_de_cierre"],
+)
+@pytest.mark.parametrize(
+    "variante",
+    ["sin_recibo", "con_recibo", "con_orden", "panel_viejo"],
+    ids=["sin_recibo", "con_recibo", "con_orden", "panel_viejo"],
+)
+def test_229y_y03_gancho_dice_que_usar(tmp_path, variante, puesto):
+    """Before: el panel vigente retira dos puestos y el gancho los reconoce.
+    During: prueba cada variante de recibo, orden y panel con DELEGATE y LAUNCH.
+    After: ambas herramientas rechazan el puesto con su instruccion completa.
+    """
+    tree, flight = _real_cell_fixture(tmp_path)
+    state = tmp_path / "229y.sqlite"
+    _229x_store(state)
+    env = {**_real_env(flight), "T3_STATE_DB": str(state)}
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    key = "BA273" if puesto == "im.v1" else "BA269"
+    model, instance = _229x_model(config, key)
+    if variante == "con_recibo":
+        receipt = {
+            "puesto": puesto,
+            "motivo": "caida",
+            "rc": 0,
+            "hora": datetime.datetime.now(datetime.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "fallido": [model],
+        }
+        (flight / "reserve-receipts.jsonl").write_text(
+            json.dumps(receipt) + "\n", encoding="utf-8"
+        )
+    if variante == "panel_viejo":
+        source = next(
+            candidate
+            for candidate in config["asignaciones"]["bucle_retro"]["candidatos"]
+            if "orden" in candidate
+        )
+        config["asignaciones"][puesto] = {
+            "candidatos": [{"backend_key": key, "orden": source["orden"]}]
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+    header = _229x_cab(
+        puesto,
+        "codex",
+        None,
+        _USUARIO_229X if variante == "con_orden" else None,
+    )
+    expected = {
+        "im.v1": "im.v1 esta retirado: el diff previo al commit lo revisa im.revisor, y una lente se lanza con puesto=lentes_p34",
+        "lente_de_cierre": "lente_de_cierre esta retirado: una lente se lanza con puesto=lentes_p34",
+    }[puesto]
+    for tool in (DELEGATE, LAUNCH):
+        result = _run(
+            _229x_payload(tool, header, model, instance),
+            tree,
+            tool,
+            env,
+        )
+        text = result.stdout + result.stderr
+        assert result.returncode == 2, (
+            f"y-03: herramienta={tool} rc={result.returncode} salida={text}"
+        )
+        assert expected in text, (
+            f"y-03: herramienta={tool} rc={result.returncode} salida={text}"
+        )
+
+
+@pytest.mark.parametrize(
     "case",
     [
         "estricto-con_cabecera",
@@ -1298,7 +1370,7 @@ def test_real_im_builder_and_lens_accept_from_registered_worktree(tmp_path):
     tree, flight = _real_cell_fixture(tmp_path, registered=True)
     cases = [
         ("im.builder", "gpt-5.6-luna", "codex_x"),
-        ("im.v1", "nan/qwen4-35b-a3b", "opencode_x"),
+        ("lentes_p34", "nan/qwen4-35b-a3b", "opencode_x"),
     ]
     for puesto, model, instance in cases:
         payload = {

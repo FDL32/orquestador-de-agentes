@@ -160,7 +160,6 @@ def _load_cell_declaration(path, needed=("im", "tr")):  # noqa: C901
             raise CellDeclarationError("celdas.im ausente")
         builder_model, _ = resolve("im", "builder")
         revisor_model, revisor_backend = resolve("im", "revisor")
-        v1_model, _ = resolve("im", "v1")
         if not isinstance(im.get("nivel"), str) or not isinstance(
             im.get("esfuerzo"), str
         ):
@@ -190,7 +189,6 @@ def _load_cell_declaration(path, needed=("im", "tr")):  # noqa: C901
         declaration["im"] = {
             "builder": _model_pattern(builder_model),
             "revisor": _model_pattern(revisor_model),
-            "v1": _model_pattern(v1_model),
             "nivel": im["nivel"],
             "esfuerzo": im["esfuerzo"],
             "cuenta": expected_account,
@@ -674,7 +672,7 @@ def _hashed_session_conforms(session, kind, agents_json):  # noqa: C901
     if not isinstance(resolution, dict):
         return False
     posts = (
-        ("im.builder", "im.revisor", "im.v1")
+        ("im.builder", "im.revisor")
         if kind == "im"
         else (
             ("tr.triador", "tr.escritor", "tr.revisor")
@@ -683,6 +681,9 @@ def _hashed_session_conforms(session, kind, agents_json):  # noqa: C901
         )
     )
     stored = resolution.get("puestos")
+    # Puesto retirado: los recibos anteriores lo llevan y se siguen validando.
+    if kind == "im" and isinstance(stored, dict) and "im.v1" in stored:
+        posts = (*posts, "im.v1")
     if not isinstance(stored, dict) or set(stored) != set(posts):
         return False
     if any(
@@ -701,10 +702,9 @@ def _hashed_session_conforms(session, kind, agents_json):  # noqa: C901
     if kind == "im":
         if _builder_name(cell.get("builder")) != expected_labels["im.builder"]:
             return False
-        if (
-            cell.get("revisor") != expected_labels["im.revisor"]
-            or cell.get("v1") != expected_labels["im.v1"]
-        ):
+        if cell.get("revisor") != expected_labels["im.revisor"]:
+            return False
+        if cell.get("v1") != expected_labels.get("im.v1"):
             return False
         params = resolution.get("parametros")
         if not isinstance(params, dict) or any(
@@ -746,13 +746,13 @@ def _hashed_session_conforms(session, kind, agents_json):  # noqa: C901
 
 
 def check_im(sessions, cutoff, declaration=None, agents_json=None):
-    """Comprueba IM legacy o los siete datos de la declaracion nueva.
+    """Comprueba IM legacy o los seis datos de la declaracion nueva.
 
     Before: ``sessions`` contiene IM medibles y ``declaration`` solo llega del
         CLI; un llamador directo (sin tercer argumento) tambien debe medir.
     During: resuelve perezosamente la declaracion por defecto si alguna sesion
         cruza ``CELLS_CUTOFF`` y aplica regex legacy a rondas anteriores, o
-        valida builder, revisor, V1, nivel, esfuerzo, cuenta y fase en rondas
+        valida builder, revisor, nivel, esfuerzo, cuenta y fase en rondas
         nuevas.
     After: ``RC_OK``, o ``RC_VIOLATION`` ante omision, discrepancia o
         declaracion ilegible; nunca acepta omision como conformidad.
@@ -794,7 +794,6 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
                 )
                 return RC_VIOLATION
             required = resolved["im"]
-            v1 = (cell or {}).get("v1")
             nivel = (cell or {}).get("nivel")
             esfuerzo = (cell or {}).get("esfuerzo")
             cuenta = (cell or {}).get("cuenta")
@@ -806,9 +805,6 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
                 or not revisor.strip()
                 or revisor.strip().casefold() == builder_text.casefold()
                 or not required["revisor"].search(revisor.strip().casefold())
-                or not isinstance(v1, str)
-                or not v1.strip()
-                or not required["v1"].search(v1.strip().casefold())
                 or not isinstance(nivel, str)
                 or nivel != required["nivel"]
                 or not isinstance(esfuerzo, str)
@@ -821,7 +817,7 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
             ):
                 _emit_mode_diagnostic(
                     "im",
-                    "campos builder/revisor/v1/nivel/esfuerzo/cuenta/fase incumplen la regla de celda IM",
+                    "campos builder/revisor/nivel/esfuerzo/cuenta/fase incumplen la regla de celda IM",
                     session,
                 )
                 return RC_VIOLATION

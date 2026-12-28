@@ -37,7 +37,6 @@ def _cell(builder="thread:delegated-task:one"):
         "revisor": "claude-sonnet-5",
         "builder": {"name": "codex gpt-5.6-luna", "threadId": builder},
         "lentes": ["glm5.3-flash", "deepseek-v4-flash"],
-        "v1": "codex gpt-5.6-luna",
         "nivel": "medio",
         "esfuerzo": "alto",
         "cuenta": {"preferente": "alvarovans", "refugio": "brabander"},
@@ -841,17 +840,29 @@ def test_post_cutoff_mutation_wrong_cuenta_is_violation(fixtures, tmp_path):
     assert _run_new(registry, store, agents, "--check-im") == 2
 
 
-def test_post_cutoff_mutation_missing_v1_is_violation(fixtures, tmp_path):
+@pytest.mark.parametrize(
+    "missing",
+    ["v1", "nivel", "esfuerzo", "cuenta", "fase"],
+    ids=["sin_v1", "sin_nivel", "sin_esfuerzo", "sin_cuenta", "sin_fase"],
+)
+def test_229y_y08_fila_sin_recibo(missing, fixtures, tmp_path):
+    """Before: una fila nueva puede omitir un campo de su celda.
+    During: quita solo el campo parametrizado y mide la fila sin recibo.
+    After: omitir v1 pasa, pero omitir cualquier otro campo devuelve violacion.
+    """
     registry, store = fixtures
     agents = tmp_path / "agents.json"
     _write_agents(agents)
     cell = _cell()
-    cell.pop("v1")
+    if missing in cell:
+        cell.pop(missing)
     _write_registry(
         registry,
-        [_session("IM-mutation-v1", started="2026-11-24T00:00:00+01:00", celda=cell)],
+        [_session("IM-229y-y08", started="2026-11-24T00:00:00+01:00", celda=cell)],
     )
-    assert _run_new(registry, store, agents, "--check-im") == 2
+    expected = 0 if missing == "v1" else 2
+    result = _run_new(registry, store, agents, "--check-im")
+    assert result == expected, f"y-08: missing={missing!r}, result={result}"
 
 
 def test_retroactive_cutoff_preserves_legacy_and_rejects_new_contract(
@@ -861,7 +872,7 @@ def test_retroactive_cutoff_preserves_legacy_and_rejects_new_contract(
     agents = tmp_path / "agents.json"
     _write_agents(agents)
     cell = _cell()
-    for key in ("nivel", "esfuerzo", "cuenta", "fase", "v1"):
+    for key in ("nivel", "esfuerzo", "cuenta", "fase"):
         cell.pop(key)
     _write_registry(
         registry, [_session("IM-old", started="2026-11-10T00:00:00+01:00", celda=cell)]
@@ -2185,6 +2196,90 @@ def _r3_hashed_session(
         assert not ledger.exists()
         return registry, None
     return registry, json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+
+
+def test_229y_y06_alta_nueva_sin_v1(tmp_path):
+    """Before: el alta productiva resuelve una IM con el panel actualizado.
+    During: crea la sesion hashada por la linea de ordenes y mide su registro.
+    After: la celda no tiene v1, el recibo tiene dos puestos y check-im pasa.
+    """
+    agents = tmp_path / "agents.json"
+    _write_agents(agents)
+    registry, session = _r3_hashed_session(tmp_path, "im", agents)
+    cell = session["celda"]
+    posts = session["celda_asignacion"]["resolucion"]["puestos"]
+    assert "v1" not in cell, f"y-06: celda={cell!r}"
+    assert set(posts) == {"im.builder", "im.revisor"}, f"y-06: puestos={posts!r}"
+    result = _run_new(registry, tmp_path / "store.sqlite", agents, "--check-im")
+    assert result == 0, f"y-06: result={result}"
+
+
+def _229y_y07_old_receipt(tmp_path, agents, kind="im"):
+    """Before: una alta hashada actual no contiene el puesto retirado.
+    During: anade al recibo IM el puesto v1 y cambia el hash del panel.
+    After: devuelve una copia de recibo viejo aislada del registro productivo.
+    """
+    _registry, current = _r3_hashed_session(tmp_path, kind, agents)
+    old = json.loads(json.dumps(current))
+    receipt = old["celda_asignacion"]
+    posts = receipt["resolucion"]["puestos"]
+    if kind == "im":
+        builder = posts["im.builder"]
+        posts["im.v1"] = json.loads(json.dumps(builder))
+        old["celda"]["v1"] = f"{builder['familia']} {builder['model']}"
+    else:
+        builder = posts["tr.triador"]
+        posts["im.v1"] = json.loads(json.dumps(builder))
+    current_hash = receipt["hash"]
+    replacement = "0" * 16 if current_hash != "0" * 16 else "1" * 16
+    assert replacement != current_hash, f"y-07: hash={current_hash!r}"
+    receipt["hash"] = replacement
+    old_registry = tmp_path / f"old-{kind}-registry.json"
+    _write_registry(old_registry, [old])
+    return old_registry, old
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "conforme",
+        "v1_distinto",
+        "v1_sin_recibo",
+        "recibo_sin_v1",
+        "recibo_incompleto",
+        "recibo_tr",
+    ],
+    ids=[
+        "conforme",
+        "v1_distinto",
+        "v1_sin_recibo",
+        "recibo_sin_v1",
+        "recibo_incompleto",
+        "recibo_tr",
+    ],
+)
+def test_229y_y07_recibo_viejo(case, tmp_path):
+    """Before: un recibo viejo conserva im.v1 y su celda correspondiente.
+    During: cambia una parte del recibo, de la celda o el tipo de alta.
+    After: solo el recibo viejo intacto de IM devuelve conformidad.
+    """
+    agents = tmp_path / "agents.json"
+    _write_agents(agents)
+    kind = "tr" if case == "recibo_tr" else "im"
+    registry, session = _229y_y07_old_receipt(tmp_path / case, agents, kind)
+    if case == "v1_distinto":
+        session["celda"]["v1"] = "familia modelo distinto"
+    elif case == "v1_sin_recibo":
+        session["celda_asignacion"]["resolucion"]["puestos"].pop("im.v1")
+    elif case == "recibo_sin_v1":
+        session["celda"].pop("v1")
+    elif case == "recibo_incompleto":
+        session["celda_asignacion"]["resolucion"]["puestos"]["im.v1"].pop("orden")
+    _write_registry(registry, [session])
+    flag = "--check-tr" if kind == "tr" else "--check-im"
+    result = _run_new(registry, tmp_path / f"store-{case}.sqlite", agents, flag)
+    expected = 0 if case == "conforme" else 2
+    assert result == expected, f"y-07: case={case!r}, result={result}"
 
 
 def test_m05_hashed_and_legacy_sessions_are_measured_from_frozen_resolution(tmp_path):

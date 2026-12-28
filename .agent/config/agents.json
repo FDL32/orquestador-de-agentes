@@ -3576,9 +3576,6 @@
       "revisor": {
         "backend_key": "BA269"
       },
-      "v1": {
-        "backend_key": "BA05"
-      },
       "nivel": "medio",
       "esfuerzo": "alto",
       "cuenta": {
@@ -3893,45 +3890,6 @@
       ],
       "orden": {
         "messageId": "2ebbe20e-2f64-48ad-b298-3187da4861cc"
-      }
-    },
-    "im.v1": {
-      "candidatos": [
-        {
-          "backend_key": "BA273",
-          "orden": {
-            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
-          }
-        },
-        {
-          "backend_key": "BA257",
-          "orden": {
-            "messageId": "5417b9c6-8101-45db-a13c-3eb2d0aa57a0"
-          }
-        },
-        {
-          "backend_key": "BA259"
-        },
-        {
-          "backend_key": "BA261",
-          "orden": {
-            "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
-          }
-        }
-      ],
-      "nivel": "medio",
-      "refugio": [
-        {
-          "backend_key": "BA05",
-          "cuenta": "codex"
-        },
-        {
-          "backend_key": "BA269",
-          "cuenta": "brabander"
-        }
-      ],
-      "orden": {
-        "messageId": "894583da-d3c1-4dcb-828b-26d677fb7e07"
       }
     },
     "im.subagentes": {
@@ -4423,79 +4381,6 @@
       ],
       "orden": {
         "messageId": null
-      }
-    },
-    "lente_de_cierre": {
-      "candidatos": [
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent_alvarovans",
-          "model": "claude-sonnet-5",
-          "effort": "medium",
-          "cuenta": "alvarovans",
-          "orden": {
-            "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent",
-          "model": "claude-sonnet-5",
-          "effort": "medium",
-          "cuenta": "brabander",
-          "orden": {
-            "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
-          }
-        },
-        {
-          "backend_key": "BA273",
-          "orden": {
-            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
-          }
-        },
-        {
-          "backend_key": "BA259",
-          "orden": {
-            "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
-          }
-        },
-        {
-          "backend_key": "BA261",
-          "orden": {
-            "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent",
-          "model": "claude-opus-5-6",
-          "effort": "medium",
-          "cuenta": "brabander",
-          "registro_backend_key": "BA281",
-          "orden": {
-            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
-          }
-        }
-      ],
-      "nivel": "medio",
-      "refugio": [
-        {
-          "backend_key": "BA05",
-          "cuenta": "codex"
-        },
-        {
-          "backend_key": "BA269",
-          "cuenta": "brabander"
-        }
-      ],
-      "orden": {
-        "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
       }
     },
     "bucle_retro": {

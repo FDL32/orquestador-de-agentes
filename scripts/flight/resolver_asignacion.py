@@ -34,20 +34,28 @@ PUESTOS = (
     "supervisora",
     "im.builder",
     "im.revisor",
-    "im.v1",
     "im.subagentes",
     "tr.triador",
     "tr.escritor",
     "tr.revisor",
     "tr.subagentes",
     "lentes_p34",
-    "lente_de_cierre",
     "bucle_retro",
     "analisis",
     "bucle_consulta",
 )
 # Sus candidatos valen todos por igual: el primero no es preferente.
 PUESTOS_SIN_ORDEN = frozenset({"bucle_consulta"})
+# Puestos que ya no existen y que usar en su lugar; guard_model_level lleva copia.
+PUESTOS_RETIRADOS = {
+    "im.v1": (
+        "im.v1 esta retirado: el diff previo al commit lo revisa im.revisor, "
+        "y una lente se lanza con puesto=lentes_p34"
+    ),
+    "lente_de_cierre": (
+        "lente_de_cierre esta retirado: una lente se lanza con puesto=lentes_p34"
+    ),
+}
 CLAVES_NO_DERIVADAS = {
     "role_models.REVISOR": "mimo lo fija test_agents_json_model_levels y role_mapping.revisor lo ata (test_loop_registry_coherence) y luna chocaria con check_role_models_distinct",
     "role_models.MANAGER": "null por contrato 098b / sin puesto equivalente",
@@ -555,7 +563,8 @@ def resolve(
     After: devuelve la primera resolucion valida o sus descartes detallados.
     """
     _require(
-        puesto in PUESTOS and puesto in asignaciones, f"puesto desconocido: {puesto}"
+        puesto in PUESTOS and puesto in asignaciones,
+        PUESTOS_RETIRADOS.get(puesto, f"puesto desconocido: {puesto}"),
     )
     _validate_alias_consistency(asignaciones)
     data = asignaciones[_canonical_post(puesto)]
@@ -1148,7 +1157,9 @@ def append_probe_receipt(path, puesto, candidate, motivo, probe_rc, evidence_pat
 def _probe_candidate(assignments, backend_keys, puesto, selector):
     """Resolve a skipped candidate by backend key, model, or instanceId."""
     if puesto not in PUESTOS or puesto not in assignments:
-        raise AsignacionError(f"puesto desconocido: {puesto}")
+        raise AsignacionError(
+            PUESTOS_RETIRADOS.get(puesto, f"puesto desconocido: {puesto}")
+        )
     for candidate in assignments[_canonical_post(puesto)]["candidatos"]:
         info = candidate_info(candidate, backend_keys)
         values = {
@@ -1181,10 +1192,17 @@ def derive_role_assignments_builder(asignaciones, backend_keys):
     return resolve(asignaciones, "im.builder", backend_keys)["info"]["backend"]
 
 
+def _puesto_cli(value):
+    """Before: value es el puesto escrito en la CLI. During: lo busca entre los retirados. After: lo devuelve o rechaza diciendo que usar."""
+    if value in PUESTOS_RETIRADOS:
+        raise argparse.ArgumentTypeError(PUESTOS_RETIRADOS[value])
+    return value
+
+
 def _parser():
     """Before: se invoca desde main. During: declara argumentos CLI. After: devuelve el parser configurado."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("puesto", choices=PUESTOS, nargs="?")
+    parser.add_argument("puesto", type=_puesto_cli, choices=PUESTOS, nargs="?")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--siguiente-reserva",

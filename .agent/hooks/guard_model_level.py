@@ -68,11 +68,19 @@ ALTA_ACCOUNT_POSTS = {
 REVIEWER_POSTS_REQUIRING_AUTHOR = {
     "im.revisor",
     "tr.revisor",
-    "im.v1",
     "lentes_p34",
-    "lente_de_cierre",
     "bucle_retro",
     PUESTO_CONSULTA,
+}
+# Copia de resolver_asignacion.PUESTOS_RETIRADOS; una prueba las compara.
+RETIRED_POSTS = {
+    "im.v1": (
+        "im.v1 esta retirado: el diff previo al commit lo revisa im.revisor, "
+        "y una lente se lanza con puesto=lentes_p34"
+    ),
+    "lente_de_cierre": (
+        "lente_de_cierre esta retirado: una lente se lanza con puesto=lentes_p34"
+    ),
 }
 NON_REVIEWER_POSTS = {
     "co",
@@ -1020,6 +1028,8 @@ def _cell_gate(  # noqa: C901
 ) -> int | None:
     """Apply cell placement and family policy, returning a rejection if needed."""
     puesto, author_family, celda = cell_identity
+    if puesto in RETIRED_POSTS:
+        return _reject(RETIRED_POSTS[puesto])
     known_families = _known_families(root, backend_keys)
     if puesto in REVIEWER_POSTS_REQUIRING_AUTHOR and (
         not author_family or author_family.casefold() not in known_families

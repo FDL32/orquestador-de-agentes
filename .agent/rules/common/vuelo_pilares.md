@@ -107,7 +107,7 @@ Fuente literal: PROTOCOLO_ROL_OPTIMIZADO_v2_20261204.md (diseno del vuelo vuelo-
 R1. Los resultados van a fichero y se pasa ruta y sha12, nunca el contenido (excepcion: la lente de solo texto).
 R2. Salidas de comandos recortadas. Excepcion: un contrato citado se lee ENTERO.
 R3. Sin sondeos: enumera el trabajo avanzable o anota la espera, y despierta el aviso.
-R4. Encargo cerrado. A lentes y V1: prompts/_shared/encargo_corto_template.md (respuesta SI/NO/NO VERIFICABLE).
+R4. Encargo cerrado. A lentes: prompts/_shared/encargo_corto_template.md (respuesta SI/NO/NO VERIFICABLE).
     A quien escribe: ficheros, requisitos y comandos focales; respuesta de 300 palabras como maximo. NO se usa
     la plantilla corta para encargar codigo o fichas.
 

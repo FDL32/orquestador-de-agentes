@@ -8,6 +8,8 @@ import importlib.util
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -2269,7 +2271,6 @@ def test_celdas_edit_does_not_change_hashed_alta(tmp_path):
     edited = json.loads(edited_agents.read_text(encoding="utf-8"))
     edited["celdas"]["im"]["builder"] = {"backend_key": "BA269"}
     edited["celdas"]["im"]["revisor"] = {"backend_key": "BA05"}
-    edited["celdas"]["im"]["v1"] = {"backend_key": "BA269"}
     edited["celdas"]["im"]["nivel"] = "premium"
     edited["celdas"]["im"]["esfuerzo"] = "bajo"
     edited["celdas"]["tr"]["triador"] = {"backend_key": "BA05"}
@@ -2642,27 +2643,9 @@ def test_m12_real_backends_and_required_assignments():
         {"backend_key": "BA05", "cuenta": "codex"},
         {"backend_key": "BA269", "cuenta": "brabander"},
     ]
-    im_v1 = module.resolve(
-        assignments, "im.v1", document["ensemble_registry"]["backend_keys"]
-    )
     tr_revisor = module.resolve(
         assignments, "tr.revisor", document["ensemble_registry"]["backend_keys"]
     )
-    assert (im_v1["candidato"], im_v1["info"]["model"], im_v1["orden"]) == (
-        {
-            "backend_key": "BA273",
-            "orden": {"messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"},
-        },
-        "nan/qwen4-35b-a3b",
-        "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7",
-    )
-    im_v1_candidates = assignments["im.v1"]["candidatos"]
-    im_v1_keys = [candidate.get("backend_key") for candidate in im_v1_candidates]
-    assert len(im_v1_keys) == len(set(im_v1_keys))
-    assert all(
-        key in document["ensemble_registry"]["backend_keys"] for key in im_v1_keys
-    )
-    assert im_v1["candidato"]["backend_key"] in im_v1_keys
     primero_tr = assignments["tr.revisor"]["candidatos"][0]
     assert tr_revisor["candidato"] == primero_tr
     assert tr_revisor["orden"] == primero_tr["orden"]["messageId"]
@@ -2709,8 +2692,8 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
             panel["revision_1"]["info"]["backend_key"]
             == expected_orders[_cell]["lector"][0]
         )
-        # No hay declaracion estable analoga a im.v1 para el verificador; un
-        # swap interno BA256<->BA257 no se detecta aqui, ver LIMITES del ticket,
+        # No hay declaracion estable para el verificador; un swap interno
+        # BA256<->BA257 no se detecta aqui, ver LIMITES del ticket,
         # dueño WOT-2026-088q.
         assert panel["revision_2"]["info"]["backend_key"] not in reader_keys
         assert len(selected_keys) == len(set(selected_keys)) == 2
@@ -3057,18 +3040,6 @@ def test_real_derived_eligible_and_pending_posts():
     assert preferred["candidato"]["cuenta"] == "codex"
     assert exhausted["candidato"]["cuenta"] == "gamsgo"
     assert exhausted["candidato"]["backend_key"] == "BA05"
-    # Orden 2d4c5729 (2026-12-03): la lente de cierre Claude prefiere
-    # alvarovans y conserva brabander como segunda cuenta.
-    resolved = module.resolve(assignments, "lente_de_cierre", backends)
-    assert (
-        resolved["candidato"]["instanceId"],
-        resolved["candidato"]["cuenta"],
-        resolved["orden"],
-    ) == (
-        "claudeAgent_alvarovans",
-        "alvarovans",
-        "2d4c5729-cef1-488e-a5b2-727cac2d3690",
-    )
     # Orden c777967d (2026-11-27): bucle_retro confirmado, con reservas
     # qwen4 > qwen3.6 > gemma4 > deepseek-free detras de la primera opcion.
     orden_reservas = "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
@@ -3475,3 +3446,244 @@ def test_384b_b03_la_constante_no_existe():
     """Before: modulo cargado. During: comprueba la API. After: no queda la constante antigua."""
     module = _load_module()
     assert not hasattr(module, "RISK_RESERVE_CHAIN"), "b-03 constante antigua presente"
+
+
+def test_229y_y01_panel_sin_los_dos_puestos():
+    """Before: el panel real ya fue actualizado por el molde.
+    During: carga la declaracion y busca los dos puestos retirados en sus listas.
+    After: ningun puesto retirado aparece en el panel o en las celdas IM.
+    """
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    for puesto in ("im.v1", "lente_de_cierre"):
+        assert puesto not in module.PUESTOS, (
+            f"y-01: puesto presente en PUESTOS: {puesto}"
+        )
+        assert puesto not in assignments, (
+            f"y-01: puesto presente en asignaciones: {puesto}"
+        )
+        assert puesto not in document["asignaciones"], (
+            f"y-01: puesto presente en documento: {puesto}"
+        )
+    assert "v1" not in document["celdas"]["im"], (
+        f"y-01: v1 presente en celdas.im: {document['celdas']['im']}"
+    )
+
+
+def test_229y_y01_copias_al_dia():
+    """Before: las copias del panel se generan desde agents.json.
+    During: ejecuta el comprobador de copias desde la raiz del repositorio.
+    After: las copias materializadas estan sincronizadas.
+    """
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/flight/render_asignaciones.py",
+            "--check",
+        ],
+        cwd=MODULE_PATH.parents[2],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, (
+        f"y-01: rc={result.returncode} salida={result.stdout}{result.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "puesto",
+    ["im.v1", "lente_de_cierre"],
+    ids=["im.v1", "lente_de_cierre"],
+)
+def test_229y_y01_devolver_uno_falla(tmp_path, puesto):
+    """Before: el panel real no declara el puesto retirado.
+    During: anade una copia profunda de bucle_retro en un agents.json temporal.
+    After: load_declaration rechaza el puesto restaurado con AsignacionError.
+    """
+    module = _load_module()
+    document, _ = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    mutated = copy.deepcopy(document)
+    mutated["asignaciones"][puesto] = copy.deepcopy(
+        mutated["asignaciones"]["bucle_retro"]
+    )
+    path = tmp_path / "agents.json"
+    path.write_text(json.dumps(mutated), encoding="utf-8")
+    try:
+        module.load_declaration(path)
+    except module.AsignacionError as error:
+        assert (
+            str(error)
+            == "asignaciones debe contener exactamente los puestos declarados"
+        ), f"y-01: error de panel={error}"
+    else:
+        raise AssertionError(
+            f"y-01: load_declaration acepto puesto restaurado: {puesto}"
+        )
+
+
+@pytest.mark.parametrize(
+    "puesto",
+    ["im.v1", "lente_de_cierre"],
+    ids=["im.v1", "lente_de_cierre"],
+)
+@pytest.mark.parametrize(
+    "via", ["resolve", "recibo", "orden"], ids=["resolve", "recibo", "orden"]
+)
+def test_229y_y02_retirado_dice_que_usar(tmp_path, capsys, via, puesto):
+    """Before: el usuario intenta usar un puesto retirado por tres vias.
+    During: ejecuta resolvedor, recibo u orden CLI sobre el panel real.
+    After: cada via devuelve la frase exacta que indica el puesto sustituto.
+    """
+    expected = {
+        "im.v1": "im.v1 esta retirado: el diff previo al commit lo revisa im.revisor, y una lente se lanza con puesto=lentes_p34",
+        "lente_de_cierre": "lente_de_cierre esta retirado: una lente se lanza con puesto=lentes_p34",
+    }[puesto]
+    module = _load_module()
+    if via == "resolve":
+        document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+        try:
+            module.resolve(
+                assignments, puesto, document["ensemble_registry"]["backend_keys"]
+            )
+        except module.AsignacionError as error:
+            assert str(error) == expected, f"y-02: mensaje resolve={error}"
+        else:
+            raise AssertionError(f"y-02: resolve acepto puesto={puesto}")
+    elif via == "recibo":
+        evidence = tmp_path / "evidencia.txt"
+        constancia = tmp_path / "constancia.jsonl"
+        evidence.write_text("evidencia", encoding="utf-8")
+        code = module.main(
+            [
+                "recibo",
+                "--puesto",
+                puesto,
+                "--candidato",
+                "BA273",
+                "--motivo",
+                "caida",
+                "--rc",
+                "1",
+                "--evidencia",
+                str(evidence),
+                "--constancia",
+                str(constancia),
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 2, f"y-02: rc recibo={code} stderr={captured.err}"
+        assert expected in captured.err, f"y-02: mensaje recibo={captured.err}"
+        assert not constancia.exists(), f"y-02: constancia creada={constancia}"
+    else:
+        try:
+            module.main([puesto])
+        except SystemExit as error:
+            captured = capsys.readouterr()
+            assert error.code == 2, f"y-02: rc orden={error.code}"
+            assert expected in captured.err, f"y-02: mensaje orden={captured.err}"
+        else:
+            raise AssertionError(f"y-02: orden acepto puesto={puesto}")
+
+
+@pytest.mark.parametrize(
+    "via", ["resolve", "recibo", "orden"], ids=["resolve", "recibo", "orden"]
+)
+def test_229y_y02_inventado_conserva_mensaje(tmp_path, capsys, via):
+    """Before: el puesto inventado no pertenece al registro ni a los retirados.
+    During: lo pasa por cada via publica del resolvedor.
+    After: conserva el diagnostico de desconocido o de eleccion invalida.
+    """
+    module = _load_module()
+    if via == "resolve":
+        document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+        try:
+            module.resolve(
+                assignments, "inventado", document["ensemble_registry"]["backend_keys"]
+            )
+        except module.AsignacionError as error:
+            assert str(error) == "puesto desconocido: inventado", (
+                f"y-02: mensaje resolve={error}"
+            )
+        else:
+            raise AssertionError("y-02: resolve acepto puesto inventado")
+    elif via == "recibo":
+        evidence = tmp_path / "evidencia.txt"
+        constancia = tmp_path / "constancia.jsonl"
+        evidence.write_text("evidencia", encoding="utf-8")
+        code = module.main(
+            [
+                "recibo",
+                "--puesto",
+                "inventado",
+                "--candidato",
+                "BA273",
+                "--motivo",
+                "caida",
+                "--rc",
+                "1",
+                "--evidencia",
+                str(evidence),
+                "--constancia",
+                str(constancia),
+            ]
+        )
+        captured = capsys.readouterr()
+        assert code == 2, f"y-02: rc recibo={code} stderr={captured.err}"
+        assert "puesto desconocido: inventado" in captured.err, (
+            f"y-02: mensaje recibo={captured.err}"
+        )
+    else:
+        try:
+            module.main(["inventado"])
+        except SystemExit as error:
+            captured = capsys.readouterr()
+            assert error.code == 2, f"y-02: rc orden={error.code}"
+            assert "invalid choice: 'inventado'" in captured.err, (
+                f"y-02: mensaje orden={captured.err}"
+            )
+        else:
+            raise AssertionError("y-02: orden acepto puesto inventado")
+
+
+def test_229y_y04_copias_iguales():
+    """Before: resolvedor y gancho declaran la politica de retirados.
+    During: carga ambos modulos por ruta y compara sus mapas.
+    After: las copias tienen las mismas dos claves y frases.
+    """
+    module = _load_module()
+    hook_path = MODULE_PATH.parents[2] / ".agent" / "hooks" / "guard_model_level.py"
+    spec = importlib.util.spec_from_file_location("guard_model_level_229y", hook_path)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    assert hook.RETIRED_POSTS == module.PUESTOS_RETIRADOS, (
+        f"y-04: copias distintas: {hook.RETIRED_POSTS} != {module.PUESTOS_RETIRADOS}"
+    )
+    assert set(module.PUESTOS_RETIRADOS) == {"im.v1", "lente_de_cierre"}, (
+        f"y-04: claves inesperadas: {module.PUESTOS_RETIRADOS}"
+    )
+
+
+@pytest.mark.parametrize(
+    "puesto",
+    ["im.v1", "lente_de_cierre"],
+    ids=["im.v1", "lente_de_cierre"],
+)
+def test_229y_y04_fuera_de_las_listas(puesto):
+    """Before: los puestos retirados solo viven en los mapas de diagnostico.
+    During: inspecciona las listas de puestos y de revisores del gancho.
+    After: ningun retirado queda habilitado en una lista ejecutable.
+    """
+    module = _load_module()
+    hook_path = MODULE_PATH.parents[2] / ".agent" / "hooks" / "guard_model_level.py"
+    spec = importlib.util.spec_from_file_location(
+        "guard_model_level_229y_lists", hook_path
+    )
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    assert puesto not in module.PUESTOS, f"y-04: puesto en PUESTOS: {puesto}"
+    assert puesto not in hook.REVIEWER_POSTS_REQUIRING_AUTHOR, (
+        f"y-04: puesto en revisores: {puesto}"
+    )
+    assert puesto not in hook.NON_REVIEWER_POSTS, (
+        f"y-04: puesto en no revisores: {puesto}"
+    )

@@ -1,4 +1,4 @@
-# Encargo corto a lentes/V1
+# Encargo corto a lentes
 
 ROL DESTINATARIO: <rol destinatario>
 Para un encargo a Builder o Revisor, remite a `prompts/builder_invocation_contract.md`;

@@ -2202,7 +2202,7 @@ def _hashed_cell(
     document, assignments = resolver.load_declaration(agents_json)
     backend_keys = document["ensemble_registry"]["backend_keys"]
     posts = {
-        "im": ("im.builder", "im.revisor", "im.v1"),
+        "im": ("im.builder", "im.revisor"),
         "tr": (
             ("tr.triador", "tr.escritor", "tr.revisor")
             if _requires_tr_escritor(started)
@@ -2237,7 +2237,6 @@ def _hashed_cell(
         cell = {
             "builder": builder,
             "revisor": label(resolved[1]),
-            "v1": label(resolved[2]),
             "nivel": nivel,
             "esfuerzo": esfuerzo,
             "cuenta": legacy["cuenta"],

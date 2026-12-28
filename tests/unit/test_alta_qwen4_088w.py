@@ -18,10 +18,8 @@ ORDER_ID = "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
 ORDER_ID_LENTES_P34 = "728cf95e-4e18-489b-8676-d41ef9529e6d"
 TARGET_POSTS = (
     "lentes_p34",
-    "im.v1",
     "tr.revisor",
     "tr.subagentes",
-    "lente_de_cierre",
     "bucle_retro",
 )
 
@@ -108,10 +106,8 @@ def test_ba258_is_absent_and_each_post_has_the_expected_last_candidate():
     expected_last = {
         # Orden a6fd33ea (2026-12-22): BA281 es la ultima reserva.
         "lentes_p34": "BA281",
-        "im.v1": "BA261",
         "tr.revisor": "BA261",
         "tr.subagentes": "BA273",
-        "lente_de_cierre": "BA281",
         "bucle_retro": "BA261",
     }
     for post in TARGET_POSTS:

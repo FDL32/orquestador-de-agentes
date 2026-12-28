@@ -521,7 +521,7 @@ def test_ba258_is_absent_from_both_cell_candidate_chains():
     After: BA258 no puede entrar en ninguna cadena de composicion.
     """
     _document, assignments = resolver.load_declaration(CONFIG_PATH)
-    for post in ("im.v1", "tr.revisor", "tr.subagentes", "lentes_p34"):
+    for post in ("tr.revisor", "tr.subagentes", "lentes_p34"):
         keys = [
             candidate.get("backend_key")
             for candidate in assignments[post]["candidatos"]

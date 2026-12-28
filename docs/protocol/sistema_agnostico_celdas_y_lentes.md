@@ -24,13 +24,13 @@
 `agents.json` declara `celdas.im` y `celdas.tr` fuera de
 `ensemble_registry.classification`. Cada slot referencia un `backend_key` y
 no duplica backend, modelo, nivel ni esfuerzo. La forma de IM es `builder`,
-`revisor`, `v1`, `nivel`, `esfuerzo`, `cuenta` (`preferente=alvarovans`,
+`revisor`, `nivel`, `esfuerzo`, `cuenta` (`preferente=alvarovans`,
 `refugio=brabander`), `fase_aplicable` y
 `fase_B_subagentes_largos_claude=false`; TR declara `triador` y `revisor`.
 
 `scripts/flight/check_cell_conformance.py` resuelve esos `backend_key` mediante
 carga perezosa de `agents.json`; acepta `--agents-json` para fixtures y
-mutaciones. Desde `2026-11-24T00:00:00+01:00` valida los siete datos de IM y
+mutaciones. Desde `2026-11-24T00:00:00+01:00` valida los seis datos de IM y
 los modelos declarados de TR. Las sesiones anteriores conservan las reglas
 legacy y no leen esta declaracion.
 
@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=447a070a5ac3a201 -->
+<!-- ASIGNACIONES:BEGIN sha=c97dc943e52c3798 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
@@ -49,14 +49,12 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - supervisora[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
 - im.builder[alto]:codex gpt-5.6-luna
 - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-opus-5-6>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>+4
-- im.v1[medio]:qwen nan/qwen4-35b-a3b>mimo nan/mimo-v2.6-flash>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent/claude-opus-5-6
 - tr.triador[medio]:claude:claudeAgent_alvarovans/claude-opus-5-6>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>+4
 - tr.escritor=tr.triador
 - tr.revisor[alto]:gemini gemini-4-hydrogen-medium>codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>+3
 - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
 - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>qwen nan/qwen4-35b-a3b>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>+10
-- lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>+2
 - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - analisis[alto]:claude:claudeAgent/claude-fable-5-2
 - bucle_consulta[alto]:6 sin orden, en agents.json

@@ -232,7 +232,7 @@ def test_a4_orden_del_lector_coincide_con_el_panel():
     assignments = _config()["asignaciones"]
     lector_order = tuple(assignments["lentes_p34"]["papeles"]["lector"])
     tracked = set(lector_order)
-    for puesto in ("im.v1", "lentes_p34", "tr.revisor"):
+    for puesto in ("lentes_p34", "tr.revisor"):
         candidate_keys = [
             c.get("backend_key") for c in assignments[puesto]["candidatos"]
         ]

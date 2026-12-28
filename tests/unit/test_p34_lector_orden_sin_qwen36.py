@@ -19,10 +19,8 @@ GENERATED_SURFACES = (
 )
 TARGET_POSTS = (
     "lentes_p34",
-    "im.v1",
     "tr.revisor",
     "tr.subagentes",
-    "lente_de_cierre",
     "bucle_retro",
 )
 
