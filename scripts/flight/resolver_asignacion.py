@@ -5,6 +5,7 @@ compatibilidad historica; ambos nombres se resuelven desde la entrada canonica.
 """
 
 import argparse
+import copy
 import datetime
 import hashlib
 import json
@@ -57,7 +58,6 @@ DEFAULT_AGENTS_JSON = (
     Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
 )
 ROTACION_DUENA = "coordinadora del vuelo"
-RISK_RESERVE_CHAIN = ("BA271", "BA268")
 PANEL_RESERVE_CHAINS = tuple(
     f"{celda}.{papel}" for celda in ("im", "tr") for papel in ("lector", "verificador")
 )
@@ -259,7 +259,28 @@ def _canonical_post(puesto):
     return PUESTO_ALIASES.get(puesto, puesto)
 
 
-def load_declaration(path=DEFAULT_AGENTS_JSON):
+def sincroniza_alias(asignaciones):
+    """Before: panel leido con alias posiblemente atrasado. During: copia candidatos y orden del canonico a cada alias. After: devuelve los alias cambiados."""
+    cambiados = []
+    for alias, canonical in PUESTO_ALIASES.items():
+        alias_data, data = asignaciones.get(alias), asignaciones.get(canonical)
+        if not isinstance(alias_data, dict) or not isinstance(data, dict):
+            continue
+        distinto = False
+        for campo in ("candidatos", "orden"):
+            if alias_data.get(campo) == data.get(campo):
+                continue
+            distinto = True
+            if campo in data:
+                alias_data[campo] = copy.deepcopy(data[campo])
+            else:
+                alias_data.pop(campo, None)
+        if distinto:
+            cambiados.append(alias)
+    return cambiados
+
+
+def load_declaration(path=DEFAULT_AGENTS_JSON, al_sincronizar=None):
     """Before: path apunta a un agents.json. During: lee y valida su declaracion. After: devuelve documento y asignaciones."""
     try:
         document = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -268,6 +289,8 @@ def load_declaration(path=DEFAULT_AGENTS_JSON):
     _require(isinstance(document, dict), "agents.json no es un objeto")
     assignments = document.get("asignaciones")
     _require(isinstance(assignments, dict), "falta asignaciones")
+    if al_sincronizar is not None:
+        al_sincronizar(sincroniza_alias(assignments))
     _validate_alias_consistency(assignments)
     claude_accounts = document.get("cuentas_claude")
     _require(
@@ -771,7 +794,7 @@ def resolve_panel_lentes_p34(  # noqa: C901
         isinstance(revisor_familia, str) and revisor_familia.strip(),
         "familia de revisor no verificable",
     )
-    panel_orders = _panel_orders(asignaciones, celda)
+    panel_orders = _panel_orders(asignaciones, celda, backend_keys)
     reviewer_pairs = [(revisor_familia, revisor_modelo)]
     for family, model in otros_revisores:
         if family is None:
@@ -869,7 +892,41 @@ def resolve_panel_lentes_p34(  # noqa: C901
     return {"revision_1": revision_1, "revision_2": revision_2}
 
 
-def _panel_orders(asignaciones, celda):
+def _valida_papeles(data, papeles, backend_keys):
+    """Before: P34 y registro. During: valida todas las listas declaradas. After: no devuelve nada o lanza AsignacionError."""
+    candidatos = data.get("candidatos", [])
+    candidatos_lista = candidatos if isinstance(candidatos, list) else []
+    declared = {
+        candidate.get("backend_key")
+        for candidate in candidatos_lista
+        if isinstance(candidate, dict) and isinstance(candidate.get("backend_key"), str)
+    }
+    listas = {}
+    for papel, valor in papeles.items():
+        if isinstance(valor, dict):
+            listas.update({f"{papel}.{celda}": lista for celda, lista in valor.items()})
+        else:
+            listas[papel] = valor
+    for nombre, lista in listas.items():
+        field = f"asignaciones.lentes_p34.papeles.{nombre}"
+        _require(
+            isinstance(lista, list)
+            and lista
+            and all(isinstance(item, str) and item.strip() for item in lista),
+            f"{field} debe ser una lista no vacia de backend_key",
+        )
+        for key in lista:
+            _require(
+                key in declared,
+                f"clave {key!r} de {field} no existe en asignaciones.lentes_p34.candidatos",
+            )
+            _require(
+                isinstance(backend_keys.get(key), dict),
+                f"clave {key!r} de {field} no existe en ensemble_registry.backend_keys",
+            )
+
+
+def _panel_orders(asignaciones, celda, backend_keys):
     """Valida y devuelve el orden de cada papel de P34.
 
     Before: ``asignaciones`` contiene la declaracion de P34 y ``celda`` es
@@ -886,6 +943,7 @@ def _panel_orders(asignaciones, celda):
         isinstance(papeles, dict),
         "falta asignaciones.lentes_p34.papeles; actualiza la rama antes de continuar",
     )
+    _valida_papeles(data, papeles, backend_keys)
     lector = papeles.get("lector")
     verificador = papeles.get("verificador")
     _require(
@@ -919,39 +977,23 @@ def _panel_orders(asignaciones, celda):
             f"asignaciones.lentes_p34.papeles.verificador.{celda}",
         ),
     }
-    candidatos = data.get("candidatos", [])
-    candidatos_lista = candidatos if isinstance(candidatos, list) else []
-    declared = {
-        candidate.get("backend_key")
-        for candidate in candidatos_lista
-        if isinstance(candidate, dict) and isinstance(candidate.get("backend_key"), str)
-    }
-    for paper, keys in orders.items():
-        field = (
-            "asignaciones.lentes_p34.papeles.lector"
-            if paper == "lector"
-            else f"asignaciones.lentes_p34.papeles.verificador.{celda}"
-        )
-        for key in keys:
-            _require(
-                key in declared,
-                f"clave {key!r} de {field} no existe en "
-                "asignaciones.lentes_p34.candidatos",
-            )
     return orders
 
 
-def _reserve_chain(asignaciones, cadena):
+def _reserve_chain(asignaciones, cadena, backend_keys):
     """Before: ``cadena`` identifica un papel/celda P34 o el riesgo global.
     During: lee el orden de ``papeles``; no mantiene una escalera paralela.
     After: devuelve las claves declaradas para ese papel en orden de reserva.
     """
     if cadena == "riesgo":
-        order = RISK_RESERVE_CHAIN
+        data = asignaciones["lentes_p34"]
+        order = (data.get("papeles") or {}).get("riesgo")
+        _require(order is not None, "falta asignaciones.lentes_p34.papeles.riesgo")
+        _valida_papeles(data, data["papeles"], backend_keys)
     else:
         _require(cadena in PANEL_RESERVE_CHAINS, f"cadena desconocida: {cadena}")
         celda, papel = cadena.split(".", 1)
-        order = _panel_orders(asignaciones, celda)[papel]
+        order = _panel_orders(asignaciones, celda, backend_keys)[papel]
     declared = {
         candidate.get("backend_key"): candidate
         for candidate in asignaciones["lentes_p34"]["candidatos"]
@@ -990,7 +1032,7 @@ def next_reserve(
     }
     excluded_families = {item.casefold() for item in excluir_familias}
     skipped = []
-    for key, candidate in _reserve_chain(asignaciones, cadena):
+    for key, candidate in _reserve_chain(asignaciones, cadena, backend_keys):
         if key.casefold() in failed:
             skipped.append({"candidato": candidate, "motivo": "ya_fallido"})
             continue

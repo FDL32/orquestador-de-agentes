@@ -1398,6 +1398,16 @@ def _session_for_alta(args, data):  # noqa: C901
         raise RegistryError(
             "--celda y --celda-de son mutuamente excluyentes", RC_INVALID
         )
+    if (
+        args.role == "triaje"
+        and celda_de != "tr"
+        and (celda_de is not None or args.celda is not None)
+        and not _before_cutoff(args.started)
+    ):
+        raise RegistryError(
+            "alta de triaje exige --celda-de tr: --celda solo vale antes del corte",
+            RC_INVALID,
+        )
     order_id = getattr(args, "orden_message_id", None)
     if order_id is not None and celda_de is None:
         raise RegistryError(_M8_ORDER_EXCEPTION_UNAVAILABLE, RC_INVALID)
@@ -1525,8 +1535,8 @@ _LENTES_PREVISTAS_ERROR = (
     "--lentes-previstas debe contener al menos dos textos no vacios y distintos "
     "tras strip().casefold(); una tarea sin lentes va a un subagente por "
     "delegate_task y no entra en el registry. Ejemplo valido: "
-    '--lentes-previstas \'["opencode|nan/deepseek-v4-flash",'
-    '"opencode|nan/mimo-v2.6-flash"]\''
+    '--lentes-previstas \'["<backend>|<modelo-1>",'
+    '"<backend>|<modelo-2>"]\''
 )
 _LENTES_PREVISTAS_SKIP_REASONS = frozenset(
     {"sin_cupo", "caida", "gate", "familia_autor"}
@@ -1713,7 +1723,7 @@ def _panel_paper_options(
         cell families, without consulting the flat reserve universe.
     After: return reader/verifier label metadata for closed-motive jumps.
     """
-    orders = resolver._panel_orders(assignments, cell)
+    orders = resolver._panel_orders(assignments, cell, backend_keys)
     declared = {
         candidate.get("backend_key"): candidate
         for candidate in assignments["lentes_p34"].get("candidatos", [])
@@ -2026,9 +2036,9 @@ def _has_veredicto(lens):
 _CANONICAL_LENS_RE = re.compile(r"^[^|\s]+\|[^|\s]+$")
 _IDENTITY_RIVAL_KEYS = ("modelo", "backend", "backend_key", "familia")
 _LENS_EXAMPLE = (
-    '[{"lente": "antigravity|gemini-3.8-flash-high", '
+    '[{"lente": "<backend>|<modelo-1>", '
     '"veredicto": "APPROVE", "fuente": "ruta/al/veredicto.md"}, '
-    '{"lente": "opencode|nan/gemma4", "veredicto": "APPROVE", '
+    '{"lente": "<backend>|<modelo-2>", "veredicto": "APPROVE", '
     '"fuente": "ruta/al/veredicto2.md"}]'
 )
 

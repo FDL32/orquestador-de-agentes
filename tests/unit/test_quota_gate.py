@@ -916,7 +916,12 @@ def _alta_args(rc, *, role="implantacion", code="IM-1"):
         thread_id="t",
         started="2026-11-12T10:00:00+01:00",
         status="ACTIVA",
-        celda='{"builder":"codex"}',
+        celda=None if role == "triaje" else '{"builder":"codex"}',
+        celda_de="tr" if role == "triaje" else None,
+        orden_message_id=(
+            "9c01c011-e0c0-414e-87a7-df5b5c02f32c" if role == "triaje" else None
+        ),
+        motivo="celda TR canonica" if role == "triaje" else None,
         nota=None,
         started_nota=None,
         supersedes=None,
@@ -965,7 +970,6 @@ def test_alta_quota_gate_receipt(tmp_path, capsys):
     assert dry_run["quota_gate_receipt"] == {"rc": 5, "waiver": "manual"}
 
     triaje = _alta_args(5, role="triaje", code="TR-1")
-    triaje.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
     with pytest.raises(registry_ops.RegistryError) as triaje_error:
         registry_ops._session_for_alta(triaje, {"sessions": []})
     assert triaje_error.value.code == 2
@@ -1056,8 +1060,6 @@ def _handle_alta_args(tmp_path, *, rc, role, waiver, apply):
     """
     code = "IM-1" if role == "implantacion" else "TR-1"
     args = _alta_args(rc, role=role, code=code)
-    if role == "triaje":
-        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "ledger.jsonl"
     roster = tmp_path / "roster.json"
@@ -1085,8 +1087,6 @@ def test_163h_rc3_without_waiver_is_accepted(role) -> None:
     After: the accepted receipt contains exactly rc 3.
     """
     args = _alta_args(3, role=role, code="IM-1" if role == "implantacion" else "TR-1")
-    if role == "triaje":
-        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
     session = registry_ops._session_for_alta(args, {"sessions": []})
     assert session["quota_gate_receipt"] == {"rc": 3}
 
@@ -1165,8 +1165,6 @@ def test_163h_rc3_waiver_is_recorded(role) -> None:
     After: both receipt fields remain recorded.
     """
     args = _alta_args(3, role=role, code="IM-1" if role == "implantacion" else "TR-1")
-    if role == "triaje":
-        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
     args.quota_gate_waiver = "manual"
     session = registry_ops._session_for_alta(args, {"sessions": []})
     assert session["quota_gate_receipt"] == {"rc": 3, "waiver": "manual"}
@@ -1182,8 +1180,6 @@ def test_163h_rc3_empty_waiver_still_rejects(role, waiver) -> None:
     After: the existing invalid-argument error remains rc 2.
     """
     args = _alta_args(3, role=role, code="IM-1" if role == "implantacion" else "TR-1")
-    if role == "triaje":
-        args.celda = '{"triador":"gemma4","revisor":"mimo-v2.6-flash"}'
     args.quota_gate_waiver = waiver
     with pytest.raises(registry_ops.RegistryError) as error:
         registry_ops._session_for_alta(args, {"sessions": []})

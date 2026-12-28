@@ -161,11 +161,76 @@ def _surface(path, block):
     return _rendered_file(raw, path, block)
 
 
-def _load_document(path):
+def _avisa_alias(cambiados):
+    """Before: alias igualados por apply. During: escribe el aviso. After: stderr queda informado solo si hubo cambios."""
+    if cambiados:
+        print(
+            "alias igualado a su puesto canonico: " + ", ".join(cambiados),
+            file=sys.stderr,
+        )
+
+
+def _load_document(path, al_sincronizar=None):
     """Before: path apunta a agents.json. During: carga su JSON y declaracion. After: devuelve documento y asignaciones."""
     resolver = _resolver()
-    document, assignments = resolver.load_declaration(path)
+    document, assignments = resolver.load_declaration(path, al_sincronizar)
     return resolver, document, assignments
+
+
+def _listas_papeles(papeles):
+    """Before: papeles P34. During: aplana los verificadores por celda. After: devuelve todas las listas por nombre."""
+    planas = {}
+    for papel, valor in papeles.items():
+        if isinstance(valor, dict):
+            planas.update({f"{papel}.{celda}": lista for celda, lista in valor.items()})
+        else:
+            planas[papel] = valor
+    return planas
+
+
+def _puesto_medido(base, nuevo):
+    """Before: puesto base y una pasada. During: compara candidatos o todas las listas de papeles. After: indica si fue medido."""
+    if "papeles" in base:
+        antes = _listas_papeles(base["papeles"])
+        ahora = _listas_papeles(nuevo.get("papeles", {}))
+        return bool(antes) and all(ahora.get(n, antes[n]) != antes[n] for n in antes)
+    return nuevo.get("candidatos", base["candidatos"]) != base["candidatos"]
+
+
+def revisar_medicion(asignaciones, pasadas, alias):
+    """Before: panel base, pasadas y alias. During: mide canonicos y registra todo puesto tocado. After: devuelve faltantes y tocados por pasada."""
+    medidos, tocados = set(), []
+    for pasada in pasadas:
+        cambian = []
+        for puesto, base in asignaciones.items():
+            canonico = alias.get(puesto, puesto)
+            nuevo = pasada.get(puesto)
+            if nuevo == base:
+                continue
+            if canonico not in cambian:
+                cambian.append(canonico)
+            if puesto == canonico and _puesto_medido(base, nuevo or {}):
+                medidos.add(canonico)
+        tocados.append(cambian)
+    faltan = [p for p in asignaciones if p not in alias and p not in medidos]
+    return faltan, tocados
+
+
+def _informe_medicion(rutas, asignaciones, alias):
+    """Before: rutas de pasadas y panel base. During: informa puestos faltantes y pasadas ambiguas. After: devuelve 0 si el informe es valido o 1 si tiene errores."""
+    pasadas = [_load_document(ruta)[2] for ruta in rutas]
+    faltan, tocados = revisar_medicion(asignaciones, pasadas, alias)
+    errores = ["puestos sin medir: " + ", ".join(faltan)] if faltan else []
+    for ruta, puestos in zip(rutas, tocados, strict=True):
+        print(f"{ruta.name}: " + ", ".join(puestos))
+        if len(puestos) > 1:
+            errores.append(
+                f"{ruta.name} cambia mas de un puesto: " + ", ".join(puestos)
+            )
+    if errores:
+        print("; ".join(errores), file=sys.stderr)
+        return 1
+    return 0
 
 
 def _expected(document, assignments):
@@ -240,6 +305,7 @@ def _parser():
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--print", dest="print_mode", action="store_true")
     mode.add_argument("--esfuerzo", action="store_true")
+    mode.add_argument("--medicion", nargs="+", type=Path)
     parser.add_argument(
         "--agents-json", type=Path, default=ROOT / ".agent" / "config" / "agents.json"
     )
@@ -253,7 +319,13 @@ def main(argv=None):
     """Before: recibe modo y rutas. During: deriva, comprueba o aplica superficies. After: devuelve rc 0, 1 o 3."""
     args = _parser().parse_args(argv)
     try:
-        _resolver_module, document, assignments = _load_document(args.agents_json)
+        _resolver_module, document, assignments = _load_document(
+            args.agents_json, _avisa_alias if args.apply else None
+        )
+        if args.medicion:
+            return _informe_medicion(
+                args.medicion, assignments, _resolver_module.PUESTO_ALIASES
+            )
         block, eligible, builder_model, builder_backend = _expected(
             document, assignments
         )

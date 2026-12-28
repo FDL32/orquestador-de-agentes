@@ -819,3 +819,290 @@ def test_mutation_render_effort_view_ignora_candidate_get_variant():
     view = render.render_effort_view(assignments, backends, resolver=resolver)
     assert "effort=medium" in view
     assert "valor-manual-que-no-es-real" not in view
+
+
+def _384b_papeles():
+    """Before: no existe un plan de papeles. During: crea cuatro listas sinteticas. After: devuelve el plan aislado."""
+    return {
+        "lector": ["K1"],
+        "verificador": {"im": ["K1"], "tr": ["K1"]},
+        "riesgo": ["K1"],
+    }
+
+
+def _384b_clone(value):
+    """Before: value es una estructura JSON. During: la copia por serializacion. After: devuelve una copia aislada."""
+    return json.loads(json.dumps(value))
+
+
+def _384b_measure_panel():
+    """Before: resolver P34 y alias estan disponibles. During: crea todos los puestos y uno extra. After: devuelve panel y alias canonicos."""
+    resolver = _resolver()
+    alias = resolver.PUESTO_ALIASES
+    panel = {}
+    for post in resolver.PUESTOS:
+        panel[post] = {"candidatos": [{"backend_key": "K1"}], "nivel": "medio"}
+    panel["lentes_p34"]["papeles"] = _384b_papeles()
+    panel["puesto_inventado"] = {
+        "candidatos": [{"backend_key": "K1"}],
+        "nivel": "medio",
+    }
+    return panel, alias
+
+
+def _384b_changed(base, post, field="candidatos"):
+    """Before: panel base. During: cambia un campo de un puesto. After: devuelve una pasada aislada."""
+    result = _384b_clone(base)
+    if field == "candidatos":
+        result[post][field] = [{"backend_key": "K2"}]
+        if post == "lentes_p34":
+            result[post]["papeles"] = {
+                "lector": ["K2"],
+                "verificador": {"im": ["K2"], "tr": ["K2"]},
+                "riesgo": ["K2"],
+            }
+    elif field == "nivel":
+        result[post][field] = "alto"
+    else:
+        result[post]["papeles"][field] = ["K2"]
+    return result
+
+
+def _384b_canonicos(panel, alias):
+    """Before: panel y alias completos. During: filtra solo canonicos. After: conserva el orden del panel."""
+    return [post for post in panel if post not in alias]
+
+
+def test_384b_b01_editar_solo_el_canonico_y_apply_basta(tmp_path, capsys):
+    """Before: solo el canonico esta editado. During: apply sincroniza alias. After: ambos coinciden y avisa."""
+    render = _load(RENDER_PATH, "render_384b_b01")
+    path = _agents(tmp_path)
+    files = _marked_files(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    original = [{"backend_key": "BA05"}, {"backend_key": "BA04"}]
+    doc["asignaciones"]["tr.triador"]["candidatos"] = list(original)
+    doc["asignaciones"]["tr.escritor"]["candidatos"] = list(original)
+    edited = list(reversed(original))
+    edited_order = {"messageId": "f130d0e9-6480-4a2c-adb0-b68fd31b9fc1"}
+    doc["asignaciones"]["tr.triador"]["candidatos"] = edited
+    doc["asignaciones"]["tr.triador"]["orden"] = edited_order
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    rc = render.main(_render_args(render, path, files, "--apply"))
+    after = json.loads(path.read_text(encoding="utf-8"))
+    assert rc == 0, f"b-01 rc: {rc}"
+    captured = capsys.readouterr()
+    assert "tr.escritor" in captured.err, f"b-01 stderr: {captured.err}"
+    assert after["asignaciones"]["tr.triador"]["candidatos"] == edited, (
+        f"b-01 canonico: {after}"
+    )
+    assert after["asignaciones"]["tr.triador"]["orden"] == edited_order, (
+        f"b-01 orden: {after}"
+    )
+    assert after["asignaciones"]["tr.escritor"]["candidatos"] == edited, (
+        f"b-01 alias candidatos: {after}"
+    )
+    assert after["asignaciones"]["tr.escritor"]["orden"] == edited_order, (
+        f"b-01 alias orden: {after}"
+    )
+    assert render.main(_render_args(render, path, files, "--check")) == 0, (
+        "b-01 check rc"
+    )
+
+
+def test_384b_b01_sin_nada_que_igualar_no_avisa(tmp_path, capsys):
+    """Before: alias y canonico ya coinciden. During: apply carga el panel. After: no avisa."""
+    render = _load(RENDER_PATH, "render_384b_b01_empty")
+    path = _agents(tmp_path)
+    files = _marked_files(tmp_path)
+    assert render.main(_render_args(render, path, files, "--apply")) == 0, (
+        "b-01 apply rc"
+    )
+    assert capsys.readouterr().err == "", "b-01 aviso inesperado"
+
+
+def test_384b_b01b_check_ve_el_alias_distinto(tmp_path, capsys):
+    """Before: alias diverge. During: check carga sin sincronizar. After: rc 3 y bytes JSON intactos."""
+    render = _load(RENDER_PATH, "render_384b_b01_check")
+    path = _agents(tmp_path)
+    files = _marked_files(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["asignaciones"]["tr.escritor"]["candidatos"] = [{"backend_key": "BA04"}]
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    before = path.read_bytes()
+    rc = render.main(_render_args(render, path, files, "--check"))
+    captured = capsys.readouterr()
+    assert rc == 3, f"b-01b rc: {rc}"
+    assert "alias divergente" in captured.err, f"b-01b stderr: {captured.err}"
+    assert path.read_bytes() == before, "b-01b fichero modificado"
+
+
+def test_384b_b07_una_pasada_por_puesto():
+    """Before: cada puesto tiene una pasada. During: se comparan todos. After: no falta ninguno."""
+    render = _load(RENDER_PATH, "render_384b_b07_one")
+    panel, alias = _384b_measure_panel()
+    canonicos = _384b_canonicos(panel, alias)
+    pasadas = [_384b_changed(panel, post) for post in canonicos]
+    faltan, tocados = render.revisar_medicion(panel, pasadas, alias)
+    assert faltan == [], f"b-07 faltan: {faltan}"
+    assert tocados == [[post] for post in canonicos], f"b-07 tocados: {tocados}"
+
+
+@pytest.mark.parametrize(
+    "variante",
+    [
+        "sin_pasada",
+        "solo_nivel",
+        "solo_candidatos",
+        "menos_lector",
+        "menos_verificador_im",
+        "menos_verificador_tr",
+        "menos_riesgo",
+    ],
+    ids=[
+        "sin_pasada",
+        "solo_nivel",
+        "solo_candidatos",
+        "menos_lector",
+        "menos_verificador_im",
+        "menos_verificador_tr",
+        "menos_riesgo",
+    ],
+)
+def test_384b_b07_sin_medir(variante):
+    """Before: una medicion es incompleta. During: se ejecuta el medidor. After: identifica el puesto no medido."""
+    render = _load(RENDER_PATH, "render_384b_b07_missing")
+    panel, alias = _384b_measure_panel()
+    canonicos = _384b_canonicos(panel, alias)
+    lens_index = canonicos.index("lentes_p34")
+    pasadas = [_384b_changed(panel, post) for post in canonicos[:-1]]
+    pasada = _384b_changed(panel, "puesto_inventado")
+    if variante == "solo_nivel":
+        pasada = _384b_changed(panel, "puesto_inventado", "nivel")
+    elif variante == "solo_candidatos":
+        pasada = _384b_clone(panel)
+        pasada["lentes_p34"]["candidatos"] = [{"backend_key": "K2"}]
+    elif variante.startswith("menos_"):
+        pasada = _384b_changed(panel, "lentes_p34")
+        key = variante.removeprefix("menos_").replace("verificador_", "verificador.")
+        if "." in key:
+            papel, celda = key.split(".")
+            pasada["lentes_p34"]["papeles"][papel][celda] = panel["lentes_p34"][
+                "papeles"
+            ][papel][celda]
+        else:
+            pasada["lentes_p34"]["papeles"][key] = panel["lentes_p34"]["papeles"][key]
+    if variante.startswith("menos_") or variante == "solo_candidatos":
+        pasadas[lens_index] = pasada
+        pasadas.append(_384b_changed(panel, "puesto_inventado"))
+    elif variante == "solo_nivel":
+        pasadas.append(pasada)
+    faltan, _ = render.revisar_medicion(panel, pasadas, alias)
+    expected = (
+        "puesto_inventado" if variante in {"sin_pasada", "solo_nivel"} else "lentes_p34"
+    )
+    assert faltan == [expected], f"b-07 faltan: {faltan}"
+
+
+@pytest.mark.parametrize(
+    "variante",
+    ["dos_puestos", "nivel_de_otro", "nivel_del_alias"],
+    ids=["dos_puestos", "nivel_de_otro", "nivel_del_alias"],
+)
+def test_384b_b07_toca_dos(variante):
+    """Before: una pasada afecta dos entradas. During: se registra cualquier campo tocado. After: ambos canonicos aparecen."""
+    render = _load(RENDER_PATH, "render_384b_b07_two")
+    panel, alias = _384b_measure_panel()
+    canonicos = _384b_canonicos(panel, alias)
+    doble = _384b_clone(panel)
+    doble[canonicos[0]]["candidatos"] = [{"backend_key": "K2"}]
+    if variante == "dos_puestos":
+        doble[canonicos[1]]["candidatos"] = [{"backend_key": "K2"}]
+    elif variante == "nivel_de_otro":
+        doble[canonicos[1]]["nivel"] = "alto"
+    else:
+        doble["tr.escritor"]["nivel"] = "alto"
+    pasadas = [_384b_changed(panel, post) for post in canonicos]
+    pasadas.insert(1, doble)
+    faltan, tocados = render.revisar_medicion(panel, pasadas, alias)
+    assert faltan == [], f"b-07 faltan: {faltan}"
+    expected = [[post] for post in canonicos]
+    expected.insert(
+        1,
+        [canonicos[0], canonicos[1]]
+        if variante != "nivel_del_alias"
+        else [canonicos[0], "tr.triador"],
+    )
+    assert tocados == expected, f"b-07 tocados: {tocados}"
+
+
+def test_384b_b07_canonico_y_alias_son_uno():
+    """Before: canonico y alias cambian. During: se agrupan. After: solo queda el canonico."""
+    render = _load(RENDER_PATH, "render_384b_b07_alias")
+    panel, alias = _384b_measure_panel()
+    pasada = _384b_changed(panel, "tr.triador")
+    pasada["tr.escritor"] = _384b_changed(panel, "tr.escritor")["tr.escritor"]
+    _, tocados = render.revisar_medicion(panel, [pasada], alias)
+    assert tocados == [["tr.triador"]], f"b-07 alias: {tocados}"
+
+
+@pytest.mark.parametrize(
+    "variante",
+    ["una_por_puesto", "falta_uno", "dos_puestos", "nivel_de_otro"],
+    ids=["una_por_puesto", "falta_uno", "dos_puestos", "nivel_de_otro"],
+)
+def test_384b_b07_modo(variante, tmp_path, capsys):
+    """Before: hay ficheros de medicion. During: main ejecuta el modo medicion. After: devuelve el diagnostico esperado."""
+    render = _load(RENDER_PATH, "render_384b_b07_cli")
+    base = _agents(tmp_path)
+    resolver = _resolver()
+    base_doc = json.loads(base.read_text(encoding="utf-8"))
+    base_doc["asignaciones"]["lentes_p34"]["papeles"] = {
+        "lector": ["BA04"],
+        "verificador": {"im": ["BA04"], "tr": ["BA04"]},
+        "riesgo": ["BA04"],
+    }
+    base.write_text(json.dumps(base_doc), encoding="utf-8")
+    canonicos = [
+        post for post in resolver.PUESTOS if post not in resolver.PUESTO_ALIASES
+    ]
+    rutas = []
+    for index, post in enumerate(canonicos):
+        doc = _384b_clone(base_doc)
+        doc["asignaciones"][post]["candidatos"] = [{"backend_key": "BA07"}]
+        if post == "lentes_p34":
+            doc["asignaciones"][post]["papeles"] = {
+                "lector": ["BA07"],
+                "verificador": {"im": ["BA07"], "tr": ["BA07"]},
+                "riesgo": ["BA07"],
+            }
+        if post == "tr.triador":
+            doc["asignaciones"]["tr.escritor"] = _384b_clone(doc["asignaciones"][post])
+        ruta = tmp_path / f"{index}.json"
+        ruta.write_text(json.dumps(doc), encoding="utf-8")
+        rutas.append(ruta)
+    if variante == "falta_uno":
+        rutas = rutas[1:]
+    elif variante in {"dos_puestos", "nivel_de_otro"}:
+        doc = _384b_clone(base_doc)
+        doc["asignaciones"][canonicos[0]]["candidatos"] = [{"backend_key": "BA07"}]
+        if variante == "dos_puestos":
+            doc["asignaciones"][canonicos[1]]["candidatos"] = [{"backend_key": "BA07"}]
+        else:
+            doc["asignaciones"][canonicos[1]]["nivel"] = "alto"
+        ruta = tmp_path / "dos.json"
+        ruta.write_text(json.dumps(doc), encoding="utf-8")
+        rutas.append(ruta)
+    args = ["--agents-json", str(base), "--medicion", *map(str, rutas)]
+    rc = render.main(args)
+    err = capsys.readouterr().err
+    if variante == "una_por_puesto":
+        assert rc == 0, f"b-07 modo rc: {rc}"
+        assert err == "", f"b-07 modo stderr: {err}"
+    elif variante == "falta_uno":
+        assert rc == 1, f"b-07 modo rc: {rc}"
+        assert err == f"puestos sin medir: {canonicos[0]}\n", f"b-07 modo stderr: {err}"
+    else:
+        assert rc == 1, f"b-07 modo rc: {rc}"
+        assert (
+            err == f"dos.json cambia mas de un puesto: {canonicos[0]}, {canonicos[1]}\n"
+        ), f"b-07 modo stderr: {err}"

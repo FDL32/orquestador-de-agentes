@@ -429,7 +429,10 @@ def test_q16_glm_completo_solo_por_nan():
     assert "BA272" not in candidate_by_key
     assert registry["BA268"]["model"] == "nan/glm5.3"
     assert candidate_by_key["BA268"]["auto_select"] is False
-    assert resolver.RISK_RESERVE_CHAIN == ("BA271", "BA268")
+    assert config["asignaciones"]["lentes_p34"]["papeles"]["riesgo"] == [
+        "BA271",
+        "BA268",
+    ]
     assert set(resolver.PANEL_RESERVE_CHAINS) == {
         "im.lector",
         "im.verificador",

@@ -2688,7 +2688,8 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
         },
     }
     assert {
-        cell: module._panel_orders(assignments, cell) for cell in ("im", "tr")
+        cell: module._panel_orders(assignments, cell, backend_keys)
+        for cell in ("im", "tr")
     } == expected_orders
     reader_keys = set(expected_orders["im"]["lector"])
     for _cell in ("tr", "im"):
@@ -3253,3 +3254,224 @@ def test_mutation_stale_eligible_note_cited_old_keys(tmp_path):
     ] = "BA03 y BA254 y BA02 y BA06 eran elegibles."
     with pytest.raises(AssertionError):
         _assert_current_eligible_note(mutated)
+
+
+def _384b_backend(key, family="familia_a", level="medio"):
+    """Before: clave sintetica y metadatos minimos. During: crea un registro activo. After: devuelve backend_keys valido."""
+    return {
+        "backend": "backend_a",
+        "model": f"modelo-{key}",
+        "family": family,
+        "nivel": level,
+        "niveles": [level],
+        "esfuerzo": "medio",
+        "status": "active",
+    }
+
+
+def _384b_panel(with_bad=None, registered_bad=False):
+    """Before: panel P34 aislado. During: anade una clave defectuosa. After: devuelve asignaciones y registro sinteticos."""
+    keys = ["K1", "K2", "K3", "K4"]
+    backend_keys = {key: _384b_backend(key, f"familia_{key}") for key in keys}
+    order = {"messageId": "f130d0e9-6480-4a2c-adb0-b68fd31b9fc0"}
+    candidates = [{"backend_key": key, "orden": order} for key in keys]
+    papeles = {
+        "lector": ["K1", "K2"],
+        "verificador": {"im": ["K3"], "tr": ["K4"]},
+        "riesgo": ["K1", "K2"],
+    }
+    if with_bad:
+        if with_bad == "verificador_im":
+            lista = papeles["verificador"]["im"]
+        elif with_bad == "verificador_tr":
+            lista = papeles["verificador"]["tr"]
+        else:
+            lista = papeles[with_bad]
+        lista.append("K_MALA")
+        if registered_bad:
+            candidates.append({"backend_key": "K_MALA", "orden": order})
+    assignments = {
+        "lentes_p34": {
+            "candidatos": candidates,
+            "nivel": "medio",
+            "refugio": [],
+            "orden": order,
+            "papeles": papeles,
+        }
+    }
+    return assignments, backend_keys
+
+
+def _384b_error(call):
+    """Before: call puede fallar. During: captura la clase y mensaje. After: devuelve texto estable para aserciones."""
+    try:
+        return f"sin error: {call()}"
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+def test_384b_b01b_leer_a_secas_ve_el_alias_distinto(tmp_path):
+    """Before: copia real con alias divergente. During: carga sin sincronizar. After: informa alias divergente."""
+    module = _load_module()
+    document = json.loads(module.DEFAULT_AGENTS_JSON.read_text(encoding="utf-8"))
+    document["asignaciones"]["tr.escritor"]["candidatos"] = list(
+        reversed(document["asignaciones"]["tr.escritor"]["candidatos"])
+    )
+    path = tmp_path / "agents.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    text = _384b_error(lambda: module.load_declaration(path))
+    assert "alias divergente" in text, f"b-01b alias: {text}"
+
+
+@pytest.mark.parametrize(
+    "defecto", ["sin_candidato", "sin_registro"], ids=["sin_candidato", "sin_registro"]
+)
+@pytest.mark.parametrize(
+    "lista",
+    ["lector", "verificador_im", "verificador_tr", "riesgo"],
+    ids=["lector", "verificador_im", "verificador_tr", "riesgo"],
+)
+@pytest.mark.parametrize(
+    "entrada", ["next_reserve", "panel"], ids=["next_reserve", "panel"]
+)
+def test_384b_b02_clave_mala_se_rechaza(entrada, lista, defecto):
+    """Before: una lista contiene K_MALA. During: se solicita una cadena o panel. After: AsignacionError nombra lista y origen."""
+    module = _load_module()
+    assignments, backend_keys = _384b_panel(lista, defecto == "sin_registro")
+    celda = "tr" if lista == "verificador_im" else "im"
+    cadena = f"{celda}.lector"
+    if entrada == "next_reserve":
+
+        def call():
+            return module.next_reserve(assignments, backend_keys, cadena)
+    else:
+
+        def call():
+            return module.resolve_panel_lentes_p34(
+                assignments, backend_keys, "autor", "revisor", celda=celda
+            )
+
+    text = _384b_error(call)
+    expected = "asignaciones.lentes_p34.papeles." + lista.replace(
+        "verificador_", "verificador."
+    )
+    origin = (
+        "ensemble_registry.backend_keys"
+        if defecto == "sin_registro"
+        else "asignaciones.lentes_p34.candidatos"
+    )
+    assert text.startswith("AsignacionError:"), f"b-02 clase: {text}"
+    assert "K_MALA" in text, f"b-02 clave: {text}"
+    assert expected in text, f"b-02 lista: {text}"
+    assert origin in text, f"b-02 origen: {text}"
+
+
+def test_384b_b02_la_cadena_de_riesgo_tambien_valida():
+    """Validate the risk reserve chain before selecting a candidate.
+
+    Before: the synthetic risk paper list ends with an undeclared key.
+    During: call ``next_reserve`` for the risk chain through the production API.
+    After: ``AsignacionError`` names the bad key and the risk paper path.
+    """
+    module = _load_module()
+    assignments, backend_keys = _384b_panel("riesgo")
+    text = _384b_error(lambda: module.next_reserve(assignments, backend_keys, "riesgo"))
+    assert text.startswith("AsignacionError:"), f"b-02 clase: {text}"
+    assert "K_MALA" in text, f"b-02 clave: {text}"
+    assert "asignaciones.lentes_p34.papeles.riesgo" in text, f"b-02 lista: {text}"
+
+
+@pytest.mark.parametrize(
+    "filtro", ["familia", "nivel", "cuenta"], ids=["familia", "nivel", "cuenta"]
+)
+def test_384b_b02b_no_elegible_se_salta(filtro):
+    """Before: el primer candidato no es elegible. During: resuelve la reserva. After: el segundo candidato gana."""
+    module = _load_module()
+    assignments, backend_keys = _384b_panel()
+    if filtro == "familia":
+        backend_keys["K1"]["family"] = "prohibida"
+        text = _384b_error(
+            lambda: module.next_reserve(
+                assignments,
+                backend_keys,
+                "im.lector",
+                excluir_familias=["prohibida"],
+            )["candidato"]["backend_key"]
+        )
+    elif filtro == "nivel":
+        backend_keys["K1"]["nivel"] = "premium"
+        backend_keys["K1"]["niveles"] = ["premium"]
+        text = _384b_error(
+            lambda: module.resolve_panel_lentes_p34(
+                assignments, backend_keys, "familia_a", "familia_b", celda="im"
+            )["revision_1"]["info"]["backend_key"]
+        )
+    else:
+        assignments["lentes_p34"]["candidatos"][0]["cuenta"] = "agotada"
+        text = _384b_error(
+            lambda: module.resolve(
+                assignments, "lentes_p34", backend_keys, cuentas_agotadas=["agotada"]
+            )["candidato"]["backend_key"]
+        )
+    assert text == "sin error: K2", f"b-02b candidato: {text}"
+
+
+def test_384b_b02b_el_panel_vivo_resuelve_las_cinco_cadenas():
+    """Before: panel vivo y registro activo. During: consulta sus cadenas. After: cada cadena devuelve una clave de su lista."""
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    backends = document["ensemble_registry"]["backend_keys"]
+    for chain in (*module.PANEL_RESERVE_CHAINS, "riesgo"):
+        allowed = assignments["lentes_p34"]["papeles"]
+        if chain == "riesgo":
+            expected = allowed["riesgo"]
+        else:
+            celda, papel = chain.split(".")
+            expected = allowed[papel] if papel == "lector" else allowed[papel][celda]
+        text = _384b_error(
+            lambda chain=chain: module.next_reserve(assignments, backends, chain)[
+                "candidato"
+            ]["backend_key"]
+        )
+        assert text.startswith("sin error: "), f"b-02b cadena: {chain} {text}"
+        assert text.removeprefix("sin error: ") in expected, (
+            f"b-02b cadena: {chain} {text}"
+        )
+
+
+def test_384b_b03_la_lista_manda_en_el_riesgo():
+    """Before: dos listas de riesgo sinteticas. During: invierte su orden. After: cambia la primera reserva."""
+    module = _load_module()
+    assignments, backends = _384b_panel()
+    first = _384b_error(
+        lambda: module.next_reserve(assignments, backends, "riesgo")["candidato"][
+            "backend_key"
+        ]
+    )
+    assignments["lentes_p34"]["papeles"]["riesgo"].reverse()
+    second = _384b_error(
+        lambda: module.next_reserve(assignments, backends, "riesgo")["candidato"][
+            "backend_key"
+        ]
+    )
+    assert first == "sin error: K1", f"b-03 primera: {first}"
+    assert second == "sin error: K2", f"b-03 invertida: {second}"
+
+
+def test_384b_b03_sin_lista_de_riesgo_error_que_la_nombra():
+    """Before: falta riesgo. During: consulta la reserva. After: el error nombra el campo."""
+    module = _load_module()
+    assignments, backends = _384b_panel()
+    del assignments["lentes_p34"]["papeles"]["riesgo"]
+    text = _384b_error(
+        lambda: module.next_reserve(assignments, backends, "riesgo")["candidato"][
+            "backend_key"
+        ]
+    )
+    assert "asignaciones.lentes_p34.papeles.riesgo" in text, f"b-03 riesgo: {text}"
+
+
+def test_384b_b03_la_constante_no_existe():
+    """Before: modulo cargado. During: comprueba la API. After: no queda la constante antigua."""
+    module = _load_module()
+    assert not hasattr(module, "RISK_RESERVE_CHAIN"), "b-03 constante antigua presente"

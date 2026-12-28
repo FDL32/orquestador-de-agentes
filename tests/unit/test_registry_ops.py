@@ -5471,10 +5471,8 @@ def test_triaje_alta_requires_canonical_cell_in_dry_run_and_apply(tmp_path, appl
 
     Before: a TR alta accepted any non-empty cell dictionary, including the
         legacy triador dictionary plus supervisor alias.
-    During: the shared alta validation requires textual triador and revisor
-        values matching the checker-owned regular expressions.
-    After: legacy input returns rc 2 without writing, while canonical input
-        succeeds and only apply persists the new session.
+    During: post-cutoff TR altas using the legacy cell option are rejected by b-05.
+    After: both cell-shaped inputs return rc 2 without writing in either mode.
     """
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "ledger.jsonl"
@@ -5528,13 +5526,10 @@ def test_triaje_alta_requires_canonical_cell_in_dry_run_and_apply(tmp_path, appl
         *(common + ["--celda", canonical] + (["--apply"] if apply else [])),
         ledger=ledger,
     )
-    assert result.returncode == 0
-    if apply:
-        stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
-        assert stored["celda"]["extra"] == "preserved"
-    else:
-        assert registry.read_bytes() == before
-        assert not ledger.exists()
+    assert result.returncode == 2
+    assert "alta de triaje exige --celda-de tr" in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
 
 
 def test_triaje_cell_requirements_reuse_checker_regexes_and_keep_cell_immutable(
@@ -5570,9 +5565,7 @@ _WOT_183C_LENSES = [
 ]
 _WOT_183C_LENSES_JSON = json.dumps(_WOT_183C_LENSES)
 _WOT_183C_EXAMPLE = (
-    "--lentes-previstas "
-    '\'["opencode|nan/deepseek-v4-flash",'
-    '"opencode|nan/mimo-v2.6-flash"]\''
+    '--lentes-previstas \'["<backend>|<modelo-1>","<backend>|<modelo-2>"]\''
 )
 
 
@@ -5720,13 +5713,12 @@ def _wot_183c_alta_args(
     elif with_cell and role == "triaje":
         args.extend(
             [
-                "--celda",
-                json.dumps(
-                    {
-                        "triador": "opencode nan/gemma4",
-                        "revisor": "opencode nan/mimo-v2.6-flash",
-                    }
-                ),
+                "--celda-de",
+                "tr",
+                "--orden-message-id",
+                "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
+                "--motivo",
+                "celda TR canonica",
             ]
         )
     return args
@@ -5746,7 +5738,7 @@ def _assert_wot_183c_rejected_without_writes(result, registry, ledger, before):
     assert not registry.with_name(registry.name + ".bak2").exists()
 
 
-@pytest.mark.parametrize("role", ["implantacion", "triaje"])
+@pytest.mark.parametrize("role", ["implantacion"])
 @pytest.mark.parametrize("apply", [False, True])
 def test_wot_2026_183c_m01_alta_sin_lentes_rechaza_sin_escritura(tmp_path, role, apply):
     """Reject post-cutoff IM/TR altas that omit the planned lenses declaration."""
@@ -6098,9 +6090,7 @@ def test_wot_2026_183j_rechaza_lente_de_la_familia_autor(tmp_path):
     """
     registry = tmp_path / "registry.json"
     write_registry(registry)
-    args = _wot_183c_alta_args(role="triaje")
-    cell_index = args.index("--celda")
-    del args[cell_index : cell_index + 2]
+    args = _wot_183c_alta_args(role="triaje", with_cell=False)
     args.extend(
         [
             "--celda-de",
@@ -10315,8 +10305,11 @@ def _232r_rechaza(caso, capsys, causa, *cambios, allow_ledger=False, startswith=
     assert not list(caso.registry.parent.glob(caso.registry.name + ".bak*"))
 
 
-@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
-@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+@pytest.mark.parametrize(
+    ("role", "celda_de"),
+    [("implantacion", False), ("implantacion", True), ("triaje", True)],
+    ids=["im-celda", "im-celda-de", "tr-celda-de"],
+)
 def test_232r_m502_conforme_guarda_recibo_preflight(
     tmp_path, monkeypatch, capsys, role, celda_de
 ):
@@ -10338,8 +10331,11 @@ def test_232r_m502_conforme_guarda_recibo_preflight(
     }
 
 
-@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
-@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+@pytest.mark.parametrize(
+    ("role", "celda_de"),
+    [("implantacion", False), ("implantacion", True), ("triaje", True)],
+    ids=["im-celda", "im-celda-de", "tr-celda-de"],
+)
 @pytest.mark.parametrize(
     "option,causa",
     [
@@ -10363,8 +10359,11 @@ def test_232r_m502_faltan_opciones_del_recibo(
     _232r_rechaza(caso, capsys, causa, (option, None))
 
 
-@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
-@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+@pytest.mark.parametrize(
+    ("role", "celda_de"),
+    [("implantacion", False), ("implantacion", True), ("triaje", True)],
+    ids=["im-celda", "im-celda-de", "tr-celda-de"],
+)
 def test_232r_m502_identidad_recibo_rechaza_cada_campo(
     tmp_path, monkeypatch, capsys, role, celda_de
 ):
@@ -10389,8 +10388,11 @@ def test_232r_m502_identidad_recibo_rechaza_cada_campo(
         _232r_rechaza(caso, capsys, f"recibo-preflight: {campo}")
 
 
-@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
-@pytest.mark.parametrize("celda_de", [False, True], ids=["celda", "celda-de"])
+@pytest.mark.parametrize(
+    ("role", "celda_de"),
+    [("implantacion", False), ("implantacion", True), ("triaje", True)],
+    ids=["im-celda", "im-celda-de", "tr-celda-de"],
+)
 def test_232r_m502_rutas_y_huellas_del_encargo_documento(
     tmp_path, monkeypatch, capsys, role, celda_de
 ):
@@ -10535,7 +10537,7 @@ def test_232r_m502_recibo_claves_externas_e_internas(
     During: remove each key independently, then add one key to the outer object.
     After: every case is rc 2 and identifies the missing or extra path.
     """
-    caso = _232r_caso(tmp_path, monkeypatch, "triaje", celda_de=False, ticket=None)
+    caso = _232r_caso(tmp_path, monkeypatch, "triaje", celda_de=True, ticket=None)
     receipt = json.loads(caso.receipt.read_text(encoding="utf-8"))
     outer = {
         "version",
@@ -10571,7 +10573,7 @@ def test_232r_m502_rutas_relativas_y_tr_sin_ticket(tmp_path, monkeypatch, capsys
     After: both valid boundary forms return rc 0 and the TR row keeps ticket null.
     """
     caso = _232r_caso(
-        tmp_path / "relative", monkeypatch, "triaje", celda_de=False, ticket=None
+        tmp_path / "relative", monkeypatch, "triaje", celda_de=True, ticket=None
     )
     with monkeypatch.context() as local:
         local.chdir(caso.registry.parent)
@@ -10591,7 +10593,7 @@ def test_232r_m502_rutas_relativas_y_tr_sin_ticket(tmp_path, monkeypatch, capsys
         tmp_path / "ticket-in-receipt",
         monkeypatch,
         "triaje",
-        celda_de=False,
+        celda_de=True,
         ticket="WOT-2026-232z",
     )
     _232r_rechaza(caso, capsys, "recibo-preflight: ticket", ("--ticket", None))
@@ -11388,3 +11390,394 @@ def test_369g_o10_excepcion_m8_sigue_rechazada(tmp_path) -> None:
     assert registry.read_bytes() == before_registry, "o-10 bytes"
     assert orders.read_bytes() == before_orders, "o-10 bytes"
     assert not ledger.exists(), "o-10 bytes"
+
+
+def _384b_exception_text(call):
+    """Capture a production exception as text for an id-bearing assertion.
+
+    Before: ``call`` is a zero-argument production invocation that may fail.
+    During: execute it and prefix any exception with its class name.
+    After: return the captured diagnostic or a visible no-error marker.
+    """
+    try:
+        value = call()
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        suffix = f"(code={code})" if code is not None else ""
+        return f"{type(exc).__name__}{suffix}: {exc}"
+    return f"sin error: {value!r}"
+
+
+def _384b_document():
+    """Load a private in-memory copy of the declared panel.
+
+    Before: the repository contains the agents declaration used by production.
+    During: parse it and isolate the mutable assignment tree by JSON copying.
+    After: return the document and its assignment/backend-key views.
+    """
+    document = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    return (
+        document,
+        document["asignaciones"],
+        document["ensemble_registry"]["backend_keys"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("papel", "defecto"),
+    [
+        ("lector", "sin_candidato"),
+        ("verificador.im", "sin_candidato"),
+        ("verificador.tr", "sin_candidato"),
+        ("riesgo", "sin_candidato"),
+        ("lector", "sin_registro"),
+        ("verificador.im", "sin_registro"),
+        ("verificador.tr", "sin_registro"),
+        ("riesgo", "sin_registro"),
+    ],
+    ids=[
+        "lector-sin_candidato",
+        "verificador_im-sin_candidato",
+        "verificador_tr-sin_candidato",
+        "riesgo-sin_candidato",
+        "lector-sin_registro",
+        "verificador_im-sin_registro",
+        "verificador_tr-sin_registro",
+        "riesgo-sin_registro",
+    ],
+)
+def test_384b_b02_alta_clave_mala_se_rechaza(papel, defecto):
+    """Reject a bad declared paper key before resolving the requested cell.
+
+    Before: one declared paper contains the synthetic bad key.
+    During: invoke the real panel option resolver for the other cell.
+    After: the diagnostic names the key, list, and missing registry relation.
+    """
+    document, _assignments, _backend_keys = _384b_document()
+    assignments = json.loads(json.dumps(document["asignaciones"]))
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    papers = assignments["lentes_p34"]["papeles"]
+    if "riesgo" not in papers:
+        papers["riesgo"] = list(papers["lector"][:2])
+    if "." in papel:
+        parent, cell = papel.split(".")
+        target = papers[parent][cell]
+    else:
+        target = papers[papel]
+    target.append("K_MALA")
+    if defecto == "sin_candidato":
+        backend_keys = dict(backend_keys)
+        backend_keys["K_MALA"] = dict(next(iter(backend_keys.values())))
+    else:
+        assignments["lentes_p34"]["candidatos"].append({"backend_key": "K_MALA"})
+    resolver = _REGISTRY_OPS_MODULE._load_assignment_resolver()
+    cell = "tr" if papel == "verificador.im" else "im"
+    text = _384b_exception_text(
+        lambda: _REGISTRY_OPS_MODULE._panel_paper_options(
+            resolver,
+            document,
+            assignments,
+            backend_keys,
+            "familia-autor",
+            "modelo-autor",
+            "familia-revisor",
+            "modelo-revisor",
+            cell,
+        )
+    )
+    expected_list = f"asignaciones.lentes_p34.papeles.{papel}"
+    expected_defect = (
+        "asignaciones.lentes_p34.candidatos"
+        if defecto == "sin_candidato"
+        else "ensemble_registry.backend_keys"
+    )
+    assert "AsignacionError" in text, f"b-02 {papel} {defecto} clase {text!r}"
+    assert "K_MALA" in text, f"b-02 {papel} {defecto} clave {text!r}"
+    assert expected_list in text, f"b-02 {papel} {defecto} lista {text!r}"
+    assert expected_defect in text, f"b-02 {papel} {defecto} defecto {text!r}"
+
+
+@pytest.mark.parametrize(
+    ("caso", "cell", "started", "celda_de_im"),
+    [
+        (
+            "gemma4_mimo",
+            {
+                "triador": "opencode nan/gemma4",
+                "revisor": "opencode nan/mimo-v2.6-flash",
+            },
+            "2026-12-27T10:00:00+01:00",
+            False,
+        ),
+        (
+            "otro_par",
+            {"triador": "claude opus", "revisor": "antigravity gemini"},
+            "2026-12-27T10:00:00+01:00",
+            False,
+        ),
+        (
+            "fecha_ilegible",
+            {
+                "triador": "opencode nan/gemma4",
+                "revisor": "opencode nan/mimo-v2.6-flash",
+            },
+            "ayer",
+            False,
+        ),
+        ("celda_de_im", None, "2026-12-27T10:00:00+01:00", True),
+    ],
+    ids=["gemma4_mimo", "otro_par", "fecha_ilegible", "celda_de_im"],
+)
+def test_384b_b05_tr_de_hoy_con_celda_se_rechaza(
+    tmp_path, caso, cell, started, celda_de_im
+):
+    """Reject post-cutoff TR altas that use a non-TR cell declaration.
+
+    Before: an isolated registry receives a post-cutoff TR alta.
+    During: submit each legacy or wrong-role cell through the CLI.
+    After: rc 2 preserves registry bytes and creates no ledger.
+    """
+    if celda_de_im:
+        for suffix, has_lenses in (("con-lentes", True), ("sin-lentes", False)):
+            registry = tmp_path / suffix / "registry.json"
+            ledger = registry.with_name("ledger.jsonl")
+            registry.parent.mkdir()
+            write_registry(registry)
+            args = _wot_183c_alta_args(role="triaje", started=started, with_cell=False)
+            args += [
+                "--celda-de",
+                "im",
+                "--orden-message-id",
+                "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
+                "--motivo",
+                "celda TR canonica",
+            ]
+            if has_lenses:
+                args += ["--lentes-previstas", _wot_183c_lenses_json("triaje")]
+            before = registry.read_bytes()
+            result = run_cli(registry, *args, "--apply", ledger=ledger)
+            assert result.returncode == 2, (
+                f"b-05 {caso} {suffix} rc {result.returncode}"
+            )
+            assert "alta de triaje exige --celda-de tr" in result.stderr, (
+                f"b-05 {caso} {suffix} texto {result.stderr!r}"
+            )
+            assert registry.read_bytes() == before, f"b-05 {caso} {suffix} registro"
+            assert not ledger.exists(), f"b-05 {caso} {suffix} ledger"
+        return
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    write_registry(registry)
+    args = _wot_183c_alta_args(role="triaje", started=started, with_cell=False)
+    args += [
+        "--celda",
+        json.dumps(cell),
+        "--lentes-previstas",
+        _wot_183c_lenses_json("triaje"),
+    ]
+    before = registry.read_bytes()
+    result = run_cli(registry, *args, "--apply", ledger=ledger)
+    assert result.returncode == 2, f"b-05 {caso} rc {result.returncode}"
+    assert "alta de triaje exige --celda-de tr" in result.stderr, (
+        f"b-05 {caso} texto {result.stderr!r}"
+    )
+    assert registry.read_bytes() == before, f"b-05 {caso} registro"
+    assert not ledger.exists(), f"b-05 {caso} ledger"
+
+
+def test_384b_b05_tr_de_hoy_con_celda_de_entra(tmp_path):
+    """Accept today's TR alta when the canonical TR cell is derived.
+
+    Before: the isolated registry is empty.
+    During: apply a TR alta using ``--celda-de tr``.
+    After: the row contains the materialized cell and TR triador resolution.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(role="triaje", started="2026-12-27T10:00:00+01:00"),
+        "--apply",
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 0, f"b-05 entra rc {result.returncode}: {result.stderr}"
+    row = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert isinstance(row.get("celda"), dict), f"b-05 entra celda {row!r}"
+    assert isinstance(row.get("celda_asignacion"), dict), f"b-05 entra recibo {row!r}"
+    assert "tr.triador" in row["celda_asignacion"]["resolucion"]["puestos"], (
+        f"b-05 entra resolucion {row!r}"
+    )
+
+
+def test_384b_b05_tr_anterior_al_corte_con_celda_entra(tmp_path):
+    """Keep the pre-cutoff legacy TR cell path and its deprecation warning.
+
+    Before: the alta started before the cutoff and carries a legacy cell.
+    During: apply it through the production CLI.
+    After: the row persists and stderr emits the deprecation warning.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    args = _wot_183c_alta_args(
+        role="triaje", started="2026-11-01T10:00:00+01:00", with_cell=False
+    )
+    args += [
+        "--celda",
+        json.dumps(
+            {
+                "triador": "opencode nan/gemma4",
+                "revisor": "opencode nan/mimo-v2.6-flash",
+            }
+        ),
+        "--lentes-previstas",
+        _wot_183c_lenses_json("triaje"),
+    ]
+    result = run_cli(registry, *args, "--apply", ledger=tmp_path / "ledger.jsonl")
+    assert result.returncode == 0, (
+        f"b-05 anterior rc {result.returncode}: {result.stderr}"
+    )
+    assert "DEPRECADO --celda" in result.stderr, (
+        f"b-05 anterior aviso {result.stderr!r}"
+    )
+    row = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert row["celda"]["triador"] == "opencode nan/gemma4", (
+        f"b-05 anterior celda {row!r}"
+    )
+
+
+def test_384b_b05_im_con_celda_sigue_igual(tmp_path):
+    """Preserve the IM legacy cell path after the TR-only restriction.
+
+    Before: an IM alta has its ordinary builder cell and planned lenses.
+    During: apply it at the post-cutoff date.
+    After: rc 0 persists the same builder cell and warning.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(
+            role="implantacion",
+            started="2026-12-27T10:00:00+01:00",
+            with_cell=True,
+        ),
+        "--lentes-previstas",
+        _wot_183c_lenses_json(),
+        "--apply",
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 0, f"b-05 IM rc {result.returncode}: {result.stderr}"
+    assert "DEPRECADO --celda" in result.stderr, f"b-05 IM aviso {result.stderr!r}"
+    row = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert row["celda"] == {"builder": "codex"}, f"b-05 IM celda {row!r}"
+
+
+def _384b_message_registry_hit(text, document):
+    """Return the first live model or backend key embedded in a message.
+
+    Before: ``document`` contains the live backend-key registry.
+    During: scan model names and backend keys in ``text``.
+    After: return the first match or ``None``.
+    """
+    values = [
+        entry.get("model")
+        for entry in document["ensemble_registry"]["backend_keys"].values()
+        if isinstance(entry, dict)
+    ]
+    values += list(document["ensemble_registry"]["backend_keys"])
+    return next(
+        (value for value in values if isinstance(value, str) and value in text), None
+    )
+
+
+@pytest.mark.parametrize(
+    "message_name",
+    ["lentes_previstas", "ejemplo_lentes"],
+    ids=["lentes_previstas", "ejemplo_lentes"],
+)
+def test_384b_b06_los_mensajes_no_nombran_modelos(message_name):
+    """Keep help examples generic while still detecting a pasted live model.
+
+    Before: select one of the two production help messages.
+    During: scan it and then scan a copy with one live model injected.
+    After: the original has no live identifier and the probe is detected.
+    """
+    document, _assignments, _backend_keys = _384b_document()
+    text = (
+        _REGISTRY_OPS_MODULE._LENTES_PREVISTAS_ERROR
+        if message_name == "lentes_previstas"
+        else _REGISTRY_OPS_MODULE._LENS_EXAMPLE
+    )
+    hit = _384b_message_registry_hit(text, document)
+    assert hit is None, f"b-06 {message_name} modelo vivo {hit!r}"
+    model = next(
+        entry["model"]
+        for entry in document["ensemble_registry"]["backend_keys"].values()
+        if isinstance(entry, dict) and isinstance(entry.get("model"), str)
+    )
+    assert _384b_message_registry_hit(text + " " + model, document) == model, (
+        f"b-06 {message_name} sonda {model!r}"
+    )
+
+
+def test_384b_b05_tr_sin_lentes_ni_celda_resuelta_se_rechaza():
+    """Retain the explicit no-lenses contract for an unresolved TR alta.
+
+    Before: TR is post-cutoff and has no lenses or resolved cell.
+    During: call the production validation helper and capture its exception.
+    After: rc 2 text retains the option, delegation, and generic example.
+    """
+    text = _384b_exception_text(
+        lambda: _REGISTRY_OPS_MODULE._validate_lentes_previstas(
+            "triaje", "2026-12-27T10:00:00+01:00", None
+        )
+    )
+    assert "RegistryError" in text, f"b-05 sin lentes clase {text!r}"
+    assert "code=2" in text, f"b-05 sin lentes rc {text!r}"
+    assert "--lentes-previstas" in text, f"b-05 sin lentes opcion {text!r}"
+    assert "delegate_task" in text, f"b-05 sin lentes delegate {text!r}"
+    assert _WOT_183C_EXAMPLE in text, f"b-05 sin lentes ejemplo {text!r}"
+
+
+def test_384b_b05_tr_sin_lentes_calcula_la_pareja(tmp_path):
+    """Calculate TR's lens pair from the resolved panel when no list is given.
+
+    Before: the isolated registry has no session.
+    During: apply a canonical TR alta without ``--lentes-previstas``.
+    After: the stored pair equals the pair resolved from the stored panel.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(role="triaje", started="2026-12-27T10:00:00+01:00"),
+        "--apply",
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 0, (
+        f"b-05 pareja rc {result.returncode}: {result.stderr}"
+    )
+    row = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    resolver = _REGISTRY_OPS_MODULE._load_assignment_resolver()
+    document, assignments = resolver.load_declaration(resolver.DEFAULT_AGENTS_JSON)
+    puestos = row["celda_asignacion"]["resolucion"]["puestos"]
+    autor_data = puestos["tr.escritor"]
+    revisor_data = puestos["tr.revisor"]
+    panel = resolver.resolve_panel_lentes_p34(
+        assignments,
+        document["ensemble_registry"]["backend_keys"],
+        autor_data["familia"],
+        revisor_data["familia"],
+        celda="tr",
+        autor_modelo=autor_data["model"],
+        revisor_modelo=revisor_data["model"],
+    )
+    expected = [
+        f"{panel[name]['info']['backend']}|{panel[name]['info']['model']}"
+        for name in ("revision_1", "revision_2")
+    ]
+    assert row.get("lentes_previstas") == expected, (
+        f"b-05 pareja {row.get('lentes_previstas')!r} != {expected!r}"
+    )
