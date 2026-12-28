@@ -229,6 +229,113 @@ def texto_tarea(
     )
 
 
+def texto_tarea_reset(
+    codigo: str, rol: str, vuelo: str, cupo: str, orden: str, ventana: str, hora: str
+) -> str:
+    """Construye el prompt literal de la tarea puntual de reset.
+
+    Before: recibe la identidad del puesto, las dos ordenes y la respuesta validada.
+    During: concatena las ordenes ya formateadas y conserva sus acentos graves literales.
+    After: devuelve una sola linea con la ventana y hora propuestas.
+    """
+    return (
+        f"Latido de reset de `{codigo}`, `{rol}` del vuelo `{vuelo}`. Si el roster ya no te da este puesto, "
+        f"borra esta tarea y para. Primero mide el cupo: `{cupo}`. Despues ejecuta: `{orden}` --disparo `{ventana}`"
+        f" --despertar `{hora}`. Si la salida dice MOVER, pasa a la cuenta que nombra, entre turnos, los IM y TR claude "
+        "que esten en la de refugio; si no hay ninguno, no hagas nada. Si dice ARMAR, REARMAR o NO_MEDIDO y trae "
+        "run_at_propuesto_utc, programa esta misma tarea para esa hora y cambia en este texto la ventana y la hora "
+        "por las de la salida. En cualquier otro caso, nada mas."
+    )
+
+
+def _orden_reset(bindings: dict[str, str], hilo: str) -> list[str]:
+    """Compone la orden reset-watch con la cache que vive junto al monitor.
+
+    Before: ``bindings`` son los valores de la cabecera.
+    During: parte la orden de cupo con el analizador del tick.
+    After: devuelve la orden; sin monitor, la cache es NO_MEDIDO.
+    """
+    try:
+        parts = _wiring().tokenize(bindings.get("{{COMANDO_CUPO_OPCIONAL}}", ""))
+    except ValueError:
+        parts = []
+    cache = "NO_MEDIDO"
+    if ("word", "--monitor") in parts:
+        kind, monitor = [*parts, ("op", "")][parts.index(("word", "--monitor")) + 1]
+        if kind == "word" and not monitor.startswith("--") and Path(monitor).name:
+            cache = Path(monitor).with_name("cc-usage-cache.json").as_posix()
+    return [
+        bindings["{{PYTHON}}"],
+        f"{MOTOR.as_posix()}/scripts/flight/account_cycle.py",
+        "reset-watch",
+        "--cache",
+        cache,
+        "--thread-id",
+        hilo,
+    ]
+
+
+def _lineas_reset(
+    stdout: bytes, command: list[str], identity: dict[str, Any], role: str, cupo: str
+) -> list[str]:
+    """Traduce una respuesta rc 10 en aviso y tarea, o la marca como ilegible.
+
+    Before: ``stdout`` es la salida cruda del mando y ``command`` su argv.
+    During: valida el primer objeto JSON, la resolucion, la hora, la ventana y el task_id.
+    After: devuelve dos lineas de control validas o una linea NO_MEDIDO.
+    """
+    try:
+        data = json.loads(stdout.decode("utf-8").split("\n", 1)[0])
+        if not isinstance(data, dict):
+            raise ValueError("payload no es objeto")
+        que, hora, ventana = (
+            data["resolucion"],
+            data["run_at_propuesto_utc"],
+            data["ventana_disparo"],
+        )
+        if que not in {"ARMAR", "REARMAR"} or not (
+            isinstance(hora, str)
+            and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z",
+                hora,
+            )
+            and ventana in {"5h", "semanal"}
+        ):
+            raise ValueError(que)
+        once = data.get("once")
+        if que == "REARMAR" and not (
+            isinstance(once, dict)
+            and isinstance(once.get("task_id"), str)
+            and once["task_id"]
+        ):
+            raise ValueError("task_id ausente")
+        task_id = once["task_id"] if que == "REARMAR" else None
+        tarea = {
+            "titulo": f"latido-reset {identity['codigo']} {ventana}",
+            "tipo": "once",
+            "runAt": hora,
+            "task_id": task_id,
+            "prompt": texto_tarea_reset(
+                identity["codigo"],
+                role,
+                identity["vuelo"],
+                cupo,
+                " ".join(
+                    f'"{part}"' if any(char.isspace() for char in part) else part
+                    for part in command
+                ),
+                ventana,
+                hora,
+            ),
+        }
+    except (ValueError, KeyError, TypeError):
+        return ["NO_MEDIDO latido-reset salida no esperada"]
+    return [
+        f"AVISO latido-reset {que} {hora}",
+        f"TAREA latido-reset {json.dumps(tarea)}",
+    ]
+
+
 def _identity(text: str, role: str) -> dict[str, Any] | None:
     """Lee identidad y cadencia desde las lineas de contrato.
 
@@ -1214,6 +1321,23 @@ def _main_engine(  # noqa: C901
                 except OSError as exc:
                     failures = True
                     print(f"NO EJECUTADA salida={redirect}: {exc}")
+        reset_lines: list[str] = []
+        if outputs:
+            command = _orden_reset(header_bindings, identity["hilo"])
+            rc, stdout, stderr, reason = ejecuta(command, env)
+            outputs.append((_script_name(command), rc, stdout, stderr, reason, command))
+            results.append(
+                {"nombre": _script_name(command), "estado": "ejecutada", "rc": rc}
+            )
+            if rc == 10:
+                if header_bindings["{{HILO_PROPIO}}"] != identity["hilo"]:
+                    reset_lines = [
+                        "NO_MEDIDO latido-reset hilo distinto en la cabecera"
+                    ]
+                else:
+                    reset_lines = _lineas_reset(
+                        stdout, command, identity, args.rol, quota_header
+                    )
         stamp = dt.datetime.fromtimestamp(now, dt.timezone.utc)
         output_path = (
             ops
@@ -1294,6 +1418,7 @@ def _main_engine(  # noqa: C901
             ops, args.rol, roster, now
         )
         control_lines.extend(receipt_lines)
+        control_lines.extend(reset_lines)
         try:
             own_lines, own_rc = _guiones().revisa(
                 args.rol, ops, roster.parent, MOTOR, now

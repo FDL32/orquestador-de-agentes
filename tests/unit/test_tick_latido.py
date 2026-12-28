@@ -41,12 +41,14 @@ ORDER = {
         "check_roster_matches_acting_thread",
         "post_relevo_check",
         "tick_trace",
+        "account_cycle",
     ],
     "supervisora": [
         "quota_tick",
         "ctx-CO-901",
         "ctx-CO-900",
         "check_roster_matches_acting_thread",
+        "account_cycle",
     ],
 }
 
@@ -112,6 +114,7 @@ class Mundo:
         cupo: bool,
         template: Path | None = None,
         cupo_spaces: int = 1,
+        cupo_extra: str = "",
     ) -> None:
         """Before: role and cadence are canonical.
         During: render a complete heartbeat under the temporary root.
@@ -119,7 +122,7 @@ class Mundo:
         """
         command = (
             f"{PYTHON} {self.motor.as_posix()}/scripts/flight/quota_tick.py"
-            f"{' ' * cupo_spaces}--flight-dir {self.flight.as_posix()}"
+            f"{' ' * cupo_spaces}--flight-dir {self.flight.as_posix()}{cupo_extra}"
             if cupo
             else ""
         )
@@ -416,6 +419,17 @@ def test_599b_b01_dos_puestos_y_orden(tmp_path, monkeypatch, role, expected) -> 
                 token = token.replace(marker, value)
             rendered.append(token)
         expected_views.append(rendered)
+    expected_views.append(
+        [
+            PYTHON,
+            f"{ROOT.as_posix()}/scripts/flight/account_cycle.py",
+            "reset-watch",
+            "--cache",
+            "NO_MEDIDO",
+            "--thread-id",
+            HANDLES[code],
+        ]
+    )
     assert world.views == expected_views
     assert "DE EVENTO" in world.output
     assert len(world.receipts()) == 1
@@ -651,7 +665,7 @@ def test_599b_b04a_hueco_no_ejecutable(tmp_path, monkeypatch) -> None:
         assert "post_relevo_check.py" in world.output
         assert "hueco-raro" in world.output
         assert "post_relevo_check" not in world.keys
-        assert len(world.keys) == 9
+        assert len(world.keys) == 10
         file_data = Path(world.receipts()[-1]["salida"]).read_bytes()
         assert b"hueco-raro" in file_data
     finally:
@@ -689,7 +703,7 @@ def test_599b_b04b_operador_no_ejecutable(tmp_path, monkeypatch, operator) -> No
         assert "post_relevo_check.py" in world.output
         assert f"operador={operator}" in world.output
         assert operator in world.output
-        assert len(world.keys) == 9
+        assert len(world.keys) == 10
         file_data = Path(world.receipts()[-1]["salida"]).read_bytes()
         assert f"operador={operator}".encode() in file_data
     finally:
@@ -1414,8 +1428,16 @@ def _mutate_block_line(world: Mundo, role: str, key: str, suffix: str) -> str:
 @pytest.mark.parametrize(
     "role,changed",
     [
-        *[("coordinadora", key) for key in ORDER["coordinadora"]],
-        *[("supervisora", key) for key in ORDER["supervisora"]],
+        *[
+            ("coordinadora", key)
+            for key in ORDER["coordinadora"]
+            if key != "account_cycle"
+        ],
+        *[
+            ("supervisora", key)
+            for key in ORDER["supervisora"]
+            if key != "account_cycle"
+        ],
     ],
 )
 @pytest.mark.parametrize("suffix", [" --help", " > {tmp}/x.txt"])
@@ -1794,6 +1816,423 @@ def test_599b_b05z_motor_minusculas(tmp_path, monkeypatch, role) -> None:
     assert world.tick(role) == 2
     assert "BLOQUE DISTINTO" in world.output
     assert changed not in world.keys
+
+
+def _394f_payload(**changes: object) -> dict[str, object]:
+    """Build the complete reset-watch fixture payload.
+
+    Before: optional field overrides are supplied by one test case.
+    During: start from all thirteen public reset-watch fields.
+    After: return a JSON-compatible dictionary for the fake account_cycle call.
+    """
+    payload = {
+        "resolucion": "ARMAR",
+        "medida": "MEDIDO",
+        "causa": "sesion_agotada",
+        "cuenta": "cuenta-a",
+        "ventana_agotada": "5h",
+        "reset_esperado_utc": "2026-12-30T04:00:30Z",
+        "wake_at_utc": "2026-12-30T04:01:30Z",
+        "run_at_propuesto_utc": "2026-12-30T04:01:00Z",
+        "ventana_disparo": "5h",
+        "once": None,
+        "lectura_fresca": True,
+        "checked_at_utc": "2026-12-28T00:00:00Z",
+        "rc": 10,
+    }
+    payload.update(changes)
+    return payload
+
+
+def _394f_response(**changes: object) -> tuple[int, bytes, bytes, str]:
+    """Create one deterministic rc 10 account_cycle response.
+
+    Before: reset-watch field overrides describe the case.
+    During: serialize the complete payload as one stdout line.
+    After: return the tuple consumed by Mundo.execute.
+    """
+    return 10, (json.dumps(_394f_payload(**changes)) + "\n").encode(), b"", ""
+
+
+def _394f_monitor(tmp_path: Path, spaces: bool) -> Path:
+    """Return the requested synthetic monitor path.
+
+    Before: a temporary root is available.
+    During: select the normal or spaced account directory.
+    After: return the monitor path without creating it.
+    """
+    return tmp_path / ("mis cuentas" if spaces else "cuentas") / "cc-usage-monitor.ps1"
+
+
+@pytest.mark.parametrize(
+    "role,spaces",
+    [
+        ("coordinadora", False),
+        ("coordinadora", True),
+        ("supervisora", False),
+        ("supervisora", True),
+    ],
+    ids=[
+        "coordinadora-normal",
+        "coordinadora-espacios",
+        "supervisora-normal",
+        "supervisora-espacios",
+    ],
+)
+def test_394f_orden(tmp_path, monkeypatch, role, spaces) -> None:
+    """Before: a heartbeat has a monitor-bearing quota command. During: run it. After: reset-watch is last."""
+    world = Mundo(tmp_path, monkeypatch)
+    monitor = _394f_monitor(tmp_path, spaces)
+    world.render(
+        role,
+        15 if role == "coordinadora" else 30,
+        True,
+        cupo_extra=" --monitor "
+        + ('"' + monitor.as_posix() + '"' if spaces else monitor.as_posix()),
+    )
+    world.responses["account_cycle"] = (0, b"ok\n", b"", "")
+    rc = world.tick(role)
+    assert world.keys.count("account_cycle") == 1, "f-01 veces: " + str(world.keys)
+    assert world.keys[-1] == "account_cycle", "f-01 la ultima: " + str(world.keys)
+    expected_cache = monitor.with_name("cc-usage-cache.json").as_posix()
+    code = "CO-901" if role == "coordinadora" else "CO-900"
+    expected = [
+        PYTHON,
+        ROOT.as_posix() + "/scripts/flight/account_cycle.py",
+        "reset-watch",
+        "--cache",
+        expected_cache,
+        "--thread-id",
+        HANDLES[code],
+    ]
+    assert world.views[-1] == expected, "f-01 argumentos: " + str(world.views[-1])
+    assert rc == 0, "f-01 rc: " + world.output
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["sin-cupo", "sin-opcion", "sin-valor"],
+    ids=["sin-cupo", "sin-opcion", "sin-valor"],
+)
+def test_394f_sin_monitor(tmp_path, monkeypatch, kind) -> None:
+    """Before: the quota monitor is absent or malformed. During: run the tick. After: reset-watch reports NO_MEDIDO."""
+    world = Mundo(tmp_path, monkeypatch)
+    if kind == "sin-cupo":
+        world.render("coordinadora", 15, False)
+    elif kind == "sin-valor":
+        world.render("coordinadora", 15, True, cupo_extra=" --monitor")
+    else:
+        world.render("coordinadora", 15, True, cupo_extra="")
+    world.responses["account_cycle"] = (9, b'{"resolucion":"NO_MEDIDO"}\n', b"", "")
+    rc = world.tick()
+    caches = [
+        view[view.index("--cache") + 1]
+        for view in world.views
+        if world.key(view) == "account_cycle"
+    ]
+    assert caches == ["NO_MEDIDO"], "f-02 cache: " + str(caches)
+    assert rc == 1, "f-02 rc: " + world.output
+
+
+@pytest.mark.parametrize(
+    "role,resolucion,hora,ventana,task_id,spaces",
+    [
+        ("coordinadora", "ARMAR", "2026-12-30T04:01:00Z", "5h", None, False),
+        (
+            "coordinadora",
+            "REARMAR",
+            "2027-01-02T09:31:00.500000Z",
+            "semanal",
+            "tarea-vieja-7",
+            True,
+        ),
+        ("supervisora", "ARMAR", "2026-12-30T04:01:00Z", "5h", None, False),
+        (
+            "supervisora",
+            "REARMAR",
+            "2027-01-02T09:31:00.500000Z",
+            "semanal",
+            "tarea-vieja-7",
+            True,
+        ),
+    ],
+    ids=[
+        "coordinadora-ARMAR",
+        "coordinadora-REARMAR",
+        "supervisora-ARMAR",
+        "supervisora-REARMAR",
+    ],
+)
+def test_394f_tarea(
+    tmp_path, monkeypatch, role, resolucion, hora, ventana, task_id, spaces
+) -> None:
+    """Before: reset-watch returns a valid ARMAR or REARMAR payload. During: run the tick. After: exact task lines exist."""
+    world = Mundo(tmp_path, monkeypatch)
+    monitor = _394f_monitor(tmp_path, spaces)
+    world.render(
+        role,
+        15 if role == "coordinadora" else 30,
+        True,
+        cupo_extra=" --monitor "
+        + ('"' + monitor.as_posix() + '"' if spaces else monitor.as_posix()),
+    )
+    world.responses["account_cycle"] = _394f_response(
+        resolucion=resolucion,
+        run_at_propuesto_utc=hora,
+        ventana_disparo=ventana,
+        once=None if task_id is None else {"task_id": task_id},
+    )
+    assert world.tick(role) == 1, "f-03 rc: " + world.output
+    assert (
+        world.output.splitlines().count("AVISO latido-reset " + resolucion + " " + hora)
+        == 1
+    ), "f-03 aviso: " + world.output
+    lines = [
+        line
+        for line in world.output.splitlines()
+        if line.startswith("TAREA latido-reset ")
+    ]
+    assert len(lines) == 1 and lines[0].isascii(), "f-03 veces: " + str(lines)
+    task = json.loads(lines[0][len("TAREA latido-reset ") :])
+    code = "CO-901" if role == "coordinadora" else "CO-900"
+    assert task["titulo"] == "latido-reset " + code + " " + ventana, (
+        "f-03 titulo: " + str(task["titulo"])
+    )
+    cache = monitor.with_name("cc-usage-cache.json").as_posix()
+    monitor_text = '"' + monitor.as_posix() + '"' if spaces else monitor.as_posix()
+    cache_text = '"' + cache + '"' if spaces else cache
+    quota_header = (
+        f"{PYTHON} {ROOT.as_posix()}/scripts/flight/quota_tick.py "
+        f"--flight-dir {world.flight.as_posix()} --monitor {monitor_text} > "
+        f"{world.ops.as_posix()}/quota_last.txt"
+    )
+    command_text = (
+        f"{PYTHON} {ROOT.as_posix()}/scripts/flight/account_cycle.py reset-watch "
+        f"--cache {cache_text} --thread-id {HANDLES[code]}"
+    )
+    bt = chr(96)
+    expected_prompt = (
+        f"Latido de reset de {bt}{code}{bt}, {bt}{role}{bt} del vuelo {bt}vuelo-j{bt}. Si el roster ya no te da este puesto, "
+        f"borra esta tarea y para. Primero mide el cupo: {bt}{quota_header}{bt}. Despues ejecuta: {bt}{command_text}{bt} --disparo {bt}{ventana}{bt} --despertar {bt}{hora}{bt}. "
+        "Si la salida dice MOVER, pasa a la cuenta que nombra, entre turnos, los IM y TR claude que esten en la de refugio; "
+        "si no hay ninguno, no hagas nada. Si dice ARMAR, REARMAR o NO_MEDIDO y trae run_at_propuesto_utc, programa esta misma tarea "
+        "para esa hora y cambia en este texto la ventana y la hora por las de la salida. En cualquier otro caso, nada mas."
+    )
+    assert task["prompt"] == expected_prompt, "f-03 prompt: " + task["prompt"]
+    assert task == {
+        "titulo": task["titulo"],
+        "tipo": "once",
+        "runAt": hora,
+        "task_id": task_id,
+        "prompt": task["prompt"],
+    }, "f-03 tarea: " + str(task)
+
+
+@pytest.mark.parametrize(
+    "case,response,expected_rc,expected_lines",
+    [
+        ("rc0", (0, b'{"resolucion":"NINGUNA"}\n', b"", ""), 0, 0),
+        ("rc9", (9, b'{"resolucion":"NO_MEDIDO"}\n', b"", ""), 1, 0),
+        ("rc10-json-roto", (10, b'{"resolucion": "ARMAR"\n', b"", ""), 1, 1),
+        ("rc10-sin-hora", _394f_response(run_at_propuesto_utc=None), 1, 1),
+        ("rc2", (2, b"", b"error de uso", ""), 2, 0),
+        ("sin-rc", (None, b"", b"", "tope"), 2, 0),
+        ("rc10-sin-ventana", _394f_response(ventana_disparo=None), 1, 1),
+        (
+            "rc10-lista",
+            (10, ("[" + json.dumps(_394f_payload()) + "]\n").encode(), b"", ""),
+            1,
+            1,
+        ),
+        ("rc10-mover", _394f_response(resolucion="MOVER"), 1, 1),
+        (
+            "rc10-rearmar-sin-once",
+            _394f_response(resolucion="REARMAR", once=None),
+            1,
+            1,
+        ),
+        (
+            "rc10-json-en-stderr",
+            (10, b"", json.dumps(_394f_payload()).encode(), ""),
+            1,
+            1,
+        ),
+    ],
+    ids=[
+        "rc0",
+        "rc9",
+        "rc10-json-roto",
+        "rc10-sin-hora",
+        "rc2",
+        "sin-rc",
+        "rc10-sin-ventana",
+        "rc10-lista",
+        "rc10-mover",
+        "rc10-rearmar-sin-once",
+        "rc10-json-en-stderr",
+    ],
+)
+def test_394f_rc(
+    tmp_path, monkeypatch, case, response, expected_rc, expected_lines
+) -> None:
+    """Before: account_cycle returns one rc variant. During: run the coordinator tick. After: rc and warning policy are exact."""
+    world = Mundo(tmp_path, monkeypatch)
+    monitor = _394f_monitor(tmp_path, False)
+    world.render(
+        "coordinadora", 15, True, cupo_extra=" --monitor " + monitor.as_posix()
+    )
+    world.responses["account_cycle"] = response
+    rc = world.tick()
+    assert world.keys.count("account_cycle") == 1, "f-04 orden: " + str(world.keys)
+    assert rc == expected_rc, "f-04 rc: " + world.output
+    assert (
+        world.output.splitlines().count("NO_MEDIDO latido-reset salida no esperada")
+        == expected_lines
+    ), "f-04 no esperada: " + world.output
+    assert not any(
+        line.startswith(("TAREA latido-reset", "AVISO latido-reset"))
+        for line in world.output.splitlines()
+    ), "f-04 sin tarea: " + world.output
+
+
+def test_394f_registro(tmp_path, monkeypatch) -> None:
+    """Before: account_cycle returns NO_MEDIDO. During: run the coordinator tick. After: txt, receipt and screen retain it."""
+    world = Mundo(tmp_path, monkeypatch)
+    world.responses["account_cycle"] = (9, b'{"resolucion":"NO_MEDIDO"}\n', b"", "")
+    world.tick()
+    receipt = world.receipts()[-1]
+    data = Path(receipt["salida"]).read_text(encoding="utf-8")
+    assert (
+        sum(
+            line.startswith("ORDEN ")
+            and " reset-watch " in line
+            and line.endswith(" rc=9")
+            for line in data.splitlines()
+        )
+        == 1
+    ), "f-05 fichero: " + data
+    assert [
+        item for item in receipt["ordenes"] if item["nombre"] == "account_cycle.py"
+    ] == [{"nombre": "account_cycle.py", "estado": "ejecutada", "rc": 9}], (
+        "f-05 recibo: " + str(receipt["ordenes"])
+    )
+    assert any(
+        line.startswith("account_cycle.py rc 9 ") for line in world.output.splitlines()
+    ), "f-05 pantalla: " + world.output
+
+
+def _394f_cabecera_ajena(world: Mundo) -> None:
+    """Replace only the coordinator header thread while preserving step zero.
+
+    Before: the coordinator heartbeat has a canonical header and identity.
+    During: change the first header occurrence of the own thread value.
+    After: the identity parser still reports the original step-zero thread.
+    """
+    path = world.latidos["coordinadora"]
+    text = path.read_text(encoding="utf-8")
+    header = next(
+        line
+        for line in text.splitlines(keepends=True)
+        if "Marcadores declarados:" in line
+    )
+    needle = "{{HILO_PROPIO}}" if "{{HILO_PROPIO}}" in header else HANDLES["CO-901"]
+    changed = header.replace(needle, "mcp:launch:otro-hilo", 1)
+    assert changed != header
+    path.write_text(text.replace(header, changed, 1), encoding="utf-8")
+    identity = tick_latido._identity(path.read_text(encoding="utf-8"), "coordinadora")
+    assert identity["hilo"] == HANDLES["CO-901"]
+
+
+def test_394f_hilo_distinto(tmp_path, monkeypatch) -> None:
+    """Before: the header thread differs from step zero. During: run a valid REARMAR response. After: the mismatch is explicit and rc two."""
+    world = Mundo(tmp_path, monkeypatch)
+    monitor = _394f_monitor(tmp_path, False)
+    world.render(
+        "coordinadora", 15, True, cupo_extra=" --monitor " + monitor.as_posix()
+    )
+    _394f_cabecera_ajena(world)
+    world.responses["account_cycle"] = _394f_response(
+        resolucion="REARMAR",
+        run_at_propuesto_utc="2027-01-02T09:31:00.500000Z",
+        ventana_disparo="semanal",
+        once={"task_id": "tarea-vieja-7"},
+    )
+    rc = world.tick()
+    threads = [
+        view[view.index("--thread-id") + 1]
+        for view in world.views
+        if world.key(view) == "account_cycle"
+    ]
+    assert threads == [HANDLES["CO-901"]], "f-01 paso cero: " + str(threads)
+    assert not any(
+        line.startswith(("TAREA latido-reset", "AVISO latido-reset"))
+        for line in world.output.splitlines()
+    ), "f-01 sin tarea: " + world.output
+    assert (
+        world.output.splitlines().count(
+            "NO_MEDIDO latido-reset hilo distinto en la cabecera"
+        )
+        == 1
+    ), "f-01 lo dice: " + world.output
+    assert rc == 2, "f-01 rc 2: " + world.output
+
+
+def test_394f_plantilla(tmp_path, monkeypatch) -> None:
+    """Before: the engine template has the new step-seven sentence. During: inspect both rendered roles. After: the sentence is present once."""
+    template = (ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md").read_text(
+        encoding="utf-8"
+    )
+    phrase = (
+        "Si el tick saca "
+        + chr(96)
+        + "TAREA latido-reset"
+        + chr(96)
+        + ", crea o cambia esa tarea puntual en este hilo con su titulo, hora y texto literales; "
+        + "no uses los bloques LATIDO_RESET. Al relevar, la saliente borra la suya. Fondo: "
+        + "\u00abAviso programado de retorno de cuenta\u00bb, "
+        + chr(96)
+        + "docs/protocol/ciclo_cuentas_madre_hija.md"
+        + chr(96)
+        + "."
+    )
+    assert template.count(phrase) == 1, "f-06 frase: " + str(template.count(phrase))
+    assert "asegura el aviso puntual" not in template, "f-06 vieja: " + template
+    world = Mundo(tmp_path, monkeypatch)
+    for role in ("coordinadora", "supervisora"):
+        rendered = world.latidos[role].read_text(encoding="utf-8")
+        assert rendered.count(phrase) == 1, "f-06 puestos: " + role
+
+
+def _394f_filas(world: Mundo) -> list[tuple]:
+    """Read all synthetic scheduled-task rows without changing the database.
+
+    Before: `world` owns the temporary SQLite store.
+    During: query rows in stable task-id order and close the connection.
+    After: return the complete row snapshot.
+    """
+    connection = sqlite3.connect(world.db)
+    result = connection.execute(
+        "SELECT * FROM scheduled_tasks ORDER BY task_id"
+    ).fetchall()
+    connection.close()
+    return result
+
+
+def test_394f_t3_intacto(tmp_path, monkeypatch) -> None:
+    """Before: scheduled_tasks is captured. During: ARMAR and REARMAR ticks run. After: the control stays green also without the change and rows remain identical."""
+    world = Mundo(tmp_path, monkeypatch)
+    before = _394f_filas(world)
+    for role in ("coordinadora", "supervisora"):
+        world.responses["account_cycle"] = _394f_response()
+        world.tick(role)
+        world.responses["account_cycle"] = _394f_response(
+            resolucion="REARMAR",
+            ventana_disparo="semanal",
+            run_at_propuesto_utc="2027-01-02T09:31:00.500000Z",
+            once={"task_id": "tarea-vieja-7"},
+        )
+        world.tick(role)
+    assert _394f_filas(world) == before, "f-03 t3: SQLite rows changed"
 
 
 @pytest.mark.parametrize("role", ["coordinadora", "supervisora"])

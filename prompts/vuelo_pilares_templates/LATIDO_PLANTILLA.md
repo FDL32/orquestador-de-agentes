@@ -29,7 +29,7 @@
 
 7. Mide cupo y cuenta con `{{COMANDO_CUPO_OPCIONAL}}`. Si queda vacío o no
    hay proveedor configurado, declara «NO MEDIDO» con aviso: nunca verde
-   silencioso. Con IM o TR en refugio, asegura el aviso puntual: «Aviso programado de retorno de cuenta», `docs/protocol/ciclo_cuentas_madre_hija.md`.
+   silencioso. Si el tick saca `TAREA latido-reset`, crea o cambia esa tarea puntual en este hilo con su titulo, hora y texto literales; no uses los bloques LATIDO_RESET. Al relevar, la saliente borra la suya. Fondo: «Aviso programado de retorno de cuenta», `docs/protocol/ciclo_cuentas_madre_hija.md`.
 
 8. En los envíos usa prefijo `mcp:`, modo queue y comprueba la entrega.
 
