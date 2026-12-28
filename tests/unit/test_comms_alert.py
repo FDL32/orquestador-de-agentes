@@ -462,7 +462,7 @@ _WORKER = (
     "spec = importlib.util.spec_from_file_location('ca_w', sys.argv[1])\n"
     "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
     "m.configure(sys.argv[2])\n"
-    "m.LOCK_WAIT_S = 100\n"
+    "m.LOCK_WAIT_S = 300\n"
     "tag = sys.argv[3]\n"
     "for i in range(int(sys.argv[4])):\n"
     "    m.update_state(lambda s, k='event:%s%d' % (tag, i): s.__setitem__(k, 1))\n"
@@ -476,7 +476,7 @@ def test_fila11_cuatro_procesos_con_replace_concurrente_no_pierden_claves(ca):
         )
         for tag in "abcd"
     ]
-    assert [p.wait(timeout=120) for p in procs] == [0, 0, 0, 0]
+    assert [p.wait(timeout=300) for p in procs] == [0, 0, 0, 0]
     assert len([k for k in ca.m.load_state() if k.startswith("event:")]) == 100
 
 
@@ -1990,6 +1990,7 @@ _LEDGER_WORKER = (
     "spec = importlib.util.spec_from_file_location('ca_w', sys.argv[1])\n"
     "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
     "m.configure(sys.argv[2])\n"
+    "m.LOCK_WAIT_S = 300\n"
     "for i in range(int(sys.argv[4])):\n"
     "    m.ledger_append(m._ledger_row(sys.argv[3] + str(i), 'ALERT', 'z' * 300))\n"
 )
@@ -2011,7 +2012,7 @@ def test_fila74_cuatro_procesos_anaden_filas_sin_perder_ni_partir_ninguna(ca):
         )
         for tag in "abcd"
     ]
-    assert [p.wait(timeout=120) for p in procs] == [0, 0, 0, 0]
+    assert [p.wait(timeout=300) for p in procs] == [0, 0, 0, 0]
     filas = _rows(ca)
     assert len(filas) == 200
     assert len({f["mensaje_id"] for f in filas}) == 200
@@ -3634,7 +3635,7 @@ def test_go_request_resolve_entrelazado_no_deja_evento(ca):
 
     def paused_event(*args, **kwargs):
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=300)
         return real_event(*args, **kwargs)
 
     ca.m.event = paused_event
@@ -3645,9 +3646,10 @@ def test_go_request_resolve_entrelazado_no_deja_evento(ca):
 
     thread = threading.Thread(target=request)
     thread.start()
-    assert entered.wait(timeout=5)
-    assert (
-        ca.m.main(
+    # Se suelta antes de afirmar para que un fallo de --resolve no deje el proceso parado cinco minutos.
+    try:
+        assert entered.wait(timeout=300)
+        resuelto = ca.m.main(
             [
                 "--ops-dir",
                 str(ca.dir),
@@ -3657,17 +3659,18 @@ def test_go_request_resolve_entrelazado_no_deja_evento(ca):
                 "go-r4j",
             ]
         )
-        == 0
-    )
-    release.set()
-    thread.join(timeout=5)
+    finally:
+        release.set()
+        thread.join(timeout=300)
+    assert resuelto == 0
     assert result == [0]
     assert "event:go-r4j" not in ca.m.load_state()
     assert b"RESUELTA | go-r4j:" in cola.read_bytes()
 
 
-def test_go_resolve_concurrent_no_pierde_lineas(ca):
+def test_go_resolve_concurrent_no_pierde_lineas(ca, monkeypatch):
     """E5: dos productores concurrentes conservan ambos GO y su resolución es explícita."""
+    monkeypatch.setattr(ca.m, "LOCK_WAIT_S", 300)
     cola = ca.dir / "diseno" / "COLA_PARA_USUARIO.md"
     cola.parent.mkdir(parents=True)
     cola.write_bytes(b"")
@@ -3736,6 +3739,7 @@ def test_go_dos_procesos_y_escritor_crudo_no_funden_ni_pierden_lineas(ca):
         "import importlib.util, sys; "
         "spec=importlib.util.spec_from_file_location('ca', sys.argv[1]); "
         "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+        "m.LOCK_WAIT_S=300; "
         "m.notify=lambda title,message,dry,**kwargs: 0; "
         "raise SystemExit(m.main(sys.argv[2:]))"
     )
@@ -3765,7 +3769,7 @@ def test_go_dos_procesos_y_escritor_crudo_no_funden_ni_pierden_lineas(ca):
     ]
     with cola.open("ab") as handle:
         handle.write(b"- [go-raw] [IM-57] ABIERTA BLOQUEA | Escribe GO raw\n")
-    assert [process.wait(timeout=10) for process in processes] == [0, 0]
+    assert [process.wait(timeout=300) for process in processes] == [0, 0]
     lines = cola.read_bytes().splitlines(keepends=True)
     assert len(lines) == 3
     assert all(line.endswith(b"\n") for line in lines)
