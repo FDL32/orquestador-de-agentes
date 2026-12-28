@@ -97,6 +97,9 @@ _UUID36_RE = re.compile(
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _SHA12_RE = re.compile(r"^[0-9a-f]{12}$")
+# Las ramas se quedan sueltas: git carga packed-refs entero una vez por cada
+# carpeta de trabajo cuya rama este SOLO ahi (WOT-2026-480k).
+_PACK_REFS_ARGS = ("pack-refs", "--all", "--exclude", "refs/heads/*", "--auto")
 _SHA_FULL_RE = re.compile(r"^[0-9a-f]{40}$")
 _CANONICAL_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 _EDGE_WS = " \t\r\n\f\v\u00a0"
@@ -2548,15 +2551,16 @@ def _range_commit_count(
     """Fetch, ancestro, conteo del rango y SHA esperado del remoto/rama.
 
     Before: runner de git y remoto/rama.
-    During: intenta `git pack-refs --all --auto` sin bloquear el flujo si
-        falla, despues ejecuta `git fetch --prune`, resuelve
+    During: empaqueta las referencias sueltas menos las ramas
+        (`_PACK_REFS_ARGS`) sin bloquear el flujo si falla, despues ejecuta
+        `git fetch --prune`, resuelve
         `<remote>/<branch>` y guarda su SHA completo (base esperada para
         `--force-with-lease`), comprueba ancestro y cuenta `remoto/rama..HEAD`.
     After: (count, remote_sha, None) o (0, remote_sha, motivo). Un fallo de
         empaquetado solo deja un aviso; los demas fallos de infraestructura
         elevan InfraError `git-*`.
     """
-    rc, _out, err = run(["pack-refs", "--all", "--auto"])
+    rc, _out, err = run(list(_PACK_REFS_ARGS))
     if rc != 0:
         reason = " ".join(err.split())[:300]
         print(

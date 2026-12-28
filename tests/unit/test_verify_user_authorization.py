@@ -3386,7 +3386,7 @@ def _fake_cli_git_runner(context, reconciliation_state):
     static = {
         ("rev-parse", "--is-inside-work-tree"): (0, "true\n", ""),
         ("rev-parse", "HEAD"): (0, f"{context.full_sha}\n", ""),
-        ("pack-refs", "--all", "--auto"): (0, "", ""),
+        ("pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"): (0, "", ""),
         ("fetch", "--prune", context.remote): (0, "", ""),
         ("rev-parse", "--verify", "origin/main^{commit}"): (
             0,
@@ -4874,14 +4874,14 @@ def test_582d_p01_loose_refs_end_up_packed(tmp_path) -> None:
     root, _bare = make_git_repo(tmp_path)
     head = advance(root)
     probe = subprocess.run(
-        ["git", "pack-refs", "--all", "--auto"],
+        ["git", "pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"],
         cwd=str(root),
         capture_output=True,
         text=True,
         encoding="utf-8",
     )
     if probe.returncode == 129:
-        pytest.skip("git no acepta pack-refs --auto")
+        pytest.skip("git no acepta pack-refs --exclude --auto")
     assert probe.returncode == 0, probe.stderr
     commands = "".join(
         f"create refs/sueltas/{index:03d} {head}\n" for index in range(200)
@@ -4929,7 +4929,7 @@ def test_582d_p02_failed_packing_stops_nothing(tmp_path, capsys) -> None:
     default_runner = vua._default_git_runner(root)
 
     def failing_runner(args):
-        if tuple(args) == ("pack-refs", "--all", "--auto"):
+        if tuple(args) == ("pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"):
             return 1, "", "fatal: cerrojo\nocupado\n\nmas detalle\n"
         return default_runner(args)
 
@@ -4965,11 +4965,66 @@ def test_582d_p03_packing_runs_right_before_fetch(tmp_path) -> None:
 
     assert context is not None
     assert reason is None
-    pack = ["pack-refs", "--all", "--auto"]
+    pack = ["pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"]
     fetch = ["fetch", "--prune", "origin"]
     assert calls.count(pack) == 1
     assert calls.count(fetch) == 1
     assert calls[calls.index(pack) + 1] == fetch
+
+
+def test_480k_branches_stay_loose_while_the_rest_is_packed(tmp_path) -> None:
+    """DoD k-01: con sueltas de sobra se empaqueta todo menos las ramas."""
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    probe = subprocess.run(
+        ["git", "pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"],
+        cwd=str(root),
+        capture_output=True,
+    )
+    if probe.returncode == 129:
+        pytest.skip("git no acepta pack-refs --exclude --auto")
+    names = [f"refs/heads/flight/r{index:03d}" for index in range(200)]
+    names += [f"refs/t3/x/{index:03d}" for index in range(200)]
+    commands = "".join(f"create {name} {head}\n" for name in names)
+    subprocess.run(
+        ["git", "update-ref", "--stdin"],
+        cwd=str(root),
+        input=commands.encode("ascii"),
+        check=True,
+    )
+    before = _git(root, "for-each-ref").stdout
+
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+
+    assert reason is None
+    assert context is not None
+    git_dir = root / ".git"
+    assert [name for name in names if (git_dir / name).is_file()] == names[:200]
+    packed = (git_dir / "packed-refs").read_text(encoding="utf-8")
+    assert "refs/heads/" not in packed
+    assert packed.count(" refs/t3/x/") == 200
+    assert _git(root, "for-each-ref").stdout == before
+
+
+def test_480k_loose_branches_alone_do_not_trigger_packing(tmp_path) -> None:
+    """DoD k-02: las ramas sueltas no cuentan para el umbral de --auto."""
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    commands = "".join(
+        f"create refs/heads/flight/r{index:03d} {head}\n" for index in range(200)
+    )
+    subprocess.run(
+        ["git", "update-ref", "--stdin"],
+        cwd=str(root),
+        input=commands.encode("ascii"),
+        check=True,
+    )
+
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+
+    assert reason is None
+    assert context is not None
+    assert (root / ".git" / "refs" / "remotes" / "origin" / "main").is_file()
 
 
 def _write_582e_close(
