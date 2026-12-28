@@ -217,6 +217,7 @@ QUOTA_READ_MAX = 4096
 DIAG_TICKS = 2
 URGENTE_TICKS = 4
 TICK_GAP_MAX_MIN = 30
+CUPO_HECHO_DIAS = 8
 COLA_TICK_MIN_SEPARATION_S = 60
 VIGILANCE_PERIOD_S = 10 * 60
 WATCHDOG_STATE_NAME = "watchdog_state.json"
@@ -6109,6 +6110,111 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
     return found
 
 
+def _im_tr_run_usage_limit(connection, run_id):
+    """Read whether one failed run was cut by the account usage limit.
+
+    Before: ``connection`` is the read-only store with the turn-items table.
+    During: read only the ``error`` items of ``run_id``.
+    After: return ``(True, reset text or None)`` for a usage-limit failure and
+        ``(False, None)`` otherwise; an unreadable payload raises ``ValueError``.
+    """
+    for (raw,) in connection.execute(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+        "WHERE run_id = ? AND type = 'error'",
+        (run_id,),
+    ):
+        payload = json.loads(raw)
+        failure = payload.get("failure") if isinstance(payload, dict) else None
+        if isinstance(failure, dict) and failure.get("class") == "usage_limit":
+            reset = failure.get("resetAt")
+            return True, reset if isinstance(reset, str) and reset.strip() else None
+    return False, None
+
+
+def _im_tr_cupo_findings(facts, shouted, now):
+    """Build one finding per account and reset time, URGENTE only the first time.
+
+    Before: ``facts`` maps ``(account, reset text or None)`` to session codes and
+        ``shouted`` maps the keys already sent as URGENTE to their last time.
+    During: a fact without reset time gets a key of its own for this tick.
+    After: return the findings; ``shouted`` includes their keys.
+    """
+    found = []
+    for (account, reset), codes in sorted(
+        facts.items(), key=lambda item: (item[0][0], item[0][1] or "")
+    ):
+        mark = reset or f"sin-hora-{int(now)}"
+        key = "im-tr-parado-cupo-" + re.sub(r"[^A-Za-z0-9]+", "-", f"{account}-{mark}")
+        found.append(
+            (
+                key,
+                "AVISO" if key in shouted else "URGENTE",
+                f"IM/TR caidas por cupo agotado en {account}: "
+                f"{', '.join(sorted(codes))}; se repone: {reset or 'sin hora'}",
+            )
+        )
+        shouted[key] = now
+    return found
+
+
+def _im_tr_cupo(connection, watched, latest, st, now):
+    """Group the runs of ACTIVE IM/TR sessions cut by the usage limit.
+
+    Before: ``watched`` holds the ``(code, thread_id)`` pairs still unsettled,
+        ``latest`` the last run of each thread and ``st`` the heartbeat state.
+    During: read the failed runs finished since the previous tick (never less
+        than ``TICK_GAP_MAX_MIN``) plus a failed last run, skip the ones already
+        reported, and group the rest by account and reset time.
+    After: return the findings, the threads whose last run is one of those cuts,
+        and the state to save; ``st`` is not modified here. A missing table or
+        column propagates ``sqlite3.Error``: the caller reports it as blind.
+    """
+    previous = st.get("im_tr_cupo_tick")
+    since = now - TICK_GAP_MAX_MIN * 60
+    if isinstance(previous, (int, float)) and not isinstance(previous, bool):
+        since = min(since, previous)
+    # An entry outlives its session leaving ``watched``: resuming must not repeat it.
+    reported = {
+        run_id: ts
+        for run_id, ts in (st.get("im_tr_cupo_runs") or {}).items()
+        if ts >= since
+    }
+    shouted = {
+        key: ts
+        for key, ts in (st.get("im_tr_cupo_hechos") or {}).items()
+        if now - ts < CUPO_HECHO_DIAS * 86400
+    }
+    current, cut_last, facts = {}, set(), {}
+    for code, thread_id in watched:
+        for run_id, account, completed_at, ordinal in connection.execute(
+            "SELECT run_id, provider_instance_id, completed_at, ordinal "
+            "FROM orchestration_v2_projection_runs "
+            "WHERE thread_id = ? AND lower(status) = 'failed'",
+            (thread_id,),
+        ):
+            is_last = int(ordinal) == latest[thread_id][0]
+            ended = _im_tr_started(completed_at)
+            recent = ended is not None and ended.timestamp() >= since
+            if not (recent or is_last):
+                continue
+            cut, reset = _im_tr_run_usage_limit(connection, run_id)
+            if not cut:
+                continue
+            if is_last:
+                cut_last.add(thread_id)
+            if not recent and ended is not None:
+                continue
+            current[run_id] = now
+            if run_id not in reported:
+                facts.setdefault((str(account), reset), set()).add(code)
+    found = _im_tr_cupo_findings(facts, shouted, now)
+    state = {
+        "im_tr_cupo_runs": {**reported, **current},
+        "im_tr_cupo_hechos": shouted,
+    }
+    return found, cut_last, state
+
+
 def check_im_tr_parado(out, st):  # noqa: C901
     """Detect active IM/TR threads whose latest turn ended without live work.
 
@@ -6116,8 +6222,10 @@ def check_im_tr_parado(out, st):  # noqa: C901
         read-only projection store; ``st`` contains per-thread heartbeat state.
     During: validate the registry/store schemas, cross latest runs with pending
         requests and subagent latest runs, then apply contiguous tick thresholds.
-    After: return one finding per stalled thread, or one observable fail-closed
-        finding when an active IM/TR cannot be measured.
+        A run cut by the usage limit is reported once per account and reset time,
+        also with live children or a pending request.
+    After: return one finding per stalled thread and one per usage-limit cut, or
+        one observable fail-closed finding when an active IM/TR cannot be measured.
     """
 
     def blind(cause):
@@ -6183,6 +6291,7 @@ def check_im_tr_parado(out, st):  # noqa: C901
         if settlement_connection is not None:
             settlement_connection.close()
 
+    now = time.time()
     connection = None
     try:
         connection = sqlite3.connect(f"file:{CFG.store}?mode=ro", uri=True, timeout=5.0)
@@ -6225,6 +6334,7 @@ def check_im_tr_parado(out, st):  # noqa: C901
                     f"store-schema-missing-column:{table}:{sorted(missing)[0]}"
                 )
         latest = {}
+        failed_threads = set()
         for row in connection.execute(
             "SELECT thread_id, status, ordinal FROM orchestration_v2_projection_runs"
         ):
@@ -6239,6 +6349,8 @@ def check_im_tr_parado(out, st):  # noqa: C901
             if isinstance(ordinal, float) and not ordinal.is_integer():
                 raise ValueError("ordinal de run ilegible")
             ordinal = int(ordinal)
+            if status.casefold() == "failed":
+                failed_threads.add(thread_id)
             if thread_id not in latest or ordinal > latest[thread_id][0]:
                 latest[thread_id] = (ordinal, status.casefold())
         pending = {
@@ -6265,6 +6377,12 @@ def check_im_tr_parado(out, st):  # noqa: C901
             child_statuses[child] = status.casefold()
             if parent in children:
                 children[parent].add(child)
+        watched = [
+            pair
+            for pair in active
+            if pair[1] not in settled_threads and pair[1] in failed_threads
+        ]
+        found, cut_last, cupo_state = _im_tr_cupo(connection, watched, latest, st, now)
     except (
         OSError,
         sqlite3.Error,
@@ -6278,8 +6396,8 @@ def check_im_tr_parado(out, st):  # noqa: C901
         if connection is not None:
             connection.close()
 
-    found = []
-    now = time.time()
+    st.update(cupo_state)
+    st["im_tr_cupo_tick"] = now
     for code, thread_id in active:
         if thread_id in settled_threads:
             st[f"im_tr_parado_ticks_{thread_id}"] = 0
@@ -6294,7 +6412,7 @@ def check_im_tr_parado(out, st):  # noqa: C901
         if (
             run_status not in CO_TERMINAL_RUNS
             or thread_id in pending
-            or child_in_flight
+            or (child_in_flight and (run_status != "failed" or thread_id in cut_last))
         ):
             st[f"im_tr_parado_ticks_{thread_id}"] = 0
             st.pop(f"im_tr_parado_last_ts_{thread_id}", None)
@@ -6310,7 +6428,8 @@ def check_im_tr_parado(out, st):  # noqa: C901
         st[tick_key] = ticks
         st[last_key] = now
         if run_status == "failed" or ticks >= DIAG_TICKS:
-            level = "URGENTE" if ticks >= URGENTE_TICKS else "AVISO"
+            urgent = ticks >= URGENTE_TICKS and thread_id not in cut_last
+            level = "URGENTE" if urgent else "AVISO"
             found.append(
                 (
                     f"im-tr-parado-{code}",

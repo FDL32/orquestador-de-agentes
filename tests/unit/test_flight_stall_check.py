@@ -6844,7 +6844,12 @@ def _im_tr_store(
     )
     connection.execute(
         "CREATE TABLE orchestration_v2_projection_runs ("
-        "thread_id TEXT, status TEXT, ordinal INTEGER, completed_at TEXT)"
+        "thread_id TEXT, status TEXT, ordinal INTEGER, completed_at TEXT, "
+        "run_id TEXT, provider_instance_id TEXT)"
+    )
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_turn_items ("
+        "run_id TEXT, type TEXT, ordinal INTEGER, payload_json TEXT)"
     )
     connection.execute(
         "CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT)"
@@ -6884,8 +6889,8 @@ def _im_tr_store(
         else:
             thread_id, status, ordinal, completed_at = run
         connection.execute(
-            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)",
-            (thread_id, status, ordinal, completed_at),
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, NULL)",
+            (thread_id, status, ordinal, completed_at, f"run:{thread_id}:{ordinal}"),
         )
     provider_rows = provider_rows or {}
     for row in rows:
@@ -11779,9 +11784,10 @@ def _im_tr_parado_fixture(
     connection = sqlite3.connect(db)
     connection.executescript(
         "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, payload_json TEXT);"
-        "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, ordinal INTEGER);"
+        "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, ordinal INTEGER, run_id TEXT, provider_instance_id TEXT, completed_at TEXT);"
         "CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, origin TEXT, status TEXT, completion_delivery_state TEXT);"
         "CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT);"
+        "CREATE TABLE orchestration_v2_projection_turn_items (run_id TEXT, type TEXT, ordinal INTEGER, payload_json TEXT);"
     )
     payload = json.dumps({"lineage": {"parentThreadId": "im:184"}})
     connection.execute(
@@ -11789,8 +11795,8 @@ def _im_tr_parado_fixture(
         ("im:184", payload),
     )
     connection.execute(
-        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
-        ("im:184", run_status),
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, ?, NULL, NULL)",
+        ("im:184", run_status, "run:im:184:1"),
     )
     if child_status is not None:
         connection.execute(
@@ -11799,8 +11805,8 @@ def _im_tr_parado_fixture(
         )
         if child_run_status is not None:
             connection.execute(
-                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
-                ("child:184", child_run_status),
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1, ?, NULL, NULL)",
+                ("child:184", child_run_status, "run:child:184:1"),
             )
         connection.execute(
             "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, NULL)",
@@ -11932,6 +11938,818 @@ def test_im_tr_parado_sano_no_cambia_y_self_check(box, monkeypatch):
     assert box.m.check_im_tr_parado({}, {}) == []
     assert "im-tr-parado" in box.m.DETECTOR_NAMES
     assert box.tick("--self-check", ops=False).rc == 0
+
+
+_184L_T0 = 1_800_000_000.0
+_184L_A = "claudeAgent"
+_184L_B = "claudeAgent_alvarovans"
+_184L_H = "2027-01-15T14:00:00.000Z"
+_184L_CUPO = {"failure": {"class": "usage_limit", "message": "x", "resetAt": _184L_H}}
+_184L_SIN = {"failure": {"class": "usage_limit", "message": "x", "resetAt": None}}
+_184L_OTRA = {"failure": {"class": "provider_error", "message": "x"}}
+_184L_K = "im-tr-parado-cupo-claudeAgent-2027-01-15T14-00-00-000Z"
+_184L_KB = "im-tr-parado-cupo-claudeAgent-alvarovans-2027-01-15T14-00-00-000Z"
+_184L_S0 = "im-tr-parado-cupo-claudeAgent-sin-hora-1800000000"
+_184L_S600 = "im-tr-parado-cupo-claudeAgent-sin-hora-1800000600"
+
+
+def _184l_iso(seconds):
+    """Before: receive a Unix timestamp from the toy heartbeat clock.
+    During: convert it to the UTC representation stored by the projection.
+    After: return the timestamp as an ISO string with a trailing ``Z``.
+    """
+    return (
+        dt.datetime.fromtimestamp(seconds, dt.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def _184l_tick(
+    box,
+    sessions,
+    runs,
+    state,
+    seconds,
+    *,
+    child_statuses=(),
+    pending=(),
+    turn_items=True,
+    run_columns=True,
+    settled=(),
+):
+    """Before: receive one complete toy projection and heartbeat state.
+    During: rebuild the store, call the detector directly, and round-trip state.
+    After: return the detector findings while preserving state for the next tick.
+    """
+    db = box.root / "im-tr-parado-184l.sqlite"
+    db.unlink(missing_ok=True)
+    connection = sqlite3.connect(db)
+    runs_schema = (
+        "thread_id TEXT, status TEXT, ordinal INTEGER, run_id TEXT, "
+        "provider_instance_id TEXT, completed_at TEXT"
+        if run_columns
+        else "thread_id TEXT, status TEXT, ordinal INTEGER"
+    )
+    connection.executescript(
+        "CREATE TABLE orchestration_v2_projection_threads "
+        "(thread_id TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT);"
+        f"CREATE TABLE orchestration_v2_projection_runs ({runs_schema});"
+        "CREATE TABLE orchestration_v2_projection_subagents "
+        "(thread_id TEXT, child_thread_id TEXT, origin TEXT, status TEXT, "
+        "completion_delivery_state TEXT);"
+        "CREATE TABLE orchestration_v2_projection_runtime_requests "
+        "(thread_id TEXT, status TEXT, resolved_at TEXT);"
+    )
+    if turn_items:
+        connection.execute(
+            "CREATE TABLE orchestration_v2_projection_turn_items "
+            "(run_id TEXT, type TEXT, ordinal INTEGER, payload_json TEXT)"
+        )
+    for code in sessions:
+        payload = {"settledAt": "2027-01-01T00:00:00Z"} if code in settled else {}
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?, NULL)",
+            (f"t:{code}", json.dumps(payload)),
+        )
+    for code, ordinal, status, account, completed_at, error in runs:
+        run_id = f"r:{code}:{ordinal}"
+        if run_columns:
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    f"t:{code}",
+                    status,
+                    ordinal,
+                    run_id,
+                    account,
+                    _184l_iso(completed_at) if completed_at is not None else None,
+                ),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?)",
+                (f"t:{code}", status, ordinal),
+            )
+        if error is not None and turn_items:
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items "
+                "VALUES (?, 'error', 1, ?)",
+                (run_id, json.dumps(error)),
+            )
+    for code, status in child_statuses:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES "
+            "(?, ?, 'app_owned', ?, NULL)",
+            (f"t:{code}", f"h:{code}", status),
+        )
+    for code in pending:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests "
+            "VALUES (?, 'pending', NULL)",
+            (f"t:{code}",),
+        )
+    connection.commit()
+    connection.close()
+    registry = box.flight / "im-tr-parado-184l-registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "code": code,
+                        "role": "implantacion",
+                        "status": status,
+                        "threadId": f"t:{code}",
+                    }
+                    for code, status in sessions.items()
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    box.m.CFG = types.SimpleNamespace(store=db, registry=registry)
+    box.clock.now = _184L_T0 + seconds
+    found = box.m.check_im_tr_parado({}, state)
+    carried = json.loads(json.dumps(state))
+    state.clear()
+    state.update(carried)
+    return found
+
+
+def _184l_pairs(found):
+    """Before: receive detector findings containing keys and levels.
+    During: discard finding text while retaining output order and severity.
+    After: return the pairs used by the parametrized acceptance cases.
+    """
+    return [(key, level) for key, level, _text in found]
+
+
+def _184l_texts(found):
+    """Before: receive detector findings from one toy heartbeat tick.
+    During: select quota findings and collect their complete message text.
+    After: return quota texts in detector order.
+    """
+    return [text for key, _level, text in found if key.startswith("im-tr-parado-cupo-")]
+
+
+def _184l_sigue(box, monkeypatch, ticks):
+    """Before: receive the complete ordered toy-heartbeat timeline.
+    During: set the clock and rebuild the projection for every direct detector call.
+    After: return all finding pairs per tick and all quota texts in order.
+    """
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state = {}
+    avisos = []
+    textos = []
+    for tick in ticks:
+        found = _184l_tick(
+            box,
+            tick["sessions"],
+            tick["runs"],
+            state,
+            tick["seconds"],
+            child_statuses=tick.get("child_statuses", ()),
+            pending=tick.get("pending", ()),
+            turn_items=tick.get("turn_items", True),
+            run_columns=tick.get("run_columns", True),
+            settled=tick.get("settled", ()),
+        )
+        avisos.append(_184l_pairs(found))
+        textos.extend(_184l_texts(found))
+    return avisos, textos
+
+
+@pytest.mark.parametrize(
+    "caso, ticks, esperado, textos_esperados",
+    [
+        (
+            "hijo_vivo",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                    "child_statuses": (("IM-1-1", "running"),),
+                }
+            ],
+            [[(_184L_K, "URGENTE")]],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1; se repone: 2027-01-15T14:00:00.000Z"
+            ],
+        ),
+        (
+            "peticion_pendiente",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                    "pending": ("IM-1-1",),
+                }
+            ],
+            [[(_184L_K, "URGENTE")]],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1; se repone: 2027-01-15T14:00:00.000Z"
+            ],
+        ),
+        (
+            "sin_ninguno",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                }
+            ],
+            [[(_184L_K, "URGENTE"), ("im-tr-parado-IM-1-1", "AVISO")]],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1; se repone: 2027-01-15T14:00:00.000Z"
+            ],
+        ),
+    ],
+    ids=["hijo_vivo", "peticion_pendiente", "sin_ninguno"],
+)
+def test_184l_e01_caida_por_cupo_sale_siempre(
+    box, monkeypatch, caso, ticks, esperado, textos_esperados
+) -> None:
+    """Before: select a quota failure with optional live work around it.
+    During: run one direct heartbeat tick for each e-01 situation.
+    After: verify the quota alert, normal line, and complete reset text.
+    """
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    avisos, textos = _184l_sigue(box, monkeypatch, ticks)
+    assert avisos == esperado, f"e-01 {caso}: avisos={avisos!r}"
+    assert textos == textos_esperados, f"e-01 {caso}: textos={textos!r}"
+
+
+@pytest.mark.parametrize(
+    "caso, ticks, esperado",
+    [
+        (
+            "hijo_vivo",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_OTRA)
+                    ],
+                    "child_statuses": (("IM-1-1", "running"),),
+                }
+            ],
+            [[("im-tr-parado-IM-1-1", "AVISO")]],
+        ),
+        (
+            "seis_ticks",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_OTRA)
+                    ],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_OTRA)
+                    ],
+                },
+                {
+                    "seconds": 1200,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_OTRA)
+                    ],
+                },
+                {
+                    "seconds": 1800,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_OTRA)
+                    ],
+                },
+                {
+                    "seconds": 2400,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_OTRA)
+                    ],
+                },
+                {
+                    "seconds": 3000,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_OTRA)
+                    ],
+                },
+            ],
+            [
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "URGENTE")],
+                [("im-tr-parado-IM-1-1", "URGENTE")],
+                [("im-tr-parado-IM-1-1", "URGENTE")],
+            ],
+        ),
+    ],
+    ids=["hijo_vivo", "seis_ticks"],
+)
+def test_184l_e02_otra_causa_sigue_la_escalera(
+    box, monkeypatch, caso, ticks, esperado
+) -> None:
+    """Before: select a provider failure with or without a live child.
+    During: execute the requested one-tick or six-tick heartbeat sequence.
+    After: verify the ordinary notice escalation and absence of quota texts.
+    """
+    avisos, _textos = _184l_sigue(box, monkeypatch, ticks)
+    assert avisos == esperado, f"e-02 {caso}: avisos={avisos!r}"
+
+
+@pytest.mark.parametrize(
+    "caso, ticks, esperado",
+    [
+        (
+            "reanudada_primer_tick",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [("IM-1-1", 1, "running", _184L_A, None, None)],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 + 300, _184L_CUPO),
+                        ("IM-1-1", 2, "running", _184L_A, None, None),
+                    ],
+                },
+            ],
+            [[], [(_184L_K, "URGENTE")]],
+        ),
+        (
+            "reanudada_segundo_tick",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [("IM-1-1", 1, "running", _184L_A, None, None)],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 + 300, _184L_CUPO),
+                        ("IM-1-1", 2, "running", _184L_A, None, None),
+                    ],
+                },
+                {
+                    "seconds": 1200,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 + 300, _184L_CUPO),
+                        ("IM-1-1", 2, "running", _184L_A, None, None),
+                    ],
+                },
+            ],
+            [[], [(_184L_K, "URGENTE")], []],
+        ),
+        (
+            "contada_pausada_reanudada",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_SIN)
+                    ],
+                },
+                {
+                    "seconds": 300,
+                    "sessions": {"IM-1-1": "PAUSADA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_SIN),
+                        ("TR-2-1", 1, "running", _184L_A, None, None),
+                    ],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_SIN),
+                        ("IM-1-1", 2, "running", _184L_A, None, None),
+                    ],
+                },
+            ],
+            [[(_184L_S0, "URGENTE"), ("im-tr-parado-IM-1-1", "AVISO")], [], []],
+        ),
+        (
+            "latido_parado_dos_horas",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [("IM-1-1", 1, "running", _184L_A, None, None)],
+                },
+                {
+                    "seconds": 7200,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 + 600, _184L_CUPO),
+                        ("IM-1-1", 2, "running", _184L_A, None, None),
+                    ],
+                },
+            ],
+            [[], [(_184L_K, "URGENTE")]],
+        ),
+        (
+            "vieja_reanudada",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 86400, _184L_CUPO),
+                        ("IM-1-1", 2, "running", _184L_A, None, None),
+                    ],
+                }
+            ],
+            [[]],
+        ),
+        (
+            "vieja_sin_reanudar",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 86400, _184L_CUPO)
+                    ],
+                }
+            ],
+            [[("im-tr-parado-IM-1-1", "AVISO")]],
+        ),
+        (
+            "sin_fecha_de_fin",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [("IM-1-1", 1, "failed", _184L_A, None, _184L_CUPO)],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [("IM-1-1", 1, "failed", _184L_A, None, _184L_CUPO)],
+                },
+                {
+                    "seconds": 1200,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [("IM-1-1", 1, "failed", _184L_A, None, _184L_CUPO)],
+                },
+            ],
+            [
+                [(_184L_K, "URGENTE"), ("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+            ],
+        ),
+    ],
+    ids=[
+        "reanudada_primer_tick",
+        "reanudada_segundo_tick",
+        "contada_pausada_reanudada",
+        "latido_parado_dos_horas",
+        "vieja_reanudada",
+        "vieja_sin_reanudar",
+        "sin_fecha_de_fin",
+    ],
+)
+def test_184l_e03_caida_reanudada_sale_una_vez(
+    box, monkeypatch, caso, ticks, esperado
+) -> None:
+    """Before: select one reactivation, pause, old, or undated run timeline.
+    During: mount each tick afresh while carrying JSON-round-tripped state.
+    After: verify each quota run is reported once and old runs stay silent.
+    """
+    avisos, _textos = _184l_sigue(box, monkeypatch, ticks)
+    assert avisos == esperado, f"e-03 {caso}: avisos={avisos!r}"
+
+
+@pytest.mark.parametrize(
+    "caso, ticks, esperado, textos_esperados",
+    [
+        (
+            "misma_hora",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO),
+                        ("TR-2-1", 1, "failed", _184L_A, _184L_T0 - 50, _184L_CUPO),
+                    ],
+                }
+            ],
+            [
+                [
+                    (_184L_K, "URGENTE"),
+                    ("im-tr-parado-IM-1-1", "AVISO"),
+                    ("im-tr-parado-TR-2-1", "AVISO"),
+                ]
+            ],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1, TR-2-1; se repone: 2027-01-15T14:00:00.000Z"
+            ],
+        ),
+        (
+            "sin_hora",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_SIN),
+                        ("TR-2-1", 1, "failed", _184L_A, _184L_T0 - 50, _184L_SIN),
+                    ],
+                }
+            ],
+            [
+                [
+                    (_184L_S0, "URGENTE"),
+                    ("im-tr-parado-IM-1-1", "AVISO"),
+                    ("im-tr-parado-TR-2-1", "AVISO"),
+                ]
+            ],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1, TR-2-1; se repone: sin hora"
+            ],
+        ),
+        (
+            "dos_cuentas",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO),
+                        ("TR-2-1", 1, "failed", _184L_B, _184L_T0 - 50, _184L_CUPO),
+                    ],
+                }
+            ],
+            [
+                [
+                    (_184L_K, "URGENTE"),
+                    (_184L_KB, "URGENTE"),
+                    ("im-tr-parado-IM-1-1", "AVISO"),
+                    ("im-tr-parado-TR-2-1", "AVISO"),
+                ]
+            ],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1; se repone: 2027-01-15T14:00:00.000Z",
+                "IM/TR caidas por cupo agotado en claudeAgent_alvarovans: TR-2-1; se repone: 2027-01-15T14:00:00.000Z",
+            ],
+        ),
+    ],
+    ids=["misma_hora", "sin_hora", "dos_cuentas"],
+)
+def test_184l_e04_un_hallazgo_por_cuenta_y_hora(
+    box, monkeypatch, caso, ticks, esperado, textos_esperados
+) -> None:
+    """Before: select two active sessions with shared or distinct quota facts.
+    During: mount both failed runs in one direct heartbeat tick.
+    After: verify grouping by account and reset hour, including full texts.
+    """
+    avisos, textos = _184l_sigue(box, monkeypatch, ticks)
+    assert avisos == esperado, f"e-04 {caso}: avisos={avisos!r}"
+    assert textos == textos_esperados, f"e-04 {caso}: textos={textos!r}"
+
+
+@pytest.mark.parametrize(
+    "caso, ticks, esperado, textos_esperados",
+    [
+        (
+            "con_hora",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO),
+                        ("TR-2-1", 1, "running", _184L_A, None, None),
+                    ],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO),
+                        ("TR-2-1", 1, "failed", _184L_A, _184L_T0 + 300, _184L_CUPO),
+                    ],
+                },
+            ],
+            [
+                [(_184L_K, "URGENTE"), ("im-tr-parado-IM-1-1", "AVISO")],
+                [
+                    (_184L_K, "AVISO"),
+                    ("im-tr-parado-IM-1-1", "AVISO"),
+                    ("im-tr-parado-TR-2-1", "AVISO"),
+                ],
+            ],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1; se repone: 2027-01-15T14:00:00.000Z",
+                "IM/TR caidas por cupo agotado en claudeAgent: TR-2-1; se repone: 2027-01-15T14:00:00.000Z",
+            ],
+        ),
+        (
+            "sin_hora",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_SIN),
+                        ("TR-2-1", 1, "running", _184L_A, None, None),
+                    ],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_SIN),
+                        ("TR-2-1", 1, "failed", _184L_A, _184L_T0 + 300, _184L_SIN),
+                    ],
+                },
+            ],
+            [
+                [(_184L_S0, "URGENTE"), ("im-tr-parado-IM-1-1", "AVISO")],
+                [
+                    (_184L_S600, "URGENTE"),
+                    ("im-tr-parado-IM-1-1", "AVISO"),
+                    ("im-tr-parado-TR-2-1", "AVISO"),
+                ],
+            ],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1; se repone: sin hora",
+                "IM/TR caidas por cupo agotado en claudeAgent: TR-2-1; se repone: sin hora",
+            ],
+        ),
+        (
+            "seis_ticks",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                },
+                {
+                    "seconds": 600,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                },
+                {
+                    "seconds": 1200,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                },
+                {
+                    "seconds": 1800,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                },
+                {
+                    "seconds": 2400,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                },
+                {
+                    "seconds": 3000,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                },
+            ],
+            [
+                [(_184L_K, "URGENTE"), ("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+                [("im-tr-parado-IM-1-1", "AVISO")],
+            ],
+            [
+                "IM/TR caidas por cupo agotado en claudeAgent: IM-1-1; se repone: 2027-01-15T14:00:00.000Z"
+            ],
+        ),
+    ],
+    ids=["con_hora", "sin_hora", "seis_ticks"],
+)
+def test_184l_e05_un_hecho_no_vuelve_urgente(
+    box, monkeypatch, caso, ticks, esperado, textos_esperados
+) -> None:
+    """Before: select repeated same-fact, no-hour, or persistent quota failures.
+    During: execute the prescribed heartbeat ticks with carried detector state.
+    After: verify new facts alert once and old facts remain only AVISO.
+    """
+    avisos, textos = _184l_sigue(box, monkeypatch, ticks)
+    assert avisos == esperado, f"e-05 {caso}: avisos={avisos!r}"
+    assert textos == textos_esperados, f"e-05 {caso}: textos={textos!r}"
+
+
+@pytest.mark.parametrize(
+    "caso, ticks, esperado",
+    [
+        (
+            "sin_caidas_sin_tabla",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "completed", _184L_A, _184L_T0 - 60, None),
+                        ("IM-1-1", 2, "running", _184L_A, None, None),
+                    ],
+                    "turn_items": False,
+                    "run_columns": False,
+                }
+            ],
+            [[]],
+        ),
+        (
+            "caida_sin_tabla",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                    "turn_items": False,
+                }
+            ],
+            [[("im-tr-parado-ciego", "AVISO")]],
+        ),
+        (
+            "pausada",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "PAUSADA", "TR-2-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO),
+                        ("TR-2-1", 1, "running", _184L_A, None, None),
+                    ],
+                }
+            ],
+            [[]],
+        ),
+        (
+            "asentada",
+            [
+                {
+                    "seconds": 0,
+                    "sessions": {"IM-1-1": "ACTIVA"},
+                    "runs": [
+                        ("IM-1-1", 1, "failed", _184L_A, _184L_T0 - 60, _184L_CUPO)
+                    ],
+                    "settled": ("IM-1-1",),
+                }
+            ],
+            [[]],
+        ),
+    ],
+    ids=["sin_caidas_sin_tabla", "caida_sin_tabla", "pausada", "asentada"],
+)
+def test_184l_e10_sin_caidas_como_hoy_y_ciego_si_falta(
+    box, monkeypatch, caso, ticks, esperado
+) -> None:
+    """Before: select a missing schema, paused session, or settled session case.
+    During: run the detector directly against the corresponding toy projection.
+    After: verify healthy silence or the observable blind finding as specified.
+    """
+    avisos, _textos = _184l_sigue(box, monkeypatch, ticks)
+    assert avisos == esperado, f"e-10 {caso}: avisos={avisos!r}"
 
 
 def _wot146v_bind(box, monkeypatch):
