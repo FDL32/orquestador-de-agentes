@@ -19,6 +19,7 @@ sys.path.insert(
 )
 
 import claude_guard_entry as entry
+import pretooluse_memory_admit_notice as notice_module
 
 
 def _make_repo(tmp_path: Path, *, with_guard: bool, guard_exit: int = 7) -> Path:
@@ -948,3 +949,330 @@ class TestFilePathAwareRootSelection:
         sentinel = repo / "_cwd_seen.txt"
         assert sentinel.exists()
         assert Path(sentinel.read_text(encoding="utf-8")) == repo.resolve()
+
+
+# WOT-2026-216e
+
+
+def _make_216e_repo(tmp_path: Path, guard_exit: int = 0) -> tuple[Path, Path]:
+    """Create the isolated repo and private-memory config used by WOT-2026-216e.
+
+    Before: tmp_path is empty and guard_exit selects the toy guard result.
+    During: .claude, hooks, and cfg/projects/p/memory are created separately.
+    After: return (repo, private_memory_file) without touching real memory.
+    """
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    hooks = repo / ".agent" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "guard_paths.py").write_text(
+        "import sys\n"
+        "if __name__ == '__main__':\n"
+        "    sys.stdin.buffer.read()\n"
+        f"    sys.exit({guard_exit})\n",
+        encoding="utf-8",
+    )
+    memory_file = tmp_path / "cfg" / "projects" / "p" / "memory" / "n.md"
+    memory_file.parent.mkdir(parents=True)
+    return repo, memory_file
+
+
+def _payload_216e(path: Path, repo: Path) -> bytes:
+    """Build the covered Write envelope for one isolated process test.
+
+    Before: path is the target and repo is the process cwd root.
+    During: encode the exact Write/tool_input/cwd shape from the contract.
+    After: return UTF-8 JSON bytes suitable for stdin.
+    """
+    return json.dumps(
+        {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(path), "content": "x"},
+            "cwd": str(repo),
+        }
+    ).encode("utf-8")
+
+
+def _env_216e(cfg: Path) -> dict[str, str]:
+    """Prepare the production-like environment for an isolated hook process.
+
+    Before: the parent environment may contain flight or agent variables.
+    During: remove those variables and set only the isolated Claude config.
+    After: return a copy with bytecode generation disabled for the child.
+    """
+    env = os.environ.copy()
+    for key in ("FLIGHT_DIR", "AGENT_PROJECT_ROOT", "T3_THREAD_ID"):
+        env.pop(key, None)
+    env["CLAUDE_CONFIG_DIR"] = str(cfg)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _run_216e(
+    script: Path, repo: Path, cfg: Path, payload: bytes, *, stdout=None
+) -> subprocess.CompletedProcess[bytes]:
+    """Run one entrypoint process with the contract's cwd, stdin, and env.
+
+    Before: script, repo, cfg, and payload describe one isolated case.
+    During: invoke Python without arguments beyond the script and capture bytes.
+    After: return the completed process with its rc and captured stderr.
+    """
+    command = [sys.executable, str(script)]
+    return subprocess.run(
+        command,
+        input=payload,
+        stdout=subprocess.PIPE if stdout is None else stdout,
+        stderr=subprocess.PIPE,
+        cwd=repo,
+        env=_env_216e(cfg),
+    )
+
+
+def _copy_216e_entry(tmp_path: Path, *, module_text: str | None = None) -> Path:
+    """Copy the entrypoint into an isolated import directory and add a stub.
+
+    Before: tmp_path is the scratch root and module_text controls the stub.
+    During: copy only claude_guard_entry.py and optionally write its neighbor.
+    After: return the copied entrypoint path for process execution.
+    """
+    directory = tmp_path / "entrada"
+    directory.mkdir()
+    script = directory / "claude_guard_entry.py"
+    shutil.copy2(entry.__file__, script)
+    if module_text is not None:
+        (directory / "pretooluse_memory_admit_notice.py").write_text(
+            module_text, encoding="ascii"
+        )
+    return script
+
+
+def _decode_216e(stdout: bytes) -> dict | None:
+    """Decode the complete optional stdout line from an entrypoint process.
+
+    Before: stdout is captured as bytes and may be empty.
+    During: parse exactly one JSON object when output exists.
+    After: return None for empty output or the decoded notice object otherwise.
+    """
+    if not stdout:
+        return None
+    return json.loads(stdout)
+
+
+def _aviso_216e(texto: str) -> dict:
+    """Build the exact expected PreToolUse notice object.
+
+    Before: texto is the additionalContext returned by the notice module.
+    During: place it in the compact hookSpecificOutput response shape.
+    After: return the decoded-object equivalent expected on stdout.
+    """
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": texto,
+        }
+    }
+
+
+@pytest.mark.parametrize("guard_exit", [0, 7, 2], ids=["rc0", "rc7", "rc2"])
+def test_216e_b06a_un_aviso_y_el_mismo_rc(tmp_path: Path, guard_exit: int):
+    """Emit one notice before each guard result and preserve that result.
+
+    Before: a private-memory Write is sent to a toy guard with three rc values.
+    During: execute the real entrypoint as a subprocess with isolated config.
+    After: stdout has the contract notice and the process rc equals the guard rc.
+    """
+    repo, target = _make_216e_repo(tmp_path, guard_exit)
+    result = _run_216e(
+        entry.__file__, repo, target.parents[3], _payload_216e(target, repo)
+    )
+    aviso = _decode_216e(result.stdout)
+    assert result.returncode == guard_exit, f"b-06a rc: {result.returncode}"
+    assert aviso == _aviso_216e(notice_module.NOTICE), f"b-06a aviso: {aviso}"
+
+
+def test_216e_b06b_el_aviso_va_antes_del_guard(tmp_path: Path):
+    """Prove the notice is calculated before guard_paths starts.
+
+    Before: the toy guard writes a marker and exits 7.
+    During: the copied notice module reports whether that marker already exists.
+    After: the process returns 7 and the notice says the marker was absent.
+    """
+    repo, target = _make_216e_repo(tmp_path, 7)
+    marker = repo / "guard.started"
+    (repo / ".agent" / "hooks" / "guard_paths.py").write_text(
+        "import sys\n"
+        "if __name__ == '__main__':\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "    sys.stdin.buffer.read()\n"
+        "    sys.exit(7)\n",
+        encoding="ascii",
+    )
+    script = _copy_216e_entry(
+        tmp_path,
+        module_text=(
+            "from pathlib import Path\n"
+            "def notice_for_payload(data, repo_root):\n"
+            "    return 'DESPUES' if (Path(repo_root) / 'guard.started').exists() else 'ANTES'\n"
+        ),
+    )
+    result = _run_216e(script, repo, target.parents[3], _payload_216e(target, repo))
+    aviso = _decode_216e(result.stdout)
+    assert result.returncode == 7, f"b-06b rc: {result.returncode}"
+    assert aviso == _aviso_216e("ANTES"), f"b-06b aviso: {aviso}"
+
+
+@pytest.mark.parametrize("guard_exit", [0, 7, 2], ids=["rc0", "rc7", "rc2"])
+def test_216e_b06c_modulo_que_lanza_no_cambia_nada(tmp_path: Path, guard_exit: int):
+    """Ignore a notice-module exception without changing guard behavior.
+
+    Before: the copied notice module raises RuntimeError for every payload.
+    During: run the copied entrypoint against each selected toy guard rc.
+    After: stdout stays empty and the process rc remains the guard rc.
+    """
+    repo, target = _make_216e_repo(tmp_path, guard_exit)
+    script = _copy_216e_entry(
+        tmp_path,
+        module_text=(
+            "def notice_for_payload(data, repo_root):\n    raise RuntimeError('boom')\n"
+        ),
+    )
+    result = _run_216e(script, repo, target.parents[3], _payload_216e(target, repo))
+    assert result.returncode == guard_exit, f"b-06c rc: {result.returncode}"
+    assert result.stdout == b"", f"b-06c salida: {result.stdout!r}"
+
+
+@pytest.mark.parametrize("guard_exit", [2, 0], ids=["rc2", "rc0"])
+def test_216e_b06d_salida_cerrada_conserva_el_rc(tmp_path: Path, guard_exit: int):
+    """Keep the guard rc when stdout is already closed by the caller.
+
+    Before: a covered Write would produce a notice and the read pipe is closed.
+    During: launch the production entrypoint with the pipe write descriptor.
+    After: close all descriptors and assert only the selected guard rc.
+    """
+    repo, target = _make_216e_repo(tmp_path, guard_exit)
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        result = _run_216e(
+            entry.__file__,
+            repo,
+            target.parents[3],
+            _payload_216e(target, repo),
+            stdout=write_fd,
+        )
+    finally:
+        os.close(write_fd)
+    assert result.returncode == guard_exit, f"b-06d rc: {result.returncode}"
+
+
+def test_216e_b06e_escritura_normal_sin_aviso(tmp_path: Path):
+    """Keep ordinary writes silent while allowing the guard.
+
+    Before: the target is a normal file under the isolated repository.
+    During: execute the real entrypoint with a zero-returning toy guard.
+    After: rc is zero and stdout is empty.
+    """
+    repo, _ = _make_216e_repo(tmp_path, 0)
+    target = repo / "normal.txt"
+    result = _run_216e(
+        entry.__file__, repo, tmp_path / "cfg", _payload_216e(target, repo)
+    )
+    assert result.returncode == 0, f"b-06e rc: {result.returncode}"
+    assert result.stdout == b"", f"b-06e salida: {result.stdout!r}"
+
+
+def test_216e_b06f_archive_portable_avisa(tmp_path: Path):
+    """Emit the notice for a portable archive observation path.
+
+    Before: the target is observations.2026-12.jsonl under the portable archive.
+    During: execute the real entrypoint with an isolated Claude config.
+    After: rc is zero and stdout contains exactly one preventive notice.
+    """
+    repo, _ = _make_216e_repo(tmp_path, 0)
+    target = (
+        repo
+        / ".agent"
+        / "runtime"
+        / "memory"
+        / "archive"
+        / "observations.2026-12.jsonl"
+    )
+    result = _run_216e(
+        entry.__file__, repo, tmp_path / "cfg", _payload_216e(target, repo)
+    )
+    aviso = _decode_216e(result.stdout)
+    assert result.returncode == 0, f"b-06f rc: {result.returncode}"
+    assert aviso == _aviso_216e(notice_module.NOTICE), f"b-06f aviso: {aviso}"
+
+
+@pytest.mark.parametrize(
+    "mode", ["none", "ausente", "no_compila"], ids=["none", "ausente", "no_compila"]
+)
+def test_216e_b06g_sin_modulo_no_cambia_nada(
+    tmp_path: Path, monkeypatch, capfd, mode: str
+):
+    """Remain silent and preserve rc when the notice module is unavailable.
+
+    Before: mode selects in-process None, absent module, or invalid module text.
+    During: use main directly only for None and a copied entrypoint otherwise.
+    After: rc is 7 and captured stdout is empty in every mode.
+    """
+    repo, target = _make_216e_repo(tmp_path, 7)
+    payload = _payload_216e(target, repo)
+    if mode == "none":
+        monkeypatch.setattr(entry, "_memory_notice", None)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cfg"))
+        _set_stdin(monkeypatch, payload)
+        rc = entry.main([str(repo)])
+        salida = capfd.readouterr().out.encode()
+        assert rc == 7, f"b-06g rc: {rc}"
+        assert salida == b"", f"b-06g salida: {salida!r}"
+        return
+    module_text = None if mode == "ausente" else "def (\n"
+    script = _copy_216e_entry(tmp_path, module_text=module_text)
+    result = _run_216e(script, repo, tmp_path / "cfg", payload)
+    assert result.returncode == 7, f"b-06g rc: {result.returncode}"
+    assert result.stdout == b"", f"b-06g salida: {result.stdout!r}"
+
+
+def test_216e_b06h_canal_bloquea_y_el_aviso_sale(tmp_path: Path):
+    """Emit memory notice even when the chained channel guard blocks.
+
+    Before: guard_paths accepts and guard_channel_identity returns rc 2.
+    During: execute the entrypoint against both toy guards and a covered Write.
+    After: rc is 2 and stdout still contains the preventive memory notice.
+    """
+    repo, target = _make_216e_repo(tmp_path, 0)
+    (repo / ".agent" / "hooks" / "guard_channel_identity.py").write_text(
+        "import sys\n"
+        "if __name__ == '__main__':\n"
+        "    sys.stdin.buffer.read()\n"
+        "    sys.exit(2)\n",
+        encoding="ascii",
+    )
+    result = _run_216e(
+        entry.__file__, repo, tmp_path / "cfg", _payload_216e(target, repo)
+    )
+    aviso = _decode_216e(result.stdout)
+    assert result.returncode == 2, f"b-06h rc: {result.returncode}"
+    assert aviso == _aviso_216e(notice_module.NOTICE), f"b-06h aviso: {aviso}"
+
+
+def test_216e_b06i_sin_guard_bloquea_sin_aviso(tmp_path: Path):
+    """Fail closed before evaluating the notice when guard_paths is absent.
+
+    Before: the isolated repo has .claude but no guard_paths.py.
+    During: execute the real entrypoint with a covered private-memory Write.
+    After: rc 2, empty stdout, and the actionable inactive-hook stderr appear.
+    """
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    cfg = tmp_path / "cfg"
+    target = cfg / "projects" / "p" / "memory" / "n.md"
+    target.parent.mkdir(parents=True)
+    result = _run_216e(entry.__file__, repo, cfg, _payload_216e(target, repo))
+    assert result.returncode == 2, f"b-06i rc: {result.returncode}"
+    assert result.stdout == b"", f"b-06i salida: {result.stdout!r}"
+    assert b"SECURITY HOOK INACTIVE" in result.stderr, (
+        f"b-06i stderr: {result.stderr!r}"
+    )

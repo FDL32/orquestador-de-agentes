@@ -23,9 +23,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+
+try:
+    import pretooluse_memory_admit_notice as _memory_notice
+except Exception:
+    _memory_notice = None
 
 
 _FAIL_CLOSED_MSG = (
@@ -483,6 +490,28 @@ def canonical_session_start_command() -> str:
     return 'python -c "' + boot + '"'
 
 
+def _emit_memory_notice(data: bytes, root: Path) -> None:
+    """Aviso de memoria, sin bloquear (WOT-2026-216e).
+
+    Before: ``guard_paths`` esta resuelto y todavia no ha corrido.
+    During: pide el texto a ``pretooluse_memory_admit_notice`` y lo escribe con
+        ``os.write``; todo fallo se ignora. No se usa ``print``: con la salida
+        cerrada, Python acabaria con rc 120 y un bloqueo (rc 2) dejaria de serlo.
+    After: como mucho una linea JSON en stdout; nunca cambia el rc.
+    """
+    if _memory_notice is None:
+        return
+    try:
+        notice = _memory_notice.notice_for_payload(data, root)
+        if not notice:
+            return
+        body = {"hookEventName": "PreToolUse", "additionalContext": notice}
+        line = json.dumps({"hookSpecificOutput": body}, separators=(",", ":"))
+        os.write(1, (line + "\n").encode("utf-8"))
+    except Exception:
+        return
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     repo_root = resolve_repo_root(argv[0] if argv else None)
@@ -507,6 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     if guard is None:
         sys.stderr.write(_FAIL_CLOSED_MSG)
         return 2
+    _emit_memory_notice(data, effective_root)
     # Trusted: guard is the canonical guard_paths.py resolved above; no shell.
     guard_paths_rc = subprocess.run(  # noqa: S603
         [sys.executable, str(guard)], input=data, cwd=str(effective_root)
