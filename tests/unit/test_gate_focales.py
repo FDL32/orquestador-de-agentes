@@ -506,3 +506,55 @@ def test_428f_failure_prints_no_list(
     assert rc == {"conflicto": 1, "no-ff": 1}.get(failure, 2)
     assert out == ""
     assert err.startswith("FAIL" if rc == 1 else "NO VERIFICABLE")
+
+
+def test_428k_k07_the_second_part_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: a changed source is consumed only by the second suite part.
+    During: derive and list focal files. After: the consumer is conserved.
+    """
+    reader = "tests/unit/test_lee_428k.py"
+    nueva = "tests/unit/test_nueva_428k.py"
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "docs/y.md": "old\n",
+            reader: 'from pathlib import Path\n\ndef test_lee():\n    Path("docs/y.md").read_text()\n',
+        },
+    )
+    _commit(world.cand, "docs/y.md", "new\n", f"{TICKET}: docs")
+    _commit(
+        world.cand, nueva, "def test_nueva():\n    assert True\n", f"{TICKET}: nueva"
+    )
+    _refresh_tip(world)
+    _install_motor_code(world.motor)
+    observed: list[dict] = []
+    original = sp.derive_ticket_focales
+
+    def spy(*args, **kwargs):
+        """Before: the real derivation is called by the gate. During: record it.
+        After: return the unchanged derivation result.
+        """
+        result = original(*args, **kwargs)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(sp, "derive_ticket_focales", spy)
+    rc, out, _ = _run(
+        world,
+        capsys,
+        "--json",
+        "--focal",
+        reader,
+        nueva,
+    )
+    payload = json.loads(out)
+    assert payload["focal"] == {reader: "CONSERVAR", nueva: "SOLTAR"}, (
+        f"k-07 focal: {payload}"
+    )
+    assert rc == 0, f"k-07 rc: {rc}"
+    assert payload["candidates"] == [f"{nueva}::test_nueva"], f"k-07 primera: {payload}"
+    assert observed[-1]["sources"]["path_consumers"]["second"] == [reader], (
+        f"k-07 segunda: {observed}"
+    )

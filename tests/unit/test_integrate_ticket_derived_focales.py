@@ -2138,3 +2138,295 @@ def test_428j_rojo_sin_aclarar_no_integra(tmp_path: Path, monkeypatch) -> None:
     assert lines[0].startswith("NO VERIFICABLE")
     assert any("test_reader_428j.py" in line for line in lines)
     _assert_nothing_integrated(world, head_before)
+
+
+def _428k_world(tmp_path: Path):
+    """Create the shared released-file fixture for WOT-2026-428k.
+
+    Before: the base has an unrelated test file and the candidate has a new
+        two-node test file.
+    During: delegates fixture construction to the established real Git helper.
+    After: returns a world whose candidate tip changes only the diff fixture.
+    """
+    diff = "tests/unit/test_diff_428a.py"
+    return _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "tests/unit/test_lejos_428k.py": "def test_lejos():\n    assert True\n"
+        },
+        candidate_change=(
+            diff,
+            "def test_uno():\n    assert True\n\n\ndef test_dos():\n    assert True\n",
+            f"{TICKET}: test diff 428k",
+        ),
+    )
+
+
+def _428k_head_and_receipt(world):
+    """Return the motor head and expected receipt path before integration.
+
+    Before: ``world`` is an untouched non-fast-forward integration fixture.
+    During: reads only the production Git head and receipt location.
+    After: returns immutable values for no-integration assertions.
+    """
+    return _git(world.motor, "rev-parse", "HEAD"), world.destino / it.RECEIPTS_REL
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["junta", "repetida"])
+def test_428k_k01_released_and_not_run_blocks(
+    tmp_path: Path, monkeypatch, capsys, repeat: bool
+) -> None:
+    """A released file absent from the first tranche blocks before execution.
+
+    Before: the candidate changes DIFF while LEJOS is unrelated to the ticket.
+    During: invokes the public main entry point with one or repeated options.
+    After: no focal launches or integration occur and stdout names only LEJOS.
+    """
+    world = _428k_world(tmp_path)
+    head_before, receipt = _428k_head_and_receipt(world)
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    released = ["tests/unit/test_lejos_428k.py", "tests/unit/test_diff_428a.py"]
+    option = (
+        ["--soltadas", *released]
+        if not repeat
+        else [
+            "--soltadas",
+            released[0],
+            "--soltadas",
+            released[1],
+        ]
+    )
+    rc = it.main(
+        [
+            "--ticket",
+            TICKET,
+            "--candidate",
+            "candidate",
+            "--project-root",
+            str(world.destino),
+            "--motor-root",
+            str(world.motor),
+            *option,
+        ]
+    )
+    stdout = capsys.readouterr().out.splitlines()
+    assert calls == [], f"k-01 lanzadas: {calls}"
+    assert rc == 1, f"k-01 rc: {rc} {stdout}"
+    assert stdout[0] == (
+        "FAIL la tanda solto pruebas que la puerta no corre: "
+        "tests/unit/test_lejos_428k.py"
+    ), f"k-01 mensaje: {stdout}"
+    assert _git(world.motor, "rev-parse", "HEAD") == head_before, (
+        f"k-01 head: {_git(world.motor, 'rev-parse', 'HEAD')}"
+    )
+    assert not receipt.exists(), f"k-01 recibo: {receipt}"
+
+
+@pytest.mark.parametrize("kind", ["parcial", "vacia"], ids=["parcial", "vacia"])
+def test_428k_k02_what_ran_decides(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """The second derivation decides whether released tests actually ran.
+
+    Before: DIFF has two real test nodes and is released by the preceding run.
+    During: preserves the first derivation and alters only the execution-time
+        derivation according to the parametrized case.
+    After: integration is blocked, the derivation runs twice, and no receipt is
+        written.
+    """
+    world = _428k_world(tmp_path)
+    head_before, receipt = _428k_head_and_receipt(world)
+    original = sp.derive_ticket_focales
+    derivations = []
+
+    def derive(*args, **kwargs):
+        result = original(*args, **kwargs)
+        derivations.append(result)
+        if len(derivations) == 2:
+            result = dict(result)
+            result["candidates"] = (
+                ["tests/unit/test_diff_428a.py::test_uno"] if kind == "parcial" else []
+            )
+            if kind == "vacia":
+                result["status"] = "empty"
+        return result
+
+    monkeypatch.setattr(sp, "derive_ticket_focales", derive)
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    rc, lines = it.integrate(
+        TICKET,
+        "candidate",
+        world.destino,
+        world.motor,
+        soltadas=["tests/unit/test_diff_428a.py"],
+    )
+    assert rc == 1, f"k-02 rc: {rc} {lines}"
+    assert lines[0] == (
+        "FAIL la tanda solto pruebas que la puerta no corre: "
+        "tests/unit/test_diff_428a.py"
+    ), f"k-02 mensaje: {lines}"
+    assert len(derivations) == 2, f"k-02 derivaciones: {len(derivations)}"
+    expected_calls = (
+        [["tests/unit/test_diff_428a.py::test_uno"]] if kind == "parcial" else []
+    )
+    assert calls == expected_calls, f"k-02 lanzadas: {calls}"
+    assert _git(world.motor, "rev-parse", "HEAD") == head_before, (
+        f"k-02 head: {_git(world.motor, 'rev-parse', 'HEAD')}"
+    )
+    assert not receipt.exists(), f"k-02 recibo: {receipt}"
+
+
+@pytest.mark.parametrize("duration", [1, 900], ids=["verde", "cortada"])
+def test_428k_k03_the_second_part_does_not_count(
+    tmp_path: Path, monkeypatch, duration: float
+) -> None:
+    """A released reader in the second tranche is never accepted as first-tranche work.
+
+    Before: the changed source is read only by a real second-tranche test.
+    During: runs the same integration with either a completing or cut clock.
+    After: the released reader blocks and the production runner records no run.
+    """
+    reader = "tests/unit/test_reader_428k.py"
+    world = _428e_reader_world(tmp_path, "docs/y.md", reader)
+    head_before, receipt = _428k_head_and_receipt(world)
+    calls = _428e_reloj(monkeypatch, {reader: duration})
+    rc, lines = it.integrate(
+        TICKET, "candidate", world.destino, world.motor, soltadas=[reader]
+    )
+    assert rc == 1, f"k-03 rc: {rc} {lines}"
+    assert lines[0] == (
+        "FAIL la tanda solto pruebas que la puerta no corre: " + reader
+    ), f"k-03 mensaje: {lines}"
+    assert calls == [], f"k-03 lanzadas: {calls}"
+    assert _git(world.motor, "rev-parse", "HEAD") == head_before, (
+        f"k-03 head: {_git(world.motor, 'rev-parse', 'HEAD')}"
+    )
+    assert not receipt.exists(), f"k-03 recibo: {receipt}"
+
+
+@pytest.mark.parametrize(
+    "kind, expected_rc",
+    [("todas", 0), ("entera", 0), ("menos_una", 1), ("no_existe", 1)],
+    ids=["todas", "entera", "menos_una", "no_existe"],
+)
+def test_428k_k04_the_whole_file_must_run(
+    tmp_path: Path, monkeypatch, kind: str, expected_rc: int
+) -> None:
+    """A released file is covered only by all its first-tranche nodes.
+
+    Before: DIFF has two nodes, with optional derived-candidate substitutions.
+    During: integrates under each whole-file coverage scenario.
+    After: only complete coverage integrates; failures name the missing release.
+    """
+    world = _428k_world(tmp_path)
+    head_before, receipt = _428k_head_and_receipt(world)
+    diff = "tests/unit/test_diff_428a.py"
+    if kind in {"entera", "menos_una"}:
+        original = sp.derive_ticket_focales
+
+        def derive(*args, **kwargs):
+            result = dict(original(*args, **kwargs))
+            result["candidates"] = [diff] if kind == "entera" else [f"{diff}::test_uno"]
+            return result
+
+        monkeypatch.setattr(sp, "derive_ticket_focales", derive)
+    released = [diff]
+    if kind == "no_existe":
+        released.append("tests/unit/test_no_existe_428k.py")
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    rc, lines = it.integrate(
+        TICKET, "candidate", world.destino, world.motor, soltadas=released
+    )
+    assert rc == expected_rc, f"k-04 rc: {rc} {lines}"
+    if expected_rc == 0:
+        assert lines[0].startswith("OK"), f"k-04 mensaje: {lines}"
+        assert _git(world.motor, "rev-parse", "HEAD") == world.tip, (
+            f"k-04 head: {_git(world.motor, 'rev-parse', 'HEAD')}"
+        )
+    else:
+        missing = diff if kind == "menos_una" else released[-1]
+        assert lines[0] == (
+            "FAIL la tanda solto pruebas que la puerta no corre: " + missing
+        ), f"k-04 mensaje: {lines}"
+        assert _git(world.motor, "rev-parse", "HEAD") == head_before, (
+            f"k-04 head: {_git(world.motor, 'rev-parse', 'HEAD')}"
+        )
+    assert receipt.exists() if expected_rc == 0 else not receipt.exists(), (
+        f"k-04 recibo: {receipt}"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["argumentos", "attest", "check_family"],
+    ids=["argumentos", "attest", "check_family"],
+)
+def test_428k_k05_without_released_as_today(
+    tmp_path: Path, monkeypatch, capsys, kind: str
+) -> None:
+    """The legacy call shape remains unchanged and soltadas is integration-only.
+
+    Before: a normal candidate is ready for the public main entry point.
+    During: spies on the focal gate for the no-option call and checks both veto
+        branches for attest and check-family.
+    After: the legacy gate receives five positional arguments and the vetoes
+        return rc 2 with the exact contract line.
+    """
+    world = _428k_world(tmp_path)
+    if kind == "argumentos":
+        head_before = _git(world.motor, "rev-parse", "HEAD")
+        captured = []
+        calls = []
+        _spy_run_candidates(monkeypatch, calls)
+        original_gate = it._ticket_window_focales_gate
+
+        def gate(*args, **kwargs):
+            captured.append((list(args), kwargs))
+            return original_gate(*args, **kwargs)
+
+        monkeypatch.setattr(it, "_ticket_window_focales_gate", gate)
+    option = (
+        []
+        if kind == "argumentos"
+        else [
+            "--soltadas",
+            "tests/unit/test_diff_428a.py",
+            "--attest" if kind == "attest" else "--check-family",
+        ]
+    )
+    rc = it.main(
+        [
+            "--ticket",
+            TICKET,
+            "--candidate",
+            "candidate",
+            "--project-root",
+            str(world.destino),
+            "--motor-root",
+            str(world.motor),
+            *option,
+        ]
+    )
+    stdout = capsys.readouterr().out.splitlines()
+    if kind == "argumentos":
+        assert len(captured) == 1, f"k-05 argumentos: {captured}"
+        assert captured[0] == (
+            [world.motor.resolve(), "integrate", head_before, world.tip, None],
+            {},
+        ), f"k-05 argumentos: {captured}"
+        assert rc == 0, f"k-05 rc: {rc} {stdout}"
+        assert any(
+            line.startswith("OK 2 focal(es) derivados en verde: ") for line in stdout
+        ), f"k-05 salida: {stdout}"
+        assert calls == [
+            [
+                "tests/unit/test_diff_428a.py::test_dos",
+                "tests/unit/test_diff_428a.py::test_uno",
+            ]
+        ], f"k-05 lanzadas: {calls}"
+    else:
+        assert stdout[0] == "NO VERIFICABLE --soltadas solo vale al integrar", (
+            f"k-05 mensaje: {stdout}"
+        )
+        assert rc == 2, f"k-05 rc: {rc} {stdout}"

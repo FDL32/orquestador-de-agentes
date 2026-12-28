@@ -2600,3 +2600,386 @@ def test_440h_h12_a_failed_warning_does_not_stop_pointing(
     assert entry["estado"] == "apuntada", f"h-12 guardada: {entry}"
     assert len(avisos) == 1 and "sin medir" in avisos[0], f"h-12 aviso: {avisos}"
     assert captured.out.splitlines() == [entry["id"]], f"h-12 stdout: {captured.out}"
+
+
+def _428k_world(tmp_path: Path, ticket: str, contesta, monkeypatch):
+    """Before: ticket and a focal response define one queue toy.
+    During: observe focal questions, measured runner calls and queue prechecks.
+    After: return the world and all observations needed by the tests.
+    """
+    world = _new(tmp_path, "world")
+    world.codigos["m1"] = [1]
+    vistas = {"preguntas": [], "corren": [], "antes": [], "rcs": [], "medidas": []}
+    original = world.ejecuta
+    original_pregunta = cola._pregunta_previa
+
+    def pregunta(motor, chosen):
+        """Before: the queue is about to check the candidate before its door.
+        During: call the production precheck and record its returned detail.
+        After: return the unchanged precheck result to the queue.
+        """
+        result = original_pregunta(motor, chosen)
+        vistas["medidas"].append(result)
+        return result
+
+    monkeypatch.setattr(cola, "_pregunta_previa", pregunta)
+
+    def ejecuta(argv, cwd, env, salida, errores):
+        """Before: argv is one child launched by the queue.
+        During: record focal and measured calls, then dispatch the toy.
+        After: return the configured or original child result.
+        """
+        programa = Path(argv[1]).name if len(argv) > 1 else ""
+        if programa == "gate_focales.py":
+            vistas["preguntas"].append(list(argv))
+            salida.parent.mkdir(parents=True, exist_ok=True)
+            return contesta(world, argv, salida)
+        if programa == "run_pytest_safe.py" and world.paso_actual != "control":
+            vistas["corren"].append(argv[argv.index("--") + 1 :])
+            vistas["antes"].append(world.entrada(ticket).get("soltadas"))
+        return original(argv, cwd, env, salida, errores)
+
+    world.ejecuta = ejecuta
+    return world, vistas
+
+
+def _428k_respuesta(conserva=(), rc=0):
+    """Before: conserva lists focal files that must remain in the batch.
+    During: write the normal JSON focal response for every requested file.
+    After: return the configured gate return code.
+    """
+
+    def contesta(world, argv, salida):
+        """Before: argv contains a final --focal list.
+        During: classify requested paths and write JSON to salida.
+        After: return the requested synthetic gate code.
+        """
+        requested = argv[argv.index("--focal") + 1 :]
+        focal = {
+            value: "CONSERVAR" if value in conserva else "SOLTAR" for value in requested
+        }
+        salida.write_text(json.dumps({"m": "a" * 40, "focal": focal}), encoding="ascii")
+        return rc
+
+    return contesta
+
+
+def _428k_paso(world, entry, vistas, nombre, objetivos, soltar=True, actual=None):
+    """Before: entry identifies an active batch step.
+    During: run one queue step and record its queue return code.
+    After: append the result to the shared observations.
+    """
+    world.paso_actual = actual or nombre
+    vistas["rcs"].append(
+        cola.main(
+            [
+                "paso",
+                "--flight-dir",
+                str(world.flight),
+                "--entrada",
+                entry["id"],
+                "--nombre",
+                nombre,
+                *(["--soltar"] if soltar else []),
+                "--",
+                *objetivos,
+            ],
+            world.entorno(),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "variant", ["uno", "todos", "dos_pasos"], ids=["uno", "todos", "dos_pasos"]
+)
+def test_428k_k06_the_batch_releases_only_what_it_is_told(
+    tmp_path: Path, variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: focal answers release one, all, or two files.
+    During: run the queue batch and its red control step.
+    After: only released files are omitted and saved before the runner.
+    """
+    ticket = "WOT-2026-428k"
+    X = "tests/unit/test_x.py"  # noqa: N806
+    RJ = "tests/unit/test_rojo.py"  # noqa: N806
+    world, vistas = _428k_world(
+        tmp_path,
+        ticket,
+        _428k_respuesta(conserva=(RJ,) if variant == "uno" else ()),
+        monkeypatch,
+    )
+    modo = "cherry-pick" if variant != "todos" else "ff"
+    pasos = (
+        "nuevas=verde,focal=verde,m1=rojo"
+        if variant == "dos_pasos"
+        else "nuevas=verde,m1=rojo"
+    )
+    world.apunta(ticket, pasos=pasos, modo=modo)
+    entry = world.entrada(ticket)
+    world.codigos["control"] = [1]
+
+    def tanda(w, current):
+        """Before: current is the queued entry.
+        During: run the measured focal steps and the unmeasured red control.
+        After: return success to the queue runner.
+        """
+        if variant == "dos_pasos":
+            _428k_paso(w, current, vistas, "nuevas", [X])
+            _428k_paso(w, current, vistas, "focal", [RJ])
+        else:
+            _428k_paso(w, current, vistas, "nuevas", [X, RJ])
+        _428k_paso(w, current, vistas, "m1", [RJ], soltar=False, actual="control")
+        return 0
+
+    world.guiones[ticket] = tanda
+    world.corre()
+    saved = world.entrada(ticket)
+    commit = entry["commit"]
+    motor = Path(cola.__file__).resolve().parents[2]
+    expected_released = [X] if variant == "uno" else [X, RJ]
+    expected_question = [
+        sys.executable,
+        str(motor / "scripts" / "flight" / "gate_focales.py"),
+        "--motor-root",
+        str(motor),
+        "--candidate",
+        commit,
+        "--json",
+        *(["--cherry-pick"] if modo == "cherry-pick" else []),
+        "--focal",
+        *([X, RJ] if variant != "dos_pasos" else [X]),
+    ]
+    assert vistas["rcs"][:-1] == ([0] if variant != "dos_pasos" else [0, 0]), (
+        f"k-06 rc: {vistas['rcs']}"
+    )
+    assert vistas["corren"] == ([[RJ]] if variant == "uno" else []), (
+        f"k-06 corren: {vistas['corren']}"
+    )
+    assert vistas["antes"] == ([[X]] if variant == "uno" else []), (
+        f"k-06 antes: {vistas['antes']}"
+    )
+    assert saved.get("soltadas") == sorted(expected_released), (
+        f"k-06 guardadas: {saved}"
+    )
+    assert vistas["preguntas"][0] == expected_question, (
+        f"k-06 pregunta: {vistas['preguntas']}"
+    )
+    assert saved["pasos"]["nuevas"]["rc"] == 0, f"k-06 paso: {saved}"
+    assert saved["estado"] == "integrada", f"k-06 estado: {saved}"
+    assert vistas["medidas"] == [None], f"k-06 medida: {vistas['medidas']}"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "rc1",
+        "rc2",
+        "no_json",
+        "sin_focal",
+        "focal_lista",
+        "lanzar",
+        "paso_rojo",
+        "solo_tanda",
+        "dos_puntos",
+        "nada",
+        "fuera_de_tanda",
+    ],
+    ids=[
+        "rc1",
+        "rc2",
+        "no_json",
+        "sin_focal",
+        "focal_lista",
+        "lanzar",
+        "paso_rojo",
+        "solo_tanda",
+        "dos_puntos",
+        "nada",
+        "fuera_de_tanda",
+    ],
+)
+def test_428k_k08_in_doubt_everything_runs(  # noqa: C901
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: the focal question is malformed, unsafe, or inapplicable.
+    During: run the batch with its measured and control steps.
+    After: all objectives run and the warning names the exact cause.
+    """
+    ticket = "WOT-2026-428k"
+    X = "tests/unit/test_x.py"  # noqa: N806
+    RJ = "tests/unit/test_rojo.py"  # noqa: N806
+    cause = {
+        "rc1": "rc=1",
+        "rc2": "rc=2",
+        "no_json": "JSONDecodeError",
+        "sin_focal": "KeyError",
+        "focal_lista": "AttributeError",
+        "lanzar": "no arranca",
+        "nada": "ninguna",
+        "fuera_de_tanda": "ya no esta en tanda",
+        "paso_rojo": "no vale aqui",
+        "solo_tanda": "no vale aqui",
+        "dos_puntos": "no vale aqui",
+    }[kind]
+
+    if kind == "no_json":
+
+        def contesta(world, argv, salida):
+            """Before: the focal command is requested. During: emit invalid JSON.
+            After: return success so JSON decoding is the failure cause.
+            """
+            salida.write_text("esto no es json", encoding="ascii")
+            return 0
+    elif kind == "sin_focal":
+
+        def contesta(world, argv, salida):
+            """Before: the focal command is requested. During: omit focal data.
+            After: return success so the missing key is the failure cause.
+            """
+            salida.write_text(json.dumps({"m": "a" * 40}), encoding="ascii")
+            return 0
+    elif kind == "focal_lista":
+
+        def contesta(world, argv, salida):
+            """Before: the focal command is requested. During: return a list.
+            After: return success so list access is the failure cause.
+            """
+            salida.write_text(
+                json.dumps({"m": "a" * 40, "focal": [X, RJ]}), encoding="ascii"
+            )
+            return 0
+    elif kind == "lanzar":
+
+        def contesta(world, argv, salida):
+            """Before: the focal command is requested. During: raise startup failure.
+            After: the queue must convert it to an AVISO and run all.
+            """
+            return (_ for _ in ()).throw(RuntimeError("no arranca"))
+    elif kind == "fuera_de_tanda":
+
+        def contesta(world, argv, salida):
+            """Before: the focal command is requested in an active entry.
+            During: interrupt the entry before saving the release response.
+            After: the queue rejects saving and falls back to all objectives.
+            """
+            data = world.entrada(ticket)
+            data["estado"] = "interrumpida"
+            cola._atomic_write(
+                cola._queue_dir(world.flight) / f"{data['id']}.json", data
+            )
+            return _428k_respuesta()(world, argv, salida)
+    elif kind == "nada":
+        contesta = _428k_respuesta(conserva=(X, RJ))
+    else:
+        contesta = _428k_respuesta(rc={"rc1": 1, "rc2": 2}.get(kind, 0))
+
+    world, vistas = _428k_world(tmp_path, ticket, contesta, monkeypatch)
+    world.apunta(ticket, solo=kind == "solo_tanda")
+    nombre = "m1" if kind == "paso_rojo" else "nuevas"
+    objetivos = [X, RJ] if kind != "dos_puntos" else [f"{X}::test_x"]
+    world.codigos["control"] = [0] if kind == "paso_rojo" else [1]
+
+    def tanda(w, current):
+        """Before: current is the active queue entry.
+        During: execute the measured step and then its control step.
+        After: return success to the queue runner.
+        """
+        _428k_paso(w, current, vistas, nombre, objetivos)
+        _428k_paso(
+            w,
+            current,
+            vistas,
+            "nuevas" if nombre == "m1" else "m1",
+            [RJ],
+            soltar=False,
+            actual="control",
+        )
+        return 0
+
+    world.guiones[ticket] = tanda
+    world.corre()
+    captured = capsys.readouterr()
+    avisos = [
+        line for line in captured.out.splitlines() if line.startswith("AVISO --soltar")
+    ]
+    current = world.entrada(ticket)
+    assert vistas["corren"] == [objetivos], f"k-08 corren: {vistas['corren']}"
+    assert "soltadas" not in current, f"k-08 soltadas: {current}"
+    assert len(avisos) == 1, f"k-08 aviso: {captured.out}"
+    assert len(vistas["preguntas"]) == (
+        0 if kind in {"paso_rojo", "solo_tanda", "dos_puntos"} else 1
+    ), f"k-08 pregunta: {vistas['preguntas']}"
+    assert cause in avisos[0], f"k-08 causa: {avisos[0]}"
+    assert vistas["medidas"] == ([] if kind == "solo_tanda" else [None]), (
+        f"k-08 medida: {vistas['medidas']}"
+    )
+
+
+@pytest.mark.parametrize("requested", [True, False], ids=["con", "sin"])
+def test_428k_k09_the_gate_always_gets_the_list(
+    tmp_path: Path, requested: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: a queued entry reaches the door twice.
+    During: optionally release both files through the real queue flow.
+    After: both door calls receive the same complete saved list.
+    """
+    ticket = "WOT-2026-428k"
+    X = "tests/unit/test_x.py"  # noqa: N806
+    RJ = "tests/unit/test_rojo.py"  # noqa: N806
+    world, vistas = _428k_world(tmp_path, ticket, _428k_respuesta(), monkeypatch)
+
+    def movida(w, argv, env, out):
+        """Before: the first door call is being made.
+        During: write the expected non-verifiable gate response and fail once.
+        After: the queue performs its second normal door call.
+        """
+        out.write_text(
+            "NO VERIFICABLE el HEAD del motor cambio durante la puerta de focales: evaluado x, actual y\n",
+            encoding="ascii",
+        )
+        return 2
+
+    world.puertas = [movida]
+    world.apunta(ticket, modo="cherry-pick")
+    entry = world.entrada(ticket)
+
+    def tanda(w, current):
+        """Before: current is the active queue entry.
+        During: optionally release both files and run the red control.
+        After: return success to the queue runner.
+        """
+        if requested:
+            _428k_paso(w, current, vistas, "nuevas", [X, RJ])
+        else:
+            _428k_paso(w, current, vistas, "nuevas", [X, RJ], soltar=False)
+        w.codigos["control"] = [1]
+        _428k_paso(w, current, vistas, "m1", [RJ], soltar=False, actual="control")
+        return 0
+
+    world.guiones[ticket] = tanda
+    world.corre()
+    current = world.entrada(ticket)
+    commit = entry["commit"]
+    expected = [
+        sys.executable,
+        str(world.motor.resolve() / "scripts" / "flight" / "integrate_ticket.py"),
+        "--ticket",
+        ticket,
+        "--candidate",
+        commit,
+        "--project-root",
+        str(world.destino.resolve()),
+        "--motor-root",
+        str(world.motor.resolve()),
+        "--cherry-pick",
+    ]
+    if requested:
+        expected.extend(["--soltadas", *sorted([X, RJ])])
+    argvs = [call["argv"] for call in world.llamadas if call["tipo"] == "puerta"]
+    assert argvs == [expected, expected], f"k-09 argv: {argvs}"
+    assert len(argvs) == 2, f"k-09 llamadas: {argvs}"
+    assert current["estado"] == "integrada", f"k-09 estado: {current}"
+    assert vistas["medidas"] == [None], f"k-09 medida: {vistas['medidas']}"

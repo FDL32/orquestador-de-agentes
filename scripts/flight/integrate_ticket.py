@@ -841,12 +841,39 @@ def _pytest_turn(motor_root: Path, tmp_path: Path):
                 setattr(runner, name, value)
 
 
+def _soltadas_problem(
+    tree: Path, soltadas: list[str], primera: list[str]
+) -> str | None:
+    """Check that every released file is covered by the first focal tranche.
+
+    Before: ``soltadas`` names files the preceding test tranche released and
+        ``primera`` is the first-part list, whether predicted or actually run.
+    During: expands file candidates to node ids and compares them with the
+        candidates actually present in the first tranche; a nonexistent file
+        is also treated as missing.
+    After: returns the exact failure line naming every uncovered release, or
+        ``None`` when every released file is covered.
+    """
+    from scripts.flight.suite_preflight import _nodeids_for_file
+
+    corridas = set(primera)
+    faltan = [
+        path
+        for path in soltadas
+        if path not in corridas and not set(_nodeids_for_file(tree, path)) <= corridas
+    ]
+    if not faltan:
+        return None
+    return "FAIL la tanda solto pruebas que la puerta no corre: " + ", ".join(faltan)
+
+
 def _ticket_window_focales_gate(  # noqa: C901
     motor_root: Path,
     mode: str,
     head: str,
     cand: str,
     merge_base: str | None,
+    soltadas: list[str] | None = None,
 ) -> tuple[int, list[str]]:
     """Derive and report both focal tranches on the RESULTANT tree (WOT-2026-428a).
 
@@ -865,11 +892,14 @@ def _ticket_window_focales_gate(  # noqa: C901
         resultant tree's ``.agent`` first on ``PYTHONPATH``,
         requesting ``FOCAL_PROCESSES`` whole files concurrently in each tranche,
         acquiring the shared pytest turn with a separate 3600-second wait
-        ceiling. All output inside the gate goes to stderr.
+        ceiling. All output inside the gate goes to stderr. With ``soltadas``,
+        requires each of those files to be wholly in the first tranche, both
+        before asking for the turn and against the list that ran.
     After: rc 0 ("0 focales derivados" or all green); rc 1 FAIL naming the red
         candidate, the cherry-pick preview conflict, or stale/missing pillar
         views (or a missing canon) in the resultant tree, without running
-        focales; rc 2 NO VERIFICABLE for an error checking those views, an
+        focales, or a released file that the first tranche does not run; rc 2
+        NO VERIFICABLE for an error checking those views, an
         illegible mandatory source, a timeout/command_too_long execution, a
         turn refusal or a checkout failure, no merge/recibo. The temp worktree
         is always removed; the two focal-warning forms are added after the
@@ -895,6 +925,16 @@ def _ticket_window_focales_gate(  # noqa: C901
             result_lines = [*views_lines]
             # El finally anade avisos de retirada a esta misma lista devuelta.
             return result_rc, result_lines
+        if soltadas:
+            from scripts.flight.suite_preflight import derive_ticket_focales
+
+            with contextlib.redirect_stdout(sys.stderr):
+                previa = derive_ticket_focales(tmp_path, changed, deleted)
+            if previa["status"] != "unverifiable":
+                problem = _soltadas_problem(tmp_path, soltadas, previa["candidates"])
+                if problem:
+                    result_rc, result_lines = 1, [problem]
+                    return result_rc, result_lines
         env = focal_gate_env(tmp_path)
         env.pop("COLA_PYTEST_PASE", None)
         with contextlib.redirect_stdout(sys.stderr):
@@ -994,6 +1034,10 @@ def _ticket_window_focales_gate(  # noqa: C901
                     f"NO VERIFICABLE ejecucion de focales derivados: {result['execution']}"
                 ],
             )
+        if soltadas and result_rc == 0:
+            problem = _soltadas_problem(tmp_path, soltadas, candidates)
+            if problem:
+                result_rc, result_lines = 1, [problem]
         if status != "unverifiable":
             result_lines.extend(warnings)
     finally:
@@ -1149,6 +1193,7 @@ def integrate(  # noqa: C901
     cherry_pick: bool = False,
     prev_level: str | None = None,
     lower_reason: str | None = None,
+    soltadas: list[str] | None = None,
 ) -> tuple[int, list[str]]:
     """Audita el ultimo commit de `ticket` y, solo con OK, lo integra y deja el recibo.
 
@@ -1157,7 +1202,9 @@ def integrate(  # noqa: C901
         (ventana `HEAD..candidato`, la ventana `merge-base..candidato` en
         cherry-pick, o la historia del candidato en `--attest`) -> tip == candidato
         -> audit -> citas -> vistas -> focales -> aplicacion.
-        En `--attest`, las citas solo anaden avisos y no bloquean.
+        En `--attest`, las citas solo anaden avisos y no bloquean; ``soltadas``
+        son ficheros que la tanda no corrio y que tienen que ir enteros en la
+        primera parte de la puerta.
     After: `(rc, lineas)`; la primera linea es el contrato. rc 0/1/2 como el modulo.
     """
     if cherry_pick and attest:
@@ -1277,7 +1324,7 @@ def integrate(  # noqa: C901
         if citation_rc != 0:
             return citation_rc, _append_equivalence_lines(citation_lines, veredictos)
         focales_rc, focales_lines = _ticket_window_focales_gate(
-            motor_root, mode, head, tip, merge_base
+            motor_root, mode, head, tip, merge_base, *([soltadas] if soltadas else [])
         )
         if focales_rc != 0:
             return focales_rc, _append_equivalence_lines(
@@ -1750,11 +1797,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="comprueba c-13 sin fusionar ni escribir recibo",
     )
+    ap.add_argument(
+        "--soltadas",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="ficheros que la tanda no corrio; la puerta exige correrlos enteros",
+    )
     args = ap.parse_args(argv)
     project_root = Path(args.project_root).resolve() if args.project_root else None
     motor_root = Path(args.motor_root).resolve() if args.motor_root else _cwd_toplevel()
     try:
-        if args.cherry_pick and args.attest:
+        if args.soltadas and (args.attest or args.check_family):
+            rc, lines = 2, ["NO VERIFICABLE --soltadas solo vale al integrar"]
+        elif args.cherry_pick and args.attest:
             rc, lines = 2, ["NO VERIFICABLE --cherry-pick es excluyente con --attest"]
         elif args.cherry_pick and args.check_family:
             rc, lines = (
@@ -1775,6 +1831,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.cherry_pick,
                 args.prev_level,
                 args.lower_reason,
+                args.soltadas,
             )
     except Exception as exc:
         rc, lines = 2, [f"NO VERIFICABLE defecto del wrapper: {exc!r}"]

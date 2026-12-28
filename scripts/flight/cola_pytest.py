@@ -710,6 +710,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     step.add_argument("--entrada", required=True)
     step.add_argument("--nombre", required=True)
+    step.add_argument("--soltar", action="store_true")
     step.add_argument("objetivos", nargs="*")
 
     run = subs.add_parser("correr", allow_abbrev=False)
@@ -1058,16 +1059,77 @@ def _run_paso_attempts(
     return final_rc, reds, attempt
 
 
+def _guarda_soltadas(flight: Path, entry_id: str, fuera: list[str]) -> None:
+    """Before: fuera contiene focales que la puerta ha marcado SOLTAR.
+    During: conserva la union ordenada bajo el cerrojo de la entrada en tanda.
+    After: la entrada queda actualizada o se rechaza si ya no esta en tanda.
+    """
+    with _data_lock(flight):
+        path = _queue_dir(flight) / f"{entry_id}.json"
+        data = _entry(path)
+        if data is None or data.get("estado") != "en_tanda":
+            raise ValueError("la entrada ya no esta en tanda")
+        data["soltadas"] = sorted({*data.get("soltadas", []), *fuera})
+        _atomic_write(path, data)
+
+
+def _suelta(flight: Path, args: argparse.Namespace, entorno: Entorno) -> list[str]:
+    """Before: el paso pide soltar y la entrada identifica una entrega valida.
+    During: consulta la puerta focal del motor y guarda solo las rutas SOLTAR.
+    After: devuelve los objetivos que aun debe ejecutar el corredor; ante duda, todos.
+    """
+    data = _load_entry(flight, args.entrada) or {}
+    enteros = [value for value in args.objetivos if "::" not in value]
+    rojo = data.get("pasos_declarados", {}).get(args.nombre) != "verde"
+    if rojo or data.get("solo_tanda") or not enteros:
+        print("AVISO --soltar no vale aqui: se corre todo")
+        return args.objetivos
+    motor = Path(__file__).resolve().parents[2]
+    try:
+        stdout, stderr = _step_output(flight, args.entrada, f"{args.nombre}-soltar", 1)
+        argv = [
+            sys.executable,
+            str(motor / "scripts" / "flight" / "gate_focales.py"),
+            "--motor-root",
+            str(motor),
+            "--candidate",
+            data["commit"],
+            "--json",
+        ]
+        if data.get("modo") == "cherry-pick":
+            argv.append("--cherry-pick")
+        argv.extend(["--focal", *enteros])
+        rc = entorno.ejecuta(argv, motor, _clean_env(), stdout, stderr)
+        if rc != 0:
+            raise ValueError(f"rc={rc}")
+        answer = json.loads(stdout.read_text(encoding="utf-8"))
+        head = str(answer["m"])[:12]
+        fuera = [value for value in enteros if answer["focal"].get(value) == "SOLTAR"]
+        if not fuera:
+            raise ValueError("ninguna")
+        _guarda_soltadas(flight, args.entrada, fuera)
+    except Exception as exc:
+        print(_ascii(f"AVISO --soltar no suelta nada, se corre todo: {exc!r}"))
+        return args.objetivos
+    print(_ascii(f"soltadas={','.join(fuera)} M={head}"))
+    return [value for value in args.objetivos if value not in fuera]
+
+
 def _paso(args: argparse.Namespace, entorno: Entorno, raw: list[str]) -> int:
     """Before: args describe un paso y raw conserva opciones peligrosas.
-    During: valida, ejecuta y registra el paso usando el plazo compartido.
+    During: valida, opcionalmente pregunta por focales, ejecuta y registra el paso.
     After: devuelve 0/1 por color, 2 por rechazo y 75 al perder turno.
     """
     prepared = _prepare_paso(args, entorno, raw)
     if isinstance(prepared, int):
         return prepared
     flight, tree, deadline_dt, start = prepared
-    result = _run_paso_attempts(flight, args, tree, deadline_dt, start, entorno)
+    if args.soltar:
+        args.objetivos = _suelta(flight, args, entorno)
+    if args.objetivos:
+        result = _run_paso_attempts(flight, args, tree, deadline_dt, start, entorno)
+    else:
+        result = (0, [], 0)
     if result is None:
         return 75
     final_rc, reds, attempt = result
@@ -1432,7 +1494,8 @@ def _door_call(
     queue_lock: CerrojoCola,
 ) -> tuple[int, str]:
     """Before: la entrada esta en_puerta y el cerrojo global esta tomado.
-    During: escribe un pase nuevo, llama integrate_ticket y lo revoca siempre.
+    During: escribe un pase nuevo, llama integrate_ticket con las soltadas de la
+        entrada, leidas bajo cerrojo en cada llamada, y revoca el pase siempre.
     After: devuelve rc y stdout de la puerta.
     """
     token = secrets.token_hex(16)
@@ -1465,6 +1528,8 @@ def _door_call(
     ]
     if data.get("modo") == "cherry-pick":
         argv.append("--cherry-pick")
+    if current.get("soltadas"):
+        argv.extend(["--soltadas", *current["soltadas"]])
     try:
         rc = entorno.ejecuta(argv, motor, _clean_env({PASE_ENV: token}), stdout, stderr)
     finally:
