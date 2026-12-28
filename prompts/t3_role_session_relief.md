@@ -466,14 +466,14 @@ que el checkpoint se declare expresamente autoritativo para ese campo.
 
 ### Alarma de contexto (sintoma)
 
-La alarma de contexto es un SINTOMA para preparar el relevo, no una regla de
-trabajo. Senales:
-- **Aviso de contexto:** consultar "Umbrales de relevo por contexto" del protocolo de supervision.
-- **Segunda compactacion dentro de un bloque (intervalo entre dos merges integrados):**
-  obliga a registrar continuar o relevar con motivo, y a relevar en el primer hito.
+Cuando se prepara y cuando se releva a la coordinadora lo dice el paso "Contexto y
+relevo" de `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`; el paso "Relevo por
+medicion" de `ARRANQUE_PLANTILLA.md` da la misma regla a quien arranca. Aqui no se
+repite ninguna cifra ni condicion. Como se declara el aviso previo en el roster:
+"Umbrales de relevo por contexto", en `docs/protocol/flight_supervision.md`.
 
-Estos umbrales son una estimacion del vuelo, no medida ni umbral duro.
-El rango medido de compactacion que cita el informe de adjudicacion del vuelo es 457 587-472 887 tokens; este prompt no archiva medicion propia.
+La compactacion es un limite de relevo y nada mas: acercarse a ella no apaga un latido,
+no raciona la vigilancia y no para el lanzamiento de IM o TR.
 
 ---
 
@@ -513,11 +513,11 @@ no cuenta como evidencia.
 
 | Actor | Funciones | Condicion |
 |---|---|---|
-| Supervisor | Vigila con su latido; no tiene autoridad propia | - |
+| Supervisor | Vigila con su latido (P21); ejecuta las fases del relevo, sin suplente salvo que lo nombre el usuario; no tiene autoridad propia | Fases: `docs/protocol/flight_supervision.md`, "Autorizacion de relevos encadenados" |
 | Coordinadora | Merge a la rama del vuelo, ordenar la suite, admitir tickets con recibo, elegir backends dentro del roster | Solo con la precondicion mecanica (subseccion anterior) |
-| Usuario | Push, retirada de backends, tocar el bloque de autoridad | Autoridad fijada en los datos |
+| Usuario | Push, encolar un ticket, retirada de backends, tocar el bloque de autoridad | Autoridad fijada en los datos |
 | Manager del ticket | Relanza al Builder segun `prompts/builder_invocation_contract.md` (un solo Builder vivo, vida del proceso por PID o por crecimiento del log) | Ya vigente, sin regla nueva |
-| Consulta de contexto | Remite a la seccion 10 (cadena de ancestros) sin redeclararla | - |
+| Consulta de contexto o de uso de una herramienta | Remite a la seccion 10 (cadena de ancestros) sin redeclararla | Antes: los documentos, `--help` y `memory_context.py --recall` |
 
 ### Regla de supervision estructural
 

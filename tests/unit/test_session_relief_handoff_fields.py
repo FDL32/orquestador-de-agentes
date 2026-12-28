@@ -608,25 +608,68 @@ def test_dod_7_ventana_no_relevo_no_vuelve_al_prompt():
 
 
 def test_dod_8_alarma_contexto():
-    """Test 23 (DoD 8): alarma de contexto en seccion 9."""
+    """Test 23 (DoD 8): alarma de contexto en seccion 9.
+
+    Before: la seccion 9 contiene el protocolo de self-hop.
+    During: comprueba la remision y la descripcion del limite de relevo.
+    After: la alarma no redeclara la regla de la segunda compactacion.
+    """
     text = T3_RELIEF.read_text(encoding="utf-8")
     section = _extract_section(text, "9. Self-hop")
     assert len(section) > 0, "Control positivo: seccion '9. Self-hop' no encontrada."
     section_ws = " ".join(section.split())
-    section_lower = section.lower()
-    # Debe contener los umbrales de alarma (case-insensitive)
     assert "350k" not in section, "DoD 8: seccion 9 conserva el umbral retirado 350k."
     assert "390-400k" not in section, (
         "DoD 8: seccion 9 conserva el umbral retirado 390-400k."
     )
-    # Regla de la segunda compactacion
-    assert "segunda compactacion" in section_lower, (
-        "DoD 8: seccion 9 no menciona la regla de la segunda compactacion."
+    assert "segunda compactacion" not in section_ws.lower(), (
+        "s-01 se vio la regla de la segunda compactacion en la seccion 9."
     )
-    # Frase de etiqueta: estimacion del vuelo, no medida ni umbral duro
-    assert "estimacion del vuelo, no medida ni umbral duro" in section_ws.lower(), (
-        "DoD 8: seccion 9 no contiene la frase de etiqueta "
-        "'estimacion del vuelo, no medida ni umbral duro'."
+    assert "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md" in section_ws, (
+        "s-01 no se vio la remision a LATIDO_PLANTILLA.md en la seccion 9."
+    )
+    assert "limite de relevo y nada mas" in section_ws.lower(), (
+        "s-03 no se vio la frase del limite de relevo y nada mas."
+    )
+
+
+def test_153a_cifra_del_limite_es_la_del_programa():
+    """Comprueba que programas y plantillas comparten la cifra del limite.
+
+    Before: cuatro artefactos declaran el limite de contexto.
+    During: extrae una cifra de cada programa y plantilla.
+    After: las cuatro declaraciones existen una vez y son iguales.
+    """
+    files = {
+        "ctx_tick.py": MOTOR_ROOT / "scripts" / "flight" / "ctx_tick.py",
+        "ctx_acumulado.py": MOTOR_ROOT / "scripts" / "flight" / "ctx_acumulado.py",
+        "LATIDO_PLANTILLA.md": MOTOR_ROOT
+        / "prompts"
+        / "vuelo_pilares_templates"
+        / "LATIDO_PLANTILLA.md",
+        "ARRANQUE_PLANTILLA.md": MOTOR_ROOT
+        / "prompts"
+        / "vuelo_pilares_templates"
+        / "ARRANQUE_PLANTILLA.md",
+    }
+    found = {}
+    for name, path in files.items():
+        text = path.read_text(encoding="utf-8")
+        if name.endswith(".py"):
+            match = re.findall(r"^HITO = ([0-9_]+)$", text, re.MULTILINE)
+        else:
+            compact = " ".join(text.split())
+            match = re.findall(
+                r"LIMITE, basta una: now (?:del tramo )?mayor o igual que ([0-9]+);",
+                compact,
+            )
+        found[name] = match
+    assert all(len(values) == 1 for values in found.values()), (
+        f"s-04 falta la cifra, o sale mas de una vez, en algun fichero: {found}"
+    )
+    values = {name: int(matches[0].replace("_", "")) for name, matches in found.items()}
+    assert len(set(values.values())) == 1, (
+        f"s-04 se vieron cifras distintas entre los cuatro ficheros: {values}"
     )
 
 

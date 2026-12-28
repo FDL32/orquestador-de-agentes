@@ -160,16 +160,27 @@ def test_relief_powershell_example_redirect():
 
 
 def test_relief_alarm_section_no_old_figures():
-    """Before: relief tiene alarma y PIN de compactacion. During: aplica regex de cifras. After: no hay umbrales viejos."""
+    """Before: relief contiene la seccion de alarma.
+
+    During: busca digitos y cuenta las frases normativas tras compactar espacios.
+    After: la seccion no contiene cifras ni la regla retirada.
+    """
     text = _region(
         _read(CLOSED_DOCUMENTS[1]),
         "### Alarma de contexto (sintoma)",
         "## 10. Cadena de ancestros (consulta escalonada)",
     )
-    assert len(re.findall(r"(?i)[0-9][0-9]{0,3}\s?[kK]\b", text)) == 0
-    assert text.count("Umbrales de relevo por contexto") == 1
-    assert text.lower().count("segunda compactacion") == 1
-    assert "estimacion del vuelo, no medida ni umbral duro" in text
+    assert not re.search(r"[0-9]", text), (
+        f"s-02 hay una cifra en la seccion de la alarma: {text!r}"
+    )
+    normal = _normal(text)
+    assert normal.count("Umbrales de relevo por contexto") == 1, (
+        f"s-01 'Umbrales de relevo por contexto' sale "
+        f"{normal.count('Umbrales de relevo por contexto')} veces."
+    )
+    assert "segunda compactacion" not in normal.lower(), (
+        "s-01 se vio la regla de la segunda compactacion en la alarma."
+    )
 
 
 def test_relief_flight_tooling_home_line():
