@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 SCRIPT_PATH = Path(__file__).parent.parent / "scripts" / "pre_handoff_guard.py"
 
@@ -2562,6 +2564,138 @@ class TestPreExistingSuiteRed:
             diag.get("reason")
             == "nonzero_exit_but_no_failed_ids (state-leak suspected)"
         ), diag
+
+
+# =============================================================================
+# WOT-2026-069w: a parallel run with leaks is not evidence
+# =============================================================================
+
+
+_LEAK_NODE_ID = "tests/foo/test_bar.py::TestFoo::test_one"
+_LEAK = {"report": "state-gw0.json", "nodeid": _LEAK_NODE_ID, "kind": "env"}
+_XDIST_PARALLEL = {"requested": True, "enabled": True, "workers": 8, "dist": "loadfile"}
+_XDIST_SERIAL = {
+    "requested": False,
+    "enabled": False,
+    "workers": None,
+    "dist": "serial",
+}
+
+
+class TestParallelLeaksRejected:
+    """A leaked parallel run is neither green nor an inherited red."""
+
+    def _run(self, tmp_path: Path, *, exit_code: int, **fields) -> tuple[bool, dict]:
+        """Write one last-run.json in a fresh repo and return the verdict."""
+        sys.path.insert(0, str(SCRIPT_PATH.parent))
+        import pre_handoff_guard
+
+        motor = tmp_path / "motor"
+        init_git_repo(motor)
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=motor,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        failed = [_LEAK_NODE_ID] if exit_code else []
+        payload = {
+            "status": "finished",
+            "exit_code": exit_code,
+            "tested_commit_sha": head,
+            "baseline_commit": head,
+            "level": "all",
+            "args_mode": "default_discovery",
+            "runner": "pytest",
+            "failed_test_ids": failed,
+            "baseline_failed_test_ids": failed,
+            **fields,
+        }
+        target = motor / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+        target.parent.mkdir(parents=True)
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        return pre_handoff_guard.assert_canonical_suite_green(motor, "code")
+
+    @pytest.mark.parametrize("exit_code", [0, 1])
+    def test_leaks_block_both_accepting_branches(
+        self, tmp_path: Path, exit_code: int
+    ) -> None:
+        """i-01/i-02: with leaks, neither the green nor the inherited red pass."""
+        case_id = "i-01" if exit_code else "i-02"
+        ok, diag = self._run(
+            tmp_path,
+            exit_code=exit_code,
+            xdist=_XDIST_PARALLEL,
+            leaks=[_LEAK],
+            parallel_evidence_dir="evidencia-069w",
+        )
+
+        assert ok is False, f"{case_id}: {diag}"
+        assert diag["reason"] == "parallel_leaks", f"{case_id}: {diag}"
+        assert "1 leak(s)" in diag["canonical_suite_error"], f"{case_id}: {diag}"
+        assert diag["parallel_evidence_dir"] == "evidencia-069w", f"{case_id}: {diag}"
+        assert "without --xdist-workers" in diag["remediation"], f"{case_id}: {diag}"
+
+    def test_leaks_without_failed_ids_name_the_leak(self, tmp_path: Path) -> None:
+        """i-02: a run red only because of its leaks says so."""
+        ok, diag = self._run(
+            tmp_path,
+            exit_code=1,
+            xdist=_XDIST_PARALLEL,
+            leaks=[_LEAK],
+            failed_test_ids=[],
+        )
+
+        assert ok is False, f"i-02: {diag}"
+        assert diag["reason"] == "parallel_leaks", f"i-02: {diag}"
+
+    @pytest.mark.parametrize("exit_code", [0, 1])
+    @pytest.mark.parametrize(
+        "fields", [{}, {"leaks": None}, {"leaks": 0}, {"leaks": {}}]
+    )
+    def test_parallel_run_without_a_leak_list_blocks(
+        self, tmp_path: Path, exit_code: int, fields: dict
+    ) -> None:
+        """i-03: not knowing whether it leaked is not the same as no leaks."""
+        ok, diag = self._run(
+            tmp_path, exit_code=exit_code, xdist=_XDIST_PARALLEL, **fields
+        )
+
+        assert ok is False, f"i-03: {diag}"
+        assert diag["reason"] == "parallel_leaks_unknown", f"i-03: {diag}"
+
+    @pytest.mark.parametrize(
+        ("exit_code", "reason"), [(0, "fresh_green"), (1, "inherited_failures_subset")]
+    )
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"xdist": _XDIST_PARALLEL, "leaks": []},
+            {"xdist": _XDIST_SERIAL},
+            {"xdist": None},
+            {},
+        ],
+        ids=["parallel-clean", "serial", "xdist-null", "legacy"],
+    )
+    def test_runs_without_leaks_keep_their_verdict(
+        self, tmp_path: Path, exit_code: int, reason: str, fields: dict
+    ) -> None:
+        """i-04: clean parallel, serial and older artifacts change nothing."""
+        ok, diag = self._run(tmp_path, exit_code=exit_code, **fields)
+
+        assert ok is True, f"i-04: {diag}"
+        assert diag["reason"] == reason, f"i-04: {diag}"
+
+    @pytest.mark.parametrize("fields", [{"level": "unit"}, {"args_mode": "explicit"}])
+    def test_partial_parallel_run_keeps_its_own_reason(
+        self, tmp_path: Path, fields: dict
+    ) -> None:
+        """i-04: a partial run is still rejected for being partial."""
+        ok, diag = self._run(tmp_path, exit_code=1, xdist=_XDIST_PARALLEL, **fields)
+
+        assert ok is False, f"i-04: {diag}"
+        assert diag["reason"].startswith("not_full_suite"), f"i-04: {diag}"
 
 
 # =============================================================================

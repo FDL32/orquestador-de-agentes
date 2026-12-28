@@ -747,6 +747,13 @@ _DEGRADED_RUNNER_REMEDIATION = (
 )
 
 
+_PARALLEL_LEAKS_REMEDIATION = (
+    "The parallel run is not evidence. Read fugas.json in parallel_evidence_dir, "
+    "if it was recorded, and run the suite in series, without --xdist-workers: "
+    "python scripts/run_pytest_safe.py --level all"
+)
+
+
 def _degraded_runner_block(data: dict, base_diag: dict) -> dict | None:
     """Return a block diag when last-run.json came from a degraded runner.
 
@@ -809,6 +816,50 @@ def _audit_window_invalidated_block(data: dict, base_diag: dict) -> dict | None:
             "canonical_suite_error": str(check_error),
         }
     return None
+
+
+def _parallel_leaks_block(data: dict, base_diag: dict) -> dict | None:
+    """Return a block diag when a parallel run leaked state (WOT-2026-069w).
+
+    A leak means that one test could change what another one saw, so neither
+    the passed nor the failed ids of that run can be compared with a baseline.
+
+    Before: data is the parsed last-run.json payload; base_diag carries the
+            shared canonical_suite_required/last_run_json/remediation fields.
+    During: reads `leaks`, which only the canonical parallel run writes. An
+            empty list is acceptable and any other value blocks. When the field
+            is missing, only a canonical parallel run blocks: serial runs and
+            older artifacts never had it.
+    After: returns None when the run is acceptable, or a block diag with
+           reason="parallel_leaks" or "parallel_leaks_unknown".
+    """
+    leaks = data.get("leaks")
+    if isinstance(leaks, list):
+        if not leaks:
+            return None
+        reason = "parallel_leaks"
+        detail = f"{len(leaks)} leak(s) between tests in a parallel run"
+    elif "leaks" in data:
+        reason = "parallel_leaks_unknown"
+        detail = f"leaks is not a list ({type(leaks).__name__})"
+    else:
+        xdist = data.get("xdist")
+        if not (
+            data.get("level") == "all"
+            and data.get("args_mode") == "default_discovery"
+            and isinstance(xdist, dict)
+            and xdist.get("enabled") is True
+        ):
+            return None
+        reason = "parallel_leaks_unknown"
+        detail = "a parallel run did not record its leaks"
+    return {
+        **base_diag,
+        "reason": reason,
+        "remediation": _PARALLEL_LEAKS_REMEDIATION,
+        "parallel_evidence_dir": data.get("parallel_evidence_dir"),
+        "canonical_suite_error": f"last-run.json: {detail}.",
+    }
 
 
 def assert_canonical_suite_green(
@@ -882,6 +933,12 @@ def assert_canonical_suite_green(
                 "the run crashed, was a dry-run, or is still in progress."
             ),
         }
+
+    # WOT-2026-069w: before both accepting branches, so a leaked parallel run
+    # is neither green nor an inherited red.
+    leaks_block = _parallel_leaks_block(data, base_diag)
+    if leaks_block is not None:
+        return False, leaks_block
 
     exit_code = data.get("exit_code")
     if exit_code != 0:
