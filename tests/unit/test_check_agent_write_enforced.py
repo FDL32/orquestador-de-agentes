@@ -23,6 +23,12 @@ from scripts.check_agent_write_enforced import (
     main,
 )
 
+from tests._opencode_aislado import (
+    exige_sin_instalar,
+    proyecto_opencode,
+    version_opencode,
+)
+
 
 MOTOR_AUDITOR_PATH = (
     Path(__file__).resolve().parents[2] / ".opencode" / "agents" / "auditor.md"
@@ -144,6 +150,28 @@ def _opencode_bin() -> str:
         "binario opencode ausente de PATH; el test exige el binario y NO "
         "se salta (WOT-2026-209a m-06)"
     )
+
+
+def _reglas_reales(
+    raiz: Path, origen: Path | None = None, hija: str = ""
+) -> list[dict] | None:
+    """Reglas del auditor segun el binario real, sin que descargue nada.
+
+    Before: `raiz` es la carpeta de la prueba; `origen`, si se da, el
+        repositorio cuyo `.opencode` se copia en ella; `hija`, si se da, la
+        subcarpeta con su propio `.opencode` desde la que se pregunta.
+    During: la prepara con `proyecto_opencode` y llama al helper de
+        produccion con el binario real.
+    After: devuelve sus reglas, o None si no lista al auditor; lanza si
+        OpenCode ha instalado algo.
+    """
+    import scripts.check_agent_write_enforced as cawe
+
+    ejecutable = _opencode_bin()
+    proyecto_opencode(raiz, version_opencode(ejecutable), origen, hija)
+    rules = cawe._agent_permission_rules(ejecutable, str(raiz / hija), "auditor")
+    exige_sin_instalar(raiz)
+    return rules
 
 
 def _skip_construct_count(text: str) -> int:
@@ -298,7 +326,7 @@ def test_destino_artifact_parses_and_renders_via_opencode(tmp_path):
     (tmp_path / ".opencode" / "opencode.json").write_text(
         json.dumps(config, indent=2), encoding="utf-8"
     )
-    rules = cawe._agent_permission_rules(_opencode_bin(), str(tmp_path), "auditor")
+    rules = _reglas_reales(tmp_path)
     assert rules is not None, (
         "opencode NO listo el auditor desde la fixture: el frontmatter del "
         "artefacto destino no esta parseando (escape/orden)"
@@ -421,22 +449,22 @@ def test_destino_artifact_parses_and_renders_via_stub(tmp_path, monkeypatch):
 
 @pytest.mark.eval
 def test_frontmatter_external_allow_is_not_rendered_by_opencode(tmp_path):
-    """F3: un allow externo solo en frontmatter no se renderiza.
+    """F3: el auditor del motor, arriba, tapa un allow externo del frontmatter.
 
-    Before: `auditor.md` contiene un allow especifico de
-        `external_directory`, pero no existe la inyeccion de configuracion
-        que usa el launcher en produccion.
-    During: ejecuta el helper de produccion contra el artefacto aislado.
-    After: OpenCode 1.18.35 carga el agente, pero no conserva ese allow;
-        cualquier cambio de OpenCode que lo renderice obliga a revisar la
-        ruta productiva y este contrato.
+    Before: el `auditor.md` de la carpeta hija contiene un allow especifico de
+        `external_directory`, sin la inyeccion de configuracion que usa el
+        launcher en produccion; en la carpeta de arriba esta el auditor del
+        motor, que lo deniega entero.
+    During: ejecuta el helper de produccion desde la carpeta hija.
+    After: ese allow no aparece. OpenCode si lo carga del frontmatter: sin el
+        auditor de arriba aparece (medido en WOT-2026-251i). Si deja de estar
+        tapado, hay que revisar la ruta productiva y este contrato.
     """
-    import scripts.check_agent_write_enforced as cawe
-
-    root = tmp_path / ".opencode" / "agents"
+    root = tmp_path / "hija" / ".opencode" / "agents"
     root.mkdir(parents=True, exist_ok=True)
     (root / "auditor.md").write_text(DESTINO_AUDITOR_TEXT, encoding="utf-8")
-    rules = cawe._agent_permission_rules(_opencode_bin(), str(tmp_path), "auditor")
+    rules = _reglas_reales(tmp_path, _MOTOR_ROOT, "hija")
+    assert rules, "i-06: sin reglas del auditor, «no aparece el allow» no prueba nada"
     frontmatter_pattern = _frontmatter_external_allow_pattern()
     normalized_pattern = _normalise_external_directory_pattern(frontmatter_pattern)
     exact = [
@@ -454,16 +482,14 @@ def test_frontmatter_external_allow_is_not_rendered_by_opencode(tmp_path):
 def test_frontmatter_external_allow_renders_when_injected_in_config(tmp_path):
     """El predicado negativo detecta el mismo patrón si producción lo inyecta.
 
-    Before: la fixture declara un allow específico que OpenCode no renderiza
-        desde el frontmatter por sí solo.
+    Before: la carpeta hija declara un allow específico que, desde el
+        frontmatter, tapa el auditor del motor que hay en la de arriba.
     During: añade ese patrón literal al mapa `external_directory` del
         `opencode.json`, como hace la inyección runtime del launcher.
     After: el patrón normalizado aparece exactamente como allow en las reglas
         devueltas por el helper de producción.
     """
-    import scripts.check_agent_write_enforced as cawe
-
-    root = tmp_path / ".opencode" / "agents"
+    root = tmp_path / "hija" / ".opencode" / "agents"
     root.mkdir(parents=True, exist_ok=True)
     (root / "auditor.md").write_text(DESTINO_AUDITOR_TEXT, encoding="utf-8")
     frontmatter_pattern = _frontmatter_external_allow_pattern()
@@ -477,10 +503,10 @@ def test_frontmatter_external_allow_renders_when_injected_in_config(tmp_path):
             }
         },
     }
-    (tmp_path / ".opencode" / "opencode.json").write_text(
+    (tmp_path / "hija" / ".opencode" / "opencode.json").write_text(
         json.dumps(config, indent=2), encoding="utf-8"
     )
-    rules = cawe._agent_permission_rules(_opencode_bin(), str(tmp_path), "auditor")
+    rules = _reglas_reales(tmp_path, _MOTOR_ROOT, "hija")
     exact = [
         rule
         for rule in (rules or [])
@@ -685,10 +711,10 @@ def test_skip_construct_counter_control():
 
 
 @pytest.mark.eval
-def test_real_opencode_auditor_permissions_from_repo_root():
+def test_real_opencode_auditor_permissions_from_repo_root(tmp_path):
     import scripts.check_agent_write_enforced as cawe
 
-    rules = cawe._agent_permission_rules(_opencode_bin(), str(_MOTOR_ROOT), "auditor")
+    rules = _reglas_reales(tmp_path, _MOTOR_ROOT)
     assert rules is not None
     assert all(
         cawe._permission_action(rules, key) == "deny"

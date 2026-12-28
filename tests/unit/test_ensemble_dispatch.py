@@ -66,6 +66,12 @@ from agents_config import (  # noqa: E402
     _validate_ensemble,
 )
 
+from tests._opencode_aislado import (  # noqa: E402
+    exige_sin_instalar,
+    proyecto_opencode,
+    version_opencode,
+)
+
 
 @pytest.fixture(autouse=True)
 def _wot_088i_block_real_hkcu_lookup(monkeypatch):
@@ -9773,11 +9779,14 @@ def test_real_agent_listing_helper_blocks_without_agent(tmp_path):
     helper capturaria como error de listado): se exige el texto nominal
     "no aparece".
     """
+    ejecutable = _opencode_bin()
+    proyecto_opencode(tmp_path, version_opencode(ejecutable))
     reason = ed._agent_missing_reason(
-        _opencode_bin(),
+        ejecutable,
         str(tmp_path),
         "agent_that_does_not_exist_209a",
     )
+    exige_sin_instalar(tmp_path)
     assert reason is not None
     assert "no aparece" in reason, reason
 
@@ -14142,25 +14151,39 @@ def _snapshot_fixture_files() -> dict[str, str]:
     }
 
 
-@pytest.mark.eval
-def test_210a_verificador_is_listed_by_real_opencode_metadata():
-    """The real metadata command must expose the future verifier agent.
+def _listado_real_210a(raiz: Path) -> subprocess.CompletedProcess[str]:
+    """Before: `raiz` es la carpeta de la prueba, vacia.
 
-    Before: run `opencode agent list` from this worktree with shell disabled.
-    During: parse the complete stdout using the production parser.
-    After: verificador is present; absence is an explicit red failure.
+    During: copia en ella el `.opencode` del repositorio, ya sembrado, y corre
+        `opencode agent list` con el binario real.
+    After: devuelve el proceso acabado; lanza si OpenCode ha instalado algo.
     """
-    from scripts.check_agent_write_enforced import _parse_agent_permission_blocks
-
+    ejecutable = _opencode_bin()
+    proyecto_opencode(raiz, version_opencode(ejecutable), Path.cwd())
     result = subprocess.run(
-        ["opencode", "agent", "list"],
-        cwd=Path.cwd(),
+        [ejecutable, "agent", "list"],
+        cwd=raiz,
         capture_output=True,
         text=True,
         timeout=60,
         shell=False,
         check=False,
     )
+    exige_sin_instalar(raiz)
+    return result
+
+
+@pytest.mark.eval
+def test_210a_verificador_is_listed_by_real_opencode_metadata(tmp_path):
+    """The real metadata command must expose the future verifier agent.
+
+    Before: run `opencode agent list` on a copy of this worktree's .opencode.
+    During: parse the complete stdout using the production parser.
+    After: verificador is present; absence is an explicit red failure.
+    """
+    from scripts.check_agent_write_enforced import _parse_agent_permission_blocks
+
+    result = _listado_real_210a(tmp_path)
     if result.returncode != 0:
         pytest.fail(
             "opencode agent list no pudo ejecutarse; no se puede verificar "
@@ -14174,7 +14197,7 @@ def test_210a_verificador_is_listed_by_real_opencode_metadata():
 
 
 @pytest.mark.eval
-def test_210a_verificador_permissions_are_effectively_read_only():
+def test_210a_verificador_permissions_are_effectively_read_only(tmp_path):
     """Effective listed rules must deny every non-reader permission.
 
     Before: obtain the real agent-list output and its ordered permission rules.
@@ -14187,15 +14210,7 @@ def test_210a_verificador_permissions_are_effectively_read_only():
         _permission_action,
     )
 
-    result = subprocess.run(
-        ["opencode", "agent", "list"],
-        cwd=Path.cwd(),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        shell=False,
-        check=False,
-    )
+    result = _listado_real_210a(tmp_path)
     if result.returncode != 0:
         pytest.fail(f"opencode agent list rc={result.returncode}: {result.stderr!r}")
     rules = _parse_agent_permission_blocks(result.stdout or {}).get("verificador")
