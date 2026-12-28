@@ -239,8 +239,12 @@ tests contra `ensemble_dispatch`):
    `python scripts/check_ghost_ticket_ids.py --project-root <destino>` (fantasmas de ids citados
    en los commits del ticket), `python scripts/check_process_decision_search.py <artefacto>`
    (si el artefacto se autodeclara `DECISION DE PROCESO:`) y
-   `python scripts/filter_lens_output.py --lens-output <salida de cada lente> --root <root>`
-   (ruido y citas de la SALIDA de cada lente). La restriccion de rol de qwen3.6/gemma4 en el panel P34/P35 vive en
+   `python scripts/filter_lens_output.py --lens-output <salida de la lente> --root <root>`
+   (ruido y citas), solo sobre las salidas de `loop-round`. El formato que exige se le pide a la lente en el
+   encargo, con el apartado "Formato de respuesta lens-answer/v1" de `prompts/_shared/encargo_corto_template.md`.
+   A las lentes ejecutadas por una sesion T3 no se les pasa este filtro: se registran segun la seccion 4.1 de
+   `docs/protocol/sistema_agnostico_celdas_y_lentes.md`, y sus citas las comprueba contra el arbol quien adjudica.
+   La restriccion de rol de qwen3.6/gemma4 en el panel P34/P35 vive en
    `docs/protocol/sistema_agnostico_celdas_y_lentes.md`, seccion 8.1 (X-09).
    **Declarado: estas tres comprobaciones NO detectan el caso de anclaje** -- una
    lente que cita `fichero:linea` REAL y aun asi afirma una premisa FALSA sobre esa cita -- porque

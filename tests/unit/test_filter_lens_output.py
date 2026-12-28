@@ -14,6 +14,7 @@ Hermetico: todo corre contra `tmp_path`, sin red y sin tocar el arbol.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -846,3 +847,95 @@ def test_041c_cli_extra_root_flag_flips_the_verdict(
         )
         == 0
     )
+
+
+def _368a_example(dod: str) -> str:
+    """Extrae el unico ejemplo lens-answer/v1 de la plantilla viva.
+
+    Before: la plantilla contiene el ejemplo delimitado por cuatro acentos.
+    During: se comprueba que existe exactamente un bloque y se devuelve su contenido.
+    After: el texto procede del fichero real bajo `_MOTOR_ROOT`.
+    """
+    template = (
+        _MOTOR_ROOT / "prompts" / "_shared" / "encargo_corto_template.md"
+    ).read_text(encoding="utf-8")
+    blocks = re.findall(r"^````text\n(.*?)^````$", template, re.MULTILINE | re.DOTALL)
+    assert len(blocks) == 1, f"{dod} ejemplos: {len(blocks)}"
+    return blocks[0]
+
+
+def test_368a_template_example_passes_the_real_filter():
+    """El ejemplo versionado de la plantilla pasa el filtro real.
+
+    Before: la plantilla contiene el ejemplo lens-answer/v1 versionado.
+    During: se ejecuta el filtro real con `cite_only=True` sobre ese contenido.
+    After: el filtro acepta la respuesta y su primera linea usa el vocabulario cerrado.
+    """
+    example = _368a_example("d-01")
+    result = flo.filter_lens_output(example, _MOTOR_ROOT, cite_only=True)
+
+    assert result == (True, "accepted", []), f"d-01 filtro: {result}"
+    assert example.splitlines()[0] in {"SI", "NO", "NO VERIFICABLE"}, (
+        f"d-01 primera linea: {example.splitlines()[0]}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case, mutate, expected",
+    [
+        (
+            "parafrasis",
+            lambda text: text.replace(
+                "quote: Tope: 200 palabras.",
+                "quote: El tope es de 200 palabras.",
+            ),
+            (False, "fabricated_citation"),
+        ),
+        (
+            "acentos",
+            lambda text: text.replace(
+                "quote: Tope: 200 palabras.",
+                "quote: `Tope: 200 palabras.`",
+            ),
+            (False, "fabricated_citation"),
+        ),
+        (
+            "linea",
+            lambda text: re.sub(
+                r"line: (\d+)",
+                lambda match: f"line: {int(match.group(1)) + 1}",
+                text,
+                count=1,
+            ),
+            (False, "fabricated_citation"),
+        ),
+        (
+            "sin_cita",
+            lambda text: re.sub(
+                r"\n```cite\n.*?```\n", "\n", text, count=1, flags=re.DOTALL
+            ),
+            (False, "fabricated_citation"),
+        ),
+        (
+            "sin_objecion",
+            lambda text: re.sub(
+                r"\nIncorrecto:.*?\n\n", "\n", text, count=1, flags=re.DOTALL
+            ),
+            (False, "no_contribution"),
+        ),
+    ],
+    ids=["parafrasis", "acentos", "linea", "sin_cita", "sin_objecion"],
+)
+def test_368a_altered_template_example_is_discarded(case, mutate, expected):
+    """Cada defecto aislado del ejemplo recibe el descarte contractual.
+
+    Before: el ejemplo vivo pasa el filtro sin alteraciones.
+    During: se modifica exactamente una parte y se vuelve a ejecutar el filtro.
+    After: el motivo observado coincide con el motivo contractual del caso.
+    """
+    example = _368a_example("d-02")
+    altered = mutate(example)
+    assert altered != example, f"d-02 cambio: {case}"
+
+    result = flo.filter_lens_output(altered, _MOTOR_ROOT, cite_only=True)
+    assert result[:2] == expected, f"d-02 razon: {case} -> {result[:2]}"

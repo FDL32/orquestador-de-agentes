@@ -12,3 +12,26 @@ El Inicio/Fin UTC lo estampa siempre quien despacha la lente, mediante `date -u`
 SOLO LECTURA: no ejecutes `agent_controller.py` con ninguna opcion (tampoco `--mark-ready` ni `--validate`) ni ningun guion de cierre, integracion o registro; lo unico que escribes es tu informe.
 
 Ejemplo de uso: completa las cuatro claves antes de enviar el encargo y conserva las rutas tal como fueron declaradas.
+
+## Formato de respuesta lens-answer/v1
+
+CUÁNDO: copia este apartado en el encargo solo si la respuesta va a pasar por `scripts/filter_lens_output.py`: en `loop-round` (`prompts/ensemble_loop.md`, sección 3.6, punto 5). Con `ensemble_dispatch.py run` no hay encargo: si el pipeline declara `lens_output_filter`, quien prepara el material lo añade ahí, porque el filtro se aplica al challenger desde la ronda 1. En los demás casos no se copia.
+QUIÉN MANDA: el filtro. Esto es un ejemplo, no otra definición.
+RESPUESTA ACOTADA sigue vigente: la primera línea es `SI`, `NO` o `NO VERIFICABLE`. Debajo van la objeción y la cita, dentro del mismo tope de palabras.
+OBJECIÓN: empieza por `Incorrecto:` y di qué has releído y qué falla. Si no tienes objeción, no la inventes: el filtro descartará la respuesta, y eso no es un error de formato.
+CITA: `path` relativo a la raíz del repo, `line` con un solo número y `quote` copiado carácter a carácter de esa línea, con sus tildes y sin comillas ni acentos graves añadidos.
+RIESGO RESIDUAL: el filtro comprueba que la cita existe, no que demuestre la objeción. Una cita real con una premisa falsa pasa; eso lo comprueba quien adjudica.
+
+Ejemplo, para la tarea «¿Deja esta plantilla libre la extensión de la respuesta?». Aquí el fichero juzgado es esta misma plantilla, y por eso el ejemplo la cita; en tu respuesta, cita el que juzgas tú. Las vallas de cuatro acentos no son parte de la respuesta.
+
+````text
+NO
+
+Incorrecto: releída la línea citada, la extensión no queda libre; la plantilla fija un tope.
+
+```cite
+path: prompts/_shared/encargo_corto_template.md
+line: 10
+quote: Tope: 200 palabras.
+```
+````

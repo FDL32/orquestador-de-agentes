@@ -27,6 +27,7 @@ if str(_MOTOR_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT / "scripts"))
 
 import ensemble_dispatch as ed  # noqa: E402
+import filter_lens_output as flo  # noqa: E402
 
 
 _CITED_FILE = "scripts/real_module.py"
@@ -297,3 +298,37 @@ def test_041c_fabricated_cite_still_discarded_in_the_production_route(tmp_path: 
     entry = challenger_r1[0]
     assert "discarded_reason" in entry, entry
     assert "fabricated_citation" in entry["discarded_reason"], entry
+
+
+def test_368a_challenger_receipt_does_not_replace_the_cite(tmp_path: Path):
+    """El recibo valido no sustituye la cita exigida al challenger.
+
+    Before: el challenger responde con objecion y recibo, pero sin cita.
+    During: se valida el recibo directamente y se inspecciona el transcript real.
+    After: el filtro acepta el recibo aislado y el dispatcher descarta la ronda.
+    """
+    reply = (
+        "Incorrecto: releida la linea citada, la premisa falla.\n\n"
+        "```receipt\n"
+        "command: python scripts/check.py\n"
+        "exit_code: 0\n"
+        "path: scripts/real_module.py\n"
+        "```\n"
+    )
+    transcript = _run(
+        tmp_path,
+        ["PREMISES-OK", "PREMISES-OK", "propuesta", reply],
+        filter_on=True,
+    )
+    receipt_result = flo.filter_lens_output(reply, tmp_path)
+    assert receipt_result == (True, "accepted", []), f"d-03 recibo: {receipt_result}"
+
+    challenger_r1 = [
+        entry
+        for entry in transcript
+        if entry["ronda"] == 1 and entry["rol"] == "challenger"
+    ]
+    assert len(challenger_r1) == 1, f"d-03 descarte: {challenger_r1}"
+    assert "missing_cite_block" in challenger_r1[0].get("discarded_reason", ""), (
+        f"d-03 descarte: {challenger_r1[0]}"
+    )
