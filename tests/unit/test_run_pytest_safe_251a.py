@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
+
+import pytest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -124,3 +127,167 @@ def test_dry_run_writes_explanation_to_seal_and_history(tmp_path, monkeypatch):
     assert seal["explanation"] == "WOT-2026-251a"
     assert row["explanation"] == "WOT-2026-251a"
     assert "--passed-explanation" not in " ".join(seal["pytest_args"])
+
+
+# WOT-2026-251c
+def _251c_write_synthetic(path: Path) -> None:
+    """Before: path is a temporary Python test file.
+    During: writes marked and unmarked tests for runner selection checks.
+    After: path contains the requested synthetic pytest module.
+    """
+    path.write_text(
+        "import pytest\n\n"
+        "def test_normal():\n"
+        "    pass\n\n"
+        "@pytest.mark.eval\n"
+        "def test_eval():\n"
+        "    pass\n\n"
+        "@pytest.mark.integration\n"
+        "def test_integration():\n"
+        "    pass\n\n"
+        "@pytest.mark.eval\n"
+        "@pytest.mark.integration\n"
+        "def test_ambas():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+
+def _251c_run_child(
+    extra: list[str], args: list[str]
+) -> subprocess.CompletedProcess[str]:
+    """Before: extra and args are prepared pytest arguments.
+    During: launches pytest from the motor root without its cache provider.
+    After: returns the child process result with captured text output.
+    """
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *extra, *args],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _251c_write_eval_synthetic(path: Path, include_normal: bool) -> None:
+    """Before: path is a temporary Python test file.
+    During: writes only eval tests and an optional normal test.
+    After: path contains the focused c-05 pytest module.
+    """
+    normal = "def test_normal():\n    pass\n\n" if include_normal else ""
+    path.write_text(
+        f"import pytest\n\n{normal}@pytest.mark.eval\ndef test_eval():\n    pass\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("mode", ["unit", "con_m_eval"], ids=["unit", "con_m_eval"])
+def test_251c_c01_unit_solo_recoge_lo_que_no_lleva_marca(tmp_path, mode):
+    """Before: a synthetic module contains normal, eval, integration tests.
+    During: collects it with the unit default or an explicit eval marker.
+    After: the collected names match the selected marker contract.
+    """
+    test_file = tmp_path / "test_251c_c01.py"
+    _251c_write_synthetic(test_file)
+    raw_args = [str(test_file)] if mode == "unit" else ["-m", "eval", str(test_file)]
+    args = rps.normalize_pytest_args(raw_args, "unit")
+    result = _251c_run_child(["--collect-only", "-q"], args)
+    nombres = sorted(
+        line.rsplit("::", 1)[1].strip()
+        for line in result.stdout.splitlines()
+        if "::" in line
+    )
+    esperado = ["test_normal"] if mode == "unit" else ["test_ambas", "test_eval"]
+    assert nombres == esperado, f"c-01 recogidas: {nombres}"
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "esperado"),
+    [
+        (
+            ["-m", "eval", "tests/x.py"],
+            ["-m", "eval", "tests/x.py"],
+        ),
+        (["-meval", "tests/x.py"], ["-meval", "tests/x.py"]),
+        (
+            ["--", "-m", "eval", "tests/x.py"],
+            ["-m", "eval", "tests/x.py"],
+        ),
+    ],
+    ids=["suelto", "pegado", "tras_separador"],
+)
+def test_251c_c02_un_m_explicito_manda_en_unit(raw_args, esperado):
+    """Before: raw args contain an explicit pytest marker expression.
+    During: normalizes them for the unit level.
+    After: the explicit marker arguments remain authoritative.
+    """
+    args = rps.normalize_pytest_args(raw_args, "unit")
+    assert args == esperado, f"c-02 args: {args}"
+
+
+def test_251c_c02_sin_m_unit_pone_el_filtro():
+    """Before: raw args contain only a test path.
+    During: normalizes them for the unit level without an explicit marker.
+    After: the unit exclusion expression precedes the test path.
+    """
+    args = rps.normalize_pytest_args(["tests/x.py"], "unit")
+    assert args == ["-m", "not integration and not eval", "tests/x.py"], (
+        f"c-02 args: {args}"
+    )
+
+
+@pytest.mark.parametrize("level", ["integration", "all"], ids=["integration", "all"])
+def test_251c_c03_integration_y_all_no_cambian(level):
+    """Before: the integration or all level has no explicit marker.
+    During: normalizes empty pytest arguments for that level.
+    After: the expected level-specific literal remains unchanged.
+    """
+    args = rps.normalize_pytest_args([], level)
+    esperado = (
+        ["-m", "integration", "tests", "-q", "-p", "no:cacheprovider"]
+        if level == "integration"
+        else ["-m", "not eval", "tests", "-q", "-p", "no:cacheprovider"]
+    )
+    assert args == esperado, f"c-03 args: {args}"
+
+
+def test_251c_c03_los_tres_niveles_filtran_distinto():
+    """Before: unit, integration, and all are available runner levels.
+    During: normalizes empty arguments for each level.
+    After: each level has a distinct marker expression.
+    """
+    expresiones = [
+        rps.normalize_pytest_args([], level)[1]
+        for level in ["unit", "integration", "all"]
+    ]
+    assert len(set(expresiones)) == 3, f"c-03 expresiones: {expresiones}"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["solo_eval", "con_m_eval", "mezcla"],
+    ids=["solo_eval", "con_m_eval", "mezcla"],
+)
+def test_251c_c05_pedir_solo_eval_en_unit_no_da_verde(tmp_path, mode):
+    """Before: a synthetic module contains eval tests, optionally a normal one.
+    During: runs unit selection with or without an explicit eval marker.
+    After: pytest reports the expected no-test, pass, or deselection result.
+    """
+    test_file = tmp_path / "test_251c_c05.py"
+    _251c_write_eval_synthetic(test_file, include_normal=mode == "mezcla")
+    raw_args = [str(test_file)]
+    if mode == "con_m_eval":
+        raw_args = ["-m", "eval", str(test_file)]
+    args = rps.normalize_pytest_args(raw_args, "unit")
+    result = _251c_run_child(["-q"], args)
+    if mode == "solo_eval":
+        assert result.returncode == 5, f"c-05 rc: {result.returncode}"
+        assert "1 deselected" in result.stdout, f"c-05 salida: {result.stdout!r}"
+    elif mode == "con_m_eval":
+        assert result.returncode == 0, f"c-05 rc: {result.returncode}"
+        assert "1 passed" in result.stdout, f"c-05 salida: {result.stdout!r}"
+    else:
+        assert result.returncode == 0, f"c-05 rc: {result.returncode}"
+        assert "1 passed, 1 deselected" in result.stdout, (
+            f"c-05 salida: {result.stdout!r}"
+        )

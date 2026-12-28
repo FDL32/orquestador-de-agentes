@@ -247,15 +247,36 @@ class TestQualityGatesLevelAllFilter(TestQualityGatesXdistPilot):
             "con --level all, un test marcado @pytest.mark.eval no debe seleccionarse"
         )
 
-    def test_mutant_without_level_all_selects_eval_control(self, workflow, tmp_path):
+    @pytest.mark.parametrize(
+        ("raw_args", "level", "esperado"),
+        [
+            (["-m", "eval"], "unit", 1),
+            (["-m", "not integration"], "unit", 1),
+            ([], "all", 0),
+        ],
+        ids=["m_eval", "expresion_antigua", "all"],
+    )
+    def test_251c_c04_el_control_se_recoge_y_all_lo_quita(
+        self, tmp_path, raw_args, level, esperado
+    ):
+        """Before: a marked eval control test and a marker expression are given.
+        During: normalizes the expression and counts real pytest collection.
+        After: unit controls collect it while all excludes it.
+        """
+        expresion = normalize_pytest_args(raw_args, level)[1]
+        recogidas = self._collected_count(tmp_path, expresion)
+        assert recogidas == esperado, f"c-04 recogidas: {recogidas}"
+
+    def test_251c_c04_sin_level_all_el_nivel_es_unit(self, workflow):
+        """Before: the canonical workflow step invokes the all-level runner.
+        During: removes its all-level flag and extracts the fallback level.
+        After: the real step is all and the mutant fallback is unit.
+        """
         run = str(TestQualityGatesXdistPilot._canonical_step(workflow).get("run", ""))
         mutated_run = run.replace("--level all", "")
-        mutated_level = self._extract_level(mutated_run)
-        marker_expr = normalize_pytest_args([], mutated_level)[1]
-        assert self._collected_count(tmp_path, marker_expr) == 1, (
-            "mutante (sin --level all): el test de control SI debe seleccionarse, "
-            "confirmando que el test mide el filtro real y no un artefacto"
-        )
+        level = self._extract_level(mutated_run)
+        assert "--level all" in run, f"c-04 paso: {run!r}"
+        assert level == "unit", f"c-04 nivel: {level}"
 
 
 class TestQualityGatesEvalStep(TestQualityGatesXdistPilot):

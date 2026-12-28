@@ -209,16 +209,20 @@ invierte: hay que demostrar que su desaparicion NO pierde deteccion real.
     ```
   - **`--level all` es obligatorio dentro de ese comando, NUNCA `--level
     unit`.** Verificado en `scripts/run_pytest_safe.py::normalize_pytest_args`:
-    `--level unit` antepone SIEMPRE `-m "not integration"` cuando los args no
-    traen ya un `-m` explicito, y ese filtro se aplica incluso sobre nodeids
-    explicitos por linea de comandos. Si el candidato o su sustituto viven en
-    `tests/integration/`/`tests/evals/` (markers `integration`/`eval`/`slow`
-    de `pytest.ini`), quedan DESELECCIONADOS en silencio — pytest reporta "N
-    deselected", no un error — y el mutation-verify se interpreta como
-    "RETENER" (el candidato "no fallo") cuando en realidad NUNCA SE EJECUTO.
-    `--level all` no añade ningun filtro de marker. Antes de interpretar el
-    resultado, confirma en el output de pytest que el conteo `collected`
-    incluye los nodeids que pediste (no solo "N deselected").
+    cuando los args no traen ya un `-m` explicito, `--level unit` antepone
+    `-m "not integration and not eval"` y `--level all` antepone
+    `-m "not eval"`, y ese filtro se aplica incluso sobre nodeids explicitos
+    por linea de comandos. Un candidato o sustituto con marker `integration`
+    queda DESELECCIONADO en `unit`, y uno con marker `eval`, en los dos
+    niveles, en silencio — pytest reporta "N deselected", no un error — y el
+    mutation-verify se interpreta como "RETENER" (el candidato "no fallo")
+    cuando en realidad NUNCA SE EJECUTO.
+  - **Un candidato `eval` se comprueba aparte:** el mismo comando, anadiendo
+    `'-m', 'eval'` tras `'--'`. No lo mezcles con nodeids sin marker `eval`:
+    ese `-m` los deselecciona; correlos en otra llamada, sin `-m`.
+  - Antes de interpretar el resultado, confirma en el output de pytest que el
+    conteo `collected` incluye los nodeids que pediste (no solo "N
+    deselected").
   - Interpreta el resultado: si el candidato falla con la mutacion presente,
     detecta la mutacion; si no falla, no la detecta.
   - Tras el ciclo, verifica SIEMPRE que el fichero de produccion quedo

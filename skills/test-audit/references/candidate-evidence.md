@@ -56,7 +56,9 @@ sustituto se amplia primero.]
   `--`), NUNCA aplicada a mano antes de invocar el CLI: mutar antes invalida
   el snapshot (`mutation_cycle.py` fotografia DESPUES de arrancar, restauraria
   el mutante). Usa `--level all`, NUNCA `--level unit` (este ultimo
-  deselecciona en silencio nodeids marcados `integration`/`eval`/`slow`):
+  deselecciona en silencio nodeids marcados `integration`/`eval`). Un
+  candidato `eval` va aparte, con `-m eval` tras el `--` del runner, porque
+  `--level all` tambien lo deselecciona:
   `python scripts/mutation_cycle.py -- <rutas a proteger> -- python -c "<aplica mutacion + corre run_pytest_safe.py --level all -- <nodeids> + propaga rc>"`
 - Resultado CON el candidato presente, owner mutado: [fail esperado / pass inesperado]
 - Resultado SIN el candidato (solo el sustituto), owner mutado: [fail esperado / pass inesperado]

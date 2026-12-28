@@ -347,6 +347,9 @@ def test_serial_default_is_byte_equivalent_to_base_shape(
     gains the additive `suite_preflight` key that BASE (frozen pre-370e)
     never had. Same additive-key shape as `suite_regression`, which BASE
     already includes and this comparison has never had to exclude.
+
+    WOT-2026-251c: `unit` also filters out `eval`, so the expected
+    `pytest_args` are the BASE ones plus " and not eval", and nothing else.
     """
     base = _load_base_runner()
     before_last, before_history = _serial_dry_run(
@@ -373,10 +376,16 @@ def test_serial_default_is_byte_equivalent_to_base_shape(
     def stable(record: dict) -> dict:
         return {key: value for key, value in record.items() if key not in dynamic}
 
-    assert stable(before_last) == stable(after_last)
+    # WOT-2026-251c: unit also excludes eval; this is the only declared difference.
+    expected_args = list(before_last["pytest_args"])
+    expected_args[1] += " and not eval"
+    expected_last = {**before_last, "pytest_args": expected_args}
+    assert after_last["pytest_args"] == expected_args, (
+        f"c-12 pytest_args: {after_last['pytest_args']}"
+    )
+    assert stable(expected_last) == stable(after_last)
     assert stable(before_history) == stable(after_history)
     assert before_last["args_mode"] == after_last["args_mode"] == "default_discovery"
-    assert before_last["pytest_args"] == after_last["pytest_args"]
     assert rps.parse_args().shards == 1
 
 

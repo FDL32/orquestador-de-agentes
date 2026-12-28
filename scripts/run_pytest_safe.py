@@ -4281,8 +4281,8 @@ def parse_args() -> argparse.Namespace:
         choices=sorted(LEVEL_CHOICES),
         default="unit",
         help=(
-            "Nivel de tests a ejecutar: unit (default, excluye integration), "
-            "integration (solo marcados), all (sin filtro)."
+            "Nivel de tests: unit (default, excluye integration y eval), integration "
+            "(solo marcados), all (excluye eval). Un -m explicito manda."
         ),
     )
     parser.add_argument(
@@ -5073,7 +5073,7 @@ def normalize_pytest_args(raw_args: list[str], level: str) -> list[str]:
 
     if not has_marker_arg(args):
         if level == "unit":
-            args = ["-m", "not integration", *args]
+            args = ["-m", "not integration and not eval", *args]
         elif level == "integration":
             args = ["-m", "integration", *args]
         elif level == "all":

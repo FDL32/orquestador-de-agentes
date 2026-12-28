@@ -177,11 +177,14 @@ Para cada candidato que sobrevive hasta aqui como "eliminable":
    ```
 2. **`--level all` es obligatorio dentro de ese comando, NUNCA `--level
    unit`.** Verificado en `scripts/run_pytest_safe.py::normalize_pytest_args`:
-   `--level unit` antepone SIEMPRE `-m "not integration"` salvo que ya haya un
-   `-m` explicito, y ese filtro deselecciona en SILENCIO cualquier nodeid
-   marcado `integration`/`eval`/`slow` de `pytest.ini` — incluso pasado
-   explicitamente. El output dice "N deselected", no un error, y el
-   mutation-verify se leeria como "RETENER" cuando el test NUNCA SE EJECUTO.
+   salvo que ya haya un `-m` explicito, `--level unit` antepone
+   `-m "not integration and not eval"` y `--level all` antepone
+   `-m "not eval"`, y ese filtro deselecciona en SILENCIO los nodeids
+   marcados — incluso pasados explicitamente. El output dice "N deselected",
+   no un error, y el mutation-verify se leeria como "RETENER" cuando el test
+   NUNCA SE EJECUTO. Un candidato `integration` se comprueba con `all`; un
+   candidato `eval`, aparte: el mismo comando, anadiendo `'-m', 'eval'` tras
+   `'--'`, sin mezclarlo con nodeids sin marker `eval`.
    Confirma en el output que `collected` incluye tus nodeids, no solo que
    hubo deselecciones.
 3. Tras el ciclo, verifica que el fichero de produccion volvio a su version

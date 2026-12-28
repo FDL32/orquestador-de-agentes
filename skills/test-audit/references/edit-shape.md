@@ -36,9 +36,10 @@ Manager/usuario (esta skill es read-only por defecto en descubrimiento).
 2. Ejecutar primero el owner y los tests hermanos mas pequeños que cubran el
    cambio:
    `python scripts/run_pytest_safe.py --level unit -- <path-o-filtro>`
-   (si el owner o los hermanos tienen marker `integration`/`eval`/`slow` de
-   `pytest.ini`, usa `--level all` en su lugar — `--level unit` los
-   deselecciona en silencio, ver Paso 6 de `SKILL.md`)
+   (si el owner o los hermanos tienen marker `integration` de `pytest.ini`,
+   usa `--level all` en su lugar; si tienen marker `eval`, correlos aparte con
+   `-- -m eval <path>`: `--level unit` deselecciona los dos en silencio y
+   `--level all`, los `eval`; ver Paso 6 de `SKILL.md`)
 3. Para greps de fuente o aserciones de plan/contrato eliminadas, correr el
    script/dry-run real que posee ese contrato (no re-simular con un mock).
 4. Formatear y verificar line endings antes de commitear (ver AGENTS.md,
