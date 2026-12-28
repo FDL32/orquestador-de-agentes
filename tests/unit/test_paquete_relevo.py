@@ -837,6 +837,205 @@ def test_232v_v04d_ensayar_rc1(tmp_path: Path, monkeypatch, capsys) -> None:
     assert "rc 1" in capsys.readouterr().out
 
 
+class Executor232z(ToyExecutor):
+    """
+    Before: recibe una excepcion, una retencion o una entrada en la copia temporal.
+    During: registra la carpeta, escribe la copia, entra si se pide y delega.
+    After: conserva la copia abierta solo cuando el caso 232z lo solicita.
+    """
+
+    def __init__(
+        self, flight: Path, *, lanza=None, retiene: bool = False, entra=None, **kwargs
+    ):
+        super().__init__(flight, **kwargs)
+        self.lanza = lanza
+        self.retiene = retiene
+        self.entra = entra
+        self.backup: Path | None = None
+        self.backup_was_dir = False
+        self.backup_contents: tuple[Path, ...] = ()
+        self.opened = None
+
+    def __call__(self, argv: list[str], cwd: Path, env: dict[str, str]):
+        if Path(argv[1]).name == "rotate_coordinator_real.py" and "--rehearsal" in argv:
+            self.backup = Path(argv[argv.index("--backups-dir") + 1])
+            self.backup_was_dir = self.backup.is_dir()
+            if self.backup_was_dir:
+                self.backup_contents = tuple(self.backup.iterdir())
+            (self.backup / "flight_roster.json.pre").write_bytes(b"copia\n")
+            nested = self.backup / "anidada_232z"
+            nested.mkdir()
+            (nested / "otro.txt").write_bytes(b"otro\n")
+            if self.entra is not None:
+                self.entra(self.backup)
+            if self.retiene:
+                self.opened = (self.backup / "flight_roster.json.pre").open("rb")
+            if self.lanza is not None:
+                raise self.lanza
+        return super().__call__(argv, cwd, env)
+
+
+def _temporal_232z(tmp_path: Path, monkeypatch) -> Path:
+    """
+    Before: el modulo puede elegir una carpeta temporal del sistema.
+    During: se prepara una carpeta ajena y se sustituye tempfile.tempdir.
+    After: devuelve la carpeta cuyo contenido debe sobrevivir al ensayo.
+    """
+
+    temporal = tmp_path / "temporal"
+    ajena = temporal / "relevo_ensayo_ajena"
+    ajena.mkdir(parents=True)
+    (ajena / "conocido.txt").write_bytes(b"contenido conocido\n")
+    monkeypatch.setattr(pr.tempfile, "tempdir", str(temporal))
+    return temporal
+
+
+def _foto_232z(temporal: Path) -> dict[Path, bytes | None]:
+    """
+    Before: temporal contiene carpetas y ficheros del ensayo.
+    During: recorre todo el arbol y guarda bytes o None para cada ruta relativa.
+    After: devuelve una foto completa que tambien distingue carpetas vacias.
+    """
+
+    return {
+        path.relative_to(temporal): path.read_bytes() if path.is_file() else None
+        for path in temporal.rglob("*")
+    }
+
+
+def test_232z_z01_ensayo_bueno_borra_su_carpeta(tmp_path: Path, monkeypatch) -> None:
+    """
+    Before: existe una carpeta ajena fuera del vuelo de juguete.
+    During: preparar y ensayar usan un ejecutor que escribe en la copia recibida.
+    After: la copia propia desaparece y la foto de la carpeta ajena no cambia.
+    """
+
+    motor, _destino, flight = _world(tmp_path)
+    temporal = _temporal_232z(tmp_path, monkeypatch)
+    before = _foto_232z(temporal)
+    executor = Executor232z(flight)
+    assert _prepare(monkeypatch, flight, motor, executor) == 0
+    rc = _invoke(monkeypatch, flight, motor, executor, "ensayar")
+    assert rc == 0, f"z-01 rc: {rc}"
+    assert (
+        executor.backup_was_dir
+        and executor.backup_contents == ()
+        and executor.backup is not None
+        and executor.backup.parent == temporal
+        and executor.backup.name.startswith("relevo_ensayo_")
+    ), f"z-01 al llamar: {executor.backup!r}, {executor.backup_contents!r}"
+    assert not executor.backup.exists(), f"z-01 carpeta: {executor.backup!r}"
+    after = _foto_232z(temporal)
+    assert after == before, f"z-03 ajena: {after!r}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["rotador-rc1", "sin-handoff", "no-arranca"],
+    ids=["rotador-rc1", "sin-handoff", "no-arranca"],
+)
+def test_232z_z02_ensayo_que_falla_borra_su_carpeta(
+    tmp_path: Path, monkeypatch, capsys, caso: str
+) -> None:
+    """
+    Before: se prepara el vuelo y una carpeta ajena con contenido conocido.
+    During: se inyecta un rc, una salida incompleta o una excepcion del rotador.
+    After: ensayar devuelve rc 2, imprime su mensaje y limpia solo su copia.
+    """
+
+    motor, _destino, flight = _world(tmp_path)
+    temporal = _temporal_232z(tmp_path, monkeypatch)
+    before = _foto_232z(temporal)
+    if caso == "rotador-rc1":
+        executor = Executor232z(flight, rehearsal="falla")
+        expected = "ensayo termino rc 1"
+    elif caso == "sin-handoff":
+        output = REAL_REHEARSAL_OUTPUT.replace("HANDOFF: ok\n", "")
+        executor = Executor232z(flight, rehearsal_output=output)
+        expected = "NO_MEDIDO ensayo: handoff ausente, ambiguo o con rc incorrecto"
+    else:
+        executor = Executor232z(flight, lanza=OSError("la orden no arranca"))
+        expected = "la orden no arranca"
+    assert _prepare(monkeypatch, flight, motor, executor) == 0
+    rc = _invoke(monkeypatch, flight, motor, executor, "ensayar")
+    output = capsys.readouterr().out.splitlines()
+    assert rc == 2, f"z-02 rc: {rc}"
+    assert expected in output, f"z-02 mensaje: {output!r}"
+    assert (
+        executor.backup_was_dir
+        and executor.backup_contents == ()
+        and executor.backup is not None
+        and executor.backup.parent == temporal
+        and executor.backup.name.startswith("relevo_ensayo_")
+    ), f"z-02 al llamar: {executor.backup!r}, {executor.backup_contents!r}"
+    assert not executor.backup.exists(), f"z-02 carpeta: {executor.backup!r}"
+    after = _foto_232z(temporal)
+    assert after == before, f"z-03 ajena: {after!r}"
+
+
+def test_232z_z04_no_poder_borrar_no_para_el_relevo(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """
+    Before: la copia temporal contiene un fichero que puede quedar retenido.
+    During: Windows lo mantiene abierto o el unlink sustituido rechaza borrarlo.
+    After: ensayar termina con rc 0 y la copia retenida sigue en disco.
+    """
+
+    motor, _destino, flight = _world(tmp_path)
+    _temporal_232z(tmp_path, monkeypatch)
+    unlink_calls = []
+    original_unlink = os.unlink
+
+    def unlink_232z(path, *args, **kwargs):
+        if Path(path).name == "flight_roster.json.pre":
+            unlink_calls.append(path)
+            raise PermissionError("copia retenida")
+        return original_unlink(path, *args, **kwargs)
+
+    if os.name != "nt":
+        monkeypatch.setattr(os, "unlink", unlink_232z)
+    executor = Executor232z(flight, retiene=os.name == "nt")
+    try:
+        assert _prepare(monkeypatch, flight, motor, executor) == 0
+        rc = _invoke(monkeypatch, flight, motor, executor, "ensayar")
+        assert rc == 0, f"z-04 rc: {rc}"
+        assert (
+            executor.backup is not None
+            and (executor.backup / "flight_roster.json.pre").exists()
+        ), f"z-04 retenida: {executor.backup!r}"
+        if os.name != "nt":
+            assert unlink_calls, f"z-04 retenida: {unlink_calls!r}"
+    finally:
+        if executor.opened is not None:
+            executor.opened.close()
+
+
+def test_232z_z04b_carpeta_retenida_no_para_el_relevo(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """
+    Before: la copia temporal contiene una carpeta que puede quedar retenida.
+    During: el ejecutor entra en la carpeta mientras el ensayo intenta borrarla.
+    After: ensayar termina con rc 0 y Windows conserva la carpeta retenida.
+    """
+
+    motor, _destino, flight = _world(tmp_path)
+    _temporal_232z(tmp_path, monkeypatch)
+    executor = Executor232z(flight, entra=monkeypatch.chdir)
+    try:
+        assert _prepare(monkeypatch, flight, motor, executor) == 0
+        rc = _invoke(monkeypatch, flight, motor, executor, "ensayar")
+        lineas = [line for line in capsys.readouterr().out.splitlines() if line]
+        assert rc == 0, f"z-04b rc: {rc} {lineas[-1]}"
+        if os.name == "nt":
+            assert executor.backup is not None and executor.backup.exists(), (
+                f"z-04b retenida: {executor.backup!r}"
+            )
+    finally:
+        monkeypatch.chdir(tmp_path)
+
+
 def test_232v_v14_dia_mueve_solo_manifiesto(tmp_path: Path, monkeypatch) -> None:
     """Dia real mueve solo el manifiesto viejo y no el resto."""
     motor, destino, flight, ops, _ids = _real_world(tmp_path)

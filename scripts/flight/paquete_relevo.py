@@ -792,11 +792,16 @@ def _ensayar(args: argparse.Namespace, ids: tuple[str, ...]) -> None:
         raise RelevoError(_show_failure(rc, out, err))
     if not (out.strip() or err.strip()):
         raise RelevoError("gen_brief_roles.py --comprobar no produjo confirmacion")
-    backup = Path(tempfile.mkdtemp(prefix="relevo_ensayo_"))
     before = _flight_snapshot(args.flight_dir)
-    rc, out, err = _run(
-        args, _rotator_args(args, ids, (ids[4], ids[5]), "rehearsal", backup, routes)
-    )
+    backup = Path(tempfile.mkdtemp(prefix="relevo_ensayo_"))
+    try:
+        rc, out, err = _run(
+            args,
+            _rotator_args(args, ids, (ids[4], ids[5]), "rehearsal", backup, routes),
+        )
+    finally:
+        # Sin TemporaryDirectory: en 3.10, una carpeta retenida acaba en RecursionError.
+        shutil.rmtree(backup, ignore_errors=True)
     print(out, end="" if out.endswith("\n") else "\n")
     if err:
         print(err, end="" if err.endswith("\n") else "\n")
