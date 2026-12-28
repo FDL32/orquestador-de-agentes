@@ -718,6 +718,9 @@ class _CanonicalMainHarness:
         for name in tuple(os.environ):
             if name.startswith("PYTEST_SAFE_"):
                 monkeypatch.delenv(name, raising=False)
+        # Nothing inherited is left to strip: the identity that main gives its own
+        # child must arrive whole, also when this test runs inside a rehearsal.
+        monkeypatch.setattr("tests.conftest._REHEARSAL_IDENTITY", {})
         monkeypatch.delenv("PYTHONIOENCODING", raising=False)
         monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
         private_temp = base / "temp"
