@@ -2771,3 +2771,59 @@ def test_599e_e08_a25_orden_de_pasos() -> None:
         "--status ACTIVA"
     )
     assert "pausadas que sigan sin asentar" in section
+
+
+@pytest.mark.parametrize("aplica", [False, True], ids=["en_seco", "aplica"])
+@pytest.mark.parametrize(
+    "caso,motivo",
+    [
+        ("proceso", "c3: proceso vivo con cwd o comando dentro del worktree"),
+        ("marca", "c3: marca Git activa MERGE_HEAD"),
+        ("cerrojo", "c3: lock pytest vivo del worktree"),
+    ],
+    ids=["proceso", "marca", "cerrojo"],
+)
+def test_756a_z01_el_barrido_conserva_un_arbol_con_actividad(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caso: str,
+    motivo: str,
+    aplica: bool,
+) -> None:
+    """Before: un arbol que el barrido retiraria, con una sola senal de actividad.
+    During: pasa el barrido entero, en seco y aplicando; la lista de procesos es falsa.
+    After: el arbol sigue en su sitio y el motivo es el de la puerta c3.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    visto: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        archive_tree,
+        "active_processes",
+        lambda origin: visto if Path(origin) == candidate else [],
+    )
+    if caso == "proceso":
+        visto.append((4321, "python -m http.server"))
+    elif caso == "marca":
+        git_dir = Path(
+            _git(candidate, "rev-parse", "--absolute-git-dir").stdout.strip()
+        )
+        (git_dir / "MERGE_HEAD").write_text("busy\n", encoding="utf-8")
+    else:
+        lock = candidate / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text(
+            json.dumps({"pid": os.getpid(), "cwd": str(candidate)}), encoding="utf-8"
+        )
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=aplica,
+    )
+    assert [(row["status"], row.get("reason")) for row in result] == [
+        ("CONSERVADO", motivo)
+    ], f"z-01 {caso}: {result}"
+    assert (candidate / "tracked.txt").is_file(), f"z-01 {caso}: falta el arbol"
