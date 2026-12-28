@@ -278,6 +278,7 @@ OWNED_PREFIXES = (
     "im-tr-parado-",
     "fila-sin-archivar-",
     "carpetas-",
+    "entrega-sin-integrar-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
 
@@ -307,6 +308,7 @@ DETECTOR_NAMES += ("dependientes-elegibles",)
 DETECTOR_NAMES += ("asiento-generalizado-ciego",)
 DETECTOR_NAMES += ("fila-sin-archivar",)
 DETECTOR_NAMES += ("carpetas",)
+DETECTOR_NAMES += ("entrega-sin-integrar",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
@@ -5284,6 +5286,232 @@ def check_fila_sin_archivar(out):
     return found
 
 
+ENTREGA_SIN_INTEGRAR_H = 48
+_ENTREGA_ID = r"[A-Z]+-\d{4}-\d{3}[a-z]*"
+_ENTREGA_FORMAS = (
+    re.compile(rf"^({_ENTREGA_ID}):"),
+    re.compile(rf"^[a-z]+\(({_ENTREGA_ID})\)!?:"),
+    re.compile(rf"\(({_ENTREGA_ID})\)\s*$"),
+)
+_ENTREGA_EVIDENCIA = ("tests/sandbox/", ".agent/runtime/")
+_ENTREGA_TRAMO = re.compile(r"\d{3}[a-z]*")
+
+
+class _EntregaNoMedidaError(Exception):
+    """Before: una medicion puede fallar.
+    During: conserva la causa del fallo de lectura.
+    After: permite avisar sin borrar el estado medido.
+    """
+
+
+def _entrega_git(motor, *args, sep="\n"):
+    """Before: recibe una orden Git de lectura y su separador.
+    During: ejecuta Git en bytes y separa los trozos no vacios.
+    After: devuelve la lista UTF-8 o lanza _EntregaNoMedidaError.
+    """
+    try:
+        rc, raw = _git(motor, *args, raw=True)
+    except (OSError, TimeoutExpired) as exc:
+        raise _EntregaNoMedidaError(f"{type(exc).__name__} en git {args[0]}") from exc
+    if rc != 0:
+        raise _EntregaNoMedidaError(f"git fallo en {args[0]} (rc {rc})")
+    return [piece for piece in raw.decode("utf-8", "replace").split(sep) if piece]
+
+
+def _entrega_id(subject):
+    """Before: recibe el asunto de un commit.
+    During: prueba las tres formas de asunto de entrega.
+    After: devuelve el ticket encontrado o None.
+    """
+    for forma in _ENTREGA_FORMAS:
+        hit = forma.search(subject)
+        if hit:
+            return hit.group(1)
+    return None
+
+
+def _entrega_tickets(subject, ref, universe):
+    """Before: recibe asunto, referencia y universo de tickets.
+    During: prioriza forma, mencion explicita y tramos de la rama.
+    After: devuelve los ids del universo atribuidos al commit.
+    """
+    propio = _entrega_id(subject)
+    if propio:
+        return {propio} & universe
+    named = set(re.findall(rf"(?<![\w-]){_ENTREGA_ID}(?!\w)", subject))
+    if named:
+        return named & universe
+    tramos = {
+        tramo
+        for tramo in re.split(r"[-/]", ref.removeprefix("refs/heads/"))
+        if _ENTREGA_TRAMO.fullmatch(tramo)
+    }
+    return {ticket for ticket in universe if ticket.rsplit("-", 1)[-1] in tramos}
+
+
+def _entrega_lentes(root, sha):
+    """Before: recibe la raiz del destino y un sha completo.
+    During: lee filas JSON del scorecard y cuenta backends APPROVE distintos.
+    After: devuelve el conteo, sin registro o no medido.
+    """
+    path = Path(root) / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    keys = set()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return "sin registro"
+    except (OSError, UnicodeDecodeError):
+        return "no medido"
+    for line in lines:
+        if sha not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return "no medido"
+        if not isinstance(row, dict):
+            return "no medido"
+        if row.get("commit_sha") == sha and row.get("outcome") == "APPROVE":
+            keys.add(row.get("backend_key"))
+    return str(len(keys)) if keys else "sin registro"
+
+
+def _entrega_candidatos(motor, universe):
+    """Before: recibe el motor y los tickets activos del backlog.
+    During: selecciona commits de ramas implantador no identicos a HEAD.
+    After: devuelve candidatos posteriores a la regla de entrega integrada.
+    """
+    head = [
+        line.split("\t", 1)
+        for line in _entrega_git(
+            motor, "log", "--no-merges", "--format=%ct%x09%s", "HEAD"
+        )
+    ]
+    subjects = {subject for _, subject in head}
+    landed = {}
+    for stamp, subject in head:
+        ticket = _entrega_id(subject)
+        if ticket:
+            landed[ticket] = max(landed.get(ticket, 0), int(stamp))
+    candidates = []
+    for line in _entrega_git(
+        motor,
+        "log",
+        "--no-merges",
+        "--source",
+        "--format=%H%x09%S%x09%at%x09%ct%x09%s",
+        "--branches=implantador/*",
+        "--branches=implantador-*",
+        "--not",
+        "HEAD",
+    ):
+        sha, ref, author, commit, subject = line.split("\t", 4)
+        if subject in subjects:
+            continue
+        tickets = {
+            ticket
+            for ticket in _entrega_tickets(subject, ref, universe)
+            if landed.get(ticket, 0) <= int(commit)
+        }
+        if tickets:
+            candidates.append((sha, ref, int(author), tickets))
+    return candidates
+
+
+def _entrega_supervivientes(motor, universe):
+    """Before: recibe el motor y los tickets activos del backlog.
+    During: confirma candidatos con git cherry y descarta evidencia exclusiva.
+    After: devuelve el superviviente mas nuevo por ticket.
+    """
+    candidates = _entrega_candidatos(motor, universe)
+    plus = set()
+    for ref in sorted({item[1] for item in candidates}):
+        for line in _entrega_git(motor, "cherry", "HEAD", ref):
+            if line.startswith("+ "):
+                plus.add(line[2:])
+    best = {}
+    for sha, ref, author, tickets in candidates:
+        if sha not in plus:
+            continue
+        files = _entrega_git(
+            motor,
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            sha,
+            sep="\0",
+        )
+        if files and all(name.startswith(_ENTREGA_EVIDENCIA) for name in files):
+            continue
+        for ticket in tickets:
+            if ticket not in best or author > best[ticket][0]:
+                best[ticket] = (author, sha, ref.removeprefix("refs/heads/"))
+    return best
+
+
+def check_entrega_sin_integrar(out):
+    """Before: el destino tiene backlog.md y el motor, ramas de implantadoras.
+    During: solo lee git, el backlog y el scorecard; --source da una rama por commit.
+        El aviso puede nombrar otra rama que tambien lleva el commit y, si el id solo
+        esta en el nombre de la rama, atribuirlo por esa.
+    After: avisa de entregas de mas de dos dias o deja marca de no medido.
+    """
+    root = _generalized_project_root()
+    if root is None:
+        out["entrega_sin_integrar_motivo"] = "root no resoluble"
+        return []
+    backlog = Path(root) / ".agent" / "collaboration" / "backlog.md"
+    if not backlog.exists():
+        out["entrega_sin_integrar_motivo"] = "sin backlog.md"
+        return []
+    try:
+        try:
+            backlog.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise _EntregaNoMedidaError(
+                f"backlog ilegible ({type(exc).__name__})"
+            ) from exc
+        universe = {
+            row["ticket"]
+            for row in _generalized_backlog_rows(root)
+            if row["status"] not in {"deferred", "blocked"}
+        }
+        if not universe:
+            return []
+        motor = getattr(CFG, "motor", None)
+        if motor is None:
+            raise _EntregaNoMedidaError("sin motor")
+        best = _entrega_supervivientes(motor, universe)
+    except (_EntregaNoMedidaError, ValueError) as exc:
+        cause = str(exc)[:120]
+        out["entrega_sin_integrar_ciego"] = cause
+        return [
+            (
+                "entrega-sin-integrar-no-medido",
+                "AVISO",
+                f"No se pudo comprobar si hay entregas sin integrar: {cause}",
+            )
+        ]
+    found = []
+    now = time.time()
+    for ticket, (author, sha, ref) in sorted(best.items()):
+        if now - author <= ENTREGA_SIN_INTEGRAR_H * 3600:
+            continue
+        found.append(
+            (
+                f"entrega-sin-integrar-{ticket}",
+                "AVISO",
+                f"{ticket}: entrega {sha[:12]} en {ref} sin integrar desde hace "
+                f"{int((now - author) // 3600)} h; lentes APPROVE registradas: "
+                f"{_entrega_lentes(root, sha)}. Integrala o, si se descarta, renombra "
+                f"la rama a archivada/<nombre>",
+            )
+        )
+    return found
+
+
 def _residue_element_name(element):
     """Before: elemento declarado en cualquier forma soportada; During: extrae
     su identificador visible; After: devuelve texto estable para diagnósticos."""
@@ -6211,6 +6439,7 @@ def _detect(out, st, only=None):
         "p8-sin-tr": lambda: check_p8_sin_tr(out, st),
         "obligaciones-citadas": lambda: check_obligaciones_citadas(out, st),
         "fila-sin-archivar": lambda: check_fila_sin_archivar(out),
+        "entrega-sin-integrar": lambda: check_entrega_sin_integrar(out),
     }
     selected = [only] if only else list(DETECTOR_NAMES)
     for name in selected:
@@ -6304,6 +6533,7 @@ def _reconcile(ca, out, found, a):
         "asiento-generalizado-": out.get("asiento_generalizado_ciego"),
         "fila-sin-archivar-": out.get("fila_sin_archivar_ciego"),
         "carpetas-": out.get("carpetas_ciego"),
+        "entrega-sin-integrar-": out.get("entrega_sin_integrar_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True

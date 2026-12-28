@@ -3161,9 +3161,10 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "asiento-generalizado-ciego",
         "fila-sin-archivar",
         "carpetas",
+        "entrega-sin-integrar",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 21
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 22
 
 
 def test_480l_la_caja_comun_no_mira_las_carpetas_reales(box):
@@ -4778,6 +4779,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "asiento-generalizado-ciego",
         "fila-sin-archivar",
         "carpetas",
+        "entrega-sin-integrar",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -4815,7 +4817,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 21
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 22
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -12870,6 +12872,537 @@ def test_wot226c_c15_box_no_lee_el_destino_real(tmp_path, monkeypatch) -> None:
     assert not present
     result = caja_box.tick()
     assert not any(key.startswith("fila-sin-archivar-") for key in result.keys)
+
+
+# WOT-2026-226i
+
+
+def _fila_226i(ticket, status="pending"):
+    """Before: recibe un ticket y estado de backlog.
+    During: forma una fila minima del backlog generalizado.
+    After: devuelve la fila Markdown determinista.
+    """
+    return f"| Alta | {ticket} | entrega | tipo | {status} | - | x | - |"
+
+
+def _git_226i(path, *args, env=None):
+    """Before: recibe un repositorio y una orden Git de juguete.
+    During: ejecuta Git con identidad efimera y autocrlf desactivado.
+    After: devuelve stdout sin modificar la configuracion persistente.
+    """
+    result = subprocess.run(
+        ["git", "-C", str(path), "-c", "core.autocrlf=false", *GIT_ID, *args],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    return result.stdout.decode("utf-8", "replace").strip()
+
+
+def _destino_226i(box, filas):
+    """Before: una caja y filas activas.
+    During: crea solo el backlog del destino y fija AGENT_PROJECT_ROOT.
+    After: devuelve el destino aislado para scorecards y ceguera.
+    """
+    destino = box.root / "destino-226i"
+    backlog = destino / ".agent" / "collaboration" / "backlog.md"
+    backlog.parent.mkdir(parents=True)
+    box.clock.now = float(int(box.clock.now))
+    backlog.write_text("\n".join(filas) + ("\n" if filas else ""), encoding="utf-8")
+    box.monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destino))
+    box.m.CFG = types.SimpleNamespace(motor=box.wt)
+    return destino
+
+
+def _commit_226i(box, branch, subject, *, autor_s=54 * 3600, commit_s=None, files=None):
+    """Before: motor con HEAD y reloj entero.
+    During: crea una rama opcional, fecha ficheros propios y vuelve a la principal.
+    After: devuelve el sha del commit con fechas de autor y commit deterministas.
+    """
+    main = _git_226i(box.wt, "symbolic-ref", "--short", "HEAD")
+    if branch is not None:
+        _git_226i(box.wt, "switch", "-c", branch)
+    if files is None:
+        counter = getattr(box, "_226i_counter", 0) + 1
+        box._226i_counter = counter
+        files = (f"entrega-{counter}.txt",)
+    for index, path in enumerate(files):
+        target = box.wt / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            f"{subject}-{index}-{getattr(box, '_226i_counter', 0)}\n", encoding="utf-8"
+        )
+    _git_226i(box.wt, "add", "-f", "--", *files)
+    if commit_s is None:
+        commit_s = autor_s
+    author_stamp = f"{int(box.clock.now - autor_s)} +0000"
+    commit_stamp = f"{int(box.clock.now - commit_s)} +0000"
+    env = os.environ.copy()
+    env["GIT_AUTHOR_DATE"] = author_stamp
+    env["GIT_COMMITTER_DATE"] = commit_stamp
+    _git_226i(box.wt, "commit", "-q", "-m", subject, env=env)
+    sha = _git_226i(box.wt, "rev-parse", "HEAD")
+    if branch is not None:
+        _git_226i(box.wt, "switch", main)
+    return sha
+
+
+def _claves_226i(found):
+    """Before: hallazgos del detector.
+    During: reduce cada clave a la forma corta del encargo.
+    After: devuelve las claves comparables de la prueba.
+    """
+    return [
+        item[0].removeprefix("entrega-sin-integrar-").removeprefix("WOT-2026-")
+        for item in found
+    ]
+
+
+def test_226i_c01_entrega_vieja_avisa(box):
+    """Before: entrega pending con 54 horas de edad.
+    During: mide la entrega fuera de HEAD.
+    After: avisa como AVISO con su ticket.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == ["900a"], f"c-01 claves: {claves}"
+    assert found[0][1] == "AVISO", f"c-01 nivel: {found}"
+
+
+def test_226i_c02_equivalente_por_parche_calla(box):
+    """Before: una entrega se cherry-pickpea con otro asunto.
+    During: comprueba que no basta la ancestria para considerar equivalente el parche.
+    After: no avisa porque el patch-id ya esta integrado.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    sha = _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    main = _git_226i(box.wt, "symbolic-ref", "--short", "HEAD")
+    _git_226i(box.wt, "cherry-pick", sha)
+    env = os.environ.copy()
+    stamp = f"{int(box.clock.now - 3600)} +0000"
+    env["GIT_AUTHOR_DATE"] = stamp
+    env["GIT_COMMITTER_DATE"] = stamp
+    _git_226i(
+        box.wt, "commit", "--amend", "-q", "-m", "otra cosa", "--date", stamp, env=env
+    )
+    _git_226i(box.wt, "switch", main)
+    out = {}
+    found = box.m.check_entrega_sin_integrar(out)
+    claves = _claves_226i(found)
+    assert claves == [], f"c-02 claves: {claves}"
+
+
+def test_226i_c03_mismo_asunto_en_head_calla(box):
+    """Before: una rama candidata comparte asunto con un commit de HEAD.
+    During: compara asuntos antes de consultar la equivalencia por parche.
+    After: no avisa el asunto ya presente en HEAD.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/900a-x", "sin id ninguno", files=("rama.txt",))
+    _commit_226i(box, None, "sin id ninguno", autor_s=3600, files=("same-head.txt",))
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == [], f"c-03 claves: {claves}"
+
+
+@pytest.mark.parametrize("forma", ["id", "tipo", "final"], ids=["id", "tipo", "final"])
+def test_226i_c04_entrega_posterior_calla(box, forma):
+    """Before: una entrega vieja y un asunto posterior del mismo ticket.
+    During: mide las tres formas canonicas de asunto en HEAD.
+    After: la entrega queda callada.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    subject = {
+        "id": "WOT-2026-900a: y",
+        "tipo": "feat(WOT-2026-900a): y",
+        "final": "y (WOT-2026-900a)",
+    }[forma]
+    _commit_226i(box, None, subject, autor_s=3600, files=(f"posterior-{forma}.txt",))
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == [], f"c-04 claves: {claves}"
+
+
+def test_226i_c05_entrega_anterior_no_calla(box):
+    """Before: HEAD contiene una entrega anterior del mismo ticket.
+    During: compara la fecha de commit del candidato con la integrada.
+    After: la entrega nueva sigue avisando.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, None, "WOT-2026-900a: parte uno", autor_s=74 * 3600)
+    _commit_226i(box, "implantador/x", "WOT-2026-900a: parte dos", autor_s=54 * 3600)
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == ["900a"], f"c-05 claves: {claves}"
+
+
+@pytest.mark.parametrize(
+    "caso", ["sandbox", "runtime", "mixto"], ids=["sandbox", "runtime", "mixto"]
+)
+def test_226i_c06_solo_evidencia_calla(box, caso):
+    """Before: una entrega toca evidencia o un fichero propio.
+    During: descarta solo la evidencia exclusiva.
+    After: solo el caso mixto avisa.
+    """
+    files = {
+        "sandbox": "tests/sandbox/evidencia-\u00f1.txt",
+        "runtime": ".agent/runtime/a.txt",
+        "mixto": "tests/sandbox/a.txt",
+    }
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(
+        box,
+        "implantador/x",
+        "fix(WOT-2026-900a): algo",
+        files=("tests/sandbox/a.txt", "b.py") if caso == "mixto" else (files[caso],),
+    )
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == ([] if caso != "mixto" else ["900a"]), f"c-06 claves: {claves}"
+
+
+@pytest.mark.parametrize(
+    "caso, edades, esperado",
+    [
+        ("justas", (172800, 172800), []),
+        ("un_segundo", (172801, 172800), ["900a"]),
+        ("autor_viejo", (194400, 3600), ["900a"]),
+        ("autor_reciente", (3600, 194400), []),
+    ],
+    ids=["justas", "un_segundo", "autor_viejo", "autor_reciente"],
+)
+def test_226i_c07_edad_por_fecha_de_autor(box, caso, edades, esperado):
+    """Before: la edad del autor cruza o no el umbral.
+    During: calcula horas contra el reloj inyectado.
+    After: respeta estrictamente el limite de 48 horas.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(
+        box,
+        "implantador/x",
+        "fix(WOT-2026-900a): algo",
+        autor_s=edades[0],
+        commit_s=edades[1],
+    )
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == esperado, f"c-07 claves: {claves}"
+
+
+@pytest.mark.parametrize(
+    "caso, edades, esperado",
+    [("dos_viejas", (64, 54), ["900a"]), ("una_reciente", (64, 2), [])],
+    ids=["dos_viejas", "una_reciente"],
+)
+def test_226i_c08_un_aviso_con_la_edad_del_mas_nuevo(box, caso, edades, esperado):
+    """Before: dos ramas llevan el mismo ticket con edades variables.
+    During: conserva el superviviente mas nuevo por ticket.
+    After: emite como maximo un aviso.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(
+        box, "implantador/x", "fix(WOT-2026-900a): algo", autor_s=edades[0] * 3600
+    )
+    _commit_226i(
+        box, "implantador-y", "fix(WOT-2026-900a): otro", autor_s=edades[1] * 3600
+    )
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == esperado, f"c-08 claves: {claves}"
+    if caso == "dos_viejas":
+        assert " 54 h" in found[0][2], "c-08 falta: [' 54 h']"
+
+
+@pytest.mark.parametrize(
+    "caso, branch, subject, esperado",
+    [
+        ("de_uno", "implantador/069m-20261223", "sin id", ["069m"]),
+        (
+            "de_tres",
+            "implantador/060u-069s-124n-20261201",
+            "sin id",
+            ["060u", "069s", "124n"],
+        ),
+        ("lote", "implantador/lote-7", "ajuste de WOT-2026-900b y mas", ["900b"]),
+        ("con_guion", "implantador-3-069m-x", "sin id", ["069m"]),
+        ("parecido", "implantador/069mx-1", "sin id", []),
+    ],
+    ids=["de_uno", "de_tres", "lote", "con_guion", "parecido"],
+)
+def test_226i_c09_a_quien_se_atribuye(box, caso, branch, subject, esperado):
+    """Before: asunto y rama contienen atribuciones ambiguas.
+    During: prioriza asunto y tramos exactos de tres cifras.
+    After: atribuye solo los tickets esperados.
+    """
+    filas = [
+        _fila_226i(f"WOT-2026-{ticket}")
+        for ticket in ("060u", "069s", "124n", "069m", "900b")
+    ]
+    _destino_226i(box, filas)
+    if caso == "parecido":
+        _commit_226i(box, branch, subject, files=("parecido.txt",))
+        _commit_226i(
+            box, "implantador/z", "toca WOT-2026-069mx", files=("parecido-2.txt",)
+        )
+    else:
+        _commit_226i(box, branch, subject, files=(f"{caso}.txt",))
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == esperado, f"c-09 claves: {claves}"
+
+
+def test_226i_c10_aparcada_o_archivada_calla(box):
+    """Before: filas deferred, blocked y pending conviven.
+    During: filtra solo estados excluidos del universo.
+    After: no avisa las filas aparcadas o archivadas.
+    """
+    _destino_226i(
+        box,
+        [
+            _fila_226i("WOT-2026-900a", "deferred"),
+            _fila_226i("WOT-2026-900b", "blocked"),
+            _fila_226i("WOT-2026-900d"),
+        ],
+    )
+    _commit_226i(box, "implantador/900a", "fix(WOT-2026-900a): algo")
+    _commit_226i(box, "implantador/900b", "fix(WOT-2026-900b): algo")
+    _commit_226i(box, "implantador/900c", "fix(WOT-2026-900c): algo")
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == [], f"c-10 claves: {claves}"
+
+
+def test_226i_c11_texto_del_aviso(box):
+    """Before: una entrega tiene scorecard con dos backends APPROVE.
+    During: cuenta backends distintos y compone el texto operativo.
+    After: el aviso nombra ticket, sha, rama, edad, lentes y archivado.
+    """
+    destino = _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    sha = _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    score = destino / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    score.parent.mkdir(parents=True)
+    score.write_text(
+        "\n".join(
+            json.dumps({"commit_sha": sha, "backend_key": key, "outcome": outcome})
+            for key, outcome in (
+                ("A", "APPROVE"),
+                ("A", "APPROVE"),
+                ("B", "APPROVE"),
+                ("C", "CHANGES"),
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    found = box.m.check_entrega_sin_integrar({})
+    text = found[0][2]
+    claves = _claves_226i(found)
+    assert claves == ["900a"], f"c-11 claves: {claves}"
+    missing = [
+        item
+        for item in (
+            "WOT-2026-900a",
+            sha[:12],
+            "implantador/x",
+            "54 h",
+            "lentes APPROVE registradas: 2.",
+            "archivada/<nombre>",
+        )
+        if item not in text
+    ]
+    assert missing == [], f"c-11 falta: {missing}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["sin_filas", "ausente", "ilegible"],
+    ids=["sin_filas", "ausente", "ilegible"],
+)
+def test_226i_c12_sin_lentes_avisa_igual(box, caso):
+    """Before: el scorecard no tiene registro, no existe o es ilegible.
+    During: mide la entrega sin usar las lentes como filtro.
+    After: avisa con el texto de registro correspondiente.
+    """
+    destino = _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    score = destino / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    if caso == "sin_filas":
+        score.parent.mkdir(parents=True)
+        score.write_text("", encoding="utf-8")
+    elif caso == "ilegible":
+        score.parent.mkdir(parents=True)
+        score.write_bytes(b"\xff\xfe\xfa")
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == ["900a"], f"c-12 claves: {claves}"
+    text = found[0][2]
+    expected = "no medido" if caso == "ilegible" else "sin registro"
+    assert expected in text, f"c-12 falta: {[expected]}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["git_falla", "git_no_responde", "backlog_ilegible", "sin_motor"],
+    ids=["git_falla", "git_no_responde", "backlog_ilegible", "sin_motor"],
+)
+def test_226i_c13_no_medido_se_dice(box, caso):
+    """Before: una fuente necesaria para medir falla.
+    During: convierte la causa en aviso ciego no medido.
+    After: conserva la causa y no devuelve una lista silenciosa.
+    """
+    destino = _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    if caso == "backlog_ilegible":
+        (destino / ".agent" / "collaboration" / "backlog.md").write_bytes(
+            b"\xff\xfe\xfa"
+        )
+    if caso == "sin_motor":
+        box.m.CFG = types.SimpleNamespace(motor=None)
+    if caso == "git_falla":
+        box.monkeypatch.setattr(box.m, "_git", lambda *_a, **_k: (128, b""))
+    if caso == "git_no_responde":
+        box.monkeypatch.setattr(
+            box.m,
+            "_git",
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired("git", 30)
+            ),
+        )
+    out = {}
+    found = box.m.check_entrega_sin_integrar(out)
+    claves = _claves_226i(found)
+    assert claves == ["no-medido"], f"c-13 claves: {claves}"
+    assert found[0][1] == "AVISO", f"c-13 nivel: {found}"
+    expected_cause = {
+        "git_falla": "rc 128",
+        "git_no_responde": "TimeoutExpired",
+        "backlog_ilegible": "backlog ilegible",
+        "sin_motor": "sin motor",
+    }[caso]
+    assert expected_cause in out["entrega_sin_integrar_ciego"], f"c-13 causa: {out}"
+
+
+def test_226i_c14_ciego_no_borra_y_medido_si(box):
+    """Before: una entrega abre una clave persistida.
+    During: ejecuta tick ciego y luego renombra la rama fuera del alcance.
+    After: la clave permanece ciega y se resuelve al medir sin hallazgo.
+    """
+    destino = _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    box.tick()
+    own = [
+        key for key in box.ca_state() if key.startswith("event:entrega-sin-integrar-")
+    ]
+    assert "event:entrega-sin-integrar-WOT-2026-900a" in own, f"c-14 vista: {own}"
+    backlog = destino / ".agent" / "collaboration" / "backlog.md"
+    backlog.write_bytes(b"\xff\xfe")
+    box.tick()
+    own = [
+        key for key in box.ca_state() if key.startswith("event:entrega-sin-integrar-")
+    ]
+    assert "event:entrega-sin-integrar-WOT-2026-900a" in own, f"c-14 ciego: {own}"
+    backlog.write_text(_fila_226i("WOT-2026-900a") + "\n", encoding="utf-8")
+    _git_226i(box.wt, "branch", "-m", "implantador/x", "archivada/x")
+    box.tick()
+    own = [
+        key for key in box.ca_state() if key.startswith("event:entrega-sin-integrar-")
+    ]
+    assert "event:entrega-sin-integrar-WOT-2026-900a" not in own, f"c-14 medido: {own}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["sin_raiz", "sin_backlog", "sin_filas"],
+    ids=["sin_raiz", "sin_backlog", "sin_filas"],
+)
+def test_226i_c15_sin_fuente_no_llama_a_git(box, caso):
+    """Before: falta raiz, backlog o filas activas.
+    During: comprueba la fuente antes de invocar Git.
+    After: devuelve vacio y anota el motivo aplicable.
+    """
+    calls = []
+    real_git = box.m._git
+
+    def spy_git(path, *args, **kwargs):
+        """Before: recibe una orden Git real del detector.
+        During: registra la orden y deja pasar la llamada productiva.
+        After: devuelve la respuesta original sin alterar el detector.
+        """
+        calls.append(args[0])
+        return real_git(path, *args, **kwargs)
+
+    box.monkeypatch.setattr(box.m, "_git", spy_git)
+    if caso == "sin_raiz":
+        _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+        _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+        box.monkeypatch.setattr(box.m, "_generalized_project_root", lambda: None)
+        out = {}
+        found = box.m.check_entrega_sin_integrar(out)
+        expected = "root no resoluble"
+    else:
+        destino = _destino_226i(
+            box, [] if caso == "sin_filas" else [_fila_226i("WOT-2026-900a")]
+        )
+        out = {}
+        expected = "sin backlog.md" if caso == "sin_backlog" else None
+        if caso == "sin_backlog":
+            (destino / ".agent" / "collaboration" / "backlog.md").unlink()
+        if caso != "sin_filas":
+            _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+        found = box.m.check_entrega_sin_integrar(out)
+    claves = _claves_226i(found)
+    assert claves == [], f"c-15 claves: {claves}"
+    assert calls == [], f"c-15 git: {calls}"
+    if expected:
+        assert out["entrega_sin_integrar_motivo"] == expected, f"c-15 motivo: {out}"
+    if caso == "sin_filas":
+        assert "entrega_sin_integrar_motivo" not in out, f"c-15 motivo: {out}"
+
+
+def test_226i_c16_corre_en_main_como_aviso(box):
+    """Before: la entrega vieja esta conectada al tick principal.
+    During: ejecuta cuatro latidos completos.
+    After: cada rc es 1 y solo hay un toast del aviso.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    for _ in range(4):
+        result = box.tick()
+        assert result.rc == 1, f"c-16 rc: {result.rc}"
+        avisos = [(key, level) for key, level, _ in result.events]
+        assert avisos == [("entrega-sin-integrar-WOT-2026-900a", "AVISO")], (
+            f"c-16 avisos: {avisos}"
+        )
+    assert len(box.sent) == 1, f"c-16 toasts: {box.sent}"
+
+
+def test_226i_c17_solo_lee_git(box):
+    """Before: una entrega vieja necesita medirse.
+    During: espia todas las ordenes Git del detector.
+    After: solo aparecen log, cherry y diff-tree.
+    """
+    _destino_226i(box, [_fila_226i("WOT-2026-900a")])
+    _commit_226i(box, "implantador/x", "fix(WOT-2026-900a): algo")
+    real = box.m._git
+    orders = []
+
+    def spy(path, *args, **kwargs):
+        """Before: recibe una orden Git productiva.
+        During: registra el subcomando y delega en Git real.
+        After: devuelve exactamente la respuesta original.
+        """
+        orders.append(args[0])
+        return real(path, *args, **kwargs)
+
+    box.monkeypatch.setattr(box.m, "_git", spy)
+    found = box.m.check_entrega_sin_integrar({})
+    claves = _claves_226i(found)
+    assert claves == ["900a"], f"c-17 claves: {claves}"
+    ordenes = set(orders)
+    assert ordenes == {"log", "cherry", "diff-tree"}, f"c-17 ordenes: {sorted(ordenes)}"
 
 
 # ------------------------------------------------------------------ WOT-2026-230c: proveedores y causas del gasto NaN
