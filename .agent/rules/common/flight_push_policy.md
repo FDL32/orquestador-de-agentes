@@ -21,8 +21,12 @@ exige una frase nueva. El verificador lo impone: `collect_push_context` exige
 y `_range_commit_count` rechaza `not-ancestor` en `:1216-1245`.
 
   En PS6c, un rojo canónico de un SHA anterior, distinto y ancestro verificable
-  del SHA actual, se informa con su SHA y número de rojos pero no bloquea S;
-  el mismo SHA o cualquier evidencia ilegible sigue bloqueando fail-closed.
+  del SHA actual, se informa con su SHA y número de rojos pero no bloquea S.
+  Tampoco lo bloquea un rojo del mismo SHA si salió de la suite en paralelo en el
+  mismo clon que se va a sellar, sin cambios desde entonces y sin un rojo en serie
+  de ese SHA: se informa igual y se sella en serie. Cualquier otro rojo del mismo
+  SHA o cualquier evidencia ilegible sigue bloqueando fail-closed.
+  (CAMBIO 2026-12-23; id b053b5dd-f0cb-457c-a558-f85e1fdba2d1)
   Un árbol registrado sin suite canónica en su sello, o sin parte de la evidencia que
   hace falta (retirado, sin corridas, a medias, con una focal posterior), no es
   evidencia ilegible: se salta y se cuenta a la vista. Sí es un rojo del mismo SHA, esté

@@ -78,6 +78,7 @@ STEP_TIMEOUT_S = 3600
 PS6B_NO_SOURCE_MESSAGE = (
     "NO_VERIFICABLE WARN: no hay fuente PS6b anterior; K-delta no verificable"
 )
+PS6B_PARALLEL_RED_PREFIX = "rojo en paralelo del mismo SHA"
 _PS11_LIVE_STATES = frozenset(
     {
         "pending",
@@ -1751,20 +1752,7 @@ def _step_commands(  # noqa: C901
         current_sha=current_motor_sha,
         ancestry_root=motor_root,
     )
-    prior_red = result["PS6b"][0] != 0 and result["PS6b"][1].startswith(
-        "rojo conocido anterior"
-    )
-    result["PS6c"] = (
-        1 if result["PS6b"][0] != 0 and not prior_red else 0,
-        (
-            "rojo canonico anterior no bloquea S: " + result["PS6b"][1]
-            if prior_red
-            else "rojo conocido bloquea S"
-            if result["PS6b"][0] != 0
-            else "sin rojo conocido"
-        ),
-        0.0,
-    )
+    result["PS6c"] = _ps6c_observation(result["PS6b"])
     result["PS7"] = _cold_imports(motor_root)
     if not ps4_green:
         result["PS8"] = (3, f"OMITIDO: fail-fast PS4 rc={result['PS4'][0]}", 0.0)
@@ -1962,6 +1950,215 @@ def _ps6b_is_canonical(record: dict[str, Any]) -> bool:
     )
 
 
+def _ps6b_is_loadfile(record: dict[str, Any]) -> bool:
+    """Before: record may contain xdist metadata.
+    During: require the exact loadfile shape.
+    After: return a safe boolean.
+    """
+    try:
+        xdist = record.get("xdist")
+        return (
+            isinstance(xdist, dict)
+            and xdist.get("enabled") is True
+            and xdist.get("dist") == "loadfile"
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _ps6b_same_clone(
+    state: dict[str, Any], delivery: Path, ancestry_root: Path | None
+) -> bool:
+    """Before: state and roots identify a PS6b source.
+    During: resolve clone paths and compare Path objects.
+    After: return whether they are the same clone, or False on bad data.
+    """
+    try:
+        if (
+            not isinstance(state, dict)
+            or not isinstance(delivery, Path)
+            or not isinstance(ancestry_root, Path)
+        ):
+            return False
+        tree = state.get("delivery_tree")
+        motor = tree.get("motor") if isinstance(tree, dict) else None
+        if not isinstance(motor, str) or not Path(motor).is_absolute():
+            return False
+        return Path(motor).resolve() == delivery.resolve() == ancestry_root.resolve()
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
+def _ps6b_is_parallel_stamp(stamp: dict[str, Any], current_sha: str | None) -> bool:
+    """Before: stamp is decoded suite evidence.
+    During: validate canonical parallel red metadata and typed test lists.
+    After: return a safe boolean.
+    """
+    try:
+        return (
+            isinstance(stamp, dict)
+            and _ps6b_is_canonical(stamp)
+            and _ps6b_sha_equal(stamp.get("tested_commit_sha"), current_sha)
+            and isinstance(stamp.get("exit_code"), int)
+            and not isinstance(stamp.get("exit_code"), bool)
+            and stamp.get("exit_code") != 0
+            and isinstance(stamp.get("failed_test_ids"), list)
+            and all(isinstance(item, str) for item in stamp["failed_test_ids"])
+            and isinstance(stamp.get("error_test_ids"), list)
+            and all(isinstance(item, str) for item in stamp["error_test_ids"])
+            and _ps6b_is_loadfile(stamp)
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _ps6b_window_is_valid(stamp: dict[str, Any]) -> bool:
+    """Before: stamp is decoded suite evidence.
+    During: validate the closed revalidation window and nullable audit fields.
+    After: return a safe boolean.
+    """
+    try:
+        return (
+            isinstance(stamp, dict)
+            and stamp.get("stamp_scope") == "revalidated_at_window_close"
+            and stamp.get("stamp_tree_dirty") is False
+            and stamp.get("audit_window_invalidated") is None
+            and stamp.get("audit_window_check_error") is None
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _ps6b_has_only_parallel_reds(
+    stamp: dict[str, Any], rows: list[dict[str, Any]]
+) -> bool:
+    """Before: stamp and readable history rows are available.
+    During: require one matching loadfile row with a typed equal exit code and no serial red.
+    After: return a safe boolean.
+    """
+    try:
+        if not isinstance(stamp, dict) or not isinstance(rows, list):
+            return False
+        if not _ps6b_is_parallel_stamp(stamp, stamp.get("tested_commit_sha")):
+            return False
+        matching = _ps6b_matching_row(stamp, rows)
+        if len(matching) != 1:
+            return False
+        row = matching[0]
+        if (
+            not isinstance(row.get("exit_code"), int)
+            or isinstance(row.get("exit_code"), bool)
+            or row.get("exit_code") != stamp.get("exit_code")
+            or not _ps6b_is_loadfile(row)
+        ):
+            return False
+        for candidate in rows:
+            if (
+                _ps6b_is_canonical(candidate)
+                and _ps6b_sha_equal(
+                    candidate.get("tested_commit_sha"), stamp.get("tested_commit_sha")
+                )
+                and not _ps6b_is_loadfile(candidate)
+                and _ps6b_is_red(candidate)
+            ):
+                return False
+        return True
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _ps6b_is_excusable_parallel_red(
+    state: dict[str, Any],
+    stamp: dict[str, Any],
+    delivery: Path,
+    current_sha: str | None,
+    ancestry_root: Path | None,
+    cache: dict[Path, tuple[str, str | None]],
+) -> bool:
+    """Before: a candidate PS6b stamp and source are available.
+    During: validate conditions a-e: same clone, parallel current red, valid window,
+        matching history without serial red, and clean current delivery tree.
+    After: return whether the red is excusable for a serial rerun.
+    """
+    try:
+        if not _ps6b_same_clone(state, delivery, ancestry_root):
+            return False
+        if not _ps6b_is_parallel_stamp(stamp, current_sha) or not _ps6b_window_is_valid(
+            stamp
+        ):
+            return False
+        history_path = (
+            delivery / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
+        )
+        status, rows = _ps6b_read_history(history_path, cache)
+        if (
+            status != "ok"
+            or rows is None
+            or not _ps6b_has_only_parallel_reds(stamp, rows)
+        ):
+            return False
+        return _delivery_tree_status(delivery, delivery, current_sha, 0.0)[0] == 0
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _ps6b_parallel_red_text(stamp: dict[str, Any]) -> str:
+    """Before: stamp is a parallel red stamp.
+    During: render its stable exception text with failed and error counts.
+    After: return the serial-run instruction.
+    """
+    count = _ps6b_record_count(stamp)
+    sha = stamp.get("tested_commit_sha")
+    return f"{PS6B_PARALLEL_RED_PREFIX} sha={sha} tests={count}: sellar en serie"
+
+
+def _ps6b_final_verdict(
+    identity: str,
+    current_red: tuple[str, int] | None,
+    first_unreadable: tuple[str, str] | None,
+    excusable: str | None,
+    first_verdict: tuple[int, str] | None,
+    skipped: int,
+    first_cause: str | None,
+) -> tuple[int, str, float]:
+    """Before: PS6b traversal collected outcomes.
+    During: apply non-excusable red, unreadable, excusable, and legacy precedence.
+    After: return the final observation.
+    """
+    if current_red is not None:
+        return 1, f"rojo conocido no resuelto ({identity}): {current_red[1]} tests", 0.0
+    if first_unreadable is not None:
+        display, filename = first_unreadable
+        return (
+            1,
+            f"PS6b FAIL ({identity}): fuente ilegible: {display} ({filename})",
+            0.0,
+        )
+    if excusable is not None:
+        suffix = f" fuentes no evaluables={skipped}" if skipped else ""
+        return 1, excusable + suffix, 0.0
+    if first_verdict is not None:
+        suffix = f" fuentes no evaluables={skipped}" if skipped else ""
+        return first_verdict[0], first_verdict[1] + suffix, 0.0
+    if first_cause is not None:
+        return 1, first_cause, 0.0
+    return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
+
+
+def _ps6c_observation(ps6b: tuple[int, str, float]) -> tuple[int, str, float]:
+    """Before: PS6b returned its typed observation.
+    During: preserve green and ancestor behavior, or pass through an excusable red.
+    After: return PS6c.
+    """
+    if ps6b[0] == 0:
+        return 0, "sin rojo conocido", 0.0
+    if ps6b[1].startswith(PS6B_PARALLEL_RED_PREFIX):
+        return 0, ps6b[1], 0.0
+    if ps6b[1].startswith("rojo conocido anterior"):
+        return 0, "rojo canonico anterior no bloquea S: " + ps6b[1], 0.0
+    return 1, "rojo conocido bloquea S", 0.0
+
+
 def _ps6b_sha_equal(left: Any, right: Any) -> bool:
     """Compare two SHA values case-insensitively and fail closed on types.
 
@@ -2135,8 +2332,9 @@ def _ps6b_observation(  # noqa: C901
         may be absent, stale, canonical, or unreadable.
     During: deduplicate resolved paths, stop at the first evaluable source, and
         perform one cached whole-list sweep when required by its verdict.
-    After: return the fail-closed verdict with red, unreadable, and skip
-        precedence plus the count of non-evaluable sources.
+    After: return rc 1 for an excusable same-SHA parallel red; it takes
+        precedence over green and ancestor evidence, but not over another red
+        or unreadable evidence, plus the count of non-evaluable sources.
     """
     identity = f"repo={repo}"
     if not isinstance(state, dict):
@@ -2274,6 +2472,11 @@ def _ps6b_observation(  # noqa: C901
             break
         tested_sha = stamp.get("tested_commit_sha")
         row_failed_red = row.get("exit_code") == 1 and bool(row_failed)
+        if _ps6b_is_excusable_parallel_red(
+            state, stamp, delivery, current_sha, ancestry_root, cache
+        ):
+            first_verdict = (1, _ps6b_parallel_red_text(stamp))
+            break
         if row_failed_red and _ps6b_is_prior_ancestor_red(
             tested_sha, current_sha, ancestry_root
         ):
@@ -2317,6 +2520,7 @@ def _ps6b_observation(  # noqa: C901
         first_verdict is None
         or first_verdict[0] == 0
         or first_verdict[1].startswith("rojo conocido anterior")
+        or first_verdict[1].startswith(PS6B_PARALLEL_RED_PREFIX)
     )
     if not should_sweep:
         if first_verdict is None:
@@ -2324,6 +2528,7 @@ def _ps6b_observation(  # noqa: C901
         return first_verdict[0], first_verdict[1], 0.0
 
     current_red: tuple[str, int] | None = None
+    excusable: str | None = None
     for delivery, display in sources:
         runtime = delivery / ".agent" / "runtime" / "pytest-safe"
         stamp_path = runtime / "last-run.json"
@@ -2336,8 +2541,13 @@ def _ps6b_observation(  # noqa: C901
                 stamp.get("tested_commit_sha"), current_sha
             )
             if stamp_current_canonical:
-                if _ps6b_is_red(stamp) and current_red is None:
-                    current_red = (display, _ps6b_record_count(stamp))
+                if _ps6b_is_red(stamp):
+                    if first_verdict is not None and _ps6b_is_excusable_parallel_red(
+                        state, stamp, delivery, current_sha, ancestry_root, cache
+                    ):
+                        excusable = _ps6b_parallel_red_text(stamp)
+                    elif current_red is None:
+                        current_red = (display, _ps6b_record_count(stamp))
                 continue
         history_status, rows = _ps6b_read_history(history_path, cache)
         if history_status == "ilegible":
@@ -2356,25 +2566,15 @@ def _ps6b_observation(  # noqa: C901
         if row is not None and _ps6b_is_red(row) and current_red is None:
             current_red = (display, _ps6b_history_count(row))
 
-    if current_red is not None:
-        return (
-            1,
-            f"rojo conocido no resuelto (repo={repo}): {current_red[1]} tests",
-            0.0,
-        )
-    if first_unreadable is not None:
-        display, filename = first_unreadable
-        return (
-            1,
-            f"PS6b FAIL ({identity}): fuente ilegible: {display} ({filename})",
-            0.0,
-        )
-    if first_verdict is not None:
-        suffix = f" fuentes no evaluables={len(non_evaluable)}" if non_evaluable else ""
-        return first_verdict[0], first_verdict[1] + suffix, 0.0
-    if first_cause is not None:
-        return 1, first_cause, 0.0
-    return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
+    return _ps6b_final_verdict(
+        identity,
+        current_red,
+        first_unreadable,
+        excusable,
+        first_verdict,
+        len(non_evaluable),
+        first_cause,
+    )
 
 
 def _ps6b_is_prior_ancestor_red(

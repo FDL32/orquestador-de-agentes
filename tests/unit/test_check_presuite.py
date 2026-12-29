@@ -8179,3 +8179,834 @@ def test_588a_q35_salidas_en_el_mensaje(tmp_path, monkeypatch) -> None:
     ]
     assert rc == 1 and text.splitlines()[:-1] == expected
     assert text.splitlines()[-1] == _resumen_588a(2, 0, 0, 0, 2)
+
+
+_DEFAULT_DELIVERY_TREE_069P = object()
+
+
+class _World069p:
+    """Before: a temporary git clone needs suite evidence and isolated PS steps.
+    During: create two real commits, plant JSONL evidence, and run production PS paths.
+    After: expose observations and evidence files for one 069p case.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        """Before: pytest provides a temporary root and monkeypatch fixture.
+        During: remove inherited Git identity variables and patch only unrelated PS steps.
+        After: retain a clean two-commit clone and its current state metadata.
+        """
+        for name in list(os.environ):
+            if name.startswith("GIT_") and name != "GIT_CEILING_DIRECTORIES":
+                monkeypatch.delenv(name, raising=False)
+        self.tmp_path = tmp_path
+        self.root = _init_repo(tmp_path / "clon")
+        self.viejo = _git(self.root, "rev-parse", "HEAD")
+        (self.root / ".gitignore").write_text(".agent/runtime/\n", encoding="ascii")
+        _git(self.root, "add", ".gitignore")
+        _git(
+            self.root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "second",
+        )
+        self.sha = _git(self.root, "rev-parse", "HEAD")
+        self._patch(monkeypatch)
+
+    def _patch(self, monkeypatch) -> None:
+        """Before: PS6b is the only production subject.
+        During: leave Git commands real and replace unrelated checks with green observations.
+        After: _step_commands reaches PS6b and PS6c without suite execution.
+        """
+        for name in (
+            "_ps0a_observation",
+            "_run_precommit_prepush",
+            "_cold_imports",
+            "_run_prepush_6p",
+            "_ps6a_observation",
+            "_ps10_observation",
+            "_ps12_observation",
+            "_ps13_observation",
+            "_ps2_pre_observation",
+            "_destino_clean_preflight",
+            "_ps3_observation",
+            "_ps11_observation",
+        ):
+            monkeypatch.setattr(check_presuite, name, lambda *args: (0, "ok", 0.0))
+        monkeypatch.setattr(
+            check_presuite, "_ps0b_observations", lambda *args: (0, "ok")
+        )
+        real_run = check_presuite._run
+
+        def fake_run(argv, cwd):
+            if argv and argv[0] == "git":
+                return real_run(argv, cwd)
+            return 0, "ok", 0.0
+
+        monkeypatch.setattr(check_presuite, "_run", fake_run)
+        monkeypatch.setattr(
+            check_presuite,
+            "_receipt_verify",
+            lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+        )
+        monkeypatch.setattr(
+            check_presuite,
+            "_load_script",
+            lambda *args: type(
+                "A",
+                (),
+                {
+                    "ticket_window_gitleaks_gate": staticmethod(
+                        lambda *args: type("D", (), {"allowed": True, "reason": "ok"})()
+                    )
+                },
+            )(),
+        )
+
+    def sello(
+        self,
+        sha: str | None = None,
+        code: int = 1,
+        failed: int = 1,
+        errors: int = 0,
+        **changes,
+    ):
+        """Before: a suite seal needs the complete PS6b metadata.
+        During: build canonical evidence and apply requested field changes or removals.
+        After: return a JSON-compatible last-run stamp.
+        """
+        value = _record_422b(sha or self.sha, code, failed, errors)
+        value.update(
+            {
+                "xdist": {"enabled": True, "dist": "loadfile"},
+                "stamp_scope": "revalidated_at_window_close",
+                "stamp_tree_dirty": False,
+            }
+        )
+        value.update(changes.pop("changes", {}))
+        for key in changes.pop("remove", ()):
+            value.pop(key, None)
+        value.update(changes)
+        return value
+
+    def fila(self, sello, **changes):
+        """Before: a stamp is the source of one history row.
+        During: copy only the nine row keys and apply row-specific changes.
+        After: return a realistic run_history.jsonl object without stamp-only fields.
+        """
+        keys = (
+            "status",
+            "level",
+            "args_mode",
+            "exit_code",
+            "tested_commit_sha",
+            "started_at",
+            "finished_at",
+            "failed_test_ids",
+            "xdist",
+        )
+        row = {key: sello[key] for key in keys if key in sello}
+        row.update(changes)
+        return row
+
+    def planta(
+        self, nombre: str, sello, filas="default", log: str | bytes | None = "normal"
+    ) -> Path:
+        """Before: a source name and evidence records are selected.
+        During: write last-run.json, run_history.jsonl, and last-run.log on disk.
+        After: return the planted source root.
+        """
+        root = self.tmp_path / nombre
+        row = self.fila(sello)
+        if filas == "default":
+            filas = [row]
+        if log == "normal":
+            log = "SKIPPED x\n1 failed, 3 passed in 1.00s\n"
+        _tree_422b(root, stamp=sello, rows=filas, log=log)
+        return root
+
+    def muta_069p(self, kind, stamp, base_row):
+        """Before: a canonical stamp and row are available.
+        During: apply one p03 field mutation while preserving the requested row shape.
+        After: return the on-disk stamp changes and its history row.
+        """
+        row_changes = {}
+        if kind == "exit_ausente":
+            stamp.pop("exit_code")
+        elif kind.startswith("exit_"):
+            value = {"exit_cadena": "1", "exit_true": True}[kind]
+            stamp["exit_code"] = value
+            row_changes["exit_code"] = value
+        elif kind == "xdist_ausente":
+            stamp.pop("xdist")
+        elif kind in {"enabled_cadena", "dist_load"}:
+            enabled = "true" if kind == "enabled_cadena" else True
+            dist = "loadfile" if kind == "enabled_cadena" else "load"
+            stamp["xdist"] = {"enabled": enabled, "dist": dist}
+            row_changes["xdist"] = stamp["xdist"]
+        elif kind == "level_unit":
+            stamp["level"] = "unit"
+            row_changes["level"] = "unit"
+        elif kind.endswith("_ausente"):
+            stamp.pop(
+                "failed_test_ids" if kind.startswith("failed") else "error_test_ids"
+            )
+        elif kind.endswith("_no_lista"):
+            stamp[
+                "failed_test_ids" if kind.startswith("failed") else "error_test_ids"
+            ] = "x"
+        row = dict(base_row, **row_changes)
+        if kind == "exit_ausente":
+            row.pop("exit_code", None)
+        return stamp, row
+
+    def history_069p(self, kind, stamp, row):
+        """Before: a red stamp and its matching row are available.
+        During: compose the exact history variation for p05.
+        After: return a list, bytes, or absent-history marker.
+        """
+        if kind == "historial_vivo":
+            serial_other = self.fila(
+                self.sello(sha=self.viejo, code=1),
+                xdist={"enabled": False, "dist": None},
+                started_at="other-start",
+                finished_at="other-finish",
+            )
+            serial_green = self.fila(
+                self.sello(code=0, failed=0),
+                xdist={"enabled": False, "dist": None},
+                started_at="green-start",
+                finished_at="green-finish",
+            )
+            focal = self.fila(
+                stamp, level="unit", xdist={"enabled": False, "dist": None}
+            )
+            return [serial_other, serial_green, focal, row]
+        if kind == "hist_ausente":
+            return None
+        if kind in {"linea_corrupta", "linea_no_objeto"}:
+            suffix = b"{mal\n" if kind == "linea_corrupta" else b"[1]\n"
+            return (json.dumps(row) + "\n").encode("ascii") + suffix
+        if kind in {"ninguna_casa", "dos_casan"}:
+            return (
+                [dict(row, started_at="other")]
+                if kind == "ninguna_casa"
+                else [row, dict(row)]
+            )
+        if kind in {"casa_en_serie", "casa_otro_exit"}:
+            return (
+                [dict(row, xdist={"enabled": False, "dist": None})]
+                if kind == "casa_en_serie"
+                else [dict(row, exit_code=2)]
+            )
+        serial = dict(row, started_at="serial-start", finished_at="serial-finish")
+        if kind == "serie_roja":
+            serial.update(xdist={"enabled": False, "dist": None}, exit_code=1)
+        elif kind == "serie_exit_nulo":
+            serial.update(xdist={"enabled": False, "dist": None}, exit_code=None)
+        else:
+            serial.update(xdist=None, exit_code=1)
+        return [serial, row]
+
+    def sources_069p(self, kind):
+        """Before: a p07 source-order case is selected.
+        During: create green, serial, ancestor, excusable, and corrupt source specifications.
+        After: return source specifications in the exact case order.
+        """
+        specs = []
+        for index, name in enumerate(kind.split("_")):
+            if name == "verde":
+                corrupt_history = kind == "verde_exc_verde_hist_corrupto" and index == 2
+                specs.append(
+                    (
+                        f"s{index}",
+                        self.sello(
+                            code=0,
+                            failed=0,
+                            xdist={"enabled": False, "dist": None},
+                        ),
+                        b"{mal\n" if corrupt_history else None,
+                        "normal",
+                    )
+                )
+            elif name == "exc":
+                specs.append(("clon", self.sello(), None, "normal"))
+            elif name == "serie":
+                specs.append(
+                    (
+                        f"s{index}",
+                        self.sello(xdist={"enabled": False, "dist": None}, failed=3),
+                        None,
+                        "normal",
+                    )
+                )
+            elif name == "ancestro":
+                specs.append(
+                    (
+                        f"s{index}",
+                        self.sello(
+                            sha=self.viejo, xdist={"enabled": False, "dist": None}
+                        ),
+                        None,
+                        "normal",
+                    )
+                )
+        if kind == "verde_exc_sello_corrupto":
+            specs.append(("s9", b"{mal", None, "normal"))
+        elif kind == "verde_exc_otro_hist_corrupto":
+            specs.append(
+                (
+                    "s9",
+                    self.sello(
+                        sha=self.viejo,
+                        code=0,
+                        failed=0,
+                        xdist={"enabled": False, "dist": None},
+                    ),
+                    b"{mal",
+                    "normal",
+                )
+            )
+        return specs
+
+    def corre(
+        self,
+        fuentes,
+        repo: str = "motor",
+        delivery_tree=_DEFAULT_DELIVERY_TREE_069P,
+        motor_root: Path | None = None,
+    ):
+        """Before: planted source roots and a PS repository are available.
+        During: build state in canonical key order and call _step_commands in production shape.
+        After: return all step observations, including PS6b and PS6c.
+        """
+        roots = [self.tmp_path / name for name in fuentes]
+        state = {
+            "sha_by_repo": {"motor": self.sha},
+            "ps6b_sources": [str(root) for root in roots],
+        }
+        if delivery_tree is _DEFAULT_DELIVERY_TREE_069P:
+            state["delivery_tree"] = {"motor": str(self.root)}
+        elif delivery_tree is not None:
+            state["delivery_tree"] = delivery_tree
+        root = self.root if repo == "motor" else self.tmp_path / "destino"
+        root.mkdir(parents=True, exist_ok=True)
+        return check_presuite._step_commands(
+            repo, root, motor_root or self.root, self.sha, state=state
+        )
+
+
+def _check_069p(observations, caso: str, texto: str, pasa: bool) -> None:
+    """Before: production observations and an exact expected PS6b text are available.
+    During: compare both PS6b and PS6c result pairs with case-specific diagnostics.
+    After: accept only the requested pass or blocking verdict.
+    """
+    assert observations["PS6b"][:2] == (1, texto), (
+        f"{caso} PS6b: visto={observations['PS6b'][:2]!r}"
+    )
+    expected = (0, texto) if pasa else (1, "rojo conocido bloquea S")
+    assert observations["PS6c"][:2] == expected, (
+        f"{caso} PS6c: visto={observations['PS6c'][:2]!r}"
+    )
+
+
+def _expected_069p(kind: str, sha: str, count: int = 1) -> str:
+    """Before: a case names one expected PS6b outcome.
+    During: render the exact stable text used by the production verdict.
+    After: return the expected text for the case.
+    """
+    if kind == "exc":
+        return (
+            f"rojo en paralelo del mismo SHA sha={sha} tests={count}: sellar en serie"
+        )
+    if kind == "nover":
+        return "PS6b FAIL (repo=motor): fila can\u00f3nica no verde"
+    if kind == "canonical":
+        return "PS6b FAIL (repo=motor): last-run no es corrida can\u00f3nica"
+    if kind == "unreadable":
+        return "PS6b FAIL (repo=motor): fuente ilegible: "
+    return f"rojo conocido no resuelto (repo=motor): {count} tests"
+
+
+@pytest.mark.parametrize(
+    "case", ["motor", "destino", "serie"], ids=["motor", "destino", "serie"]
+)
+def test_069p_p01(tmp_path: Path, monkeypatch, case: str) -> None:
+    """Before: one same-clone parallel red is planted. During: run PS6b and PS6c through _step_commands. After: only the parallel case passes PS6c."""
+    world = _World069p(tmp_path, monkeypatch)
+    serial = case == "serie"
+    base = world.sello()
+    stamp = world.sello(xdist={"enabled": False, "dist": None}) if serial else base
+    world.planta("clon", stamp, [world.fila(stamp)] if serial else "default")
+    observations = world.corre(["clon"], "motor" if case == "serie" else case)
+    _check_069p(
+        observations,
+        f"p-01[{case}]",
+        _expected_069p("red" if serial else "exc", world.sha),
+        not serial,
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "puntos",
+        "otro_clon",
+        "arbol_a_raiz_b",
+        "raiz_a_arbol_b",
+        "sin_arbol",
+        "sin_motor",
+        "no_cadena",
+        "relativa",
+    ],
+    ids=[
+        "puntos",
+        "otro_clon",
+        "arbol_a_raiz_b",
+        "raiz_a_arbol_b",
+        "sin_arbol",
+        "sin_motor",
+        "no_cadena",
+        "relativa",
+    ],
+)
+def test_069p_p02(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: clone identity metadata varies. During: run the real PS6b source traversal. After: only resolved absolute same-clone paths pass."""
+    world = _World069p(tmp_path, monkeypatch)
+    world.planta("clon", world.sello())
+    delivery = {"motor": str(world.root)}
+    motor_root = world.root
+    sources = ["clon"]
+    if kind == "puntos":
+        (tmp_path / "x").mkdir()
+        delivery = {"motor": str(tmp_path / "x" / ".." / "clon")}
+    elif kind == "otro_clon":
+        other = tmp_path / "other"
+        shutil.copytree(world.root, other)
+        sources = ["other"]
+    elif kind == "arbol_a_raiz_b":
+        other = tmp_path / "other"
+        shutil.copytree(world.root, other)
+        motor_root = other
+    elif kind == "raiz_a_arbol_b":
+        other = tmp_path / "other"
+        shutil.copytree(world.root, other)
+        delivery = {"motor": str(other)}
+    elif kind == "sin_arbol":
+        delivery = None
+    elif kind == "sin_motor":
+        delivery = {}
+    elif kind == "no_cadena":
+        delivery = {"motor": 7}
+    elif kind == "relativa":
+        delivery = {"motor": "clon"}
+        monkeypatch.chdir(tmp_path)
+    observations = world.corre(sources, delivery_tree=delivery, motor_root=motor_root)
+    _check_069p(
+        observations,
+        f"p-02[{kind}]",
+        _expected_069p("exc" if kind == "puntos" else "red", world.sha),
+        kind == "puntos",
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "fallos",
+        "errores",
+        "fugas",
+        "exit_ausente",
+        "exit_cadena",
+        "exit_true",
+        "xdist_ausente",
+        "enabled_cadena",
+        "dist_load",
+        "level_unit",
+        "failed_ausente",
+        "failed_no_lista",
+        "error_ausente",
+        "error_no_lista",
+    ],
+    ids=[
+        "fallos",
+        "errores",
+        "fugas",
+        "exit_ausente",
+        "exit_cadena",
+        "exit_true",
+        "xdist_ausente",
+        "enabled_cadena",
+        "dist_load",
+        "level_unit",
+        "failed_ausente",
+        "failed_no_lista",
+        "error_ausente",
+        "error_no_lista",
+    ],
+)
+def test_069p_p03(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: one seal field or row field is altered on disk. During: execute the full PS6b route. After: canonical parallel shape is required."""
+    world = _World069p(tmp_path, monkeypatch)
+    base_stamp = world.sello(
+        failed=0 if kind in {"fugas", "errores"} else 1,
+        errors=2 if kind == "errores" else 0,
+    )
+    stamp, row = world.muta_069p(kind, dict(base_stamp), world.fila(base_stamp))
+    world.planta("clon", stamp, [row])
+    observations = world.corre(["clon"])
+    if kind in {"fallos", "errores", "fugas"}:
+        _check_069p(
+            observations,
+            f"p-03[{kind}]",
+            _expected_069p(
+                "exc",
+                world.sha,
+                2 if kind == "errores" else 1 if kind == "fallos" else 0,
+            ),
+            True,
+        )
+    elif kind in {"exit_ausente", "exit_cadena"}:
+        _check_069p(
+            observations, f"p-03[{kind}]", _expected_069p("nover", world.sha), False
+        )
+    elif kind == "level_unit":
+        _check_069p(
+            observations, f"p-03[{kind}]", _expected_069p("canonical", world.sha), False
+        )
+    elif kind in {
+        "failed_ausente",
+        "failed_no_lista",
+        "error_ausente",
+        "error_no_lista",
+        "xdist_ausente",
+        "enabled_cadena",
+        "dist_load",
+        "exit_ausente",
+        "exit_cadena",
+        "exit_true",
+    }:
+        _check_069p(
+            observations, f"p-03[{kind}]", _expected_069p("red", world.sha), False
+        )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "audit_ausentes",
+        "audit_null",
+        "scope_otro",
+        "scope_ausente",
+        "dirty_true",
+        "dirty_null",
+        "dirty_ausente",
+        "invalidada",
+        "check_error",
+    ],
+    ids=[
+        "audit_ausentes",
+        "audit_null",
+        "scope_otro",
+        "scope_ausente",
+        "dirty_true",
+        "dirty_null",
+        "dirty_ausente",
+        "invalidada",
+        "check_error",
+    ],
+)
+def test_069p_p04(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: the revalidation window fields are changed on disk. During: run production PS6b. After: only absent or null audit fields remain valid."""
+    world = _World069p(tmp_path, monkeypatch)
+    changes = {}
+    remove = []
+    if kind == "scope_otro":
+        changes["stamp_scope"] = "provisional_at_run_start"
+    if kind == "scope_ausente":
+        remove.append("stamp_scope")
+    if kind == "dirty_true":
+        changes["stamp_tree_dirty"] = True
+    if kind == "dirty_null":
+        changes["stamp_tree_dirty"] = None
+    if kind == "dirty_ausente":
+        remove.append("stamp_tree_dirty")
+    if kind == "invalidada":
+        changes["audit_window_invalidated"] = "x"
+    if kind == "check_error":
+        changes["audit_window_check_error"] = "x"
+    if kind == "audit_null":
+        changes["audit_window_invalidated"] = None
+        changes["audit_window_check_error"] = None
+    stamp = world.sello(changes=changes, remove=remove)
+    world.planta("clon", stamp)
+    observations = world.corre(["clon"])
+    _check_069p(
+        observations,
+        f"p-04[{kind}]",
+        _expected_069p(
+            "exc" if kind in {"audit_ausentes", "audit_null"} else "red", world.sha
+        ),
+        kind in {"audit_ausentes", "audit_null"},
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "historial_vivo",
+        "hist_ausente",
+        "linea_corrupta",
+        "linea_no_objeto",
+        "ninguna_casa",
+        "dos_casan",
+        "casa_en_serie",
+        "casa_otro_exit",
+        "serie_roja",
+        "serie_exit_nulo",
+        "serie_xdist_nulo",
+    ],
+    ids=[
+        "historial_vivo",
+        "hist_ausente",
+        "linea_corrupta",
+        "linea_no_objeto",
+        "ninguna_casa",
+        "dos_casan",
+        "casa_en_serie",
+        "casa_otro_exit",
+        "serie_roja",
+        "serie_exit_nulo",
+        "serie_xdist_nulo",
+    ],
+)
+def test_069p_p05(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: green and red sources are planted with realistic history rows. During: sweep through _step_commands. After: only valid parallel history is excusable."""
+    world = _World069p(tmp_path, monkeypatch)
+    world.planta(
+        "verde",
+        world.sello(code=0, failed=0, xdist={"enabled": False, "dist": None}),
+    )
+    stamp = world.sello(failed=1)
+    row = world.fila(stamp)
+    filas = world.history_069p(kind, stamp, row)
+    world.planta("clon", stamp, filas)
+    observations = world.corre(["verde", "clon"])
+    _check_069p(
+        observations,
+        f"p-05[{kind}]",
+        _expected_069p("exc" if kind == "historial_vivo" else "red", world.sha),
+        kind == "historial_vivo",
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["limpio", "sin_seguir", "modificado", "commit_posterior"],
+    ids=["limpio", "sin_seguir", "modificado", "commit_posterior"],
+)
+def test_069p_p06(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: the clone is clean when evidence is planted. During: mutate HEAD or porcelain before PS6b. After: only unchanged clean state passes."""
+    world = _World069p(tmp_path, monkeypatch)
+    stamp = world.sello()
+    world.planta("clon", stamp)
+    if kind == "sin_seguir":
+        (world.root / "new.txt").write_text("new\n", encoding="ascii")
+    if kind == "modificado":
+        (world.root / "file.txt").write_text("changed\n", encoding="ascii")
+    if kind == "commit_posterior":
+        (world.root / "file.txt").write_text("later\n", encoding="ascii")
+        _git(world.root, "add", "file.txt")
+        _git(
+            world.root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "later",
+        )
+    observations = world.corre(["clon"])
+    _check_069p(
+        observations,
+        f"p-06[{kind}]",
+        _expected_069p("exc" if kind == "limpio" else "red", world.sha),
+        kind == "limpio",
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "verde_exc",
+        "ancestro_exc",
+        "exc_verde",
+        "exc",
+        "verde_exc_verde_hist_corrupto",
+        "serie_exc",
+        "exc_serie",
+        "verde_serie_exc",
+        "verde_exc_serie",
+        "verde_exc_sello_corrupto",
+        "verde_exc_otro_hist_corrupto",
+    ],
+    ids=[
+        "verde_exc",
+        "ancestro_exc",
+        "exc_verde",
+        "exc",
+        "verde_exc_verde_hist_corrupto",
+        "serie_exc",
+        "exc_serie",
+        "verde_serie_exc",
+        "verde_exc_serie",
+        "verde_exc_sello_corrupto",
+        "verde_exc_otro_hist_corrupto",
+    ],
+)
+def test_069p_p07(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: several sources combine green, ancestor, excusable, red, and corrupt evidence. During: execute the full ordered sweep. After: unsafe red or unreadable evidence cannot be hidden."""
+    world = _World069p(tmp_path, monkeypatch)
+    specs = world.sources_069p(kind)
+    for name, stamp, rows, log in specs:
+        if isinstance(stamp, bytes):
+            _tree_422b(tmp_path / name, stamp=stamp, rows=None, log=log)
+        elif rows is None:
+            world.planta(name, stamp, log=log)
+        else:
+            world.planta(name, stamp, rows, log)
+    result = world.corre(
+        [name for name, _, _, _ in specs], delivery_tree={"motor": str(world.root)}
+    )
+    if "serie" in kind:
+        _check_069p(result, f"p-07[{kind}]", _expected_069p("red", world.sha, 3), False)
+    elif kind in {"verde_exc_sello_corrupto", "verde_exc_otro_hist_corrupto"}:
+        filename = (
+            "last-run.json" if kind.endswith("sello_corrupto") else "run_history.jsonl"
+        )
+        unreadable = (
+            f"PS6b FAIL (repo=motor): fuente ilegible: {tmp_path / 's9'} ({filename})"
+        )
+        _check_069p(result, f"p-07[{kind}]", unreadable, False)
+    else:
+        _check_069p(result, f"p-07[{kind}]", _expected_069p("exc", world.sha), True)
+
+
+@pytest.mark.parametrize("case", ["informe"], ids=["informe"])
+def test_069p_p08(tmp_path: Path, monkeypatch, case: str, capsys) -> None:
+    """Before: run_ps must publish a two-test excusable red. During: inspect steps and exact evidence logs. After: PS6b fails while PS6c is green with full text."""
+    world = _World069p(tmp_path, monkeypatch)
+    stamp = world.sello(failed=1, errors=1)
+    world.planta("clon", stamp)
+    missing = tmp_path / "missing"
+    state = {
+        "sha_by_repo": {"motor": world.sha},
+        "delivery_tree": {"motor": str(world.root)},
+        "ps6b_sources": [str(world.root), str(missing)],
+    }
+    evidence = tmp_path / "evidence"
+    check_presuite.run_ps("motor", world.root, world.root, world.sha, evidence, state)
+    output = capsys.readouterr().out
+    text = _expected_069p("exc", world.sha, 2)
+    assert "STEP PS6b: FAIL " in output and "STEP PS6c: GREEN " in output, (
+        "p-08[informe] pasos: visto=" + repr(output)
+    )
+    text += " fuentes no evaluables=1"
+    assert (evidence / "PS6b.log").read_text(encoding="utf-8") == text, (
+        "p-08[informe] PS6b.log: visto="
+        + repr((evidence / "PS6b.log").read_text(encoding="utf-8"))
+    )
+    assert text in (evidence / "PS6c.log").read_text(encoding="utf-8"), (
+        "p-08[informe] PS6c.log: visto="
+        + repr((evidence / "PS6c.log").read_text(encoding="utf-8"))
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "log_real",
+        "log_ajeno",
+        "log_ausente_verde",
+        "log_ausente_unica",
+        "dos_no_evaluables",
+    ],
+    ids=[
+        "log_real",
+        "log_ajeno",
+        "log_ausente_verde",
+        "log_ausente_unica",
+        "dos_no_evaluables",
+    ],
+)
+def test_069p_p09(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: logs may be normal, unrelated, or absent. During: run the PS6b route and sweep. After: log content never excuses a sole unevaluable red."""
+    world = _World069p(tmp_path, monkeypatch)
+    stamp = world.sello()
+    log = (
+        "FAILED other.py::z - AssertionError\n"
+        if kind == "log_ajeno"
+        else (
+            None
+            if kind in {"log_ausente_verde", "log_ausente_unica", "dos_no_evaluables"}
+            else "SKIPPED x\n1 failed, 3 passed in 1.00s\n"
+        )
+    )
+    world.planta("clon", stamp, log=log)
+    if kind == "log_ausente_verde":
+        world.planta(
+            "verde",
+            world.sello(code=0, failed=0, xdist={"enabled": False, "dist": None}),
+        )
+    if kind == "dos_no_evaluables":
+        world.planta("verde", world.sello(code=0, failed=0, level="unit"), log="normal")
+    result = world.corre(
+        ["clon", "verde"]
+        if kind == "log_ausente_verde"
+        else ["clon", "verde"]
+        if kind == "dos_no_evaluables"
+        else ["clon"]
+    )
+    expected = _expected_069p(
+        "exc" if kind not in {"log_ausente_unica", "dos_no_evaluables"} else "red",
+        world.sha,
+    )
+    if kind == "log_ausente_verde":
+        expected += " fuentes no evaluables=1"
+    _check_069p(
+        result,
+        f"p-09[{kind}]",
+        expected,
+        kind not in {"log_ausente_unica", "dos_no_evaluables"},
+    )
+
+
+@pytest.mark.parametrize("kind", ["serie", "no_ancestro"], ids=["serie", "no_ancestro"])
+def test_069p_p10(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: a serial current red or non-ancestor red is planted in a real clone. During: execute PS6b and PS6c. After: both block."""
+    world = _World069p(tmp_path, monkeypatch)
+    if kind == "serie":
+        stamp = world.sello(xdist={"enabled": False, "dist": None})
+    else:
+        (world.root / "future.txt").write_text("future\n", encoding="ascii")
+        _git(world.root, "add", "future.txt")
+        _git(
+            world.root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "future",
+        )
+        future = _git(world.root, "rev-parse", "HEAD")
+        stamp = world.sello(sha=future, xdist={"enabled": False, "dist": None})
+        _git(world.root, "reset", "--hard", world.sha)
+    world.planta("clon", stamp)
+    result = world.corre(["clon"])
+    _check_069p(result, f"p-10[{kind}]", _expected_069p("red", world.sha), False)
