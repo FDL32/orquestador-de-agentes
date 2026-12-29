@@ -33,6 +33,8 @@ from scripts.flight import (
     verify_user_authorization as vua,
 )
 
+from tests._repo_templates import RepoTemplates
+
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "scripts") not in sys.path:
@@ -150,7 +152,14 @@ def _green_runner(phase, context, state):
     return result
 
 
-def _context(tmp_path: Path):
+_TEMPLATES = RepoTemplates("w601c-")
+
+
+def _build_context(tmp_path: Path) -> tuple[Path, Path]:
+    """Before: ``tmp_path`` holds neither repository.
+    During: create motor and destino with one commit each and the flight folder.
+    After: return both; tests get copies of them through ``_context``.
+    """
     motor = _repo(tmp_path, "motor")
     destino = _repo(tmp_path, "destino")
     _commit(motor, "motor")
@@ -159,6 +168,15 @@ def _context(tmp_path: Path):
     flight.mkdir(parents=True, exist_ok=True)
     (flight / "OBLIGACIONES_DIFERIDAS_test.jsonl").write_text("", encoding="utf-8")
     return motor, destino
+
+
+def _context(tmp_path: Path) -> tuple[Path, Path]:
+    """Before: ``tmp_path`` holds neither repository.
+    During: copy the pair built once for this process.
+    After: return a motor and a destino that belong to this test alone.
+    """
+    _TEMPLATES.copy("context", _build_context, tmp_path)
+    return tmp_path / "motor", tmp_path / "destino"
 
 
 def _real_retro_guard_output(tmp_path: Path) -> str:
@@ -726,15 +744,28 @@ def test_m08_resume_revalidates_changed_head(tmp_path):
     assert calls[0] == "PS"
 
 
-def _remote_repositories(tmp_path):
-    motor, destino = _context(tmp_path)
-    remotes = {}
-    for root in (motor, destino):
+def _build_remote_repositories(tmp_path: Path) -> None:
+    """Before: ``tmp_path`` holds no repository.
+    During: create the pair and publish each one to its own bare remote.
+    After: ``origin`` of each repository is an absolute path below ``tmp_path``.
+    """
+    for root in _build_context(tmp_path):
         remote = tmp_path / f"{root.name}.bare"
-        remotes[root.name] = remote
         _git(tmp_path, "init", "--bare", "--initial-branch=main", str(remote))
         _git(root, "remote", "add", "origin", str(remote))
         _git(root, "push", "-u", "origin", "main")
+
+
+def _remote_repositories(tmp_path):
+    """Before: ``tmp_path`` holds no repository.
+    During: copy the published pair and point each ``origin`` at its own copy.
+    After: return both repositories and their remotes, all below ``tmp_path``.
+    """
+    _TEMPLATES.copy("remotes", _build_remote_repositories, tmp_path)
+    motor, destino = tmp_path / "motor", tmp_path / "destino"
+    remotes = {root.name: tmp_path / f"{root.name}.bare" for root in (motor, destino)}
+    for root in (motor, destino):
+        _git(root, "remote", "set-url", "origin", str(remotes[root.name]))
     return motor, destino, remotes
 
 
