@@ -327,3 +327,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "se reemplaza y la copia anterior queda en relevo_copias"
+
+  - ruta_o_patron: "<--registro del llamador>/ensayos/<ID>.json|<--registro del llamador>/ensayos/<ID>.json.sha256|<--registro del llamador> (la ruta la decide el llamador)"
+    script_linea: "scripts/suite_acceptance_registry.py:263"
+    script_contiene: "temporary.write_bytes(data)"
+    dueno: "suite_acceptance_registry.py (WOT-2026-069n)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "solo hacen falta los tres ensayos que cita el registro vigente"

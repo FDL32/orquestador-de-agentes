@@ -672,7 +672,8 @@ NOT_THE_LINK = {
 # 229 -> 230: WOT-2026-038d added scripts/check_worktree_divergence.py (clean file: it never names motor_destination_link, so no new exemption).
 # 230 -> 231: WOT-2026-095b added scripts/list_backlog_by_linea.py (clean file: it never names motor_destination_link, so no new exemption).
 # 231 -> 227: WOT-2026-249b removed the four scripts of the copy-upgrade chain (none had an exemption).
-SCRIPTS_COUNT = 227
+# 227 -> 228: WOT-2026-069n added scripts/suite_acceptance_registry.py (clean file: it never names motor_destination_link, so no new exemption).
+SCRIPTS_COUNT = 228
 # The census adds the two explicitly tracked nested flight scripts and the
 # motor checkpoint to the first-level script count.
 CENSUS_DENOMINATOR = SCRIPTS_COUNT + 3
