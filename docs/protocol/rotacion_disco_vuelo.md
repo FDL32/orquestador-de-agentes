@@ -78,6 +78,8 @@ cwd de sesion activa y lock; el registro queda fuera de la superficie considerad
 normal es dry-run. P7 reutiliza el contrato comun de archive_arranques.py y el TTL solo genera
 candidatas: no hay autorizacion implicita.
 
+Excepcion: para las clases de la tabla de m-13, y solo para ellas, manda m-13: lo caducado se borra sin lista aprobada y con registro.
+
 Frase literal de la clausula: El diseno declara el contrato P7 completo: (1) lista aprobada por el usuario con hash DE LA LISTA y hash DE CADA entrada; para un directorio, un manifiesto de arbol (ruta relativa, tamano, mtime, sha256 por fichero); (2) re-comprobacion por entrada (tamano, mtime, hash) en el momento de aplicar; (3) aborto obligatorio si algo difiere; (4) guardas de proceso vivo, cwd de sesion activa y lock; (5) registro de operaciones escrito FUERA de lo que se retira; (6) dry-run por defecto; (7) dueno unico del contrato: la herramienta P7 (hija H1), que REUTILIZA el contrato ya escrito de 158c/archive_arranques.py (re-stat, abort, lock, dry-run por defecto; N5/D6) extrayendo el codigo comun a un modulo compartido en vez de duplicarlo; archive_arranques.py deja de ser la referencia del contrato de retirada y queda como el archivador que ya existe. Justificacion del dueno: P7 cubre TODA retirada futura (zips, sesiones, bases, worktrees, clones) mientras archive_arranques.py solo archiva arranques; un solo dueno evita dos contratos que divergen (N5). (8) Toda retirada, incluida la del TTL de 7 dias, solo via P7; el TTL solo GENERA candidatas (N2): sin autorizacion implicita de borrado en el propio TTL.
 
 - scripts/archive_arranques.py L16-17: SE MUEVE, JAMAS SE BORRA; L50 mueve solo ARCHIVABLE, salvo --dry-run.
@@ -258,6 +260,8 @@ archivo fuera de P7. La regla de reutilizacion se refleja en estas herramientas 
 | Scratch del harness | 3 dias | n/a | despues | prune_session_scratch.py |
 | Bases vivas | siempre | n/a | no poda manual; VACUUM INTO pendiente | fuera de alcance |
 
+Excepcion: para las clases de la tabla de m-13, y solo para ellas, manda m-13: lo caducado se borra sin lista aprobada y con registro.
+
 - prune_git_recoverable.py es un paso MATERIAL dentro del contrato P7: solo tras archivo y hash verificados y con lista aprobada por el usuario con hash; no es una via de eliminacion paralela a P7.
 
 - Este diseno NO modifica ni autoriza el comportamiento propio de rotate_kilo_logs.py, prune_runtime_retention.py y prune_session_scratch.py (cada uno conserva su contrato actual de dry-run, retencion y locks); si se amplia su alcance a superficies archivadas o a nuevas familias, esa retirada pasa por P7 con lista aprobada con hash; si esas rotaciones automaticas deben quedar tambien bajo P7 es una DECISION DEL USUARIO (punto 7 de decisiones pendientes).
@@ -282,6 +286,8 @@ flight_stall_check o latido; L-7 fallo cerrado sin caida a C:; L-8 subida distin
 
 Frase literal de la clausula: LIMITES del archivo (L-1 a L-8). El diseno declara los ocho limites L-1 a L-8 de la seccion 10: presupuesto con topes (PROPUESTA: 20 GB Internxt, 100 GB en D:, 5 GB por vuelo), indice obligatorio con huerfano=rojo, caducidad con propuesta P7 con hash, solo comprimido con manifiesto y hash, categorias con autorizacion expresa, comprobador de solo lectura con rc cableado a flight_stall_check o latido, fallo cerrado sin caida a C:, y subida distinta de copia.
 
+Excepcion: para las clases de la tabla de m-13, y solo para ellas, manda m-13: lo caducado se borra sin lista aprobada y con registro.
+
 Remision canonica: los nombres y numeros unicos de los limites ratificados viven en `docs/protocol/ciclo_vida_artefactos_vuelo.md`, seccion "Limites unicos L-1 a L-8": la raiz corresponde a L-1; `L1.topes` corresponde a L-2; `L2.indice`, `L2.huerfano` y `L3.caducado` corresponden a L-3; `L4.solo_comprimido` a L-4; `L5.categorias` a L-5; `L6.comprobador` y `L6.cableado` a L-6; `L7.fallo_cerrado` a L-7; y `L8.subida` a L-8. Esta remision no edita las anclas; el estado RATIFICADO del ciclo es el que rige.
 
 ### m-12 Documentacion para un agente frio
@@ -293,6 +299,47 @@ Frase literal de la clausula: Documentacion para un agente frio. El diseno orden
 
 - Docs existentes: docs/protocol/ciclo_vida_artefactos_vuelo.md, docs/protocol/sistema_agnostico_celdas_y_lentes.md.
 - .agent/rules/common/vuelo_pilares.md filas P30..P37 en L34-41.
+
+### m-13 Lo que se guarda en D: rota solo
+
+La tabla de rotacion es la de la seccion 2 de la ficha WOT-2026-480p. La fuente viva es
+`.agent/config/archive_rotation.json`: cambiar un plazo es cambiar una linea.
+
+| clase | carpeta | conserva | tope |
+|---|---|---|---|
+| copia nocturna | `copias` | 7 diarias y 4 semanales | 25 GB |
+| carpetas de trabajo retiradas | `worktrees` y tandas cerradas | 90 dias | 10 GB |
+| borradores y rescates | `borradores` | 30 dias | 2 GB |
+| puntos de control de T3 | `puntos_t3` | 30 dias | 5 GB |
+
+Para estas clases y solo para ellas, lo caducado se borra sin lista aprobada, con registro y por
+la decision del usuario `57f11467-9bec-4912-ab84-09a9e233d565`. Solo lo hace
+`rotate_archive.py`; lo que no esta en la tabla no se escribe en D:.
+
+- La edad sale del nombre que puso quien lo escribio o, en las tandas cerradas, de la tabla. La fecha del disco solo sirve para no borrar.
+- Antes de borrar, lo caducado se aparta con el nombre `<nombre>.borrando`: nadie lo toma por una copia.
+- Una pasada cortada deja `<nombre>.borrando`; la siguiente la termina. Un `.borrando` cuyo nombre no es de la clase no se toca.
+- Las copias no se borran si la ultima buena tiene mas de 36 horas o no coincide con su sello. Una copia mala, o con un enlace dentro, no cuenta; no se borra y se nombra.
+- Las carpetas retiradas solo se borran si su ultima fila del indice es `RETIRADO` o `RESTAURADO`. Las tandas cerradas no se borran si tienen algo mas de un mes mas nuevo que su fecha.
+- Lo que no esta en la tabla, y lo caducado que lleva un enlace dentro, se queda y se nombra. Los enlaces no se siguen.
+- Pasar del tope avisa. No se borra nada sin caducar para hacer sitio.
+- Una caducada que falla se nombra y no para a las demas de su clase.
+- Una fecha futura no borra nada de esa clase, salvo lo que ya estaba en `.borrando`, y devuelve rc 1. Un indice ilegible deja intacta la clase entera, tambien con rc 1.
+- A una unidad de solo lectura ya apartada se le quita el atributo y se reintenta una vez; nunca se hace sobre un enlace.
+- Rc 0 tambien significa que le ha tocado esperar: `aplicado` es falso y la pasada no cuenta como hecha. Esperan `PARAR` en `D:/flight_archive` (no el de `worktrees`, vale 24 horas), una suite en marcha o una entrega `en_puerta`. Si otro programa tiene cogido `D:/flight_archive/.p7.lock`, rc 4.
+- Sin `--apply` no se escribe ni se borra nada. El aviso del tick rige desde el 12 de enero de 2027.
+- La clase `worktrees` se trata con el cerrojo de la retirada (`worktrees/.p7.lock`) cogido, y se suelta al acabarla. Si lo tiene la retirada, la rotacion espera, como con `PARAR`; si lo tiene la rotacion, la retirada acaba con rc 1 sin tocar nada y vuelve a la hora siguiente.
+- Lo borrado no vuelve.
+
+El registro queda en `purgas.jsonl` (ultimas 20.000 lineas) y `rotacion.jsonl` (ultimas 400).
+Rc 0 indica una pasada buena o una espera, rc 1 un aviso, rc 2 una tabla u orden mal y rc 4
+disco ausente o cerrojo ajeno. El indice no se toca.
+
+Orden versionada de la tarea, sin consola intermedia ni variables de entorno:
+
+```text
+-X utf8 "<repo_motor>\scripts\flight\rotate_archive.py" --archive-root "D:\flight_archive" --flights-root "<repo_destino>\.agent\runtime\flight" --apply
+```
 
 ### d-01 REGISTRO diario de espacio libre
 

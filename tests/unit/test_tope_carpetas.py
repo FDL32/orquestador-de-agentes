@@ -703,3 +703,59 @@ def test_480n_n09o_la_orden_escribe_donde_mira_el_tick(tmp_path):
     assert "--flights-root" in linea, f"n-09o: falta flights-root {linea!r}"
     libro = linea.split("--libro", 1)[1].strip().split('"', 2)[1].replace("\\", "/")
     assert libro == module.PODAS.as_posix(), f"n-09o: libro inesperado {libro!r}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["h47", "h49", "fallida", "espera", "sin_libro", "vispera"],
+    ids=["h47", "h49", "fallida", "espera", "sin_libro", "vispera"],
+)
+def test_480p_el_tick_avisa_si_nadie_rota(tmp_path, caso):
+    """r-12: el tick avisa si no hay una rotacion buena reciente.
+
+    Before: el libro tiene una pasada buena, fallida, en espera o no existe.
+    During: consulta ``avisos`` con el reloj de enero.
+    After: ``archivo-rotacion`` solo aparece despues de 48 horas o sin libro.
+    """
+    module = _load_tope()
+    now = dt.datetime(2027, 1, 20, 12, tzinfo=dt.timezone.utc)
+    git_common = tmp_path / "git"
+    (git_common / "worktrees").mkdir(parents=True)
+    data = tmp_path / "d"
+    (data / "worktrees").mkdir(parents=True)
+    book = data / "rotacion.jsonl"
+    rows = {
+        "h47": [(47, True, 0)],
+        "h49": [(49, True, 0)],
+        "fallida": [(60, True, 0), (1, True, 1)],
+        "espera": [(60, True, 0), (1, False, 0)],
+    }
+    if caso in rows:
+        book.write_text(
+            "".join(
+                json.dumps(
+                    {
+                        "ts": (now - dt.timedelta(hours=h)).isoformat(),
+                        "aplicado": applied,
+                        "rc": rc,
+                    }
+                )
+                + "\n"
+                for h, applied, rc in rows[caso]
+            ),
+            encoding="utf-8",
+        )
+    clock = (
+        now
+        if caso != "vispera"
+        else dt.datetime(2027, 1, 11, 23, 59, tzinfo=dt.timezone.utc)
+    )
+    found = module.avisos(
+        git_common,
+        clock,
+        data / "worktrees" / "barridos.jsonl",
+        data / "worktrees" / "borradores.jsonl",
+    )
+    actual = [(key, level) for key, level, _ in found if key.startswith("archivo-")]
+    expected = [] if caso in {"h47", "vispera"} else [("archivo-rotacion", "AVISO")]
+    assert actual == expected, f"r-12 {caso}: avisos: {actual!r}"

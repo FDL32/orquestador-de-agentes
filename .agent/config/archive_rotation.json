@@ -1,0 +1,75 @@
+{
+  "tope_gb": 50,
+  "familias": [
+    {
+      "nombre": "copia nocturna",
+      "carpeta": "copias",
+      "unidad": "^(\\d{8}T\\d{6}Z)$",
+      "fijos": [],
+      "conserva": {
+        "diarias": 7,
+        "semanales": 4
+      },
+      "tope_gb": 25,
+      "escribe": "scripts/flight/nightly_copy.py"
+    },
+    {
+      "nombre": "carpetas de trabajo retiradas",
+      "carpeta": "worktrees",
+      "unidad": "_(\\d{8}T\\d{6}Z)$",
+      "fijos": [
+        "index.jsonl",
+        "INDEX.md",
+        ".p7.lock",
+        "PARAR",
+        "barrido.log",
+        "barridos.jsonl",
+        "borradores.jsonl"
+      ],
+      "indice": "index.jsonl",
+      "dias": 90,
+      "tope_gb": 10,
+      "escribe": "scripts/flight/retire_worktree.py",
+      "enteras": {
+        "worktrees_20261217": "2026-12-17",
+        "retiradas_878": "2026-12-25",
+        "temporales_t4_20261202": "2026-12-02",
+        "reconcile": "2026-11-09",
+        "reports": "2026-11-09",
+        "rescate_516_20261228": "2026-12-28",
+        "gitdirs_20261229": "2026-12-29",
+        "gitdirs_copia_20261229": "2026-12-29"
+      }
+    },
+    {
+      "nombre": "borradores y rescates",
+      "carpeta": "borradores",
+      "unidad": "_(\\d{8})(?:\\.\\w+)?$",
+      "fijos": [],
+      "dias": 30,
+      "tope_gb": 2,
+      "escribe": "a mano, la coordinadora"
+    },
+    {
+      "nombre": "puntos de control de T3",
+      "carpeta": "puntos_t3",
+      "unidad": "^(\\d{8}T\\d{6}Z)$",
+      "fijos": [
+        "PARAR"
+      ],
+      "dias": 30,
+      "tope_gb": 5,
+      "escribe": "scripts/flight/prune_checkpoints.py"
+    }
+  ],
+  "fijos": [
+    "index.jsonl",
+    "INDEX.md",
+    "PARAR",
+    ".p7.lock",
+    "rotacion.jsonl",
+    "purgas.jsonl",
+    "copias.jsonl",
+    "puntos.jsonl"
+  ]
+}

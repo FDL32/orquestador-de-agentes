@@ -24,6 +24,9 @@ PASADAS = Path("D:/flight_archive/worktrees/barridos.jsonl")
 HORAS_BORRADORES = 48
 VIGILA_BORRADORES_DESDE = "2027-01-08"
 PODAS = Path("D:/flight_archive/worktrees/borradores.jsonl")
+# Lo que rota y lo que se copia en D: clave, libro, horas y tarea de Windows.
+VIGILA_ARCHIVO_DESDE = "2027-01-12"
+ARCHIVO = (("archivo-rotacion", "rotacion.jsonl", 48, "Rotacion del archivo en D"),)
 SIN_TOPE = frozenset({"co", "supervisora"})
 REMEDIO = "retira las de sesiones cerradas: docs/protocol/rotacion_disco_vuelo.md, m-06"
 
@@ -148,4 +151,14 @@ def avisos(
                 "mira la tarea «Poda diaria de borradores» y su registro en D"
             )
             hallazgos.append(("carpetas-borradores", "AVISO", texto))
+    if ahora.date().isoformat() >= VIGILA_ARCHIVO_DESDE:
+        for clave, nombre, tope, tarea in ARCHIVO:
+            horas = horas_sin_pasada(libro.parent.parent / nombre, ahora)
+            if horas is None or horas > tope:
+                cuanto = "nunca" if horas is None else f"hace {horas:.0f} horas"
+                texto = (
+                    f"«{tarea}» no acaba bien ({cuanto} la ultima, o no esta el "
+                    f"disco): mira la tarea y {nombre} en D"
+                )
+                hallazgos.append((clave, "AVISO", texto))
     return hallazgos

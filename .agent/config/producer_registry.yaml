@@ -233,9 +233,20 @@ productores:
     dueno: "retire_worktree.py (WOT-2026-480a)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:76"
-      herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "retencion por rotacion P7; un registro JSONL y evidencia por worktree"
+      herramienta_linea: "scripts/flight/rotate_archive.py:429"
+      herramienta_contiene: "def main(argv: list[str] | None = None) -> int:"
+      parametro: "90 dias, en .agent/config/archive_rotation.json"
+
+  - ruta_o_patron: "D:/flight_archive/rotacion.jsonl|D:/flight_archive/purgas.jsonl"
+    tipo_productor: script
+    script_linea: "scripts/flight/rotate_archive.py:275"
+    script_contiene: "def anota(libro: Path, fila: dict) -> None:"
+    dueno: "rotate_archive.py (WOT-2026-480p)"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/rotate_archive.py:275"
+      herramienta_contiene: "def anota(libro: Path, fila: dict) -> None:"
+      parametro: "FILAS: rotacion.jsonl=400, purgas.jsonl=20000"
 
   - ruta_o_patron: "<project_root>/.agent/collaboration/backlog.md|<project_root>/.agent/planning/ticket_contracts.md|<project_root>/.agent/collaboration/ticket_history/<ticket_id>.md"
     script_linea: "scripts/backlog_admit_atomic.py:49"

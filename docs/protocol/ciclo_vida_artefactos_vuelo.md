@@ -11,8 +11,9 @@ Una raiz vigente es una carpeta que contiene zips y al menos un indice maquina d
 | raiz | indice maquina | familias observadas | estado |
 |---|---|---|---|
 | `D:/flight_archive` [externa] | `index.jsonl` | `reconcile`, `reports` y lotes del tercer escritor | RAIZ |
-| `D:/flight_archive_kilo` [externa] | `index.jsonl` y `index_kilo.jsonl` | `kilo_mut_f_*`, `kilo_ba_f_*`, `kilo_mut_pilot3` | RAIZ |
 | `D:/flight_archive_tools` [externa] | ninguno | herramientas, sin zips | NO-RAIZ |
+
+`D:/flight_archive_kilo` dejo de ser raiz vigente el 2026-12-29; todo lo que sigue sobre ella es historia.
 
 El `INDEX.md` es un indice humano cuando existe. El indice maquina no es unico en la raiz de clones: `index_kilo.jsonl` cubre las filas del archivador y `index.jsonl` cubre la fila P7 de `kilo_mut_pilot3`; no se afirma que ninguno cubra todos los lotes. Cada carpeta de familia lleva el zip y el manifiesto hermano. Para encontrar una entrada, localizar primero su familia y fecha en el indice de su raiz, resolver la ruta del zip relativa a esa raiz y verificar `zip_sha256` antes de extraer.
 - El `INDEX.md` de `D:/flight_archive_kilo` [externa] solo lista el lote de P7 (`kilo_mut_pilot3`), no los lotes del archivador de clones: el 2026-11-15 tiene 1 fila frente a 15 carpetas de lote; ninguno de los indices cubre todos los lotes.
@@ -71,8 +72,8 @@ Cada familia contiene zip y manifiesto atomicos. El zip se relee y sus nombres y
 | limite | regla vigente del ciclo | sonda de solo lectura |
 |---|---|---|
 | L-1 | Raiz principal y raices vigentes declaradas por su contenido; la raiz es parametro explicito y D: falla cerrado. | listar carpetas, zips e indices de primer nivel |
-| L-2 | Presupuesto por vuelo de 5 GB, ademas de los topes por raiz; no es autorizacion para superar ninguno. | sumar zips por vuelo y comparar con el indice |
-| L-3 | Indice humano y maquina obligatorios, huerfano rojo y caducidad solo como propuesta P7 con hash; no autoriza retirada. | comparar zips, `INDEX.md`, indices JSONL y fechas |
+| L-2 | Presupuesto por vuelo de 5 GB, ademas de los topes por raiz; no es autorizacion para superar ninguno. La rotacion de D: y sus topes: m-13 de `docs/protocol/rotacion_disco_vuelo.md`. | sumar zips por vuelo y comparar con el indice |
+| L-3 | Indice humano y maquina obligatorios, huerfano rojo y caducidad solo como propuesta P7 con hash; no autoriza retirada. Excepcion: las clases de m-13 de `docs/protocol/rotacion_disco_vuelo.md`. | comparar zips, `INDEX.md`, indices JSONL y fechas |
 | L-4 | Solo comprimido con manifiesto y hash. Para lotes ZIP_STORED se enmienda el adjetivo operativo de comprimido: siguen siendo lotes zip verificables y su sobrecoste queda medido. | `zipfile` y sha256 del zip, manifiesto y origen |
 | L-5 | Categorias sensibles requieren escaneo y autorizacion expresa antes de replica. | revisar categoria, autorizacion y registro |
 | L-6 | Comprobador de solo lectura con rc (`scripts/flight/check_l6.py`), cableado en `flight_stall_check.py` tras el esquema canonico de WOT-2026-175f; el latido real aun no pasa `--archive-index`. | ejecutar el comprobador cuando exista y registrar rc |
@@ -174,7 +175,7 @@ La comprobacion la hace el comparador de este documento, codigo distinto del que
 - Archivador propio versionado: WOT-2026-175b, resuelto por `scripts/flight/archive_tree.py`; la deuda restante es la operacion real con aprobacion posterior.
 - Comprobador L-6, su cableado y el esquema canonico que evita el falso AVISO de una fila ya migrada: resueltos por WOT-2026-175e y WOT-2026-175f. Deuda restante: el latido real de la coordinadora todavia no pasa `--archive-index` (enmienda operativa separada, fuera de alcance de WOT-2026-175f por decision de su ficha).
 - Migracion de filas `RETIRADO_LOCAL` sin ensanchar `reconcile_index`: resuelta por WOT-2026-175d (copias desechables) y WOT-2026-175f (origen vivo, esquema canonico L-6 y modo `--real-root` para la raiz real). La ejecucion real contra `D:/flight_archive` sigue pendiente de aprobacion expresa del usuario.
-- Purga por caducidad: WOT-2026-175c.
+- Purga por caducidad: resuelta por WOT-2026-480p, que absorbe WOT-2026-175c: m-13 de `docs/protocol/rotacion_disco_vuelo.md`.
 - Herramienta de sesiones, `.venv` y `co24_pna`: sin ticket: motivo: el STOP de degeneracion exige herramienta propia y no forman parte de este deliverable.
 
 Para una duda de estado se pregunta a la coordinadora activa, resuelta desde `flight_roster.json` [externa] y su campo `active_roles.orquestador`. Para una discrepancia de indice se conserva el rc y la salida de la sonda de solo lectura; no se corrige el archivo manualmente.
