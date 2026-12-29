@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2374,6 +2375,730 @@ def test_480j_j06_el_no_registrado_se_nombra_y_no_frena(
     assert f"NO REGISTRADO {missing}" in out, f"j-06: no registrado {out}"
     assert rc == 0, f"j-06: rc {rc}"
     assert (archive / "index.jsonl").exists(), "j-06: falta indice"
+
+
+def _480m_repo(ruta: Path) -> Path:
+    """Before: ``ruta`` is a missing disposable repository directory.
+    During: initialize it, add one file, and commit with an explicit identity.
+    After: return the repository path with a stable first commit.
+    """
+    ruta.mkdir(parents=True, exist_ok=True)
+    _git(ruta, "init")
+    (ruta / "x").write_text("x\n", encoding="utf-8", newline="\n")
+    _git(ruta, "add", "x")
+    _git(
+        ruta,
+        "-c",
+        "user.name=x",
+        "-c",
+        "user.email=x@example.invalid",
+        "commit",
+        "-m",
+        "x",
+    )
+    return ruta
+
+
+def _480m_enlace(enlace: Path, destino: Path) -> Path:
+    """Before: ``enlace`` is absent and ``destino`` is an existing directory.
+    During: create a directory junction on Windows or a directory symlink elsewhere.
+    After: return the link path without copying or changing its target.
+    """
+    enlace.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(enlace), str(destino)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.symlink(destino, enlace, target_is_directory=True)
+    return enlace
+
+
+def _480m_carpetas(arbol: Path) -> str:
+    """Before: ``arbol`` is a disposable linked worktree with its parent ready.
+    During: create nested repositories, a linked nested worktree, and a read-only bare repository.
+    After: return the original HEAD of the first nested repository.
+    """
+    carpeta = arbol / "d"
+    carpeta.mkdir()
+    principal = _480m_repo(carpeta / "j")
+    cabeza = _git(principal, "rev-parse", "HEAD").stdout.strip()
+    _480m_repo(principal / "sub")
+    _git(principal, "worktree", "add", "-b", "k", str(carpeta / "k"))
+    bare = carpeta / "o.git"
+    bare.mkdir()
+    _git(bare, "init", "--bare")
+    _git(principal, "remote", "add", "origin", str(bare))
+    _git(principal, "push", "origin", "HEAD:main")
+    for path in bare.rglob("*"):
+        if path.is_file():
+            path.chmod(0o444)
+    return cabeza
+
+
+def _480m_barrido(archive: Path) -> dict[str, object]:
+    """Before: the retirement pass has written its JSONL register.
+    During: load the final row from the isolated archive register.
+    After: return the latest pass record for exact assertions.
+    """
+    return p7_common.load_jsonl_index(archive / "barridos.jsonl")[-1]
+
+
+def _480m_archivo(archive: Path, arbol: Path) -> Path:
+    """Before: one archive family directory belongs to ``arbol``.
+    During: select that family by its stable worktree-name prefix.
+    After: return the unique family directory without inspecting unrelated archives.
+    """
+    return next(archive.glob(f"{arbol.name}_*"))
+
+
+def _480m_cortada(motor: Path, arbol: Path, archive: Path, status: str) -> Path:
+    """Before: ``arbol`` is a linked disposable worktree and ``archive`` exists.
+    During: move the worktree to its retiring name and append its lifecycle row.
+    After: return the untouched retiring path with the requested prior status.
+    """
+    retiring = arbol.with_name(arbol.name + ".retiring")
+    _git(motor, "worktree", "move", str(arbol), str(retiring))
+    with (archive / "index.jsonl").open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps({"status": status, "worktree": str(arbol)}) + "\n")
+    return retiring
+
+
+def test_480m_m00_con_repositorios_dentro_se_retira_entera(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the first candidate contains nested Git repositories and a junction.
+    During: apply the complete retirement CLI and inspect the external junction target.
+    After: all four candidates are gone and the external target remains intact.
+    """
+    _motor, arboles, _archive, args = _480j_mundo(tmp_path)
+    parent = arboles[0].parent
+    _480m_carpetas(arboles[0])
+    outside = tmp_path / "outside-venv"
+    outside_file = outside / "keep.txt"
+    if sys.platform == "win32":
+        outside.mkdir()
+        outside_file.write_text("keep\n", encoding="utf-8", newline="\n")
+        _480m_enlace(arboles[0] / ".venv", outside)
+    rc = retire.main([*args, "--apply"])
+    capsys.readouterr()
+    assert _480j_quedan(arboles) == [], f"m-00: quedan {_480j_quedan(arboles)}"
+    retiring = [path for path in parent.glob("*.retiring")]
+    assert not retiring, f"m-00: retiring {retiring}"
+    if sys.platform == "win32":
+        assert outside_file.read_text(encoding="utf-8") == "keep\n", (
+            f"m-00: fuera {outside_file.read_text(encoding='utf-8')}"
+        )
+    assert rc == 0, f"m-00: rc {rc}"
+
+
+def test_480m_m01_el_commit_del_diario_queda_anclado(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the first candidate has two commits that are then reset away.
+    During: apply the retirement CLI and query every refs/retired object name.
+    After: exactly the second orphan commit is anchored and the pass succeeds.
+    """
+    motor, arboles, _archive, args = _480j_mundo(tmp_path)
+    candidate = arboles[0]
+    (candidate / "one").write_text("one\n", encoding="utf-8", newline="\n")
+    _git(candidate, "add", "one")
+    _git(candidate, "commit", "-m", "one")
+    (candidate / "two").write_text("two\n", encoding="utf-8", newline="\n")
+    _git(candidate, "add", "two")
+    _git(candidate, "commit", "-m", "two")
+    second = _git(candidate, "rev-parse", "HEAD").stdout.strip()
+    _git(candidate, "reset", "--hard", "HEAD~2")
+    rc = retire.main([*args, "--apply"])
+    capsys.readouterr()
+    refs = _git(
+        motor,
+        "for-each-ref",
+        "--format=%(objectname)",
+        "refs/retired",
+    ).stdout.splitlines()
+    assert refs == [second], f"m-01: refs {refs} esperado {[second]}"
+    assert rc == 0, f"m-01: rc {rc}"
+
+
+def test_480m_m02_el_repositorio_de_dentro_se_rehace(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the first candidate contains nested repositories and a nested worktree.
+    During: apply the pass and extract the ordinary and nested archives together.
+    After: the nested repository has the old HEAD, clean status, and no nested archive exists for tree one.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    head = _480m_carpetas(arboles[0])
+    rc = retire.main([*args, "--apply"])
+    capsys.readouterr()
+    family = _480m_archivo(archive, arboles[0])
+    nested_zip = family / "git_anidados.zip"
+    main_zip = next(path for path in family.glob("*.zip") if path != nested_zip)
+    assert nested_zip.exists(), f"m-02: falta {nested_zip}"
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    with zipfile.ZipFile(main_zip) as bundle:
+        bundle.extractall(restored)
+    with zipfile.ZipFile(nested_zip) as bundle:
+        bundle.extractall(restored)
+    nested = restored / "d" / "j"
+    actual_head = _git(nested, "rev-parse", "HEAD").stdout.strip()
+    status = _git(
+        nested, "status", "--porcelain", "--untracked-files=no"
+    ).stdout.strip()
+    assert actual_head == head, f"m-02: HEAD {actual_head} esperado {head}"
+    assert status == "", f"m-02: status {status!r}"
+    git_file = restored / "d" / "k" / ".git"
+    assert git_file.is_file(), f"m-02: k/.git {git_file}"
+    family_one = _480m_archivo(archive, arboles[1])
+    assert not (family_one / "git_anidados.zip").exists(), (
+        f"m-02: zip inesperado {family_one / 'git_anidados.zip'}"
+    )
+    assert rc == 0, f"m-02: rc {rc}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    [
+        "zip_malo",
+        "zip_no_descomprime",
+        "git_es_enlace",
+        "enlace_dentro",
+        "carpeta_ilegible",
+    ],
+    ids=[
+        "zip_malo",
+        "zip_no_descomprime",
+        "git_es_enlace",
+        "enlace_dentro",
+        "carpeta_ilegible",
+    ],
+)
+def test_480m_m02_si_la_copia_falla_no_se_toca(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caso: str,
+) -> None:
+    """Before: the detached first candidate has a note and one nested repository.
+    During: inject one of five archive, link, or unreadable-directory failures into the CLI pass.
+    After: the first tree and external target survive, no Git copy is registered, and rc is one.
+    """
+    motor, arboles, archive, args = _480j_mundo(tmp_path)
+    candidate = arboles[0]
+    _git(candidate, "checkout", "--detach")
+    (candidate / "nota.txt").write_text("nota\n", encoding="utf-8", newline="\n")
+    nested = _480m_repo(candidate / "j")
+    outside = None
+    if caso == "zip_malo" or caso == "zip_no_descomprime":
+        original_testzip = zipfile.ZipFile.testzip
+
+        def broken_testzip(bundle: zipfile.ZipFile) -> str | None:
+            """Before: one ZIP is being validated by production.
+            During: fail only the nested Git archive validation and delegate all other ZIPs.
+            After: return the injected corruption marker or the original result.
+            """
+            if Path(str(bundle.filename)).name == ".git_anidados.zip.tmp":
+                if caso == "zip_no_descomprime":
+                    raise zlib.error("x")
+                return "x"
+            return original_testzip(bundle)
+
+        monkeypatch.setattr(zipfile.ZipFile, "testzip", broken_testzip)
+    elif caso == "git_es_enlace":
+        outside = _480m_repo(tmp_path / "fuera")
+        _480m_enlace(candidate / "e" / ".git", outside / ".git")
+    elif caso == "enlace_dentro":
+        outside = _480m_repo(tmp_path / "fuera")
+        _480m_enlace(nested / ".git" / "enlace", outside)
+    else:
+        ciega = candidate / "ciega"
+        ciega.mkdir()
+        (ciega / "dentro").write_text("dentro\n", encoding="utf-8", newline="\n")
+        original_scandir = os.scandir
+
+        def broken_scandir(path: object) -> object:
+            """Before: production is scanning a disposable directory.
+            During: deny every production scan of the named unreadable folder.
+            After: raise PermissionError for that folder and delegate every other scan.
+            """
+            if Path(path) == ciega:
+                raise PermissionError("x")
+            return original_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", broken_scandir)
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    refs = _git(
+        motor,
+        "for-each-ref",
+        "--format=%(objectname)",
+        "refs/retired",
+    ).stdout.splitlines()
+    prefix = f"m-02 {caso}: "
+    assert _480j_quedan(arboles) == [0], f"{prefix}quedan {_480j_quedan(arboles)}"
+    assert (candidate / "nota.txt").read_text(encoding="utf-8") == "nota\n", (
+        f"{prefix}nota {(candidate / 'nota.txt').read_text(encoding='utf-8')}"
+    )
+    assert (nested / ".git" / "HEAD").exists(), (
+        f"{prefix}HEAD {nested / '.git' / 'HEAD'}"
+    )
+    families = list(archive.glob("triaje-a_*"))
+    assert not families, f"{prefix}archivo {families}"
+    assert refs == [], f"{prefix}refs {refs}"
+    assert "sin copia de Git" in out, f"{prefix}salida {out}"
+    assert rc == 1, f"{prefix}rc {rc}"
+    if outside is not None:
+        assert (outside / "x").exists(), f"{prefix}fuera {outside}"
+
+
+def test_480m_m02_si_cambia_tras_la_copia_no_se_borra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the first candidate contains one nested repository.
+    During: commit inside that repository immediately before production moves the tree.
+    After: the changed nested repository remains in retiring and the pass returns one.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    candidate = arboles[0]
+    nested = _480m_repo(candidate / "j")
+    original_run = retire._run_git
+    changed = False
+    new_head = ""
+    moves: list[tuple[str, ...]] = []
+
+    def wrapped(root: Path, *git_args: str) -> subprocess.CompletedProcess[str]:
+        """Before: production is about to execute a Git command.
+        During: inject one nested commit just before the first move of the candidate.
+        After: return the original Git result with exactly one mutation.
+        """
+        nonlocal changed, new_head
+        if git_args[:2] == ("worktree", "move"):
+            moves.append(git_args)
+        if not changed and git_args[:2] == ("worktree", "move"):
+            (nested / "after").write_text("after\n", encoding="utf-8", newline="\n")
+            _git(nested, "add", "after")
+            _git(
+                nested,
+                "-c",
+                "user.name=x",
+                "-c",
+                "user.email=x@example.invalid",
+                "commit",
+                "-m",
+                "after",
+            )
+            new_head = _git(nested, "rev-parse", "HEAD").stdout.strip()
+            changed = True
+        return original_run(root, *git_args)
+
+    monkeypatch.setattr(retire, "_run_git", wrapped)
+    rc = retire.main([*args, "--apply"])
+    capsys.readouterr()
+    retiring = candidate.with_name(candidate.name + ".retiring")
+    assert changed, f"m-02: mutacion {changed} moves {moves} candidate {candidate}"
+    assert retiring.exists(), f"m-02: retiring {retiring}"
+    actual = _git(retiring / "j", "rev-parse", "HEAD").stdout.strip()
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    assert actual == new_head, f"m-02: HEAD {actual} esperado {new_head}"
+    assert _480j_quedan(arboles) == [], f"m-02: quedan {_480j_quedan(arboles)}"
+    assert sum(row.get("status") == "PARCIAL" for row in rows) == 1, (
+        f"m-02: parciales {rows}"
+    )
+    assert rc == 1, f"m-02: rc {rc}"
+
+
+def test_480m_m03_queda_la_ficha_de_git_y_se_apunta(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the first candidate has nested repositories and an orphaned diary commit.
+    During: apply the CLI and inspect the saved Git directory and lifecycle row.
+    After: logs remain without the index, and one orphan reference is recorded.
+    """
+    motor, arboles, archive, args = _480j_mundo(tmp_path)
+    _480m_carpetas(arboles[0])
+    (arboles[0] / "diario").write_text("diario\n", encoding="utf-8", newline="\n")
+    _git(arboles[0], "add", "diario")
+    _git(arboles[0], "commit", "-m", "diario")
+    _git(arboles[0], "reset", "--hard", "HEAD~1")
+    rc = retire.main([*args, "--apply"])
+    capsys.readouterr()
+    family = _480m_archivo(archive, arboles[0])
+    gitdir = family / "gitdir"
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    retired = [
+        item
+        for item in rows
+        if item.get("status") == "RETIRADO" and item.get("worktree") == str(arboles[0])
+    ]
+    assert retired, f"m-03: falta RETIRADO de {arboles[0]} en {rows}"
+    row = retired[0]
+    refs = _git(
+        motor,
+        "for-each-ref",
+        "--format=%(objectname)",
+        "refs/retired",
+    ).stdout.splitlines()
+    assert (gitdir / "logs" / "HEAD").exists(), f"m-03: logs {gitdir / 'logs' / 'HEAD'}"
+    assert not (gitdir / "index").exists(), f"m-03: index {gitdir / 'index'}"
+    assert "nested_git" in row, f"m-03: fila sin nested_git {row}"
+    assert "orphan_refs" in row, f"m-03: fila sin orphan_refs {row}"
+    assert sorted(row["nested_git"]) == [
+        "d/j/.git",
+        "d/j/sub/.git",
+        "d/k/.git",
+    ], f"m-03: nested {row['nested_git']}"
+    assert len(row["orphan_refs"]) == 1, f"m-03: orphan_refs {row['orphan_refs']}"
+    assert len(refs) == 1, f"m-03: refs {refs}"
+    assert rc == 0, f"m-03: rc {rc}"
+
+
+@pytest.mark.parametrize("caso", ["23_horas", "25_horas"], ids=["23_horas", "25_horas"])
+def test_480m_m04_parar_para_y_caduca(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caso: str
+) -> None:
+    """Before: four candidates exist and PARAR has a controlled age.
+    During: apply the CLI with PARAR either fresh or expired.
+    After: fresh PARAR pauses once, while expired PARAR permits one complete pass and one warning.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    hours = 23 if caso == "23_horas" else 25
+    stop = archive / "PARAR"
+    stop.write_text("motivo\n", encoding="utf-8", newline="\n")
+    stamp = time.time() - hours * 3600
+    os.utime(stop, (stamp, stamp))
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    row = _480m_barrido(archive)
+    prefix = f"m-04 {caso}: "
+    if caso == "23_horas":
+        assert _480j_quedan(arboles) == [0, 1, 2, 3], (
+            f"{prefix}quedan {_480j_quedan(arboles)}"
+        )
+        assert "ESPERA: PARAR" in out, f"{prefix}salida {out}"
+        assert row["aplicado"] is False, f"{prefix}aplicado {row['aplicado']}"
+        assert row["corte"] == "espera", f"{prefix}corte {row['corte']}"
+    else:
+        assert _480j_quedan(arboles) == [], f"{prefix}quedan {_480j_quedan(arboles)}"
+        assert out.count("PARAR caducado") == 1, f"{prefix}avisos {out}"
+        assert row["aplicado"] is True, f"{prefix}aplicado {row['aplicado']}"
+    assert rc == 0, f"{prefix}rc {rc}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    [
+        "puerta",
+        "suite",
+        "suite_en_otro_arbol",
+        "cerrojo_muerto",
+        "cerrojo_viejo",
+        "nada",
+        "a_mitad",
+    ],
+    ids=[
+        "puerta",
+        "suite",
+        "suite_en_otro_arbol",
+        "cerrojo_muerto",
+        "cerrojo_viejo",
+        "nada",
+        "a_mitad",
+    ],
+)
+def test_480m_m05_espera_con_puerta_o_suite(  # noqa: C901
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caso: str,
+) -> None:
+    """Before: four candidates and an isolated flight registry are ready.
+    During: create a queue gate, live suite locks, ignored malformed inputs, or a mid-pass PARAR.
+    After: only the declared blocking situations pause and the pass register reports the right state.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    flights = tmp_path / "flights"
+    if caso == "puerta":
+        gate = flights / "v" / "cola_pytest" / "0001-x.json"
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        gate.write_text('{"estado": "en_puerta"}', encoding="utf-8", newline="\n")
+    elif caso == "suite":
+        lock = _motor / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(
+            json.dumps({"pid": os.getpid(), "cwd": str(_motor)}),
+            encoding="utf-8",
+            newline="\n",
+        )
+    elif caso == "suite_en_otro_arbol":
+        otro = tmp_path / "otro"
+        _git(_motor, "worktree", "add", "-b", "otro", str(otro))
+        lock = _motor / ".git" / "agent-runtime" / "pytest-canonical.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "cwd": str(otro),
+                    "worktree": str(otro),
+                    "mode": "suite",
+                }
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+    elif caso in {"cerrojo_muerto", "cerrojo_viejo", "nada"}:
+        gate = flights / "v" / "cola_pytest" / "0001-x.json"
+        gate.parent.mkdir(parents=True, exist_ok=True)
+        gate.write_text('{"estado": "apuntada"}', encoding="utf-8", newline="\n")
+        (flights / "v" / "cola_pytest" / "roto.json").write_text(
+            "{", encoding="utf-8", newline="\n"
+        )
+        common = _motor / ".git" / "agent-runtime" / "pytest-canonical.lock"
+        common.parent.mkdir(parents=True, exist_ok=True)
+        if caso == "nada":
+            common.write_text(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "cwd": str(_motor),
+                        "worktree": str(_motor),
+                        "mode": "focal",
+                    }
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+        else:
+            if caso == "cerrojo_muerto":
+                process = subprocess.Popen([sys.executable, "-c", "pass"])
+                pid = process.pid
+                process.wait()
+            else:
+                pid = os.getpid()
+            own = _motor / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+            own.parent.mkdir(parents=True, exist_ok=True)
+            own.write_text(
+                json.dumps({"pid": pid, "cwd": str(_motor)}),
+                encoding="utf-8",
+                newline="\n",
+            )
+            common.write_text(
+                json.dumps(
+                    {
+                        "pid": pid,
+                        "cwd": str(_motor),
+                        "worktree": str(_motor),
+                        "mode": "suite",
+                    }
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            if caso == "cerrojo_viejo":
+                stamp = time.time() - 25 * 3600
+                os.utime(own, (stamp, stamp))
+                os.utime(common, (stamp, stamp))
+    else:
+        original = retire._archive_candidate
+        called = 0
+
+        def wrapped(*call_args: object, **call_kwargs: object) -> dict[str, object]:
+            """Before: production is archiving one selected candidate.
+            During: write PARAR immediately after the first archive operation returns.
+            After: delegate every archive operation and arm the next wait check once.
+            """
+            nonlocal called
+            result = original(*call_args, **call_kwargs)
+            called += 1
+            if called == 1:
+                (archive / "PARAR").write_text(
+                    "motivo\n", encoding="utf-8", newline="\n"
+                )
+            return result
+
+        monkeypatch.setattr(retire, "_archive_candidate", wrapped)
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    row = _480m_barrido(archive)
+    prefix = f"m-05 {caso}: "
+    if caso in {"puerta", "suite", "suite_en_otro_arbol"}:
+        assert _480j_quedan(arboles) == [0, 1, 2, 3], (
+            f"{prefix}quedan {_480j_quedan(arboles)}"
+        )
+        expected = {
+            "puerta": "ESPERA: puerta",
+            "suite": f"ESPERA: suite en marcha en {_motor}",
+            "suite_en_otro_arbol": f"ESPERA: suite en marcha en {tmp_path / 'otro'}",
+        }[caso]
+        assert expected in out, f"{prefix}salida {out}"
+        assert row["aplicado"] is False, f"{prefix}aplicado {row['aplicado']}"
+    elif caso in {"cerrojo_muerto", "cerrojo_viejo", "nada"}:
+        assert _480j_quedan(arboles) == [], f"{prefix}quedan {_480j_quedan(arboles)}"
+        assert row["aplicado"] is True, f"{prefix}aplicado {row['aplicado']}"
+    else:
+        assert _480j_quedan(arboles) == [1, 2, 3], (
+            f"{prefix}quedan {_480j_quedan(arboles)}"
+        )
+        assert row["corte"] == "espera", f"{prefix}corte {row['corte']}"
+        assert row["aplicado"] is False, f"{prefix}aplicado {row['aplicado']}"
+    assert rc == 0, f"{prefix}rc {rc}"
+
+
+@pytest.mark.parametrize("caso", ["en_curso", "parcial"], ids=["en_curso", "parcial"])
+def test_480m_m06_la_cortada_se_nombra_y_no_frena(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caso: str
+) -> None:
+    """Before: the first candidate is already staged as a cut retirement with a note.
+    During: run the complete CLI while three ordinary candidates remain eligible.
+    After: the cut is reported intact, the other trees retire, and the pass rc is one.
+    """
+    motor, arboles, archive, args = _480j_mundo(tmp_path)
+    retiring = _480m_cortada(
+        motor, arboles[0], archive, "EN CURSO" if caso == "en_curso" else "PARCIAL"
+    )
+    note = retiring / "nota.txt"
+    note.write_text("nota\n", encoding="utf-8", newline="\n")
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    row = _480m_barrido(archive)
+    prefix = f"m-06 {caso}: "
+    assert f"A MEDIAS {arboles[0]}" in out, f"{prefix}salida {out}"
+    assert not any(line.startswith("CONSERVADO") for line in out.splitlines()), (
+        f"{prefix}conservados {out}"
+    )
+    assert retiring.exists(), f"{prefix}retiring {retiring}"
+    assert note.read_text(encoding="utf-8") == "nota\n", f"{prefix}nota {note}"
+    assert _480j_quedan(arboles) == [], f"{prefix}quedan {_480j_quedan(arboles)}"
+    assert row["rc"] == 1, f"{prefix}registro {row}"
+    assert rc == 1, f"{prefix}rc {rc}"
+
+
+def test_480m_m06_la_resuelta_deja_de_contar(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the first candidate has a partial retiring directory recorded.
+    During: move that directory elsewhere as a human resolution, then run the CLI.
+    After: no half-done warning appears, the resolved tree remains, and rc is zero.
+    """
+    motor, arboles, archive, args = _480j_mundo(tmp_path)
+    retiring = _480m_cortada(motor, arboles[0], archive, "PARCIAL")
+    aparte = tmp_path / "aparte"
+    _git(motor, "worktree", "move", str(retiring), str(aparte))
+    (aparte / "nota.txt").write_text("nota\n", encoding="utf-8", newline="\n")
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    assert "A MEDIAS" not in out, f"m-06: salida {out}"
+    assert aparte.exists(), f"m-06: aparte {aparte}"
+    assert (aparte / "nota.txt").read_text(encoding="utf-8") == "nota\n", (
+        f"m-06: nota {(aparte / 'nota.txt')}"
+    )
+    assert rc == 0, f"m-06: rc {rc}"
+
+
+def test_480m_m06_la_cortada_de_hoy_da_rc_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: all four candidates are eligible for a fresh applied pass.
+    During: make Git worktree remove fail only for the first candidate.
+    After: that candidate is PARCIAL, the others retire, and rc is one.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    original = retire._run_git
+    retiring = arboles[0].with_name(arboles[0].name + ".retiring")
+
+    def wrapped(root: Path, *git_args: str) -> subprocess.CompletedProcess[str]:
+        """Before: production is executing a Git worktree command.
+        During: return one controlled remove failure for the first retiring path.
+        After: delegate every other command to the production runner.
+        """
+        if (
+            git_args[:2] == ("worktree", "remove")
+            and len(git_args) > 2
+            and Path(git_args[2]) == retiring
+        ):
+            return subprocess.CompletedProcess(git_args, 1, "", "fallo")
+        return original(root, *git_args)
+
+    monkeypatch.setattr(retire, "_run_git", wrapped)
+    rc = retire.main([*args, "--apply"])
+    capsys.readouterr()
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    last = [row for row in rows if row.get("worktree") == str(arboles[0])][-1]
+    assert _480j_quedan(arboles) == [], f"m-06: quedan {_480j_quedan(arboles)}"
+    assert last["status"] == "PARCIAL", f"m-06: ultima {last}"
+    assert rc == 1, f"m-06: rc {rc}"
+
+
+def test_480m_m06_la_recreada_no_se_toca(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the first candidate is staged partial and its original name is recreated.
+    During: recreate the linked worktree, using a different case spelling on Windows, then sweep.
+    After: the recreated tree and note remain while the old retiring tree is not reused.
+    """
+    motor, arboles, archive, args = _480j_mundo(tmp_path)
+    retiring = _480m_cortada(motor, arboles[0], archive, "PARCIAL")
+    recreated = Path(str(arboles[0]).upper()) if sys.platform == "win32" else arboles[0]
+    _git(motor, "worktree", "add", "-b", "otra", str(recreated))
+    note = recreated / "nota.txt"
+    note.write_text("nota\n", encoding="utf-8", newline="\n")
+    rc = retire.main([*args, "--apply"])
+    capsys.readouterr()
+    nested_names = [path.name.casefold() for path in retiring.iterdir()]
+    assert recreated.exists(), f"m-06: arbol {recreated}"
+    assert note.read_text(encoding="utf-8") == "nota\n", f"m-06: nota {note}"
+    assert arboles[0].name.casefold() not in nested_names, (
+        f"m-06: dentro {nested_names}"
+    )
+    assert rc == 1, f"m-06: rc {rc}"
+
+
+@pytest.mark.parametrize("caso", ["espera", "no_espera"], ids=["espera", "no_espera"])
+def test_480m_m07_esperar_a_publicar_es_una_linea(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caso: str,
+) -> None:
+    """Before: an extra-root branch commit is local but absent from origin/main.
+    During: merge it into the motor and apply the CLI with publication enforcement on or off.
+    After: the default preserves the extra tree, while False retires it successfully.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    (candidate / "extra").write_text("extra\n", encoding="utf-8", newline="\n")
+    _git(candidate, "add", "extra")
+    _git(
+        candidate,
+        "-c",
+        "user.name=x",
+        "-c",
+        "user.email=x@example.invalid",
+        "commit",
+        "-m",
+        "extra",
+    )
+    _git(motor, "merge", "--ff-only", "implantador/x")
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [])
+    args = _599e_args(
+        motor, t3_root, db, archive, flights, "--extra-root", str(extra_root)
+    )
+    if caso == "no_espera":
+        monkeypatch.setattr(retire, "EXIGE_PUBLICADO", False)
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    prefix = f"m-07 {caso}: "
+    if caso == "espera":
+        assert candidate.exists(), f"{prefix}arbol {candidate}"
+        assert "fuera de origin/main" in out, f"{prefix}salida {out}"
+    else:
+        assert not candidate.exists(), f"{prefix}arbol {candidate}"
+    assert rc == 0, f"{prefix}rc {rc}"
 
 
 def _599e_registry(

@@ -159,6 +159,30 @@ esta clausula m-06 es la especificacion vigente para la clase automatica ratific
 
 El cierre de pipeline (L2) avisa si la ultima pasada aplicada falta, fallo o
 tiene mas de 24 h.
+
+**Pararla sin apagarla.** La tarea de Windows no se desactiva: se escribe el fichero
+`PARAR` en `D:\flight_archive\worktrees`, con el motivo dentro. Vale 24 horas desde que
+se escribio; despues caduca y la pasada sigue. Antes de cada carpeta, la pasada mira
+ese fichero, si hay pruebas en marcha en el motor o una suite completa en otro arbol suyo,
+y si la cola tiene una entrega `en_puerta`: en los tres casos se para, dice `ESPERA` y no
+cuenta como pasada aplicada. Un cerrojo de pruebas de mas de 24 horas, o de un proceso
+muerto, no la para.
+
+**Que se guarda ademas del zip.** Antes de mover nada: la ficha de Git de la carpeta
+(`gitdir`, sin el indice); un zip comprobado con el `.git` de cada repositorio de
+dentro (`git_anidados.zip`); y una referencia en `refs/retired` por cada commit que solo
+sostenia el diario de la carpeta. Los `.git` guardados se quitan antes de `git worktree
+remove`, que con ellos dentro se niega, y solo si siguen igual que al copiarlos.
+
+**Si algo de eso no se puede guardar**, la carpeta no se toca, se quita la copia a
+medias, la pasada sigue con las demas y acaba con rc 1. Pasa tambien si un `.git` de
+dentro es un enlace o lleva alguno, o si hay una carpeta que no se deja leer.
+
+**Si una retirada se corta**, la carpeta queda como `.retiring`. Cada pasada la nombra
+(`A MEDIAS`), no la toca, sigue con las demas y acaba con rc 1 hasta que una persona la
+resuelva. `--resume` devuelve los ficheros del zip, no los `.git` de dentro: esos se
+sacan a mano de `git_anidados.zip`.
+
 Orden versionada de la tarea, sin consola intermedia ni variables de entorno:
 Programa `<python del entorno del vuelo>`; Iniciar en `<repo_motor>`:
 

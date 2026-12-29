@@ -18,10 +18,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
+import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +40,10 @@ from scripts.flight import archive_tree, p7_common  # noqa: E402
 
 ALLOWED_PREFIXES = ("implantador-", "triaje-", "t3-")
 MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
+# True: en una raiz extra se espera a que los commits esten en origin/main.
+EXIGE_PUBLICADO = True
+PAUSA_HORAS = 24
+FIRMES = ("--branches", "--tags", "--remotes", "--glob=refs/retired/*")
 ACTIVE_STATUSES = {"running", "starting", "queued", "pending", "active", "started"}
 TERMINAL_TASK_STATUSES = {"completed", "cancelled", "canceled", "disabled", "failed"}
 REGISTRY_UNREADABLE = "c2: registro de sesiones no legible"
@@ -530,6 +537,179 @@ def _local_branch_contains(root: Path, head: str) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
+def _live_suite(motor_root: Path) -> str | None:
+    """Before: ``motor_root`` is the checkout that runs the pass.
+    During: look at its own pytest lock and at the canonical one, which all its
+        trees share under Git's common folder; a focal run elsewhere does not count.
+    After: return where a suite is alive, or ``None``; a lock of a dead process, or
+        older than a day, never waits.
+    """
+    own = motor_root / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+    common = _git_output(
+        motor_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
+    )
+    shared = Path(common) / "agent-runtime" / "pytest-canonical.lock"
+    for lock in (own, shared):
+        try:
+            data = json.loads(lock.read_text(encoding="utf-8"))
+            recent = time.time() - lock.stat().st_mtime < PAUSA_HORAS * 3600
+            focal = lock == shared and data.get("mode") == "focal"
+            if recent and not focal and _pid_running(data.get("pid")):
+                return f"suite en marcha en {data.get('cwd')}"
+        except (OSError, ValueError, AttributeError):  # noqa: PERF203
+            continue
+    return None
+
+
+def must_wait(
+    archive_root: Path, motor_root: Path, flights_root: Path | None, *, first: bool
+) -> str | None:
+    """Before: the pass may start, or continue with its next tree.
+    During: look at the PARAR file (valid 24 hours since written), at live suites
+        and at queue entries already at the integration gate.
+    After: return why it has to wait, or ``None``; unreadable entries do not wait
+        and an expired PARAR is mentioned only on the ``first`` look.
+    """
+    stop = archive_root / "PARAR"
+    if stop.is_file():
+        hours = (time.time() - stop.stat().st_mtime) / 3600
+        if hours < PAUSA_HORAS:
+            return f"PARAR desde hace {hours:.1f} h"
+        if first:
+            print(f"AVISO: PARAR caducado ({hours:.0f} h); se sigue")
+    if suite := _live_suite(motor_root):
+        return suite
+    entries = () if flights_root is None else flights_root.glob("*/cola_pytest/*.json")
+    for entry in entries:
+        try:
+            if json.loads(entry.read_text(encoding="utf-8"))["estado"] == "en_puerta":
+                return f"puerta en marcha ({entry.stem})"
+        except (OSError, ValueError, KeyError, TypeError):  # noqa: PERF203
+            continue
+    return None
+
+
+def half_done(archive_root: Path) -> list[str]:
+    """Before: the lifecycle index may hold retirements cut by a crash.
+    During: keep the last row of each tree and look for its staged folder.
+    After: return the trees that need a person; nothing is changed.
+    """
+    index = archive_root / "index.jsonl"
+    if not index.is_file():
+        return []
+    last = {str(r.get("worktree")): r for r in p7_common.load_jsonl_index(index)}
+    found = []
+    for tree, row in last.items():
+        path = Path(tree)
+        staged = path.with_name(path.name + ".retiring")
+        if row.get("status") in {"EN CURSO", "PARCIAL"} and staged.exists():
+            found.append(tree)
+    return found
+
+
+def anchor_orphans(root: Path, name: str) -> list[str]:
+    """Before: ``root`` is the tree about to be retired.
+    During: anchor under ``refs/retired`` every commit that only its reflog or
+        ORIG_HEAD still names, newest first, so ancestors need no ref.
+    After: return the refs created, or raise before any deletion.
+    """
+    git_dir = Path(_git_output(root, "rev-parse", "--absolute-git-dir"))
+    shas: list[str] = []
+    for source in (git_dir / "logs" / "HEAD", git_dir / "ORIG_HEAD"):
+        if source.is_file():
+            text = source.read_text(encoding="utf-8", errors="replace")
+            for line in reversed(text.splitlines()):
+                shas += re.findall(r"[0-9a-f]{40}", line[:81])
+    refs = []
+    for sha in dict.fromkeys(shas):
+        if _run_git(root, "cat-file", "-e", sha + "^{commit}").returncode:
+            continue
+        if _git_output(root, "rev-list", "-1", sha, "--not", *FIRMES):
+            refs.append(_retired_ref(root, name, sha))
+    return refs
+
+
+def save_git_state(
+    root: Path, family_dir: Path
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Before: ``family_dir`` is the new evidence folder of this retirement.
+    During: copy the tree's own Git folder and zip every nested ``.git``, folder
+        or file, without following links; the shared helper reads the zip back.
+    After: return the nested ``.git`` entries, relative to ``root``, and the digest
+        of each file kept, or raise.
+    """
+    git_dir = Path(_git_output(root, "rev-parse", "--absolute-git-dir"))
+    skip = shutil.ignore_patterns("index", "*.lock")
+    shutil.copytree(git_dir, family_dir / "gitdir", ignore=skip)
+    nested: list[Path] = []
+    for current, dirs, files in os.walk(root, onerror=_unreadable):
+        here = Path(current)
+        if here != root and ".git" in {*dirs, *files}:
+            nested.append(here / ".git")
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in {".git", ".venv", "node_modules", "uv-cache"}
+            and not p7_common.is_reparse_or_link(here / d)
+        ]
+    kept = [entry.relative_to(root).as_posix() for entry in nested]
+    rows = _git_rows(root, kept)
+    if rows:
+        archive_tree.create_verified_zip(family_dir / "git_anidados.zip", root, rows)
+    return kept, rows
+
+
+def _unreadable(error: OSError) -> None:
+    """Before: ``os.walk`` could not list a folder and would skip it in silence.
+    During: turn the omission into the error it is.
+    After: raise, so nothing is deleted without having been seen.
+    """
+    raise RetirementError(f"E2: carpeta ilegible: {error}") from error
+
+
+def _git_files(entry: Path) -> list[Path]:
+    """Before: ``entry`` is a nested ``.git``, folder or file.
+    During: list its files; a link cannot be kept in the zip, so it is refused.
+    After: return every file, or raise when there is a link or an unreadable folder.
+    """
+    found = [entry]
+    folder = entry.is_dir() and not p7_common.is_reparse_or_link(entry)
+    for current, dirs, files in os.walk(entry, onerror=_unreadable) if folder else ():
+        found += [Path(current) / name for name in (*dirs, *files)]
+    if links := [path for path in found if p7_common.is_reparse_or_link(path)]:
+        raise RetirementError(f"E2: enlace en un .git de dentro: {links[0]}")
+    return sorted(path for path in found if not path.is_dir())
+
+
+def _git_rows(root: Path, nested: list[str]) -> list[dict[str, str]]:
+    """Before: ``nested`` names ``.git`` entries relative to ``root``.
+    During: digest every file inside them.
+    After: return one row per file, comparable before and after moving the tree.
+    """
+    return [
+        {
+            "rel": path.relative_to(root).as_posix(),
+            "sha256": p7_common.sha256_file(path),
+        }
+        for relative in nested
+        for path in _git_files(root / relative)
+    ]
+
+
+def drop_nested_git(
+    retiring: Path, nested: list[str], rows: list[dict[str, str]]
+) -> None:
+    """Before: the tree was moved and ``rows`` was zipped some time earlier.
+    During: compare names and digests of all those ``.git`` with what was zipped,
+        and only then delete them.
+    After: none is left to stop ``git worktree remove``, or raise with all intact.
+    """
+    if _git_rows(retiring, nested) != rows:
+        raise RetirementError("E1: un .git de dentro ha cambiado desde su copia")
+    for relative in nested:
+        _delete_target(retiring / relative)
+
+
 def _retired_ref(root: Path, name: str, head: str) -> str:
     """Before: detached HEAD and a valid worktree name are available.
     During: create the next durable ``refs/retired`` anchor with Git.
@@ -813,6 +993,18 @@ def _extended(path: Path) -> Path:
     )
 
 
+def _unlink_file(target: Path) -> None:
+    """Before: ``target`` is a regular file already copied or regenerable.
+    During: when Windows refuses, clear the read-only mark Git puts on objects.
+    After: the file is absent, or the second refusal is raised.
+    """
+    try:
+        target.unlink()
+    except PermissionError:
+        target.chmod(stat.S_IWRITE)
+        target.unlink()
+
+
 def _delete_target(path: Path) -> None:  # noqa: C901
     """Before: ``path`` passed manifest identity and is not a link target.
     During: remove one file/link or a regenerable directory without following
@@ -824,7 +1016,7 @@ def _delete_target(path: Path) -> None:  # noqa: C901
         path.unlink()
         return
     if not path.is_dir():
-        target.unlink()
+        _unlink_file(target)
         return
     files = p7_common.walk_files_no_links(path)
     links: list[Path] = []
@@ -848,7 +1040,7 @@ def _delete_target(path: Path) -> None:  # noqa: C901
         if p7_common.is_reparse_or_link(file_path):
             file_path.unlink()
         else:
-            _extended(file_path).unlink()
+            _unlink_file(_extended(file_path))
     for link in sorted(links, key=lambda item: len(item.parts), reverse=True):
         if link.exists() or link.is_symlink():
             link.unlink()
@@ -1189,9 +1381,6 @@ def _archive_candidate(  # noqa: C901
                 row["rel"] for row in manifest if row.get("disposition") == "evidence"
             ],
         }
-    retired_ref = None
-    if candidate.detached:
-        retired_ref = _retired_ref(motor_root, candidate.path.name, candidate.head)
     family_dir = archive_root / family
     family_dir.mkdir(parents=True, exist_ok=False)
     zip_path = family_dir / f"{family}.zip"
@@ -1208,6 +1397,20 @@ def _archive_candidate(  # noqa: C901
         [row for row in manifest if row.get("disposition") == "evidence"],
     )
     _atomic_json(manifest_path, manifest_payload)
+    try:
+        nested, git_rows = save_git_state(candidate.path, family_dir)
+        retired_ref = None
+        if candidate.detached:
+            retired_ref = _retired_ref(motor_root, candidate.path.name, candidate.head)
+        orphans = anchor_orphans(candidate.path, candidate.path.name)
+    except (OSError, RuntimeError, ValueError, zlib.error) as exc:
+        shutil.rmtree(family_dir, ignore_errors=True)
+        return {
+            "status": "CONSERVADO",
+            "worktree": str(candidate.path),
+            "reason": f"E2: sin copia de Git, no se toca: {exc}",
+            "sin_copia": True,
+        }
     record = {
         "status": "EN CURSO",
         "family": family,
@@ -1223,6 +1426,8 @@ def _archive_candidate(  # noqa: C901
             if row.get("link")
         ],
         "retired_ref": retired_ref,
+        "orphan_refs": orphans,
+        "nested_git": nested,
         "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     _record(archive_root, record)
@@ -1252,6 +1457,7 @@ def _archive_candidate(  # noqa: C901
             _record(archive_root, {**record, "status": status, "reason": reason})
             return {**record, "status": status, "reason": reason}
         _same_manifest(retiring, manifest)
+        drop_nested_git(retiring, nested, git_rows)
         for row in sorted(
             manifest, key=lambda item: len(str(item["rel"]).split("/")), reverse=True
         ):
@@ -1396,7 +1602,7 @@ def evaluate_candidate(  # noqa: C901
         unintegrated = _unintegrated_reason(motor_root, current_head)
         if unintegrated:
             return False, unintegrated
-    if extra_key is not None:
+    if extra_key is not None and EXIGE_PUBLICADO:
         outside_main = _outside_main(candidate.path)
         if outside_main:
             return False, outside_main
@@ -1508,6 +1714,7 @@ def sweep(  # noqa: C901
         )
     else:
         selected, expected = _approved_candidates(candidates, approved)
+    selected = [t for t in selected if not t.path.name.endswith(".retiring")]
     if not archive_root.exists():
         print(f"CONSERVADO: archivo ausente {archive_root}")
         return [{"status": "CONSERVADO", "reason": "D: ausente; no se retira"}]
@@ -1519,7 +1726,19 @@ def sweep(  # noqa: C901
     try:
         if flights_root is not None:
             read_flight_registries(flights_root)
+        broken = half_done(archive_root)
+        cut = {_canonical(tree) for tree in broken}
+        for tree in broken:
+            print(f"A MEDIAS {tree}: su retirada se corto; hace falta una persona")
         for candidate in selected:
+            if _canonical(candidate.path) in cut:
+                continue
+            if waiting := must_wait(
+                archive_root, motor_root, flights_root, first=not results
+            ):
+                print(f"ESPERA: {waiting}")
+                corte = "espera"
+                break
             if attempts >= maximum:
                 corte = "max"
                 break
@@ -1600,6 +1819,11 @@ def sweep(  # noqa: C901
                         result.get("status") == "RETIRADO" for result in results
                     ),
                     "corte": corte,
+                    "a_medias": len(broken)
+                    + sum(
+                        r.get("status") == "PARCIAL" or "sin_copia" in r
+                        for r in results
+                    ),
                 }
             )
         return results
@@ -1723,7 +1947,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         except Exception:
             traceback.print_exc()
             return 1
-        return 0
+        return 1 if stats.get("a_medias") else 0
 
     def append_sweep_record(rc: int) -> int:
         """Before: this is a sweep completion or failure with archive root configured.
@@ -1735,7 +1959,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         row = {
             "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
             "rc": rc,
-            "aplicado": bool(args.apply),
+            "aplicado": bool(args.apply) and stats.get("corte") != "espera",
             "mirados": None if rc != 0 else stats.get("mirados"),
             "elegibles": None if rc != 0 else stats.get("elegibles"),
             "retirados": None if rc != 0 else stats.get("retirados"),
