@@ -7076,6 +7076,192 @@ def test_191a_p2_06_hijo_herda_ioenc_sin_utf8(tmp_path, monkeypatch):
     assert "PYTHONUTF8" not in captured["env"]
 
 
+def _run_stream_pytest_child_370p(
+    mod,
+    tmp_path: Path,
+    names: list[str],
+    *,
+    env_overrides: dict[str, str] | None = None,
+) -> dict[str, str | None]:
+    """Run a real child and return only the requested environment values.
+
+    Before: ``names`` identifies the environment keys the child may inspect.
+    During: launch ``sys.executable -c`` through ``stream_pytest`` and write
+        only those requested keys to a JSON file in ``tmp_path``.
+    After: return the child's JSON mapping after a successful exit.
+    """
+    output_path = tmp_path / "child-environment.json"
+    child_code = (
+        "import json, os, pathlib, sys; "
+        "names = json.loads(sys.argv[1]); "
+        "pathlib.Path(sys.argv[2]).write_text("
+        "json.dumps({name: os.environ.get(name) for name in names}), "
+        "encoding='utf-8')"
+    )
+    returncode, _, _, _ = mod.stream_pytest(
+        [sys.executable, "-c", child_code, json.dumps(names), str(output_path)],
+        log_path=tmp_path / "stream-pytest-370p.log",
+        env_overrides=env_overrides,
+    )
+    assert returncode == 0
+    return json.loads(output_path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD"],
+    ids=["addopts", "plugins", "autoload"],
+)
+def test_stream_pytest_child_never_gets_pytest_control_variables(
+    name, tmp_path: Path, monkeypatch
+):
+    """Before: one pytest control variable is present in the runner.
+    During: run a real child through stream_pytest after clearing the controls.
+    After: the child sees the requested control variable as absent.
+    """
+    for control in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        monkeypatch.delenv(control, raising=False)
+    monkeypatch.setenv(name, f"value-370p-{name.lower()}")
+    mod = load_runner_module()
+    seen = _run_stream_pytest_child_370p(mod, tmp_path, [name])
+    assert seen == {name: None}
+
+
+@pytest.mark.parametrize(
+    "present",
+    [
+        ("PYTEST_ADDOPTS",),
+        ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD"),
+    ],
+    ids=["one", "three"],
+)
+def test_stream_pytest_names_removed_variables_in_one_line(
+    present, tmp_path: Path, monkeypatch, capsys
+):
+    """Before: one or all pytest control variables have private values.
+    During: stream a silent child while the runner reports removed names.
+    After: exactly one value-free line names exactly the variables removed.
+    """
+    for control in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        monkeypatch.delenv(control, raising=False)
+    values = {name: f"value-370p-{name.lower()}" for name in present}
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    mod = load_runner_module()
+    _run_stream_pytest_child_370p(mod, tmp_path, list(present))
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    assert {
+        name
+        for name in (
+            "PYTEST_ADDOPTS",
+            "PYTEST_PLUGINS",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        )
+        if name in lines[0]
+    } == set(present)
+    assert all(value not in lines[0] for value in values.values())
+
+
+def test_stream_pytest_is_silent_without_control_variables(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Before: no pytest control variables exist in the runner environment.
+    During: launch the real child through stream_pytest.
+    After: stream_pytest emits no control-variable notice.
+    """
+    for control in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        monkeypatch.delenv(control, raising=False)
+    mod = load_runner_module()
+    _run_stream_pytest_child_370p(mod, tmp_path, [])
+    output = capsys.readouterr().out
+    assert output == ""
+
+
+def test_stream_pytest_removes_control_variables_from_overrides(
+    tmp_path: Path, monkeypatch
+):
+    """Before: the override mapping supplies a pytest control variable.
+    During: pass that mapping to stream_pytest and inspect a real child.
+    After: the override variable is absent from the child environment.
+    """
+    for control in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        monkeypatch.delenv(control, raising=False)
+    mod = load_runner_module()
+    seen = _run_stream_pytest_child_370p(
+        mod,
+        tmp_path,
+        ["PYTEST_ADDOPTS"],
+        env_overrides={"PYTEST_ADDOPTS": "override-value-370p"},
+    )
+    assert seen == {"PYTEST_ADDOPTS": None}
+
+
+def test_stream_pytest_keeps_every_other_variable(tmp_path: Path, monkeypatch):
+    """Before: unrelated variables and a caller PYTHONPATH are present.
+    During: inspect those keys in a real stream_pytest child.
+    After: unrelated values survive and the runner prepends its .agent path.
+    """
+    for control in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        monkeypatch.delenv(control, raising=False)
+    foreign_value = "foreign-value-370p"
+    pytest_adjacent_value = "adjacent-value-370p"
+    pythonpath_value = "caller-pythonpath-370p"
+    monkeypatch.setenv("AJENA_370P", foreign_value)
+    monkeypatch.setenv("PYTEST_AJENA_370P", pytest_adjacent_value)
+    monkeypatch.setenv("PYTHONPATH", pythonpath_value)
+    mod = load_runner_module()
+    seen = _run_stream_pytest_child_370p(
+        mod,
+        tmp_path,
+        ["AJENA_370P", "PYTEST_AJENA_370P", "PYTHONPATH"],
+    )
+    assert seen == {
+        "AJENA_370P": foreign_value,
+        "PYTEST_AJENA_370P": pytest_adjacent_value,
+        "PYTHONPATH": f"{mod._PROJECT_ROOT_BOOTSTRAP / '.agent'}{os.pathsep}{pythonpath_value}",
+    }
+
+
+def test_stream_pytest_leaves_runner_environment_untouched(tmp_path: Path, monkeypatch):
+    """Before: the runner process has a pytest control variable set.
+    During: stream a real child that requests that variable.
+    After: the parent os.environ value remains unchanged.
+    """
+    for control in (
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        monkeypatch.delenv(control, raising=False)
+    value = "runner-value-370p"
+    monkeypatch.setenv("PYTEST_ADDOPTS", value)
+    mod = load_runner_module()
+    _run_stream_pytest_child_370p(mod, tmp_path, ["PYTEST_ADDOPTS"])
+    observed = os.environ.get("PYTEST_ADDOPTS")
+    assert observed == value
+
+
 def test_191a_p2_07_constante_78_distinta():
     mod = load_runner_module()
     assert mod.EX_PRE_SUITE_BLOCKED == 78

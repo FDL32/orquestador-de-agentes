@@ -3294,6 +3294,14 @@ def _terminate_process_tree(process: subprocess.Popen) -> None:
         process.wait(timeout=10)
 
 
+_PYTEST_CONTROL_ENV = (
+    "PYTEST_ADDOPTS",
+    "PYTEST_PLUGINS",
+    "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+)
+# Inherited pytest controls could make a shortened run look complete.
+
+
 def stream_pytest(  # noqa: C901
     command: list[str],
     *,
@@ -3312,6 +3320,8 @@ def stream_pytest(  # noqa: C901
     WOT-2026-077a (Blocker 1): also returns `timed_out`, True iff the
     process was killed after exceeding MAX_RUNTIME_SECONDS (subprocess.
     TimeoutExpired), False on normal completion.
+    The child environment excludes pytest control variables so inherited
+    options cannot shorten a run.
     Returns the returncode, the list of failed test node-ids, the list of
     error test node-ids (both empty when returncode == 0 or when no matching
     lines appear in the output), and the timed_out flag.
@@ -3326,6 +3336,15 @@ def stream_pytest(  # noqa: C901
     env = _git_env_without_repo_identity()
     if env_overrides:
         env.update(env_overrides)
+    removed_pytest_control = [name for name in _PYTEST_CONTROL_ENV if name in env]
+    for name in removed_pytest_control:
+        env.pop(name)
+    if removed_pytest_control:
+        print(
+            "[pytest-safe] removed pytest control variables: "
+            + ", ".join(removed_pytest_control)
+            + "; pytest options go after --, where they are recorded."
+        )
     # governance loop UNI-7 (2026-10-21): PYTHONUTF8=1 inherited from the
     # parent forces UTF-8 as the default text encoding for every subprocess
     # the pytest child spawns (e.g. a test decoding `tasklist`/PowerShell
