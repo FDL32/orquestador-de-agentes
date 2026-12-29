@@ -75,6 +75,8 @@ MIN_FREE_DISK_BYTES = 100 * 1024 * 1024
 # 3600 s is 2.2x the longest measured PS step (1615 s) in the 2026-12-22
 # snapshot; it leaves margin without turning a slow but valid step into FAIL.
 STEP_TIMEOUT_S = 3600
+# Keep registry probing short so an unavailable runner cannot consume the PS step timeout.
+PS13_REGISTRY_TIMEOUT_S = 60
 PS6B_NO_SOURCE_MESSAGE = (
     "NO_VERIFICABLE WARN: no hay fuente PS6b anterior; K-delta no verificable"
 )
@@ -103,6 +105,24 @@ _PS11_OVERRIDE_RE = re.compile(
     r"fecha=(?P<date>\d{4}-\d{2}-\d{2});\s*"
     r"vigente_hasta=(?P<valid_until>\d{4}-\d{2}-\d{2})"
 )
+
+# The loader must come from the sealing tree because it compares that tree's fingerprints.
+_PS13_REGISTRY_PROBE = """import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd()))
+import scripts.run_pytest_safe as runner
+
+registry, reason, path = runner._load_shard_acceptance_registry()
+print(json.dumps({
+    "mode": getattr(registry, "mode", None),
+    "processes": getattr(registry, "processes", None),
+    "reason": reason,
+    "path": str(path),
+    "runner": str(Path(runner.__file__).resolve()),
+}, ensure_ascii=True))
+"""
 
 
 def _script_path(*parts: str) -> str:
@@ -1456,7 +1476,7 @@ def _ps13_collect(root: Path, motor_root: Path) -> tuple[int, str, list[str]]:
         )
 
 
-def _ps13_observation(  # noqa: C901
+def _ps13_rehearsal_observation(  # noqa: C901
     root: Path,
     motor_root: Path,
     sha: str,
@@ -1567,6 +1587,135 @@ def _ps13_observation(  # noqa: C901
             f"motivo={reason}; user_message_id={message_id}"
         )
     return 0, text, time.monotonic() - started
+
+
+def _ps13_interpreter(root: Path, motor_root: Path) -> tuple[str | None, str]:
+    """Before: root and motor_root identify the sealing tree and its runner.
+    During: load the runner from motor_root and select root's venv interpreter.
+    After: return the interpreter path or a fail-closed reason without raising.
+    """
+    try:
+        runner = _load_script(
+            motor_root,
+            _script_path("scripts", "run_pytest_safe.py"),
+            "run_pytest_safe_ps13_registry",
+        )
+        candidate = runner._venv_python(root)
+        return (str(candidate) if candidate is not None else sys.executable), "ok"
+    except (Exception, SystemExit) as exc:
+        return None, f"no se pudo cargar el corredor: {type(exc).__name__}: {exc}"
+
+
+def _ps13_registry_answer(
+    root: Path, output: str
+) -> tuple[tuple[int, str] | None, str]:
+    """Before: output is the JSON answer from the real runner subprocess.
+    During: validate its runner identity, reason, mode, worker count, and path.
+    After: return the accepted process/path pair or a precise invalidity reason.
+    """
+    answer = json.loads(output)
+    if not isinstance(answer, dict):
+        return None, f"respuesta no es un objeto; ruta={answer!r}"
+    runner_path = (root / _script_path("scripts", "run_pytest_safe.py")).resolve()
+    if Path(str(answer.get("runner"))) != runner_path:
+        return None, f"corredor no es el del arbol: {answer.get('runner')!r}"
+    if answer.get("reason") != "ok":
+        return None, f"{answer.get('reason')}; ruta={answer.get('path')}"
+    if answer.get("mode") != "loadfile":
+        return (
+            None,
+            f"modo {answer.get('mode')!r} no es loadfile; ruta={answer.get('path')}",
+        )
+    processes = answer.get("processes")
+    if not isinstance(processes, int) or isinstance(processes, bool):
+        return (
+            None,
+            f"procesos no es un entero: {processes!r}; ruta={answer.get('path')}",
+        )
+    path = answer.get("path")
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        return None, f"ruta no es absoluta: {path!r}; ruta={path}"
+    return (processes, path), "ok"
+
+
+def _ps13_current_registry(
+    root: Path, interpreter: str
+) -> tuple[tuple[int, str] | None, str]:
+    """Before: interpreter is the executable selected for the sealing tree.
+    During: ask the real runner in a bounded child with only AGENT_PROJECT_ROOT removed.
+    After: return a validated registry pair or a bounded diagnostic, never raising.
+    """
+    env = os.environ.copy()
+    env.pop("AGENT_PROJECT_ROOT", None)
+    try:
+        result = run_bounded(
+            [interpreter, "-B", "-c", _PS13_REGISTRY_PROBE],
+            cwd=root,
+            env=env,
+            timeout_s=PS13_REGISTRY_TIMEOUT_S,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode != 0:
+            return (
+                None,
+                f"cargador del registro rc={result.returncode}: {_ps13_tail(result.stderr)}",
+            )
+        return _ps13_registry_answer(root, result.stdout)
+    except Exception as exc:
+        return (
+            None,
+            f"cargador del registro no verificable: {type(exc).__name__}: {exc}",
+        )
+
+
+def _ps13_seal_order(root: Path, interpreter: str, processes: int, path: str) -> str:
+    """Before: a valid registry supplies its worker count and absolute path.
+    During: render the sealing command with safe quoting for spaces.
+    After: return exactly the directory change and literal runner command lines.
+    """
+
+    def quoted(value: object) -> str:
+        text = str(value)
+        return f'"{text}"' if " " in text else text
+
+    return (
+        f"cd {quoted(str(root))}\n"
+        f"{quoted(interpreter)} scripts/run_pytest_safe.py --level all "
+        f"--xdist-workers {processes} --shard-acceptance-registry {quoted(path)}"
+    )
+
+
+def _ps13_observation(
+    root: Path,
+    motor_root: Path,
+    sha: str,
+    state: dict[str, Any] | None,
+) -> tuple[int, str, float]:
+    """Before: root is the motor checkout and sha identifies the candidate.
+    During: consult the real registry before falling back to the rehearsal check.
+    After: return the registry seal result or the unchanged rehearsal observation.
+    """
+    started = time.monotonic()
+    interpreter, interpreter_reason = _ps13_interpreter(root, motor_root)
+    seal = None
+    registry_reason = interpreter_reason
+    if interpreter is not None:
+        seal, registry_reason = _ps13_current_registry(root, interpreter)
+    if seal is not None:
+        processes, path = seal
+        text = (
+            f"GREEN: registro de aceptacion vigente {path}; no se exige el ensayo\n"
+            "se sella sin AGENT_PROJECT_ROOT, PYTHONIOENCODING ni PYTHONUTF8 en el entorno\n"
+            f"{_ps13_seal_order(root, interpreter, processes, path)}"
+        )
+        return 0, text, time.monotonic() - started
+    rc, text, _duration = _ps13_rehearsal_observation(root, motor_root, sha, state)
+    return (
+        rc,
+        f"{text}\nregistro de aceptacion no vigente: {registry_reason}",
+        time.monotonic() - started,
+    )
 
 
 def _ps3_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:

@@ -217,8 +217,8 @@ def test_p29_e09_real_run_bounded_oserror_is_127(tmp_path):
 
 def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract():
     """Before: every subprocess capture must use the bounded boundary.
-    During: inspect the exact contract of each call-site in the source AST.
-    After: every call keeps UTF-8 replacement and the real timeout argument.
+    During: inspect encoding, errors, owners, and the two approved timeout contracts.
+    After: the registry probe alone uses its short bound and all other calls use PS.
     """
     source = (ROOT / "scripts" / "flight" / "check_presuite.py").read_text(
         encoding="utf-8"
@@ -231,8 +231,26 @@ def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract
         and isinstance(node.func, ast.Name)
         and node.func.id == "run_bounded"
     ]
+    owners = {}
+    for function in ast.walk(tree):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in ast.walk(function):
+                owners[node] = function.name
 
     assert captures, "no hay llamadas a run_bounded"
+    registry_calls = [
+        capture
+        for capture in captures
+        if owners.get(capture) == "_ps13_current_registry"
+    ]
+    assert len(registry_calls) == 1, "e-05 llamadas del registro: visto=" + repr(
+        len(registry_calls)
+    )
+    assert (
+        isinstance(check_presuite.PS13_REGISTRY_TIMEOUT_S, int)
+        and not isinstance(check_presuite.PS13_REGISTRY_TIMEOUT_S, bool)
+        and 1 <= check_presuite.PS13_REGISTRY_TIMEOUT_S <= 60
+    ), "e-05 tope: visto=" + repr(check_presuite.PS13_REGISTRY_TIMEOUT_S)
     for capture in captures:
         kwargs = {keyword.arg: keyword.value for keyword in capture.keywords}
         assert isinstance(kwargs.get("encoding"), ast.Constant), (
@@ -250,8 +268,13 @@ def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract
         assert isinstance(kwargs.get("timeout_s"), ast.Name), (
             f"linea {capture.lineno}: timeout_s no es un nombre"
         )
-        assert kwargs["timeout_s"].id == "STEP_TIMEOUT_S", (
-            f"linea {capture.lineno}: timeout_s no es STEP_TIMEOUT_S"
+        expected_timeout = (
+            "PS13_REGISTRY_TIMEOUT_S"
+            if owners.get(capture) == "_ps13_current_registry"
+            else "STEP_TIMEOUT_S"
+        )
+        assert kwargs["timeout_s"].id == expected_timeout, (
+            f"linea {capture.lineno}: timeout_s no es {expected_timeout}"
         )
 
 
@@ -9010,3 +9033,404 @@ def test_069p_p10(tmp_path: Path, monkeypatch, kind: str) -> None:
     world.planta("clon", stamp)
     result = world.corre(["clon"])
     _check_069p(result, f"p-10[{kind}]", _expected_069p("red", world.sha), False)
+
+
+_CORREDOR_074F = """from pathlib import Path
+from types import SimpleNamespace
+import time
+
+RUTA = Path(__file__).resolve()
+
+def _load_shard_acceptance_registry(path=None):
+    CUERPO_074F
+    return SimpleNamespace(mode="loadfile", processes=3), "ok", RUTA
+"""
+
+
+class _World074f:
+    """Before: a temporary copied motor tree is needed for PS13 registry checks.
+    During: copy the real runner inputs and create realistic acceptance artifacts.
+    After: expose the isolated tree, SHA, and registry builders for 074f cases.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Before: tmp_path is disposable and the process environment may be dirty.
+        During: remove routing and bytecode controls, then copy the real tree inputs.
+        After: provide an arbol without a virtual environment and a fixed test SHA.
+        """
+        for name in (
+            "AGENT_PROJECT_ROOT",
+            "PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONPYCACHEPREFIX",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        self.root = tmp_path / "arbol"
+        self.sha = "a" * 40
+        shutil.copytree(
+            ROOT / "scripts",
+            self.root / "scripts",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        for name in ("runtime", "bus"):
+            shutil.copytree(
+                ROOT / name,
+                self.root / name,
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+        (self.root / "tests").mkdir()
+        shutil.copy2(
+            ROOT / "tests" / "conftest.py", self.root / "tests" / "conftest.py"
+        )
+        shutil.copy2(ROOT / "pyproject.toml", self.root / "pyproject.toml")
+
+    def copia_074f(self, destination: Path) -> Path:
+        """Before: this world already contains the canonical copied tree.
+        During: copy that tree to a second location without creating another world.
+        After: return the second tree path with identical guarded files.
+        """
+        shutil.copytree(
+            self.root,
+            destination,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        return destination
+
+    def _trial_074f(
+        self, sha: str, parallel: bool, processes: int
+    ) -> dict[str, object]:
+        """Before: one side of a measured acceptance trial needs stable fields.
+        During: render matching serial or loadfile measurements with real fingerprints.
+        After: return a comparison-ready measurement for the copied tree.
+        """
+        nodeids = ["tests/test_x.py::test_x"]
+        suite = check_presuite._load_script(
+            ROOT, "scripts/suite_shard_plan.py", "suite_shard_plan_074f"
+        )
+        import importlib.metadata
+
+        return {
+            "tested_commit_sha": sha,
+            "interpreter_kind": "venv-local",
+            "status": "finished",
+            "exit_code": 0,
+            "passed": 1,
+            "skipped": 0,
+            "failed_count": 0,
+            "errors": 0,
+            "huellas": {
+                "tests/conftest.py": hashlib.sha256(
+                    (self.root / "tests" / "conftest.py").read_bytes()
+                ).hexdigest(),
+                "scripts/run_pytest_safe.py": hashlib.sha256(
+                    (self.root / "scripts" / "run_pytest_safe.py").read_bytes()
+                ).hexdigest(),
+                "pytest_xdist_version": importlib.metadata.version("pytest-xdist"),
+            },
+            "collection_hash": suite.collection_hash(nodeids),
+            "nodeids": nodeids,
+            "statuses": {nodeids[0]: "passed"},
+            "xdist": {
+                "requested": parallel,
+                "requested_value": str(processes) if parallel else None,
+                "enabled": parallel,
+                "workers": processes if parallel else None,
+                "dist": "loadfile" if parallel else "serial",
+            },
+        }
+
+    def registro_074f(self, path: Path, processes: int) -> Path:
+        """Before: path names the acceptance registry and processes its lane size.
+        During: write three hashed, matching serial/parallel trial artifacts.
+        After: return the absolute registry path accepted by the real loader.
+        """
+        path = path.resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        import importlib.metadata
+
+        conftest_hash = hashlib.sha256(
+            (self.root / "tests" / "conftest.py").read_bytes()
+        ).hexdigest()
+        runner_hash = hashlib.sha256(
+            (self.root / "scripts" / "run_pytest_safe.py").read_bytes()
+        ).hexdigest()
+        xdist_version = importlib.metadata.version("pytest-xdist")
+        trials = []
+        for number in (1, 2, 3):
+            artifact = {
+                "serie": self._trial_074f(f"sha-{number}", False, processes),
+                "paralelo": self._trial_074f(f"sha-{number}", True, processes),
+                "fugas": [],
+            }
+            data = json.dumps(artifact, sort_keys=True).encode("utf-8")
+            trial_path = path.parent / f"ensayo-{number}.json"
+            trial_path.write_bytes(data)
+            trials.append(
+                {
+                    "id": f"ensayo-{number}",
+                    "ruta": trial_path.name,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+        payload = {
+            "schema_version": 1,
+            "protocol": "aligerado",
+            "status": "accepted",
+            "guarantees": {
+                "parallel_pass_repeated": {"passed": True, "runs": 2},
+                "serial_closing_suite": {"passed": True},
+                "collection_hash_matches_serial": {"passed": True},
+                "per_test_comparison": {"passed": True},
+                "worker_state_leak_detector": {"passed": True},
+                "worker_session_tmp_isolation": {
+                    "passed": True,
+                    "evidence": "tests/conftest.py::ProjectTmpPathFactory",
+                },
+            },
+            "parallel_lane": ["tests/test_x.py"],
+            "modo": "loadfile",
+            "procesos": processes,
+            "lista_serie": [],
+            "huellas": {
+                "tests/conftest.py": conftest_hash,
+                "scripts/run_pytest_safe.py": runner_hash,
+                "lista_serie": hashlib.sha256(b"[]").hexdigest(),
+                "pytest_xdist_version": xdist_version,
+            },
+            "medido_en": {"sha": "d3dd4e417913", "fecha": "2026-12-22"},
+            "ensayos": trials,
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+
+@pytest.mark.parametrize(
+    "kind", ["variable", "por_defecto"], ids=["variable", "por_defecto"]
+)
+def test_074f_f01(tmp_path: Path, monkeypatch, kind: str) -> None:
+    """Before: a copied tree has a valid loadfile registry and no rehearsal.
+    During: observe PS13 through the real child registry loader for both locations.
+    After: PS13 returns the registry worker count and exact seal command.
+    """
+    world = _World074f(tmp_path, monkeypatch)
+    processes = 3 if kind == "variable" else 6
+    path = (
+        tmp_path / "acta con espacio" / "registro.json"
+        if kind == "variable"
+        else world.root / ".agent" / "config" / "shard_acceptance_registry.json"
+    )
+    world.registro_074f(path, processes)
+    if kind == "variable":
+        monkeypatch.setenv("PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY", str(path))
+    rc, text, _ = check_presuite._ps13_observation(world.root, ROOT, world.sha, None)
+    identifier = f"f-01[{kind}]"
+    assert rc == 0, f"{identifier} rc: visto={(rc, text)!r}"
+    assert str(path) in text.splitlines()[0], f"{identifier} registro: visto={text!r}"
+    interpreter = f'"{sys.executable}"' if " " in sys.executable else sys.executable
+    quoted = f'"{path}"' if " " in str(path) else str(path)
+    expected = [
+        f"cd {world.root}",
+        f"{interpreter} scripts/run_pytest_safe.py --level all --xdist-workers {processes} --shard-acceptance-registry {quoted}",
+    ]
+    assert text.splitlines()[-2:] == expected, (
+        f"{identifier} orden: visto={text.splitlines()[-2:]!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "with_rehearsal"),
+    [
+        ("ausente", True),
+        ("roto", True),
+        ("huella", True),
+        ("sin_modo", True),
+        ("ausente", False),
+        ("roto", False),
+        ("huella", False),
+        ("sin_modo", False),
+    ],
+    ids=[
+        "ausente_con",
+        "roto_con",
+        "huella_con",
+        "sin_modo_con",
+        "ausente_sin",
+        "roto_sin",
+        "huella_sin",
+        "sin_modo_sin",
+    ],
+)
+def test_074f_f02(tmp_path: Path, monkeypatch, kind: str, with_rehearsal: bool) -> None:
+    """Before: a registry is made absent, corrupt, stale, or structurally incomplete.
+    During: optionally provide one green rehearsal and ask PS13 for its observation.
+    After: invalid registries preserve the old rehearsal result and append one reason.
+    """
+    world = _World074f(tmp_path, monkeypatch)
+    path = tmp_path / "registro.json"
+    if kind != "ausente":
+        world.registro_074f(path, 3)
+    monkeypatch.setenv("PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY", str(path))
+    if kind == "roto":
+        path.write_text("{", encoding="utf-8")
+    elif kind == "huella":
+        with (world.root / "tests" / "conftest.py").open(
+            "a", encoding="utf-8"
+        ) as handle:
+            handle.write("\n# 074f\n")
+    elif kind == "sin_modo":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.pop("modo")
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    if with_rehearsal:
+        run_dir = _370q_measurement(world.root, world.sha)
+        _370q_patch_fake_collection(monkeypatch, ["tests/test_a.py::test_a"])
+    identifier = f"f-02[{kind}_{'con' if with_rehearsal else 'sin'}]"
+    expected_reason = {
+        "ausente": "ausente",
+        "roto": "ilegible (",
+        "huella": "invalido (huella divergente: tests/conftest.py)",
+        "sin_modo": "modo None",
+    }[kind]
+    rc, text, _ = check_presuite._ps13_observation(world.root, ROOT, world.sha, None)
+    assert rc == (0 if with_rehearsal else 1), f"{identifier} rc: visto={(rc, text)!r}"
+    if with_rehearsal:
+        expected = f"GREEN: ensayo {run_dir.name}; pruebas=1"
+        assert text.startswith(expected), f"{identifier} ensayo: visto={text!r}"
+    else:
+        reason = text.splitlines()[-1]
+        assert reason.startswith(
+            f"registro de aceptacion no vigente: {expected_reason}"
+        ), f"{identifier} motivo: visto={reason!r}"
+        rehearsal = check_presuite._ps13_rehearsal_observation(
+            world.root, ROOT, world.sha, None
+        )
+        assert (
+            text.rsplit("\nregistro de aceptacion no vigente: ", 1)[0] == rehearsal[1]
+        ), f"{identifier} texto: visto={text!r}"
+
+
+def test_074f_f03(tmp_path: Path, monkeypatch) -> None:
+    """Before: two copied trees have valid registries and one is then changed.
+    During: point AGENT_PROJECT_ROOT at the untouched tree while sealing the changed one.
+    After: the sealed tree fails closed and the other tree remains green.
+    """
+    world = _World074f(tmp_path, monkeypatch)
+    other_root = world.copia_074f(tmp_path / "otro-arbol")
+    registry = world.registro_074f(tmp_path / "registro.json", 3)
+    monkeypatch.setenv("PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY", str(registry))
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(other_root))
+    with (world.root / "tests" / "conftest.py").open("a", encoding="utf-8") as handle:
+        handle.write("\n# changed\n")
+    rc, text, _ = check_presuite._ps13_observation(world.root, ROOT, world.sha, None)
+    assert rc == 1, f"f-03 rc: visto={(rc, text)!r}"
+    rc, text, _ = check_presuite._ps13_observation(other_root, ROOT, world.sha, None)
+    assert rc == 0, f"f-03 control: visto={(rc, text)!r}"
+
+
+@pytest.mark.parametrize(
+    "variant", ["lanza", "vence", "otra"], ids=["lanza", "vence", "otra"]
+)
+def test_074f_f04(tmp_path: Path, monkeypatch, variant: str) -> None:
+    """Before: the copied runner is replaced by each malformed probe response.
+    During: ask PS13 with no rehearsal and restore a valid toy response afterward.
+    After: every unknown, timeout, or exception response requires the rehearsal.
+    """
+    world = _World074f(tmp_path, monkeypatch)
+    path = world.registro_074f(world.root / "registro.json", 3)
+    monkeypatch.setenv("PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY", str(path))
+    responses = {
+        "lanza": [("lanza", "raise RuntimeError('lanza')")],
+        "vence": [("vence", "time.sleep(20)")],
+        "otra": [
+            ("texto", "print('hola')"),
+            ("calla", "raise SystemExit(0)"),
+            (
+                "bool",
+                "return SimpleNamespace(mode='loadfile', processes=True), 'ok', RUTA",
+            ),
+            (
+                "relativa",
+                "return SimpleNamespace(mode='loadfile', processes=3), 'ok', Path('r.json')",
+            ),
+            (
+                "otro_arbol",
+                "globals()['__file__'] = str(Path.cwd().parent / 'otro' / 'run_pytest_safe.py')",
+            ),
+            (
+                "motivo",
+                "return SimpleNamespace(mode='loadfile', processes=3), 'raro', RUTA",
+            ),
+        ],
+    }[variant]
+    if variant == "vence":
+        monkeypatch.setattr(check_presuite, "PS13_REGISTRY_TIMEOUT_S", 5)
+    for label, body in responses:
+        toy = _CORREDOR_074F.replace("CUERPO_074F", body)
+        (world.root / "scripts" / "run_pytest_safe.py").write_text(
+            toy, encoding="ascii"
+        )
+        rc, text, _ = check_presuite._ps13_observation(
+            world.root, ROOT, world.sha, None
+        )
+        assert rc == 1, f"f-04[{variant}] {label} rc: visto={(rc, text)!r}"
+    toy = _CORREDOR_074F.replace("CUERPO_074F", "pass")
+    (world.root / "scripts" / "run_pytest_safe.py").write_text(toy, encoding="ascii")
+    rc, text, _ = check_presuite._ps13_observation(world.root, ROOT, world.sha, None)
+    assert rc == 0, f"f-04[{variant}] control: visto={(rc, text)!r}"
+
+
+def test_074f_f05(tmp_path: Path, monkeypatch) -> None:
+    """Before: a valid registry exists and the copied tree has runtime contents.
+    During: compare every file, directory, and file body around PS13 observation.
+    After: the probe returns green and the list of changed names is empty.
+    """
+    world = _World074f(tmp_path, monkeypatch)
+    path = world.registro_074f(tmp_path / "acta" / "registro.json", 3)
+    monkeypatch.setenv("PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY", str(path))
+    marker = world.root / ".agent" / "runtime" / "marker.txt"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("marker\n", encoding="ascii")
+
+    def snapshot_074f() -> dict[str, bytes | None]:
+        """Before: the copied tree is readable.
+        During: collect relative directory names, file names, and bytes.
+        After: return a complete immutable-style tree photograph.
+        """
+        entries = {}
+        for item in sorted(world.root.rglob("*")):
+            relative = item.relative_to(world.root).as_posix()
+            entries[relative] = None if item.is_dir() else item.read_bytes()
+        return entries
+
+    before = snapshot_074f()
+    rc, text, _ = check_presuite._ps13_observation(world.root, ROOT, world.sha, None)
+    after = snapshot_074f()
+    cambian = sorted(
+        name
+        for name in set(before) | set(after)
+        if before.get(name, "falta") != after.get(name, "falta")
+    )
+    assert cambian == [], f"f-05 cambia: visto={cambian!r}"
+    assert rc == 0, f"f-05 rc: visto={(rc, text)!r}"
+
+
+def test_074f_f06(tmp_path: Path, monkeypatch) -> None:
+    """Before: the motor tree has a valid registry while the destination is selected.
+    During: run the shared step map with only its existing execution seams replaced.
+    After: PS13 remains not-applicable without consulting the registry.
+    """
+    world = _World074f(tmp_path, monkeypatch)
+    path = world.registro_074f(tmp_path / "registro.json", 3)
+    monkeypatch.setenv("PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY", str(path))
+    rc, text, _ = check_presuite._ps13_observation(world.root, ROOT, world.sha, None)
+    assert rc == 0, f"f-06 control: visto={(rc, text)!r}"
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_run", lambda *args, **kwargs: (0, "ok", 0.0))
+    result = check_presuite._step_commands(
+        "destino", world.root, ROOT, world.sha, {"pipeline_id": "p074f"}
+    )
+    assert result["PS13"] == (0, "not-applicable", 0.0), (
+        f"f-06 PS13: visto={result['PS13']!r}"
+    )

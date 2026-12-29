@@ -46,6 +46,34 @@ es la mediana de TODO el historico finalizado (sin recencia) y subestima una ser
   verde de la suite; y entre la congelacion y la suite final no se lanza (norma 4 de abajo).
   Medido 2026-12-24: bajo la roja del cerrojo habia dos procesos dentro a la vez (WOT-2026-136r).
 
+## Sellar con la suite en paralelo (WOT-2026-074f)
+
+Solo con un registro de aceptacion vigente. Con el, el paso PS13 de la presuite del motor no pide
+el ensayo en paralelo y escribe en `PS13.log` la orden entera, ya con sus valores:
+
+```
+cd <clon>
+<clon>\.venv\Scripts\python.exe scripts/run_pytest_safe.py --level all --xdist-workers <procesos del registro> --shard-acceptance-registry <ruta absoluta del registro>
+```
+
+- **Se lanza a mano,** copiando esa orden, y desacoplada como la serie. A `launch_suite_detached.py`
+  se le da la segunda linea ENTERA detras de `--`; sin ella ese lanzador corre la serie:
+  `<python> scripts/flight/launch_suite_detached.py launch --clone <clon> --out-base <carpeta> --ops-dir <vuelo> -- <la segunda linea>`.
+- **Entorno:** sin `AGENT_PROJECT_ROOT`, `PYTHONIOENCODING` ni `PYTHONUTF8`. Una ruta con espacios sale
+  entre comillas; si es la del interprete, en PowerShell se pone `&` delante.
+- **Donde se busca el registro:** en `PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY` y, si no esta, en
+  `.agent/config/shard_acceptance_registry.json` del clon. La variable hace falta en la consola que
+  lanza el cierre (`close_pipeline.py`); en la suite no, porque la ruta va en la orden.
+- **`<procesos>` es el numero del registro.** Con otro, o con `auto`, el corredor cae a la serie.
+- **Sin las dos opciones se sella en serie, como siempre.** Sin registro vigente, PS13 pide el ensayo y
+  dice por que el registro no vale.
+- **Ante un rojo en paralelo** no se toca el clon y se sella en serie ese mismo commit
+  (`flight_push_policy.md`, WOT-2026-069p). El corredor no admite otra paralela de ese commit en ese clon.
+- **Que anula el registro:** un cambio en `tests/conftest.py`, en `scripts/run_pytest_safe.py` o en la
+  version de `pytest-xdist`. Se vuelve a la serie y hay que contar otra vez los tres cierres.
+- **La integracion continua sigue corriendo la suite en serie en cada push.** Si sale roja y la
+  paralela fue verde, se retira el registro hasta saber por que.
+
 ## Normas operativas de cierre y lanzamiento
 
 Estas cinco normas implementan la ficha `FICHA_WOT-2026-393b` y sus lentes aprobadas;
