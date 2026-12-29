@@ -216,9 +216,9 @@ def test_p29_e09_real_run_bounded_oserror_is_127(tmp_path):
 
 
 def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract():
-    """Before: ``_run`` must use the bounded subprocess boundary.
-    During: inspect its call-site contract in the source AST.
-    After: the call keeps UTF-8 replacement and a real timeout argument.
+    """Before: every subprocess capture must use the bounded boundary.
+    During: inspect the exact contract of each call-site in the source AST.
+    After: every call keeps UTF-8 replacement and the real timeout argument.
     """
     source = (ROOT / "scripts" / "flight" / "check_presuite.py").read_text(
         encoding="utf-8"
@@ -232,15 +232,27 @@ def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract
         and node.func.id == "run_bounded"
     ]
 
-    assert len(captures) == 1
-    capture = captures[0]
-    kwargs = {keyword.arg: keyword.value for keyword in capture.keywords}
-    assert isinstance(kwargs.get("encoding"), ast.Constant)
-    assert kwargs["encoding"].value == "utf-8"
-    assert isinstance(kwargs.get("errors"), ast.Constant)
-    assert kwargs["errors"].value == "replace"
-    assert isinstance(kwargs.get("timeout_s"), ast.Name)
-    assert kwargs["timeout_s"].id == "STEP_TIMEOUT_S"
+    assert captures, "no hay llamadas a run_bounded"
+    for capture in captures:
+        kwargs = {keyword.arg: keyword.value for keyword in capture.keywords}
+        assert isinstance(kwargs.get("encoding"), ast.Constant), (
+            f"linea {capture.lineno}: encoding no es constante"
+        )
+        assert kwargs["encoding"].value == "utf-8", (
+            f"linea {capture.lineno}: encoding no es utf-8"
+        )
+        assert isinstance(kwargs.get("errors"), ast.Constant), (
+            f"linea {capture.lineno}: errors no es constante"
+        )
+        assert kwargs["errors"].value == "replace", (
+            f"linea {capture.lineno}: errors no es replace"
+        )
+        assert isinstance(kwargs.get("timeout_s"), ast.Name), (
+            f"linea {capture.lineno}: timeout_s no es un nombre"
+        )
+        assert kwargs["timeout_s"].id == "STEP_TIMEOUT_S", (
+            f"linea {capture.lineno}: timeout_s no es STEP_TIMEOUT_S"
+        )
 
 
 def test_p29_e05_run_real_bounded_normalizes_cr_and_replaces_invalid_utf8(
@@ -1481,9 +1493,17 @@ def _run_ps11(root: Path) -> tuple[int, str, float]:
 
 
 def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
-    """m4-01: PS11 remains blocking and is N/A for the motor beside PS13."""
-    assert "PS11" in check_presuite.STEP_NAMES
+    """m4-01: PS11, PS12, and PS13 are final blocking steps with distinct scopes.
+
+    Before: PS has the complete production step list.
+    During: simulate the destination-only PS11 and motor PS12 and PS13 observations.
+    After: all three steps remain blocking and PS11 remains not applicable here.
+    """
+    assert len(check_presuite.STEP_NAMES) == 19
+    assert check_presuite.STEP_NAMES[-3:] == ("PS11", "PS12", "PS13")
     assert "PS11" in check_presuite.BLOCKING_STEPS
+    assert "PS12" in check_presuite.BLOCKING_STEPS
+    assert "PS13" in check_presuite.BLOCKING_STEPS
 
     monkeypatch.setattr(
         check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
@@ -1516,6 +1536,9 @@ def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
                 )
             },
         ),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps12_observation", lambda *args: (0, "ok", 0.0)
     )
 
     state_path = tmp_path / "state.json"
@@ -7120,6 +7143,9 @@ def test_370q_step_exists_blocks_and_writes_ps13_log(
             },
         ),
     )
+    monkeypatch.setattr(
+        check_presuite, "_ps12_observation", lambda *args: (0, "ok", 0.0)
+    )
     evidence = tmp_path / "presuite" / "motor"
 
     rc = check_presuite.run_ps("motor", tmp_path, ROOT, "a" * 40, evidence, {})
@@ -7415,3 +7441,741 @@ def test_370q_failed_test_ids_is_required_only_for_ensayo(tmp_path: Path) -> Non
     assert not result.ok
     assert "failed_test_ids" in result.reason
     assert path.exists()
+
+
+A_588A = "WOT-2026-901a"
+B_588A = "WOT-2026-902b"
+
+
+class _World588a:
+    """Before: isolated motor and destination Git repositories exist.
+    During: create deterministic commits and real integration receipts.
+    After: expose roots and a PS12 observation helper.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        self.motor = tmp_path / "motor"
+        self.destino = tmp_path / "destino"
+        self._counter = 0
+        for key in list(os.environ):
+            if key.startswith("GIT_") and key != "GIT_CEILING_DIRECTORIES":
+                monkeypatch.delenv(key, raising=False)
+        self.motor.mkdir()
+        self.destino.mkdir()
+        self.git(self.motor, "init", "-q")
+        self.git(self.destino, "init", "-q")
+        (self.motor / "scripts").mkdir()
+        (self.motor / "scripts" / "viejo.py").write_text(
+            "\n".join(f"line_{n}" for n in range(20)) + "\n", encoding="ascii"
+        )
+        self.git(self.motor, "add", ".")
+        self.git(self.motor, "commit", "-q", "-m", "base motor")
+        base = self.git(self.motor, "rev-parse", "HEAD")
+        self.git(self.motor, "update-ref", "refs/remotes/origin/main", base)
+        (self.destino / "seed.txt").write_text("seed\n", encoding="ascii")
+        self.git(self.destino, "add", ".")
+        self.git(self.destino, "commit", "-q", "-m", "base destino")
+        (self.destino / ".agent" / "runtime" / "integration_receipts").mkdir(
+            parents=True
+        )
+
+    def git(self, repo: Path, *args: str) -> str:
+        command = [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ]
+        return subprocess.run(
+            command, check=True, capture_output=True, text=True, encoding="utf-8"
+        ).stdout.strip()
+
+    def commit(self, asunto: str, ficheros=None) -> str:
+        self._counter += 1
+        paths = ficheros or [f"scripts/nuevo_{self._counter}.py"]
+        for index, name in enumerate(paths):
+            path = self.motor / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"new_{self._counter}_{index}\n", encoding="ascii")
+        self.git(self.motor, "add", ".")
+        self.git(self.motor, "commit", "-q", "-m", asunto)
+        return self.git(self.motor, "rev-parse", "HEAD")
+
+    def recibo(self, tip: str, ticket: str, modo: str, base: str, **cambios) -> None:
+        from scripts.flight import integrate_ticket
+
+        data = {
+            "schema": integrate_ticket.RECEIPT_SCHEMA,
+            "ticket": ticket,
+            "tip": tip,
+            "base_head": base,
+            "head_after": tip,
+            "mode": modo,
+            "merged": modo != "attest",
+            "audit_ok": True,
+            "debt": None,
+            "ts": "2026-01-01T00:00:00Z",
+        }
+        if modo == "cherry-pick":
+            data.update({"audited_tip": tip, "merge_base": base, "blobs": {}})
+        for key, value in cambios.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+        integrate_ticket.write_receipt(self.destino, data)
+
+    def corre(self, state=None):
+        return check_presuite._ps12_observation(
+            self.motor,
+            ROOT,
+            {"project_root": str(self.destino)} if state is None else state,
+        )
+
+    def declara(self, texto, commit=True) -> None:
+        """Write the destination declaration and optionally commit it.
+
+        Before: ``texto`` contains the exact PS12 declaration lines.
+        During: write normalized LF bytes in the destination checkout.
+        After: commit the declaration when requested and leave it staged-free.
+        """
+        path = self.destino / ".agent" / "collaboration" / "publicacion_sin_recibo.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        normalized = texto.replace("\r\n", "\n").replace("\r", "\n")
+        path.write_bytes(normalized.encode("ascii"))
+        if commit:
+            self.git(self.destino, "add", ".")
+            self.git(self.destino, "commit", "-q", "-m", "declara PS12")
+
+
+def _rojos_588a(texto: str) -> list[str]:
+    return [line.split()[1] for line in texto.splitlines() if line.startswith("ROJO ")]
+
+
+def _resumen_588a(n, cubiertos, datos, excepciones, rojos) -> str:
+    return f"PS12: {n} commits; {cubiertos} cubiertos; {datos} solo datos; {excepciones} con excepcion; {rojos} rojos"
+
+
+def _pasos_en_verde_588a(monkeypatch, ledger=None) -> None:
+    """Before: PS12 is the only production observation left real.
+    During: replace unrelated checks with green observations and a safe loader.
+    After: run_ps can execute its real step map without external commands.
+    """
+
+    def green(*args, **kwargs):
+        return (0, "ok", 0.0)
+
+    for name in (
+        "_ps0a_observation",
+        "_ps0b_observations",
+        "_run",
+        "_run_precommit_prepush",
+        "_receipt_verify",
+        "_cold_imports",
+        "_run_prepush_6p",
+        "_ps6a_observation",
+        "_ps6b_observation",
+        "_ps10_observation",
+        "_ps11_observation",
+        "_ps13_observation",
+        "_ps2_pre_observation",
+        "_destino_clean_preflight",
+        "_ps3_observation",
+    ):
+        monkeypatch.setattr(check_presuite, name, green)
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("Receipt", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_range_spec", lambda *args: "origin/main..HEAD"
+    )
+    real_load = check_presuite._load_script
+
+    def load(root, relative, name):
+        if str(relative).endswith("integrate_ticket.py") and ledger is not None:
+            return ledger
+        return (
+            real_load(root, relative, name)
+            if str(relative).endswith("integrate_ticket.py")
+            else type(
+                "Auth",
+                (),
+                {
+                    "ticket_window_gitleaks_gate": staticmethod(
+                        lambda *_: type(
+                            "Decision", (), {"allowed": True, "reason": "ok"}
+                        )()
+                    )
+                },
+            )
+        )
+
+    monkeypatch.setattr(check_presuite, "_load_script", load)
+
+
+def test_588a_q01_commit_con_recibo(tmp_path, monkeypatch) -> None:
+    """q-01. Before: A has a valid receipt. During: observe PS12. After: A is covered."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    a = w.commit(f"feat {A_588A}: A")
+    w.recibo(a, A_588A, "integrate", base)
+    rc, text, _ = w.corre()
+    assert rc == 0 and text.splitlines()[-1] == _resumen_588a(1, 1, 0, 0, 0)
+
+
+def test_588a_q02_commit_sin_recibo(tmp_path, monkeypatch) -> None:
+    """q-02. Before: A is manual. During: classify it. After: exact red remedy is emitted."""
+    w = _World588a(tmp_path, monkeypatch)
+    subject = f"feat {A_588A}: A"
+    a = w.commit(subject)
+    rc, text, _ = w.corre()
+    destination = str(w.destino)
+    assert rc == 1 and _rojos_588a(text) == [a]
+    assert f"ROJO {a} {subject} (ticket {A_588A})" in text
+    assert (
+        f"  normal: registra las lentes sobre {a} y, desde el arbol del motor, "
+        f"python scripts/flight/integrate_ticket.py --ticket {A_588A} --attest "
+        f"--candidate {a} --project-root {destination} ; repite con resume"
+    ) in text
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+def test_588a_q03_tres_del_mismo_ticket(tmp_path, monkeypatch) -> None:
+    """q-03. Before: three A commits exist. During: attest the tip. After: all are covered."""
+    w = _World588a(tmp_path, monkeypatch)
+    w.commit(f"A1 {A_588A}")
+    w.commit(f"A2 {A_588A}")
+    a3 = w.commit(f"A3 {A_588A}")
+    w.recibo(a3, A_588A, "attest", a3)
+    rc, text, _ = w.corre()
+    assert rc == 0 and text.splitlines()[-1] == _resumen_588a(3, 3, 0, 0, 0)
+
+
+def test_588a_q04_arreglo_despues_del_recibo(tmp_path, monkeypatch) -> None:
+    """q-04. Before: a repair follows A's receipt. During: classify the tip. After: only repair is red."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "integrate", base)
+    second = w.commit(f"fix {A_588A}")
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [second]
+    assert text.splitlines()[-1] == _resumen_588a(2, 1, 0, 0, 1)
+
+
+def test_588a_q05_otro_ticket_bajo_un_attest(tmp_path, monkeypatch) -> None:
+    """q-05. Before: B precedes A's attest. During: inspect it. After: B stays red."""
+    w = _World588a(tmp_path, monkeypatch)
+    b = w.commit(f"B {B_588A}")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "attest", a)
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [b]
+    assert text.splitlines()[-1] == _resumen_588a(2, 1, 0, 0, 1)
+
+
+def test_588a_q06_otro_ticket_bajo_un_integrate(tmp_path, monkeypatch) -> None:
+    """q-06. Before: B precedes integrated A. During: use A's window. After: B stays red."""
+    w = _World588a(tmp_path, monkeypatch)
+    b = w.commit(f"B {B_588A}")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "integrate", b)
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [b]
+    assert text.splitlines()[-1] == _resumen_588a(2, 1, 0, 0, 1)
+
+
+def test_588a_q07_sin_ticket_en_la_ventana(tmp_path, monkeypatch) -> None:
+    """q-07. Before: unticketed commit is in A's window. During: classify it. After: no warning remains."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    w.commit("regenera x")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "cherry-pick", base)
+    rc, text, _ = w.corre()
+    assert rc == 0 and not any(line.startswith("WARN") for line in text.splitlines())
+    assert text.splitlines()[-1] == _resumen_588a(2, 2, 0, 0, 0)
+
+
+def test_588a_q08_sin_ticket_y_sin_cubrir(tmp_path, monkeypatch) -> None:
+    """q-08. Before: unticketed script commit lacks a receipt. During: classify it. After: it is red."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit("regenera x")
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [sha]
+    assert f"ROJO {sha} regenera x (sin ticket en el asunto)" in text
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+def test_588a_q09_recibo_no_valido(tmp_path, monkeypatch) -> None:
+    """q-09. Before: A's receipt fails audit. During: inspect it. After: invalid receipt and red are reported."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "integrate", base, audit_ok=False)
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [a]
+    assert (
+        f"RECIBO NO VALIDO {a}: recibo sin audit_ok verdadero o con modo desconocido"
+        in text
+    )
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["falta", "desconocido", "no_es_sha"],
+    ids=["falta", "desconocido", "no_es_sha"],
+)
+def test_588a_q10_recibo_sin_base_head(tmp_path, monkeypatch, kind) -> None:
+    """q-10. Before: A's receipt has no usable base. During: inspect its window. After: B and the missing window are named."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    b = w.commit(f"B {B_588A}")
+    a = w.commit(f"A {A_588A}")
+    value = (
+        None if kind == "falta" else ("0" * 40 if kind == "desconocido" else "HEAD~2")
+    )
+    w.recibo(a, A_588A, "integrate", base, base_head=value)
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [b]
+    assert f"SIN VENTANA {a}" in text
+    assert text.splitlines()[-1] == _resumen_588a(2, 1, 0, 0, 1)
+
+
+def test_588a_q11_sin_carpeta_de_recibos(tmp_path, monkeypatch) -> None:
+    """q-11. Before: receipt folder is absent. During: run PS12. After: evidence is unverifiable and names it."""
+    w = _World588a(tmp_path, monkeypatch)
+    w.commit(f"A {A_588A}")
+    folder = w.destino / ".agent" / "runtime" / "integration_receipts"
+    shutil.rmtree(folder)
+    rc, text, _ = w.corre()
+    assert rc == 3 and f"sin carpeta de recibos {folder}" in text
+
+
+@pytest.mark.parametrize("remove", [False, True], ids=["con_carpeta", "sin_carpeta"])
+def test_588a_q12_rango_vacio(tmp_path, monkeypatch, remove) -> None:
+    """q-12. Before: no motor commit is pending. During: observe the range. After: PS12 is green."""
+    w = _World588a(tmp_path, monkeypatch)
+    if remove:
+        shutil.rmtree(w.destino / ".agent" / "runtime" / "integration_receipts")
+    rc, text, _ = w.corre()
+    assert rc == 0 and text == "PS12: sin commits por publicar"
+
+
+@pytest.mark.parametrize(
+    "state", [{}, [1], {"project_root": 7}], ids=["vacio", "lista", "raiz_no_texto"]
+)
+def test_588a_q13_state_sin_raiz(tmp_path, monkeypatch, state) -> None:
+    """q-13. Before: state has no project root. During: observe PS12. After: no range or loader call occurs."""
+    w = _World588a(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        check_presuite, "run_bounded", lambda *args: calls.append("bounded")
+    )
+    monkeypatch.setattr(
+        check_presuite, "_load_script", lambda *args: calls.append("load")
+    )
+    rc, text, _ = check_presuite._ps12_observation(w.motor, ROOT, state)
+    assert (
+        rc == 3
+        and text == "PS12 NO_VERIFICABLE: state sin project_root"
+        and calls == []
+    )
+
+
+def test_588a_q14_sin_state(tmp_path, monkeypatch) -> None:
+    """q-14. Before: state is absent. During: observe PS12. After: no range or loader call occurs."""
+    w = _World588a(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        check_presuite, "run_bounded", lambda *args: calls.append("bounded")
+    )
+    monkeypatch.setattr(
+        check_presuite, "_load_script", lambda *args: calls.append("load")
+    )
+    rc, text, _ = check_presuite._ps12_observation(w.motor, ROOT, None)
+    assert (
+        rc == 3
+        and text == "PS12 NO_VERIFICABLE: state sin project_root"
+        and calls == []
+    )
+
+
+@pytest.mark.parametrize("value", ["", "   "], ids=["cadena_vacia", "espacios"])
+def test_588a_q15_raiz_vacia(tmp_path, monkeypatch, value) -> None:
+    """q-15. Before: project_root is blank. During: observe PS12. After: cwd is not substituted."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "integrate", base)
+    monkeypatch.chdir(w.destino)
+    rc, text, _ = check_presuite._ps12_observation(
+        w.motor, ROOT, {"project_root": value}
+    )
+    assert rc == 3 and text == "PS12 NO_VERIFICABLE: state sin project_root"
+
+
+@pytest.mark.parametrize("where", ["motor", "destino"], ids=["motor", "destino"])
+def test_588a_q16_git_falla(tmp_path, monkeypatch, where) -> None:
+    """q-16. Before: one repository cannot answer Git. During: observe PS12. After: the failing command is named."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "integrate", base)
+    if where == "motor":
+        w.git(w.motor, "update-ref", "-d", "refs/remotes/origin/main")
+        expected = "log"
+    else:
+        shutil.move(w.destino / ".git", w.destino / ".git.saved")
+        expected = "ls-tree"
+    rc, text, _ = w.corre()
+    assert rc == 3 and expected in text
+
+
+def test_588a_q17_recibo_que_no_se_lee(tmp_path, monkeypatch) -> None:
+    """q-17. Before: receipt JSON is corrupt. During: real loader and fake validator run. After: JSONDecodeError is reported."""
+    w = _World588a(tmp_path, monkeypatch)
+    a = w.commit(f"A {A_588A}")
+    receipt = w.destino / ".agent" / "runtime" / "integration_receipts" / f"{a}.json"
+    receipt.write_text("{", encoding="ascii")
+    ledger = check_presuite._load_script(
+        ROOT, "scripts/flight/integrate_ticket.py", "q17_ledger"
+    )
+    ledger.receipt_problem = lambda *_: None
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: ledger)
+    rc, text, _ = w.corre()
+    assert rc == 3 and "JSONDecodeError" in text
+
+
+def test_588a_q18_ps12_existe_y_bloquea(tmp_path, monkeypatch, capsys) -> None:
+    """q-18. Before: PS12 is in production names. During: run the real aggregate. After: it is blocking."""
+    assert check_presuite.STEP_NAMES[-3:] == ("PS11", "PS12", "PS13")
+    assert "PS12" in check_presuite.BLOCKING_STEPS
+    assert check_presuite.STEP_NAMES[-3] == "PS11"
+    assert check_presuite.STEP_NAMES[-2] == "PS12"
+    assert check_presuite.STEP_NAMES[-1] == "PS13"
+    observations = {
+        n: (1, "fail", 0.0) if n == "PS12" else (0, "ok", 0.0)
+        for n in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(
+        check_presuite, "_step_commands", lambda *args, **kwargs: observations
+    )
+    rc = check_presuite.run_ps("motor", tmp_path, ROOT, "a" * 40, tmp_path / "e")
+    output = capsys.readouterr().out
+    assert rc == 1 and "STEP PS11: GREEN" in output and "STEP PS12: FAIL" in output
+    assert output.index("STEP PS11") < output.index("STEP PS12")
+
+
+def test_588a_q19_el_cierre_se_para(tmp_path, monkeypatch, capsys) -> None:
+    """q-19. Before: A is manual. During: run production run_ps. After: PS12 stops the close."""
+    w = _World588a(tmp_path, monkeypatch)
+    a = w.commit(f"A {A_588A}")
+    _pasos_en_verde_588a(monkeypatch)
+    evidence = tmp_path / "e"
+    rc = check_presuite.run_ps(
+        "motor", w.motor, ROOT, "a" * 40, evidence, {"project_root": str(w.destino)}
+    )
+    output = capsys.readouterr().out
+    assert rc == 1 and "VERDICT: FAIL" in output and "STEP PS12: FAIL" in output
+    assert all(
+        f"STEP {name}: GREEN" in output
+        for name in check_presuite.STEP_NAMES
+        if name != "PS12"
+    )
+    assert _rojos_588a((evidence / "PS12.log").read_text(encoding="utf-8")) == [a]
+    assert (evidence / "PS12.log").is_file()
+
+
+def test_588a_q19_una_excepcion_no_corta(tmp_path, monkeypatch, capsys) -> None:
+    """q-19 exception. Before: the ledger lacks its receipt constant. During: run production run_ps. After: PS12 is no-verifiable."""
+    w = _World588a(tmp_path, monkeypatch)
+    w.commit(f"A {A_588A}")
+    ledger = object()
+    _pasos_en_verde_588a(monkeypatch, ledger=ledger)
+    evidence = tmp_path / "e"
+    rc = check_presuite.run_ps(
+        "motor", w.motor, ROOT, "a" * 40, evidence, {"project_root": str(w.destino)}
+    )
+    output = capsys.readouterr().out
+    assert rc == 1 and "STEP PS12: NO_VERIFICABLE" in output
+    assert "AttributeError" in (evidence / "PS12.log").read_text(encoding="utf-8")
+    assert all(
+        (evidence / f"{name}.log").is_file() for name in check_presuite.STEP_NAMES
+    )
+
+
+def test_588a_q20_en_el_destino_no_aplica(tmp_path, monkeypatch) -> None:
+    """q-20. Before: destination steps are evaluated. During: use the real step map. After: PS12 is not applicable."""
+    w = _World588a(tmp_path, monkeypatch)
+    _pasos_en_verde_588a(monkeypatch)
+    observations = check_presuite._step_commands(
+        "destino", w.motor, ROOT, "a" * 40, {"project_root": str(w.destino)}
+    )
+    assert observations["PS12"] == (0, "not-applicable", 0.0)
+
+
+def test_588a_q21_no_escribe_en_el_destino(tmp_path, monkeypatch) -> None:
+    """q-21. Before: destination files are snapshotted. During: observe PS12. After: the destination is byte-for-byte unchanged."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    a = w.commit(f"A {A_588A}")
+    w.recibo(a, A_588A, "integrate", base)
+    w.commit(f"B {B_588A}")
+    before = {
+        str(p.relative_to(w.destino)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in w.destino.rglob("*")
+        if p.is_file()
+    }
+    rc, text, _ = w.corre()
+    after = {
+        str(p.relative_to(w.destino)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in w.destino.rglob("*")
+        if p.is_file()
+    }
+    assert rc == 1 and _rojos_588a(text) == [w.git(w.motor, "rev-parse", "HEAD")]
+    assert text.splitlines()[-1] == _resumen_588a(2, 1, 0, 0, 1)
+    assert before == after
+
+
+@pytest.mark.parametrize(
+    "paths, subject",
+    [
+        ([".agent/runtime/memory/archive/x.jsonl"], "datos sin ticket"),
+        (["CHANGELOG.md", "PROJECT.md"], "datos raiz sin ticket"),
+        ([".agent/runtime/memory/archive/x.jsonl"], f"datos {A_588A}"),
+    ],
+    ids=["archivo_sin_ticket", "raiz_sin_ticket", "con_ticket"],
+)
+def test_588a_q24_datos_sin_recibo(tmp_path, monkeypatch, paths, subject) -> None:
+    """q-24. Before: the commit is data-only. During: classify its closed allowlist. After: warn exactly once."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit(subject, paths)
+    rc, text, _ = w.corre()
+    assert rc == 0
+    assert [line for line in text.splitlines() if line.startswith("WARN ")] == [
+        f"WARN {sha} {subject} (solo datos: sin recibo)"
+    ]
+    assert not _rojos_588a(text)
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 1, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["docs/CHANGELOG.md", ".agent/runtime/memory/archive_otro.jsonl"],
+    ids=["changelog_en_subcarpeta", "prefijo_sin_barra"],
+)
+def test_588a_q24_parecidos_a_la_lista(tmp_path, monkeypatch, path) -> None:
+    """q-24. Before: a similar path is changed. During: require exact allowlist membership. After: it is red."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit("parecido sin ticket", [path])
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [sha]
+    assert not any(line.startswith("WARN ") for line in text.splitlines())
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+def test_588a_q25_datos_y_codigo_juntos(tmp_path, monkeypatch) -> None:
+    """q-25. Before: data and code change together. During: classify every path. After: the commit is red."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit("datos y codigo", ["CHANGELOG.md", "scripts/cambio.py"])
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [sha]
+    assert not any(line.startswith("WARN ") for line in text.splitlines())
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+@pytest.mark.parametrize("kind", ["fusion", "vacio"], ids=["fusion", "vacio"])
+def test_588a_q26_sin_rutas(tmp_path, monkeypatch, kind) -> None:
+    """q-26. Before: a merge or empty commit has no direct paths. During: observe its real diff-tree. After: only that commit is red."""
+    w = _World588a(tmp_path, monkeypatch)
+    if kind == "fusion":
+        current = w.git(w.motor, "branch", "--show-current")
+        w.git(w.motor, "checkout", "-q", "-b", "datos")
+        side = w.commit("datos en rama", [".agent/runtime/memory/archive/side.jsonl"])
+        w.git(w.motor, "update-ref", "refs/remotes/origin/main", side)
+        w.git(w.motor, "checkout", "-q", current)
+        w.git(w.motor, "merge", "--no-ff", "-q", "datos", "-m", "fusion sin recibo")
+        sha = w.git(w.motor, "rev-parse", "HEAD")
+    else:
+        w.git(w.motor, "commit", "-q", "--allow-empty", "-m", "vacio sin recibo")
+        sha = w.git(w.motor, "rev-parse", "HEAD")
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [sha]
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+def test_588a_q27_renombrado_hacia_la_lista(tmp_path, monkeypatch) -> None:
+    """q-27. Before: code is renamed into the data directory. During: inspect both rename paths. After: the commit is red."""
+    w = _World588a(tmp_path, monkeypatch)
+    target = ".agent/runtime/memory/archive/viejo.py"
+    (w.motor / ".agent" / "runtime" / "memory" / "archive").mkdir(parents=True)
+    w.git(w.motor, "mv", "scripts/viejo.py", target)
+    w.git(w.motor, "add", ".")
+    w.git(w.motor, "commit", "-q", "-m", "renombrado sin recibo")
+    sha = w.git(w.motor, "rev-parse", "HEAD")
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [sha]
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+def test_588a_q28_excepcion_exacta(tmp_path, monkeypatch) -> None:
+    """q-28. Before: A is manually published with an exact declaration. During: read destination HEAD. After: one exception is emitted."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit(f"A {A_588A}")
+    message_id = "f6eff0a7-839f-4140-8c35-d7c2305f7be7"
+    reason = "publicacion manual autorizada"
+    w.declara(f"{sha} {message_id} {reason}\n")
+    rc, text, _ = w.corre()
+    assert rc == 0
+    assert f"EXCEPCION {sha} A {A_588A} (messageId {message_id}): {reason}" in text
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 1, 0)
+
+
+@pytest.mark.parametrize("declaracion", ["doce", "comodin"], ids=["doce", "comodin"])
+def test_588a_q29_sha_que_no_es_exacto(tmp_path, monkeypatch, declaracion) -> None:
+    """q-29. Before: the declaration shortens or wildcards a SHA. During: validate the whole line. After: PS12 is not verifiable."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit(f"A {A_588A}")
+    value = sha[:12] if declaracion == "doce" else f"{sha[:-1]}*"
+    w.declara(f"{value} f6eff0a7-839f-4140-8c35-d7c2305f7be7 motivo\n")
+    rc, text, _ = w.corre()
+    assert rc == 3 and text.startswith("PS12 NO_VERIFICABLE: ")
+    assert "linea 1" in text
+
+
+@pytest.mark.parametrize(
+    "declaracion, receipt",
+    [
+        ("{sha} hola motivo", False),
+        ("{sha} f6eff0a7-839f-4140-8c35-d7c2305f7be7", False),
+        ("{sha} f6eff0a7-839f-4140-8c35-d7c2305f7be7 motivo\nlinea mala", True),
+    ],
+    ids=["mensaje_sin_uuid", "sin_motivo", "sin_ningun_rojo"],
+)
+def test_588a_q30_linea_mal_formada(
+    tmp_path, monkeypatch, declaracion, receipt
+) -> None:
+    """q-30. Before: declaration syntax is malformed. During: validate before classification. After: PS12 names its line."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    sha = w.commit(f"A {A_588A}")
+    if receipt:
+        w.recibo(sha, A_588A, "integrate", base)
+    w.declara(declaracion.format(sha=sha) + "\n")
+    rc, text, _ = w.corre()
+    assert rc == 3 and text.startswith("PS12 NO_VERIFICABLE: ")
+    assert f"linea {2 if receipt else 1}" in text
+
+
+def test_588a_q31_comentario_y_linea_vacia(tmp_path, monkeypatch) -> None:
+    """q-31. Before: comments and blank lines surround an exception. During: ignore both. After: the exception is counted."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit(f"A {A_588A}")
+    message_id = "f6eff0a7-839f-4140-8c35-d7c2305f7be7"
+    w.declara(f"# comentario\n\n{sha} {message_id} motivo\n")
+    rc, text, _ = w.corre()
+    assert rc == 0 and f"EXCEPCION {sha}" in text
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 1, 0)
+
+
+def test_588a_q31_sha_fuera_del_rango(tmp_path, monkeypatch) -> None:
+    """q-31. Before: a valid declaration names the base commit. During: match only the current range. After: no exception is used."""
+    w = _World588a(tmp_path, monkeypatch)
+    base = w.git(w.motor, "rev-parse", "HEAD")
+    sha = w.commit(f"A {A_588A}")
+    w.recibo(sha, A_588A, "integrate", base)
+    w.declara(f"{base} f6eff0a7-839f-4140-8c35-d7c2305f7be7 base fuera del rango\n")
+    rc, text, _ = w.corre()
+    assert rc == 0 and not any(
+        line.startswith("EXCEPCION ") for line in text.splitlines()
+    )
+    assert text.splitlines()[-1] == _resumen_588a(1, 1, 0, 0, 0)
+
+
+def test_588a_q32_excepcion_de_otro_commit(tmp_path, monkeypatch) -> None:
+    """q-32. Before: A and B are manual but only A is declared. During: classify each SHA. After: B remains red."""
+    w = _World588a(tmp_path, monkeypatch)
+    a = w.commit(f"A {A_588A}")
+    b = w.commit(f"B {B_588A}")
+    message_id = "f6eff0a7-839f-4140-8c35-d7c2305f7be7"
+    w.declara(f"{a} {message_id} solo A\n")
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [b]
+    assert f"EXCEPCION {a}" in text
+    assert text.splitlines()[-1] == _resumen_588a(2, 0, 0, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "commit_declaration", [False, True], ids=["no_esta_en_head", "lineas_de_mas"]
+)
+def test_588a_q33_excepcion_sin_commitear(
+    tmp_path, monkeypatch, commit_declaration
+) -> None:
+    """q-33. Before: the declaration is only in the destination worktree. During: compare it with HEAD. After: it cannot suppress red."""
+    w = _World588a(tmp_path, monkeypatch)
+    sha = w.commit(f"A {A_588A}")
+    message_id = "f6eff0a7-839f-4140-8c35-d7c2305f7be7"
+    if commit_declaration:
+        w.declara("# solo comentario\n", commit=True)
+        path = w.destino / ".agent" / "collaboration" / "publicacion_sin_recibo.txt"
+        path.write_bytes(
+            f"# solo comentario\n{sha} {message_id} no cuenta\n".encode("ascii")
+        )
+    else:
+        w.declara(f"{sha} {message_id} no cuenta\n", commit=False)
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [sha]
+    assert "NOTA:" in text and "no cuentan" in text
+    assert text.splitlines()[-1] == _resumen_588a(1, 0, 0, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "lower, upper",
+    [("WOT-2026-088aa", "WOT-2026-088a"), ("WOT-2026-088a", "WOT-2026-088aa")],
+    ids=["a_sobre_aa", "aa_sobre_a"],
+)
+def test_588a_q34_id_completo(tmp_path, monkeypatch, lower, upper) -> None:
+    """q-34. Before: ticket IDs share a prefix. During: use complete identifiers. After: only the uncovered ticket is red."""
+    w = _World588a(tmp_path, monkeypatch)
+    first = w.commit(f"commit {lower}")
+    second = w.commit(f"commit {upper}")
+    w.recibo(second, upper, "attest", second)
+    rc, text, _ = w.corre()
+    assert rc == 1 and _rojos_588a(text) == [first]
+    assert (
+        f"ROJO {first} commit {lower} (ticket {lower})" in text
+        and text.splitlines()[-1] == _resumen_588a(2, 1, 0, 0, 1)
+    )
+
+
+def test_588a_q35_salidas_en_el_mensaje(tmp_path, monkeypatch) -> None:
+    """q-35. Before: ticketed and unticketed red commits coexist. During: render every remedy. After: both exact blocks are present."""
+    w = _World588a(tmp_path, monkeypatch)
+    ticketed = w.commit(f"A {A_588A}")
+    unticketed = w.commit("regenera x")
+    rc, text, _ = w.corre()
+    destination = str(w.destino)
+    expected = [
+        f"ROJO {unticketed} regenera x (sin ticket en el asunto)",
+        f"  emergencia, solo con el si del usuario: la linea {unticketed} <messageId> <motivo> en {destination}/.agent/collaboration/publicacion_sin_recibo.txt, commit en el destino y resume",
+        f"ROJO {ticketed} A {A_588A} (ticket {A_588A})",
+        f"  normal: registra las lentes sobre {ticketed} y, desde el arbol del motor, python scripts/flight/integrate_ticket.py --ticket {A_588A} --attest --candidate {ticketed} --project-root {destination} ; repite con resume",
+        f"  emergencia, solo con el si del usuario: la linea {ticketed} <messageId> <motivo> en {destination}/.agent/collaboration/publicacion_sin_recibo.txt, commit en el destino y resume",
+    ]
+    assert rc == 1 and text.splitlines()[:-1] == expected
+    assert text.splitlines()[-1] == _resumen_588a(2, 0, 0, 0, 2)

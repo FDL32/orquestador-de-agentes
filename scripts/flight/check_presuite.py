@@ -61,6 +61,7 @@ STEP_NAMES = (
     "PS9",
     "PS10",
     "PS11",
+    "PS12",
     "PS13",
 )
 BLOCKING_STEPS = set(STEP_NAMES) - {"PS6a", "PS6b", "PS10"}
@@ -838,6 +839,307 @@ def _ps11_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
     return 0, "GREEN: PS11 riesgo rojo de suite sin violaciones", duration
 
 
+_PS12_TICKET_RE = re.compile(r"\b[A-Z]{2,}-\d{4}-\d+[a-z]*\b")
+_PS12_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_PS12_EXCEPTION_RE = re.compile(
+    r"^([0-9a-fA-F]{40}) "
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}) (.+)$"
+)
+_PS12_DATA_PREFIX = ".agent/runtime/memory/archive/"
+_PS12_DATA_EXACT = frozenset({"CHANGELOG.md", "PROJECT.md"})
+_PS12_EXCEPTION_PATH = ".agent/collaboration/publicacion_sin_recibo.txt"
+
+
+def _ps12_git_stdout(root: Path, *args: str) -> str:
+    """Before: ``root`` is the repository for one PS12 Git observation.
+    During: run Git with an explicit ``-C`` root, bounded UTF-8 replacement
+        decoding, and separate stdout/stderr capture.
+    After: return only stdout, or raise with the command and shortened stderr.
+    """
+    argv = ["git", "-C", str(root), *args]
+    result = run_bounded(
+        argv,
+        cwd=root,
+        timeout_s=STEP_TIMEOUT_S,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode != 0:
+        stderr = (result.stderr or "").strip().replace("\n", " ")[:300]
+        detail = stderr or f"rc={result.returncode}"
+        raise RuntimeError(f"{' '.join(argv)}: {detail}")
+    return result.stdout or ""
+
+
+def _ps12_commits(root: Path, range_spec: str) -> list[tuple[str, list[str], str]]:
+    """Before: ``range_spec`` is the PS12 publication range.
+    During: read NUL-delimited commit SHA, parents, and subject triples.
+    After: return every commit in log order, or raise on malformed output.
+    """
+    output = _ps12_git_stdout(
+        root,
+        "log",
+        "--no-show-signature",
+        "-z",
+        "--format=%H%x00%P%x00%s",
+        range_spec,
+    )
+    fields = output.split("\x00")
+    if fields and fields[-1] == "":
+        fields.pop()
+    if len(fields) % 3:
+        raise ValueError("salida de git log no cuadra en triples NUL")
+    commits: list[tuple[str, list[str], str]] = []
+    for index in range(0, len(fields), 3):
+        sha, parents, subject = fields[index : index + 3]
+        if not _PS12_SHA_RE.fullmatch(sha):
+            raise ValueError(f"SHA invalido en git log: {sha!r}")
+        commits.append((sha, parents.split() if parents else [], subject))
+    return commits
+
+
+def _ps12_ancestors(sha: str, parents_by_sha: dict[str, list[str]]) -> set[str]:
+    """Before: ``parents_by_sha`` contains the parsed range ancestry.
+    During: walk parent links from ``sha`` without relying on order or dates.
+    After: return the reachable range commits below the tip, excluding it.
+    """
+    seen: set[str] = set()
+    pending = list(parents_by_sha.get(sha, []))
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        pending.extend(parents_by_sha.get(current, []))
+    return seen
+
+
+def _ps12_ticket(subject: str) -> str | None:
+    """Before: ``subject`` is a commit subject.
+    During: find the complete PS12 ticket identifier in that subject.
+    After: return the identifier or ``None`` when the subject has no ticket.
+    """
+    match = _PS12_TICKET_RE.search(subject)
+    return match.group(0) if match else None
+
+
+def _ps12_receipt_coverage(
+    root: Path,
+    project_root: Path,
+    ledger: Any,
+    commits: list[tuple[str, list[str], str]],
+    folder: Path,
+) -> tuple[set[str], list[str]]:
+    """Before: commits and the receipt folder are readable.
+    During: validate each candidate receipt and add same-ticket ancestry plus
+        valid non-attest windows to the covered set.
+    After: return covered SHAs and invalid/window diagnostic lines.
+    """
+    parents_by_sha = {sha: parents for sha, parents, _ in commits}
+    subjects = {sha: subject for sha, _, subject in commits}
+    tickets = {sha: _ps12_ticket(subject) for sha, subject in subjects.items()}
+    covered: set[str] = set()
+    lines: list[str] = []
+    for sha in parents_by_sha:
+        path = folder / f"{sha}.json"
+        if not path.is_file():
+            continue
+        problem = ledger.receipt_problem(project_root, sha)
+        if problem is not None:
+            lines.append(f"RECIBO NO VALIDO {sha}: {problem}")
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"recibo {sha} no es un objeto JSON")
+        covered.add(sha)
+        receipt_ticket = data.get("ticket")
+        if isinstance(receipt_ticket, str):
+            covered.update(
+                candidate
+                for candidate in _ps12_ancestors(sha, parents_by_sha)
+                if tickets.get(candidate) == receipt_ticket
+            )
+        if data.get("mode") == "attest":
+            continue
+        base_head = data.get("base_head")
+        if not isinstance(base_head, str) or not _PS12_SHA_RE.fullmatch(base_head):
+            lines.append(f"SIN VENTANA {sha}: base_head ausente o invalido")
+            continue
+        try:
+            _ps12_git_stdout(root, "cat-file", "-e", f"{base_head}^{{commit}}")
+        except Exception as exc:
+            lines.append(f"SIN VENTANA {sha}: {exc}")
+            continue
+        window = _ps12_git_stdout(root, "rev-list", f"{base_head}..{sha}")
+        covered.update(
+            candidate
+            for candidate in window.splitlines()
+            if candidate in parents_by_sha
+        )
+    return covered, lines
+
+
+def _ps12_declared_exceptions(
+    project_root: Path, commits: set[str]
+) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Before: ``project_root`` is the destination checkout and ``commits``
+        is the current motor range.
+    During: read the declaration file from destination ``HEAD`` and compare any
+        working-tree copy after normalizing line endings.
+    After: return matching exceptions and a possible uncommitted-file note.
+    """
+    tree = _ps12_git_stdout(
+        project_root, "ls-tree", "-z", "--full-tree", "HEAD", "--", _PS12_EXCEPTION_PATH
+    )
+    working = project_root / _PS12_EXCEPTION_PATH
+    notes: list[str] = []
+    head_text: str | None = None
+    if tree:
+        head_text = _ps12_git_stdout(
+            project_root, "show", f"HEAD:{_PS12_EXCEPTION_PATH}"
+        )
+    if working.exists():
+        working_text = working.read_text(encoding="utf-8", errors="replace")
+        if head_text is None or working_text.replace("\r\n", "\n").replace(
+            "\r", "\n"
+        ) != head_text.replace("\r\n", "\n").replace("\r", "\n"):
+            notes.append(
+                f"NOTA: {_PS12_EXCEPTION_PATH} tiene lineas sin commitear en el destino: no cuentan"
+            )
+    if head_text is None:
+        return {}, notes
+    exceptions: dict[str, tuple[str, str]] = {}
+    for number, line in enumerate(head_text.split("\n"), start=1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        match = _PS12_EXCEPTION_RE.fullmatch(line)
+        if match is None or not match.group(3).strip():
+            raise ValueError(f"excepcion mal formada en linea {number}")
+        sha, message_id, reason = match.groups()
+        sha = sha.lower()
+        if sha in commits:
+            exceptions[sha] = (message_id, reason)
+    return exceptions, notes
+
+
+def _ps12_paths(root: Path, sha: str) -> list[str]:
+    """Before: ``sha`` identifies a commit in the PS12 range.
+    During: read its complete NUL-delimited name-only diff-tree.
+    After: return paths without stripping or collapsing rename entries.
+    """
+    output = _ps12_git_stdout(
+        root,
+        "diff-tree",
+        "-r",
+        "--no-commit-id",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        sha,
+    )
+    return [path for path in output.split("\x00") if path]
+
+
+def _ps12_is_data_only(paths: list[str]) -> bool:
+    """Before: ``paths`` are every changed path of one commit.
+    During: compare them with the closed user-approved data allowlist.
+    After: return true only for a non-empty all-data path set.
+    """
+    return bool(paths) and all(
+        path.startswith(_PS12_DATA_PREFIX) or path in _PS12_DATA_EXACT for path in paths
+    )
+
+
+def _ps12_red_lines(
+    sha: str, subject: str, ticket: str | None, project_root: Path
+) -> list[str]:
+    """Before: one uncovered commit has been classified as a red result.
+    During: render the exact ficha remedy for ticketed or unticketed commits.
+    After: return the required one or two PS12 log lines.
+    """
+    destination = str(project_root)
+    if ticket:
+        return [
+            f"ROJO {sha} {subject} (ticket {ticket})",
+            f"  normal: registra las lentes sobre {sha} y, desde el arbol del motor, python scripts/flight/integrate_ticket.py --ticket {ticket} --attest --candidate {sha} --project-root {destination} ; repite con resume",
+            f"  emergencia, solo con el si del usuario: la linea {sha} <messageId> <motivo> en {destination}/{_PS12_EXCEPTION_PATH}, commit en el destino y resume",
+        ]
+    return [
+        f"ROJO {sha} {subject} (sin ticket en el asunto)",
+        f"  emergencia, solo con el si del usuario: la linea {sha} <messageId> <motivo> en {destination}/{_PS12_EXCEPTION_PATH}, commit en el destino y resume",
+    ]
+
+
+def _ps12_observation(
+    root: Path, motor_root: Path, state: dict[str, Any] | None
+) -> tuple[int, str, float]:
+    """Before: PS12 receives the motor root and the read-only pipeline state.
+    During: inspect the publication range, integration receipts, declarations,
+        and commit classifications without writing to either repository.
+    After: return rc 0/1/3, complete PS12 text, and elapsed seconds.
+    """
+    started = time.monotonic()
+    project_value = state.get("project_root") if isinstance(state, dict) else None
+    if not isinstance(project_value, str) or not project_value.strip():
+        return (
+            3,
+            "PS12 NO_VERIFICABLE: state sin project_root",
+            time.monotonic() - started,
+        )
+    try:
+        range_spec = _range_spec(root)
+        commits = _ps12_commits(root, range_spec)
+        if not commits:
+            return 0, "PS12: sin commits por publicar", time.monotonic() - started
+        project_root = Path(project_value)
+        ledger = _load_script(
+            motor_root,
+            _script_path("scripts", "flight", "integrate_ticket.py"),
+            "integrate_ticket_ps12",
+        )
+        folder = project_root / ledger.RECEIPTS_REL
+        if not folder.is_dir():
+            raise ValueError(f"sin carpeta de recibos {folder}")
+        covered, lines = _ps12_receipt_coverage(
+            root, project_root, ledger, commits, folder
+        )
+        commit_shas = {sha for sha, _, _ in commits}
+        exceptions, notes = _ps12_declared_exceptions(project_root, commit_shas)
+        lines.extend(notes)
+        warning_count = exception_count = red_count = 0
+        for sha, _, subject in commits:
+            if sha in covered:
+                continue
+            ticket = _ps12_ticket(subject)
+            paths = _ps12_paths(root, sha)
+            if _ps12_is_data_only(paths):
+                warning_count += 1
+                lines.append(f"WARN {sha} {subject} (solo datos: sin recibo)")
+            elif sha in exceptions:
+                exception_count += 1
+                message_id, reason = exceptions[sha]
+                lines.append(
+                    f"EXCEPCION {sha} {subject} (messageId {message_id}): {reason}"
+                )
+            else:
+                red_count += 1
+                lines.extend(_ps12_red_lines(sha, subject, ticket, project_root))
+        summary = (
+            f"PS12: {len(commits)} commits; {len(covered)} cubiertos; "
+            f"{warning_count} solo datos; {exception_count} con excepcion; "
+            f"{red_count} rojos"
+        )
+        lines.append(summary)
+        return (1 if red_count else 0), "\n".join(lines), time.monotonic() - started
+    except Exception as exc:
+        return (
+            3,
+            f"PS12 NO_VERIFICABLE: {type(exc).__name__}: {exc}",
+            time.monotonic() - started,
+        )
+
+
 def _ps13_command_help(root: Path) -> str:
     """Before: PS13 has a repository root and needs a reproducible recovery hint.
     During: render the exact rehearsal command and its environment constraints.
@@ -1352,7 +1654,7 @@ def _step_commands(  # noqa: C901
         registered delivery worktree, PS2-pre compares the linked motor SHA,
         PS2-clean gates destination execution on complete porcelain, and PS4
         invokes the destination hook wrapper. PS8 remains the push-wrapper
-        measurement.
+        measurement, and PS12 checks motor commits for integration receipts.
     After: return all step observations, including the motor-only PS13 rehearsal
         observation and non-blocking warnings.
     """
@@ -1484,8 +1786,10 @@ def _step_commands(  # noqa: C901
     else:
         result["PS11"] = (0, "not-applicable", 0.0)
     if repo == "motor":
+        result["PS12"] = _ps12_observation(root, motor_root, state)
         result["PS13"] = _ps13_observation(root, motor_root, sha, state)
     else:
+        result["PS12"] = (0, "not-applicable", 0.0)
         result["PS13"] = (0, "not-applicable", 0.0)
     return result
 
