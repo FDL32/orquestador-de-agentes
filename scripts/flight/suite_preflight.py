@@ -30,6 +30,12 @@ if str(_MOTOR_ROOT) not in sys.path:
 SCHEMA_VERSION = 1
 CMDLINE_BUDGET = 28000
 SECOND_TRANCHE_BUDGET_SECONDS = 600
+# WOT-2026-428m: 20 of the 148 deliveries of 25 to 29 December added more than
+# this, and they add up to two thirds of the seconds added by all of them.
+NEW_TESTS_MAX_SECONDS = 30
+COST_BASE_ENV = "COSTE_PRUEBAS_BASE"
+COST_OUTPUT_ENV = "COSTE_PRUEBAS_SALIDA"
+_COST_TRAILER = re.compile(r"^ *Pruebas-coste: *\S", re.MULTILINE)
 DEFAULT_HISTORY = Path(".agent/runtime/pytest-safe/run_history.jsonl")
 DEFAULT_OUTPUT = Path(".agent/runtime/pytest-safe/last-preflight.json")
 DEFAULT_LAST_RUN = Path(".agent/runtime/pytest-safe/last-run.json")
@@ -1337,6 +1343,197 @@ def _kill_process_tree(process: subprocess.Popen[str]) -> None:
         process.kill()
 
 
+def _blob(root: Path, commit: str, path: str) -> bytes:
+    """Return the bytes of one versioned file; raise if git cannot read it."""
+    return subprocess.run(  # noqa: S603 - fixed read-only Git command
+        ["git", "show", f"{commit}:{path}"],  # noqa: S607
+        cwd=root,
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+def _tests(path: str, source: bytes) -> dict[tuple[str, str], tuple[str, str]]:
+    """Map each collected ``(path, Class::test_*)`` to its name and code.
+
+    Before: ``source`` is a Python test module.
+    During: visit only ``Test*`` classes and ``test_*`` functions, matching the
+        repository's pytest collection pattern.
+    After: return each collected node id and its AST representation.
+    """
+    found: dict[tuple[str, str], tuple[str, str]] = {}
+    pending: list[tuple[str, ast.AST]] = [("", ast.parse(source))]
+    while pending:
+        prefix, parent = pending.pop()
+        for node in ast.iter_child_nodes(parent):
+            if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                pending.append((f"{prefix}{node.name}::", node))
+            elif isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and node.name.startswith("test_"):
+                name = f"{prefix}{node.name}"
+                found[path, name] = (name, ast.dump(node))
+    return found
+
+
+def changed_tests(root: Path, base: str) -> tuple[set[str], set[str]]:
+    """Return the test functions that ``root`` adds to and removes from ``base``.
+
+    Before: ``base`` resolves in the repository of ``root``.
+    During: compare all the changed test files together, so moving a test as it
+        is to another file neither adds nor removes it. With other code it is
+        another test: one more and one less.
+    After: return two sets of ``path::name``. Raise if git or a module cannot be
+        read. Only ``test_*.py`` paths are collected, and a new parameter of an
+        old function is not a new function.
+    """
+    listed = _run_git(
+        root, "diff", "--name-status", "--no-renames", base, "--", "tests"
+    )
+    old: dict[tuple[str, str], tuple[str, str]] = {}
+    new: dict[tuple[str, str], tuple[str, str]] = {}
+    for line in listed.splitlines():
+        status, path = line.split("\t", 1)
+        if not Path(path).match("test_*.py"):
+            continue
+        if status != "A":
+            old.update(_tests(path, _blob(root, base, path)))
+        if status != "D":
+            new.update(_tests(path, (root / path).read_bytes()))
+
+    def only_in(side: dict, other: dict) -> set[str]:
+        elsewhere = set(other.values())
+        return {
+            "::".join(key)
+            for key, code in side.items()
+            if key not in other and code not in elsewhere
+        }
+
+    return only_in(new, old), only_in(old, new)
+
+
+def removed_tests_problem(removed: set[str], message: str) -> str | None:
+    """Return why the delivery cannot drop tests in silence, or ``None``.
+
+    The message must name each one, or its file basename: what covers it now,
+    or why nothing has to. Whether that is true is for the reviewer.
+    """
+    silent = sorted(
+        nodeid
+        for nodeid in removed
+        if not re.search(rf"\b{nodeid.split('::')[-1]}\b", message)
+        and not re.search(
+            rf"\b{re.escape(Path(nodeid.split('::')[0]).name)}\b", message
+        )
+    )
+    if not silent:
+        return None
+    return (
+        f"FAIL la entrega quita {len(silent)} prueba(s) y ningun mensaje de commit las nombra: "
+        f"{', '.join(silent[:10])}. Escribe en el mensaje el nombre de cada una, o su fichero, y cual la cubre o por que ya no hace falta"
+    )
+
+
+def new_tests_cost(
+    new: set[str], measured: dict[str, list[float]], message: str
+) -> tuple[str, bool]:
+    """Return the cost line of a delivery and whether it needs a reason.
+
+    Before: ``measured`` maps each new case to its seconds and repositories.
+    After: the second value is true when the new tests take longer than
+        ``NEW_TESTS_MAX_SECONDS`` and the message has no ``Pruebas-coste:`` line.
+    """
+    seconds = sum(cost[0] for cost in measured.values())
+    repositories = int(sum(cost[1] for cost in measured.values()))
+    seen = {nodeid.split("[", 1)[0] for nodeid in measured}
+    line = (
+        f"COSTE pruebas nuevas: {len(new)} funciones, {len(measured)} casos, "
+        f"{seconds:.0f} s, {repositories} repositorios creados"
+    )
+    if new - seen:
+        line += f"; {len(new - seen)} sin medir"
+    return line, seconds > NEW_TESTS_MAX_SECONDS and not _COST_TRAILER.search(message)
+
+
+# Plugin hooks: ``pytest -p scripts.flight.suite_preflight`` with COST_BASE_ENV set.
+_cost: dict = {}
+
+
+def _creates_repository(command: object) -> bool:
+    """Return whether one ``Popen`` command is ``git init`` or ``git clone``.
+
+    Before: ``command`` is a string or argv passed to ``Popen``.
+    During: consume global Git options that take a value before looking at the
+        subcommand.
+    After: return true only for ``init`` or ``clone`` after those options.
+    """
+    tokens = command.split() if isinstance(command, str) else command
+    if not isinstance(tokens, (list, tuple)) or not tokens:
+        return False
+    if Path(str(tokens[0])).stem.lower() != "git":
+        return False
+    words = [str(token) for token in tokens[1:]]
+    while words and words[0].startswith("-"):
+        del words[
+            : 2
+            if words[0] in {"-c", "-C", "--git-dir", "--work-tree", "--namespace"}
+            else 1
+        ]  # global options
+    return bool(words) and words[0] in {"init", "clone"}
+
+
+def pytest_configure(config) -> None:
+    """Start measuring new tests; inert without a base.
+
+    Both variables are removed so that no pytest launched by a test inherits them.
+    """
+    base = os.environ.pop(COST_BASE_ENV, None)
+    output = os.environ.pop(COST_OUTPUT_ENV, None)
+    if not base:
+        return
+    root = Path(config.rootpath)
+    if not (root / ".git").exists():
+        raise RuntimeError(f"{COST_BASE_ENV}: {root} is not the top of a repository")
+    original = subprocess.Popen.__init__
+    new, _removed = changed_tests(root, base)
+    _cost.update(new=new, output=output, cases={}, nodeid="", original=original)
+
+    def counted(self, *args, **kwargs):
+        case = _cost["cases"].get(_cost["nodeid"])
+        if case and _creates_repository(args[0] if args else kwargs.get("args")):
+            case[1] += 1
+        return original(self, *args, **kwargs)
+
+    subprocess.Popen.__init__ = counted
+
+
+def pytest_runtest_logstart(nodeid: str) -> None:
+    """Open the account of a new case; ignore every other test."""
+    if _cost:
+        _cost["nodeid"] = nodeid
+        if nodeid.split("[", 1)[0] in _cost["new"]:
+            _cost["cases"][nodeid] = [0.0, 0]
+
+
+def pytest_runtest_logreport(report) -> None:
+    """Add the setup, call and teardown seconds of a new case."""
+    if _cost and report.nodeid in _cost["cases"]:
+        _cost["cases"][report.nodeid][0] += report.duration
+
+
+def pytest_unconfigure() -> None:
+    """Restore ``Popen`` and hand the measured cases over."""
+    if not _cost:
+        return
+    subprocess.Popen.__init__ = _cost["original"]
+    if _cost["output"]:
+        path = Path(_cost["output"]) / f"{os.getpid()}.json"
+        path.write_text(json.dumps(_cost["cases"]), encoding="utf-8")
+    else:
+        print(new_tests_cost(_cost["new"], _cost["cases"], "")[0])
+    _cost.clear()
+
+
 def _run_candidate_with_tree_timeout(
     command: list[str], run_kwargs: dict[str, object], timeout: float
 ) -> subprocess.CompletedProcess[str]:
@@ -1567,6 +1764,8 @@ def _run_candidates(  # noqa: C901
         "no:cacheprovider",
         "--maxfail=1",
     ]
+    if env and COST_BASE_ENV in env:
+        pytest_prefix += ["-p", "scripts.flight.suite_preflight"]
     started = time.monotonic()
     ordered_candidates = (
         list(dict.fromkeys(candidates)) if kill_process_tree else list(candidates)

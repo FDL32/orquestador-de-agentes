@@ -14,3 +14,14 @@ Cada función, clase o módulo operativo del sistema debe contar con un docstrin
 - **Zero-logic wrapper:** una función cuyo cuerpo completo es una única llamada delegada 1:1 sin lógica propia debe ser inlineada o eliminada. Añade indirección cognitiva sin valor.
 
 (= AP-03 en `skills/_shared/anti-patterns.md`.)
+
+### 4. Lo que cuestan las pruebas nuevas (WOT-2026-428m)
+
+La puerta de integración dice en cada entrega cuántas pruebas añade, cuántos segundos tardan y cuántos repositorios crean, y la para en dos casos:
+
+- **Tardan más de 30 s.** Júntalas, comparte el repositorio entre ellas o cópialo de una plantilla. Si de verdad hace falta, pon en el mensaje del commit una línea `Pruebas-coste: <motivo>`.
+- **Quita pruebas sin decirlo.** El mensaje nombra cada una, o su fichero, y dice qué prueba la cubre ahora o por qué ya no hace falta.
+
+**Una prueba solo se quita si otra se pone roja al romper lo que ella protegía.** Eso lo comprueba el revisor: rompe el código, mira qué prueba cae y lo escribe.
+
+Para verlo antes de entregar: `COSTE_PRUEBAS_BASE=<commit base> python scripts/run_pytest_safe.py --level unit -- <fichero de pruebas> -p scripts.flight.suite_preflight`

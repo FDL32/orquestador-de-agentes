@@ -59,9 +59,15 @@ if str(MOTOR_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTOR_ROOT))
 
 from scripts.flight.suite_preflight import (  # noqa: E402, I001
+    COST_BASE_ENV,
+    COST_OUTPUT_ENV,
+    NEW_TESTS_MAX_SECONDS,
     _diff_files,
+    changed_tests,
     derive_and_run_ticket_focales,
     focal_gate_env,
+    new_tests_cost,
+    removed_tests_problem,
 )
 from scripts.flight.verify_user_authorization import (  # noqa: E402
     ticket_window_gitleaks_gate,
@@ -902,8 +908,11 @@ def _ticket_window_focales_gate(  # noqa: C901
         NO VERIFICABLE for an error checking those views, an
         illegible mandatory source, a timeout/command_too_long execution, a
         turn refusal or a checkout failure, no merge/recibo. The temp worktree
-        is always removed; the two focal-warning forms are added after the
-        primary contract line, and a removal failure adds an exact warning line.
+        is always removed; unreadable test modules and cost reports add warnings
+        and do not abort the focal run, while an unreadable commit log skips the
+        removal and expensive-test judgements; the two focal-warning forms are
+        added after the primary contract line, and a removal failure adds an
+        exact warning line.
     """
     base_for_diff = merge_base if mode == "cherry-pick" else head
     changed = _diff_files(motor_root, base_for_diff, cand)
@@ -916,6 +925,8 @@ def _ticket_window_focales_gate(  # noqa: C901
         return rc, checkout_lines
     result_rc = 2
     result_lines: list[str] = []
+    cost_output = None
+    cost_warnings: list[str] = []
     try:
         views_rc, views_lines = check_pilares_views(
             tmp_path, canon_required=(motor_root / PILARES_CANON_REL).exists()
@@ -935,8 +946,39 @@ def _ticket_window_focales_gate(  # noqa: C901
                 if problem:
                     result_rc, result_lines = 1, [problem]
                     return result_rc, result_lines
+        # The window sits on HEAD, also in a cherry-pick: compare with HEAD.
+        try:
+            new_tests, removed_tests = changed_tests(tmp_path, head)
+        except (
+            OSError,
+            RuntimeError,
+            SyntaxError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as exc:
+            # An unreadable test module is a red of the focal run, not of this.
+            new_tests, removed_tests = set(), set()
+            cost_warnings = [f"AVISO coste de las pruebas nuevas no medible: {exc!r}"]
+        log_rc, message = _git(
+            motor_root, "log", "--format=%B", f"{base_for_diff}..{cand}"
+        )
+        if log_rc != 0:
+            removed_tests = set()
+            cost_warnings.append(
+                "AVISO mensajes de la entrega ilegibles: no se juzga lo que quita ni lo que cuesta"
+            )
+        problem = removed_tests_problem(removed_tests, message)
+        if problem:
+            result_rc, result_lines = 1, [problem]
+            return result_rc, result_lines
         env = focal_gate_env(tmp_path)
-        env.pop("COLA_PYTEST_PASE", None)
+        for inherited in ("COLA_PYTEST_PASE", COST_BASE_ENV, COST_OUTPUT_ENV):
+            env.pop(inherited, None)
+        cost_output = tempfile.TemporaryDirectory(
+            prefix="coste-", ignore_cleanup_errors=True
+        )
+        if new_tests and (tmp_path / "scripts/flight/suite_preflight.py").is_file():
+            env.update({COST_BASE_ENV: head, COST_OUTPUT_ENV: cost_output.name})
         with contextlib.redirect_stdout(sys.stderr):
             result = derive_and_run_ticket_focales(
                 tmp_path,
@@ -1038,9 +1080,30 @@ def _ticket_window_focales_gate(  # noqa: C901
             problem = _soltadas_problem(tmp_path, soltadas, candidates)
             if problem:
                 result_rc, result_lines = 1, [problem]
+        if new_tests and result_rc == 0:
+            measured: dict[str, list[float]] = {}
+            for path in Path(cost_output.name).glob("*.json"):
+                try:
+                    for nodeid, cost in json.loads(path.read_text("utf-8")).items():
+                        # A file repeated alone counts once, at its lower cost.
+                        measured[nodeid] = min(cost, measured.get(nodeid, cost))
+                except (OSError, ValueError) as exc:  # noqa: PERF203
+                    cost_warnings.append(f"AVISO informe de coste ilegible: {exc!r}")
+            line, needs_reason = new_tests_cost(new_tests, measured, message)
+            warnings.append(line)
+            if needs_reason and log_rc == 0:
+                result_rc = 1
+                result_lines = [
+                    f"FAIL las pruebas nuevas pasan de {NEW_TESTS_MAX_SECONDS} s: "
+                    "junta varias, comparte el repositorio o pon en el mensaje "
+                    "una linea «Pruebas-coste: <motivo>»"
+                ]
+        warnings.extend(cost_warnings)
         if status != "unverifiable":
             result_lines.extend(warnings)
     finally:
+        if cost_output is not None:
+            cost_output.cleanup()
         removal_lines = _remove_resultant_tree(motor_root, tmp_path)
         if removal_lines:
             if result_lines:
