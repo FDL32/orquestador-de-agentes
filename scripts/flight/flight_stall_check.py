@@ -192,7 +192,7 @@ ENCARGOS_TR_ENV = "ENCARGOS_TR_FILE"
 T3_NEW_ROWS_ENV = "T3_NEW_ROWS"
 DISK_LOG_ENV = "STALL_DISK_FREE_LOG"
 NO_WINDOW = 0x08000000
-FREE_GB_DEFAULT = 40.0
+FREE_GB_DEFAULT = 80.0
 DISK_LOG_HEADER = "ts_local,free_gb,used_gb,total_gb,by"
 QUOTA_STALE_MIN = 40
 QUOTA_SOFT_FALLBACK = 92
@@ -277,6 +277,7 @@ OWNED_PREFIXES = (
     "l6-",
     "im-tr-parado-",
     "fila-sin-archivar-",
+    "carpetas-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
 
@@ -305,6 +306,7 @@ DETECTOR_NAMES += ("im-tr-parado",)
 DETECTOR_NAMES += ("dependientes-elegibles",)
 DETECTOR_NAMES += ("asiento-generalizado-ciego",)
 DETECTOR_NAMES += ("fila-sin-archivar",)
+DETECTOR_NAMES += ("carpetas",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
@@ -2447,6 +2449,43 @@ def check_disk(out):
         label = str(anchor).rstrip("\\/") or str(anchor)
         return [("disco", "AVISO", f"Quedan {free_gb:.1f} GB libres en {label}")]
     return []
+
+
+def _load_tope():
+    """Carga ``tope_carpetas.py`` de junto a este fichero.
+
+    Before: el modulo hermano existe en el mismo arbol.
+    During: lo importa por ruta, sin depender de ``sys.path``.
+    After: devuelve el modulo; un fallo se propaga al detector.
+    """
+    path = Path(__file__).resolve().with_name("tope_carpetas.py")
+    spec = importlib.util.spec_from_file_location("stall_tope_carpetas", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_carpetas(out):
+    """Avisa del numero de carpetas de trabajo y de una retirada que no corre.
+
+    Before: ``CFG.motor`` es un arbol del motor vigilado.
+    During: resuelve la carpeta comun de Git leyendo ficheros y pregunta a ``tope_carpetas``.
+    After: devuelve sus hallazgos; si falla queda ciego y el error se propaga.
+    """
+    out["carpetas_ciego"] = True
+    module = _load_tope()
+    marker = Path(CFG.motor) / ".git"
+    if marker.is_file():
+        gitdir = marker.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+        if not gitdir:
+            raise ValueError(f"sin gitdir: {marker}")
+        common = (Path(CFG.motor) / gitdir).resolve().parents[1]
+    else:
+        common = marker
+    now = dt.datetime.fromtimestamp(time.time(), dt.timezone.utc)
+    found = module.avisos(common, now)
+    out["carpetas_ciego"] = False
+    return found
 
 
 def _disk_log_path(ops):
@@ -6155,6 +6194,7 @@ def _detect(out, st, only=None):
         "ocio-con-cola": lambda: check_ocio_con_cola(out, st),
         "git": lambda: check_git(out, st),
         "disco": lambda: check_disk(out),
+        "carpetas": lambda: check_carpetas(out),
         "indexador": lambda: check_indexer(out),
         "hook": lambda: check_hook(out),
         "hueco-puestos": lambda: check_hueco_puestos(out, st),
@@ -6263,6 +6303,7 @@ def _reconcile(ca, out, found, a):
         "dependiente-elegible-": out.get("dependientes_elegibles_ciego"),
         "asiento-generalizado-": out.get("asiento_generalizado_ciego"),
         "fila-sin-archivar-": out.get("fila_sin_archivar_ciego"),
+        "carpetas-": out.get("carpetas_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True

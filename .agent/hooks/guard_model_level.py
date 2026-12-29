@@ -280,6 +280,25 @@ def _reject(reason: str) -> int:
     return 2
 
 
+def _carpetas_freno(
+    puesto: str, tool_input: object, flight: Path, root: Path
+) -> str | None:
+    """Ask the shared worktree cap whether a new flight launch is allowed.
+
+    Before: receive a flight launch with a valid cell header.
+    During: count linked worktrees without git through ``tope_carpetas``.
+    After: return the refusal reason or ``None``; errors propagate and close.
+    """
+    common = _resolve_git_common_dir(root)
+    if common is None:
+        return None
+    path = Path(__file__).resolve().parents[2] / "scripts/flight/tope_carpetas.py"
+    spec = importlib.util.spec_from_file_location("guard_tope_carpetas", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.freno(puesto, tool_input, flight, common)
+
+
 def _reject_cell(
     reason: str, puesto: str, failed_model: str, root: Path, flight: Path
 ) -> int:
@@ -1334,6 +1353,12 @@ def _main_impl() -> int:  # noqa: C901
             return _reject_cell_metadata(
                 "cabecera CELDA ausente o mal formada", tool_name
             )
+        if tool_name == "mcp__t3-code__t3_thread_launch":
+            freno = _carpetas_freno(header[0], tool_input, flight, registry_root)
+            if freno is not None:
+                print(json.dumps({"additionalContext": freno}))
+                print(freno, file=sys.stderr)
+                return 2
         cell_identity = header
         if header[0] == "lentes_p34":
             row = _registered_cell_for_worktree(flight, Path.cwd(), registry_root)

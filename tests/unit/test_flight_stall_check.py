@@ -248,6 +248,10 @@ class Box:
         self.monkeypatch = monkeypatch
         self.clock = Clock()
         self.m = _load()
+        # Sin esto, las pruebas de tick entero leerian el disco D real el 5 de enero.
+        self.m._load_tope = lambda: types.SimpleNamespace(
+            avisos=lambda *args, **kwargs: []
+        )
         self.run_hueco = False
         # All legacy heartbeat tests stay hermetic: indexer-specific tests use
         # the real probe module with an injected registry double below.
@@ -2912,10 +2916,10 @@ def test_a6_el_umbral_exacto_de_disco_no_avisa(box, monkeypatch, libre, avisa):
 
 
 @pytest.mark.parametrize(
-    ("libre", "avisa"), [(39.9e9, True), (40.0e9, False), (40.1e9, False)]
+    ("libre", "avisa"), [(79.9e9, True), (80.0e9, False), (80.1e9, False)]
 )
-def test_a6_el_umbral_de_disco_por_defecto_es_40_gb(box, monkeypatch, libre, avisa):
-    """A6: sin STALL_FREE_GB_MIN manda el defecto de produccion (40 GB)."""
+def test_a6_el_umbral_de_disco_por_defecto_es_80_gb(box, monkeypatch, libre, avisa):
+    """A6: sin STALL_FREE_GB_MIN manda el defecto de produccion (80 GB)."""
     monkeypatch.delenv("STALL_FREE_GB_MIN")
     _disco(box, monkeypatch, libre)
     assert ("disco" in box.tick().keys) is avisa
@@ -3156,9 +3160,25 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "dependientes-elegibles",
         "asiento-generalizado-ciego",
         "fila-sin-archivar",
+        "carpetas",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 20
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 21
+
+
+def test_480l_la_caja_comun_no_mira_las_carpetas_reales(box):
+    """L-04: la caja comun no consulta carpetas reales durante un tick hermetico.
+
+    Before: el reloj esta despues del inicio de la vigilancia y el cargador de tope
+        devuelve un libro vacio.
+    During: ejecuta el tick completo de la caja compartida.
+    After: ninguna clave de carpeta se publica en el resultado.
+    """
+    box.clock.now = dt.datetime(2030, 1, 6, tzinfo=dt.timezone.utc).timestamp()
+    result = box.tick()
+    assert all(not key.startswith("carpetas-") for key in result.keys), (
+        f"l-04 caja: {result.keys}"
+    )
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -4757,6 +4777,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "dependientes-elegibles",
         "asiento-generalizado-ciego",
         "fila-sin-archivar",
+        "carpetas",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -4794,7 +4815,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 20
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 21
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(

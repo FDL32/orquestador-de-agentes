@@ -132,6 +132,11 @@ def _real_topology(tmp_path: Path, flight_id: str):
     (principal / ".agent" / "config").mkdir(parents=True)
     (principal / ".agent" / "hooks").mkdir(parents=True)
     shutil.copy2(HOOK, principal / ".agent" / "hooks" / "guard_model_level.py")
+    (principal / "scripts" / "flight").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "scripts" / "flight" / "tope_carpetas.py",
+        principal / "scripts" / "flight" / "tope_carpetas.py",
+    )
     (principal / ".claude" / "settings.json").write_text(
         json.dumps(SETTINGS), encoding="utf-8"
     )
@@ -168,6 +173,11 @@ def _real_topology(tmp_path: Path, flight_id: str):
     )
     (worktree / ".agent" / "hooks").mkdir(parents=True)
     shutil.copy2(HOOK, worktree / ".agent" / "hooks" / "guard_model_level.py")
+    (worktree / "scripts" / "flight").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "scripts" / "flight" / "tope_carpetas.py",
+        worktree / "scripts" / "flight" / "tope_carpetas.py",
+    )
     return principal, worktree, destination
 
 
@@ -376,6 +386,11 @@ def _real_cell_fixture(tmp_path: Path, *, registered: bool = False):
     (tree / ".agent" / "config").mkdir(parents=True)
     (tree / ".agent" / "hooks").mkdir(parents=True)
     shutil.copy2(HOOK, tree / ".agent" / "hooks" / "guard_model_level.py")
+    (tree / "scripts" / "flight").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        ROOT / "scripts" / "flight" / "tope_carpetas.py",
+        tree / "scripts" / "flight" / "tope_carpetas.py",
+    )
     shutil.copy2(AGENTS, tree / ".agent" / "config" / "agents.json")
     (tree / ".claude" / "settings.json").write_text(
         json.dumps(SETTINGS), encoding="utf-8"
@@ -595,7 +610,7 @@ def test_real_im_builder_and_lens_accept_from_registered_worktree(tmp_path):
 def test_registered_worktree_row_supplies_cell_but_not_header_post(tmp_path):
     """The active row supplies IM identity while the header keeps the post."""
     tree, flight = _real_cell_fixture(tmp_path, registered=True)
-    (tree / "scripts" / "flight").mkdir(parents=True)
+    (tree / "scripts" / "flight").mkdir(parents=True, exist_ok=True)
     shutil.copy2(
         ROOT / "scripts" / "flight" / "registry_ops.py",
         tree / "scripts" / "flight" / "registry_ops.py",
@@ -816,9 +831,17 @@ def test_real_lens_staircase_allows_first_two_families(
             not in first_two_models
         )
         expected = 2
-    flight = tmp_path / "flight"
-    flight.mkdir()
-    (flight / "flight_roster.json").write_text("{}", encoding="utf-8")
+    tree, flight = _real_cell_fixture(tmp_path)
+    for relative in (
+        Path("scripts/flight/registry_ops.py"),
+        Path("scripts/flight/resolver_asignacion.py"),
+        Path("scripts/flight/check_cell_conformance.py"),
+        Path("scripts/check_loop_execution.py"),
+        Path("scripts/flight/tope_carpetas.py"),
+    ):
+        destination = tree / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, destination)
     payload = {
         "tool_name": LAUNCH,
         "tool_input": {
@@ -828,9 +851,9 @@ def test_real_lens_staircase_allows_first_two_families(
     }
     result = _run(
         payload,
-        ROOT,
+        tree,
         LAUNCH,
-        env={**os.environ, "FLIGHT_DIR": str(flight)},
+        env=_real_env(flight),
     )
     assert result.returncode == expected, result.stderr
 
@@ -851,6 +874,7 @@ def test_real_lens_staircase_rejects_model_after_inverted_front(tmp_path):
         Path("scripts/flight/resolver_asignacion.py"),
         Path("scripts/flight/check_cell_conformance.py"),
         Path("scripts/check_loop_execution.py"),
+        Path("scripts/flight/tope_carpetas.py"),
     ):
         destination = tree / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -903,9 +927,17 @@ def test_all_real_posts_are_explicitly_reviewer_or_non_reviewer():
 
 
 def test_real_lens_rejects_none_author_sentinel(tmp_path):
-    flight = tmp_path / "flight"
-    flight.mkdir()
-    (flight / "flight_roster.json").write_text("{}", encoding="utf-8")
+    tree, flight = _real_cell_fixture(tmp_path)
+    for relative in (
+        Path("scripts/flight/registry_ops.py"),
+        Path("scripts/flight/resolver_asignacion.py"),
+        Path("scripts/flight/check_cell_conformance.py"),
+        Path("scripts/check_loop_execution.py"),
+        Path("scripts/flight/tope_carpetas.py"),
+    ):
+        destination = tree / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, destination)
     payload = {
         "tool_name": LAUNCH,
         "tool_input": {
@@ -918,9 +950,9 @@ def test_real_lens_rejects_none_author_sentinel(tmp_path):
     }
     result = _run(
         payload,
-        ROOT,
+        tree,
         LAUNCH,
-        env={**os.environ, "FLIGHT_DIR": str(flight)},
+        env=_real_env(flight),
     )
     assert result.returncode == 2
     assert "familia de autor no verificable" in result.stdout + result.stderr
@@ -957,12 +989,20 @@ def test_unresolvable_model_family_is_fail_closed(tmp_path):
 
 
 def test_rejection_command_round_trip_writes_accepted_receipt(tmp_path):
-    flight = tmp_path / "flight"
-    flight.mkdir()
-    (flight / "flight_roster.json").write_text("{}", encoding="utf-8")
+    tree, flight = _real_cell_fixture(tmp_path)
+    for relative in (
+        Path("scripts/flight/registry_ops.py"),
+        Path("scripts/flight/resolver_asignacion.py"),
+        Path("scripts/flight/check_cell_conformance.py"),
+        Path("scripts/check_loop_execution.py"),
+        Path("scripts/flight/tope_carpetas.py"),
+    ):
+        destination = tree / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, destination)
     evidence = tmp_path / "probe.txt"
     evidence.write_text("real probe evidence", encoding="utf-8")
-    env = {**os.environ, "FLIGHT_DIR": str(flight)}
+    env = _real_env(flight)
     payload = {
         "tool_name": LAUNCH,
         "tool_input": {
@@ -973,7 +1013,7 @@ def test_rejection_command_round_trip_writes_accepted_receipt(tmp_path):
             },
         },
     }
-    rejected = _run(payload, ROOT, LAUNCH, env=env)
+    rejected = _run(payload, tree, LAUNCH, env=env)
     assert rejected.returncode == 2
     prefix = "Produce el recibo con: "
     command = next(
@@ -996,13 +1036,13 @@ def test_rejection_command_round_trip_writes_accepted_receipt(tmp_path):
         capture_output=True,
     )
     assert recipe.returncode == 0, recipe.stderr
-    accepted = _run(payload, ROOT, LAUNCH, env=env)
+    accepted = _run(payload, tree, LAUNCH, env=env)
     assert accepted.returncode == 0, accepted.stderr
     receipt_path = flight / "reserve-receipts.jsonl"
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     receipt["hora"] = "2020-01-01T00:00:00Z"
     receipt_path.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
-    expired = _run(payload, ROOT, LAUNCH, env=env)
+    expired = _run(payload, tree, LAUNCH, env=env)
     assert expired.returncode == 2
 
 
@@ -1010,7 +1050,7 @@ def test_rejection_command_round_trip_without_flight_dir(tmp_path):
     _principal, worktree, _flight_destination = _real_topology(tmp_path, "no-env")
     (worktree / ".agent" / "config").mkdir(parents=True)
     shutil.copy2(AGENTS, worktree / ".agent" / "config" / "agents.json")
-    (worktree / "scripts" / "flight").mkdir(parents=True)
+    (worktree / "scripts" / "flight").mkdir(parents=True, exist_ok=True)
     shutil.copy2(
         ROOT / "scripts" / "flight" / "resolver_asignacion.py",
         worktree / "scripts" / "flight" / "resolver_asignacion.py",
