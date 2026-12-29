@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const CELL_HEADER_RE = /^CELDA\s+puesto=(lentes_p34|lente_de_cierre|im\.v1|bucle_retro)\s/m;
+const CELL_HEADER_RE = /^CELDA\s+puesto=(lentes_p34|lente_de_cierre|im\.v1|bucle_retro|bucle_consulta)\s/m;
 const READ_TOOLS = new Set(["read", "glob", "grep", "list"]);
 
 // Before: receive a filesystem error. During: identify only missing-path errors. After: report the result.

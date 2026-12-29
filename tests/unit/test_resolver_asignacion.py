@@ -87,6 +87,32 @@ def panel_con_sonnet_200b(document):
     return result
 
 
+def test_229x_x09_panel_y_codigo():
+    """Before: the real declaration and resolver module are loaded.
+    During: compares consultation order and assignment contents.
+    After: the no-order post is last in both public sequences and analysis has one candidate.
+    """
+    module = _load_module()
+    gancho = _load_module_from(
+        MODULE_PATH.parents[2] / ".agent" / "hooks" / "guard_model_level.py",
+        "guard_model_level_229x",
+    )
+    document, _ = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    assignments = document["asignaciones"]
+    assert module.PUESTOS_SIN_ORDEN == {gancho.PUESTO_CONSULTA}, (  # noqa: SIM300
+        "x-09: unexpected no-order posts"
+    )
+    assert module.PUESTOS[-1] == gancho.PUESTO_CONSULTA, (
+        "x-09: consultation post is not last in PUESTOS"
+    )
+    assert tuple(assignments)[-1] == gancho.PUESTO_CONSULTA, (
+        "x-09: consultation post is not last in assignments"
+    )
+    assert len(assignments["analisis"]["candidatos"]) == 1, (
+        "x-09: analysis candidate count changed"
+    )
+
+
 def test_200b_g01_linea_identifica_modelo_sin_contar_versiones():
     """Before: hay variantes de Sonnet y Opus en formato de transporte.
     During: se comparan por linea canonica, no por texto completo.

@@ -43,7 +43,10 @@ PUESTOS = (
     "lente_de_cierre",
     "bucle_retro",
     "analisis",
+    "bucle_consulta",
 )
+# Sus candidatos valen todos por igual: el primero no es preferente.
+PUESTOS_SIN_ORDEN = frozenset({"bucle_consulta"})
 CLAVES_NO_DERIVADAS = {
     "role_models.REVISOR": "mimo lo fija test_agents_json_model_levels y role_mapping.revisor lo ata (test_loop_registry_coherence) y luna chocaria con check_role_models_distinct",
     "role_models.MANAGER": "null por contrato 098b / sin puesto equivalente",
@@ -596,6 +599,30 @@ def _candidate_skip_reason(data, candidate, info, excluded, allowed, cuenta, exh
     ):
         return "cuenta"
     return None
+
+
+def candidatos_elegibles(asignaciones, puesto, backend_keys):
+    """Before: recibe declaración y registro cargados.
+    During: aplica a cada candidato los filtros de ``resolve``, sin preferencia.
+    After: devuelve la información de todos los candidatos elegibles.
+    """
+    data = asignaciones.get(_canonical_post(puesto))
+    if not isinstance(data, dict):
+        return []
+    result = []
+    for candidate in data["candidatos"]:
+        order = candidate.get("orden")
+        if not isinstance(order, dict) or not order.get("messageId"):
+            continue
+        info = candidate_info(candidate, backend_keys)
+        if (
+            _candidate_skip_reason(
+                data, candidate, info, set(), data["nivel"], None, set()
+            )
+            is None
+        ):
+            result.append(info)
+    return result
 
 
 def _build_pool(data, backend_keys, selected, excluded, allowed, cuenta, exhausted):

@@ -41,7 +41,19 @@ CELL_HEADER_RE = re.compile(
     r"(?m)^CELDA\s+puesto=(?P<puesto>[^\s]+)\s+"
     r"familia_autor=(?P<familia>[^\s]+)"
     r"(?:\s+celda=(?P<celda>im|tr))?"
-    r"(?:\s+revisor=(?P<revisor>[^\s]+))?\s*$"
+    r"(?:\s+revisor=(?P<revisor>[^\s]+))?"
+    r"(?:\s+autor=(?P<autor>[^\s]+))?"
+    r"(?:\s+orden=(?P<orden>[^\s]+))?\s*$"
+)
+PUESTO_CONSULTA = "bucle_consulta"
+CONSULTA_LINE_RE = re.compile(rf"(?m)^\s*CELDA\s+puesto={PUESTO_CONSULTA}\b")
+CONSULTA_HEADER = (
+    f"CELDA puesto={PUESTO_CONSULTA} familia_autor=<familia> "
+    "[autor=<modelo>] orden=<messageId del usuario>"
+)
+CONSULTA_HINT = (
+    " Si es un bucle de consulta que ha pedido el usuario, usa la cabecera "
+    f'"{CONSULTA_HEADER}".'
 )
 VALID_RECEIPT_REASONS = {"sin_cupo", "caida", "gate", "familia_autor"}
 RECEIPT_EXPIRY_SECONDS = 7200
@@ -60,6 +72,7 @@ REVIEWER_POSTS_REQUIRING_AUTHOR = {
     "lentes_p34",
     "lente_de_cierre",
     "bucle_retro",
+    PUESTO_CONSULTA,
 }
 NON_REVIEWER_POSTS = {
     "co",
@@ -312,7 +325,7 @@ def _reject_cell(
     message = (
         f"nivel-no-autorizado: {reason}. {instruction}\n"
         "Nota: --rc es el rc de la verificacion del candidato que autorizas, "
-        "no del candidato que fallo."
+        "no del candidato que fallo." + CONSULTA_HINT
     )
     print(json.dumps({"additionalContext": message}))
     print(message, file=sys.stderr)
@@ -488,6 +501,32 @@ def _header(tool_name: str, tool_input: object) -> tuple[str, str, str | None] |
                 match.group("celda"),
             )
     return None
+
+
+def _consulta_fields(tool_name: str, tool_input: object):
+    """Before: recibe la entrada de una herramienta.
+    During: busca la cabecera de consulta en los mismos campos y orden que ``_header``.
+    After: devuelve (autor, orden) si la primera cabecera valida es de consulta;
+    ``None`` si la herramienta no tiene campos de texto, no hay ninguna linea de
+    consulta o la primera cabecera valida es de otro puesto; ``False`` si hay una
+    linea de consulta y ninguna cabecera valida.
+    """
+    fields = {
+        "mcp__t3-code__delegate_task": ("task", "title"),
+        "mcp__t3-code__t3_thread_launch": ("message", "title"),
+    }.get(tool_name)
+    if fields is None or not isinstance(tool_input, dict):
+        return None
+    texts = [tool_input.get(f) for f in fields if isinstance(tool_input.get(f), str)]
+    if not any(CONSULTA_LINE_RE.search(text) for text in texts):
+        return None
+    for text in texts:
+        match = CELL_HEADER_RE.search(text)
+        if match:
+            if match.group("puesto") != PUESTO_CONSULTA:
+                return None
+            return match.group("autor"), match.group("orden")
+    return False
 
 
 def _header_reviewer(tool_name: str, tool_input: object) -> str | None:
@@ -772,6 +811,7 @@ def _reject_cell_outside_ladder(
         f"escalera de {puesto}. Modelos admitidos: {admitted}. "
         "No existe una via de excepcion sancionada para modelos fuera de la "
         "escalera; la desviacion exige decision y cambio de configuracion."
+        + CONSULTA_HINT
     )
     print(json.dumps({"additionalContext": message}))
     print(message, file=sys.stderr)
@@ -854,6 +894,85 @@ def _eligible_lens_specs(
         return panels[0]
     tr_models = {item["info"]["model"] for item in panels[1]}
     return [item for item in panels[0] if item["info"]["model"] in tr_models]
+
+
+def _load_flight_module(root: Path, name: str):
+    """Before: recibe la raiz del motor y el nombre de un modulo de vuelo.
+    During: carga el modulo desde la raiz dada o desde ``AGENT_MOTOR_ROOT``.
+    After: devuelve el modulo cargado o lanza ``ImportError`` si falta.
+    """
+    path = root / "scripts" / "flight" / f"{name}.py"
+    canonical_root = os.environ.get("AGENT_MOTOR_ROOT")
+    if canonical_root and not path.is_file():
+        path = Path(canonical_root) / "scripts" / "flight" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"guard_consulta_{name}", path)
+    if not path.is_file() or not spec or not spec.loader:
+        raise ImportError(f"{name} ausente")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _consulta_gate(
+    root: Path,
+    author_family: str,
+    fields: tuple[str | None, str | None],
+    model: str,
+    backend_keys: dict,
+    assignments: dict,
+) -> int | None:
+    """Before: recibe una cabecera de consulta bien formada.
+    During: comprueba familia, orden, candidato elegible, autor, relación y mensaje.
+    After: devuelve ``None`` si pasa o 2 tras rechazar sin abrir un recibo.
+    """
+
+    def reject(reason: str) -> int:
+        """Before: recibe un motivo de rechazo.
+        During: añade la cabecera correcta al motivo.
+        After: rechaza con código 2 sin crear un recibo.
+        """
+        return _reject_cell_without_receipt(
+            f"{reason}; cabecera: {CONSULTA_HEADER}", PUESTO_CONSULTA, model
+        )
+
+    author_model, order_id = fields
+    known = _known_families(root, backend_keys)
+    if author_family.casefold() not in known:
+        return reject("familia de autor no verificable")
+    if not order_id:
+        return reject("falta orden=, el messageId del mensaje del usuario que lo pide")
+    resolver = _load_flight_module(root, "resolver_asignacion")
+    eligible = resolver.candidatos_elegibles(assignments, PUESTO_CONSULTA, backend_keys)
+    info = next((item for item in eligible if item["model"] == model), None)
+    if info is None:
+        names = ", ".join(dict.fromkeys(i["model"] for i in eligible)) or "ninguno"
+        return reject(f"modelo no declarado; admitidos: {names}")
+    if author_model:
+        declared = _semantic_family(root, backend_keys, author_model, None)
+        if declared is None or declared != author_family.casefold():
+            return reject(f"autor={author_model} no es un modelo de {author_family}")
+    relation = (
+        resolver.relacion_modelos(
+            (author_family, author_model), (info["familia"], model)
+        )
+        if author_model
+        else "distinto"
+        if info["familia"].casefold() != author_family.casefold()
+        else "familia"
+    )
+    if relation != "distinto":
+        return reject(
+            "es de la familia del autor: declara autor=<modelo que lo escribio>"
+            if relation == "familia"
+            else f"es el mismo modelo que el autor {author_model} o no se puede distinguir"
+        )
+    decision = _load_flight_module(root, "user_msgs").validate_user_message_id(order_id)
+    if not decision.valid:
+        return reject(
+            f"orden={order_id} no es un mensaje del usuario ({decision.code})"
+        )
+    return None
 
 
 def _known_families(root: Path, backend_keys: dict) -> set[str]:
@@ -1092,14 +1211,18 @@ def worst_level(entries: list[dict]) -> str | None:
     return max(levels, key=LEVEL_ORDER.get) if levels else None
 
 
-def table_authorizes(asignaciones: dict, entry_codes: set[str]) -> bool:
+def table_authorizes(
+    asignaciones: dict, entry_codes: set[str], puesto_pedido: str | None = None
+) -> bool:
     """Check for a candidate linked to a matching entry by its own UUID36.
 
-    Before: receive assignments and the active registry codes for one model.
-    During: inspect both candidate code fields and require an ordered UUID36.
+    Before: receive assignments, the active registry codes for one model, and the requested post or ``None``.
+    During: inspect all posts and require an ordered UUID36, skipping ``bucle_consulta`` unless that post was requested.
     After: return true only for a valid table authorization.
     """
-    for puesto in asignaciones.values():
+    for nombre, puesto in asignaciones.items():
+        if nombre == PUESTO_CONSULTA and puesto_pedido != PUESTO_CONSULTA:
+            continue
         if not isinstance(puesto, dict):
             continue
         candidates = puesto.get("candidatos", [])
@@ -1277,6 +1400,13 @@ def _main_impl() -> int:  # noqa: C901
     tool_input = payload.get("tool_input")
     header = _header(tool_name, tool_input)
     header_reviewer = _header_reviewer(tool_name, tool_input)
+    consulta = _consulta_fields(tool_name, tool_input)
+    if consulta is False and flight is not None:
+        return _reject_cell_without_receipt(
+            f"cabecera de consulta mal formada; usa: {CONSULTA_HEADER}",
+            PUESTO_CONSULTA,
+            "sin comprobar",
+        )
     is_cell = False
     if flight is not None and tool_name == "mcp__t3-code__t3_thread_launch":
         is_cell = True
@@ -1377,21 +1507,41 @@ def _main_impl() -> int:  # noqa: C901
     if cell_identity is not None:
         puesto, _author_family, _celda = cell_identity
         try:
-            cell_result = _cell_gate(
-                registry_root,
-                flight,
-                header,
-                cell_identity,
-                target,
-                model,
-                backend_keys,
-                asignaciones,
-                author_model=cell_author_model,
-                reviewer_family=cell_reviewer_family,
-                reviewer_model=cell_reviewer_model,
-                header_reviewer=header_reviewer,
-            )
+            if puesto == PUESTO_CONSULTA:
+                if not isinstance(consulta, tuple) or len(consulta) != 2:
+                    return _reject_cell_without_receipt(
+                        f"cabecera de consulta mal formada; usa: {CONSULTA_HEADER}",
+                        PUESTO_CONSULTA,
+                        model,
+                    )
+                cell_result = _consulta_gate(
+                    registry_root,
+                    header[1],
+                    consulta,
+                    model,
+                    backend_keys,
+                    asignaciones,
+                )
+            else:
+                cell_result = _cell_gate(
+                    registry_root,
+                    flight,
+                    header,
+                    cell_identity,
+                    target,
+                    model,
+                    backend_keys,
+                    asignaciones,
+                    author_model=cell_author_model,
+                    reviewer_family=cell_reviewer_family,
+                    reviewer_model=cell_reviewer_model,
+                    header_reviewer=header_reviewer,
+                )
         except Exception as exc:
+            if puesto == PUESTO_CONSULTA:
+                return _reject_cell_without_receipt(
+                    f"verificacion de consulta fallo: {exc}", puesto, model
+                )
             return _reject_cell(
                 f"verificacion de celda fallo: {exc}",
                 puesto,
@@ -1405,7 +1555,9 @@ def _main_impl() -> int:  # noqa: C901
     if flight is None and not entries:
         return _reject("modelo-no-registrado")
     entry_codes = {code for code, entry in backend_keys.items() if entry in entries}
-    authorized = table_authorizes(asignaciones, entry_codes)
+    authorized = table_authorizes(
+        asignaciones, entry_codes, cell_identity[0] if cell_identity else None
+    )
     if family(model) in STRICT_FAMILIES:
         level = worst_level(entries)
         if level not in {"base", "medio"} and not authorized:

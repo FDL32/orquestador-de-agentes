@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=6177735bf8bc60d3 -->
+<!-- ASIGNACIONES:BEGIN sha=447a070a5ac3a201 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
@@ -58,7 +58,8 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>qwen nan/qwen4-35b-a3b>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>+10
 - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>+2
 - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
-- analisis[alto]:claude:claudeAgent/claude-fable-5-2>codex gpt-6.2-astra>gemini gemini-4-hydrogen-medium>gemini gemini-4-carbon>+2
+- analisis[alto]:claude:claudeAgent/claude-fable-5-2
+- bucle_consulta[alto]:6 sin orden, en agents.json
 cambio:edita candidatos;render_asignaciones.py --apply. +k:reservas en agents.json.
 no derivados:role_models/role_assignments reservados.
 <!-- ASIGNACIONES:END -->
@@ -133,6 +134,36 @@ Una lente de la familia del revisor lleva en la cabecera el modelo que revisa de
 verdad, por ejemplo `CELDA puesto=lentes_p34 familia_autor=codex celda=im
 revisor=claude-opus-5-6`. `revisor=` solo endurece: se suma al revisor de la
 celda registrada y nunca lo sustituye. Las demas lentes no lo necesitan.
+
+### 4.3 Bucle de consulta pedido por el usuario
+
+Cuando el usuario pide la opinion de uno o varios modelos concretos, la lectura va con el puesto
+`bucle_consulta`. No es una lente de ticket ni un analisis. La primera linea del encargo es:
+
+    CELDA puesto=bucle_consulta familia_autor=<familia de quien escribio> autor=<modelo que lo escribio> orden=<messageId del usuario>
+
+`autor=` va antes que `orden=`. Si hay varias cabeceras validas, manda la primera. Dentro de un vuelo, una linea que
+empieza por `CELDA puesto=bucle_consulta` y esta mal escrita se rechaza si no hay ninguna cabecera valida; no cuenta
+como si faltara. Fuera de vuelo la cabecera no se mira. El guard (`_consulta_gate`) deja pasar si se cumple todo:
+
+1. `familia_autor` es una familia conocida. Se declara siempre; `ninguna` no vale.
+2. El modelo es uno de los candidatos de `asignaciones.bucle_consulta`. Valen todos por igual, en cualquier
+   orden y sin recibo; ningun recibo abre este puesto a otro modelo.
+3. El lector no es el autor. De otra familia, pasa. De la misma, solo si `autor=` nombra un modelo registrado de
+   esa familia y es de otra linea: Fable puede leer a Opus. Solo Claude tiene lineas declaradas, asi que dos modelos
+   de Codex, o dos de Gemini, cuentan como el mismo.
+4. `orden=` es el messageId de un mensaje del usuario. Se busca en la base de T3, en solo lectura; si no
+   existe, no es del usuario o la base no se puede leer, se rechaza.
+
+El permiso no sale de aqui, con un hueco. Declarados solo en `bucle_consulta`, los modelos de pago y los de familia
+estricta (nan, opencode, opencode-go) de nivel alto o premium no pasan con otro puesto, sin cabecera ni fuera de
+vuelo. Los demas si: hoy, Astra (codex) y DeepSeek flash de opencode-go (nivel medio) pasan fuera de vuelo, y
+tambien sin cabecera si los lanza con `delegate_task` una sesion sin alta en el vuelo, como la coordinadora. En
+opencode, la sesion solo lee y crea su informe, como las lentes.
+
+Lo que el control no ve: que dice el mensaje citado, solo que existe y es del usuario; si el autor declarado es el
+verdadero; si las opiniones son de laboratorios distintos; y que Codex, Gemini y Claude no escriban, porque el limite
+de solo lectura es de opencode. La lectura no vale como lente de ticket.
 
 ## 5. Riesgos y limites
 - Un selector demasiado flexible esconde cambios: el plan resuelto se imprime y se guarda en el ledger del vuelo con su hash.

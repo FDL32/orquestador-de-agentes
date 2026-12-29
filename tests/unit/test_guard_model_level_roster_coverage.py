@@ -104,23 +104,57 @@ def _declared_model(puesto: str) -> str:
 def test_roster_candidates_all_pass_real_hook(tmp_path):
     config = json.loads(AGENTS.read_text(encoding="utf-8"))
     backend_keys = config["ensemble_registry"]["backend_keys"]
+    state = tmp_path / "toy.sqlite"
+    _229x_store(state)
     results = []
-    for puesto in config["asignaciones"].values():
-        for candidate in puesto["candidatos"]:
+    rejected_paid = []
+    for puesto, data in config["asignaciones"].items():
+        for candidate in data["candidatos"]:
             tool_name, payload = _candidate_payload(candidate, backend_keys)
             result = _run(
                 payload,
                 ROOT,
                 tool_name,
-                env={**os.environ, "FLIGHT_DIR": str(tmp_path / "no-existe")},
+                env={
+                    **os.environ,
+                    "FLIGHT_DIR": str(tmp_path / "no-existe"),
+                    "T3_STATE_DB": str(state),
+                },
             )
-            results.append((candidate, result))
+            results.append((puesto, candidate, result))
+            if _229x_solo_consulta_de_pago(candidate, config):
+                rejected_paid.append((candidate, result))
+    assert all(
+        result.returncode == 2
+        and "acceso-externo-pago" in result.stdout + result.stderr
+        for _candidate, result in rejected_paid
+    ), "x-08 sin cabecera: rc/stderr=" + repr(rejected_paid)
     rejected = [
         (candidate, result.returncode, result.stdout, result.stderr)
-        for candidate, result in results
-        if result.returncode != 0
+        for _puesto, candidate, result in results
+        if result.returncode != 0 and not _229x_solo_consulta_de_pago(candidate, config)
     ]
     assert rejected == []
+
+
+def _229x_solo_consulta_de_pago(candidato, config):
+    """Before: candidato and config come from the panel.
+    During: checks active external payment entries and whether another post declares the key.
+    After: returns true only for a paid candidate declared solely by consultation.
+    """
+    key = candidato.get("backend_key") or candidato.get("registro_backend_key")
+    entry = config["ensemble_registry"]["backend_keys"].get(key, {})
+    if entry.get("status") != "active" or entry.get("acceso") != "externo_pago":
+        return False
+    declarations = [
+        name
+        for name, data in config["asignaciones"].items()
+        if any(
+            (item.get("backend_key") or item.get("registro_backend_key")) == key
+            for item in data.get("candidatos", [])
+        )
+    ]
+    return declarations == ["bucle_consulta"]
 
 
 def _real_topology(tmp_path: Path, flight_id: str):
@@ -486,6 +520,677 @@ def _real_env(flight: Path) -> dict:
         "AGENT_MOTOR_ROOT": str(ROOT),
         "PYTHONPATH": str(ROOT),
     }
+
+
+_USUARIO_229X = "11111111-2222-3333-4444-555555555555"
+_AGENTE_229X = "22222222-2222-2222-2222-222222222222"
+_INEXISTENTE_229X = "33333333-3333-3333-3333-333333333333"
+
+
+def _229x_store(path: Path) -> None:
+    """Before: path identifies a temporary T3 SQLite store.
+    During: creates the projection schema, one thread, and user and agent messages.
+    After: leaves a store suitable for validate_user_message_id.
+    """
+    import sqlite3
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT, thread_id TEXT, created_at TEXT,
+                updated_at TEXT, streaming INTEGER, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT
+            );
+            """
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+            ("mcp:229x", "2026-12-27T10:00:00.000Z", "2026-12-27T10:00:00.000Z", None),
+        )
+        connection.executemany(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    _USUARIO_229X,
+                    "mcp:229x",
+                    "2026-12-27T10:01:00.000Z",
+                    "2026-12-27T10:01:00.000Z",
+                    0,
+                    json.dumps(
+                        {"createdBy": "user", "creationSource": "web", "text": "orden"}
+                    ),
+                ),
+                (
+                    _AGENTE_229X,
+                    "mcp:229x",
+                    "2026-12-27T10:02:00.000Z",
+                    "2026-12-27T10:02:00.000Z",
+                    0,
+                    json.dumps(
+                        {
+                            "createdBy": "agent",
+                            "creationSource": "mcp",
+                            "text": "respuesta",
+                        }
+                    ),
+                ),
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _229x_mundo(tmp_path: Path):
+    """Before: the real cell fixture is available.
+    During: adds synthetic consultation candidates and a registered undeclared model.
+    After: returns tree, flight, and isolated environment with a toy state database.
+    """
+    tree, flight = _real_cell_fixture(tmp_path)
+    _copy_cell_resolver(tree)
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    registry = config["ensemble_registry"]["backend_keys"]
+    assignments = config["asignaciones"]
+    order = {"messageId": _USUARIO_229X}
+    specs = [
+        (
+            "X229N",
+            "opencode",
+            "qwen",
+            "nan/estricto-229x",
+            "premium",
+            "cuenta_propia",
+            "active",
+            order,
+        ),
+        (
+            "X229P",
+            "antigravity",
+            "gemini",
+            "pago-229x",
+            "medio",
+            "externo_pago",
+            "active",
+            order,
+        ),
+        (
+            "X229W",
+            "codex",
+            "codex",
+            "pendiente-229x",
+            "medio",
+            "cuenta_propia",
+            "active",
+            {"messageId": "PENDIENTE"},
+        ),
+        (
+            "X229I",
+            "codex",
+            "codex",
+            "inactivo-229x",
+            "medio",
+            "cuenta_propia",
+            "archived",
+            order,
+        ),
+    ]
+    for key, backend, family, model, level, access, status, candidate_order in specs:
+        entry = {
+            "backend": backend,
+            "model": model,
+            "status": status,
+            "family": family,
+            "familia": family,
+            "nivel": level,
+            "niveles": [level],
+            "esfuerzo": "medio",
+            "acceso": access,
+        }
+        registry[key] = entry
+        assignments["bucle_consulta"]["candidatos"].append(
+            {
+                "backend_key": key,
+                "orden": candidate_order,
+                "excepcion_nivel": {"messageId": _USUARIO_229X, "hasta": "premium"},
+            }
+        )
+    registry["X229F"] = {
+        **registry["BA282"],
+        "backend": "claude",
+        "family": "claude",
+        "familia": "claude",
+        "model": "claude-fable-5-1",
+        "status": "active",
+    }
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    state = tmp_path / "toy.sqlite"
+    _229x_store(state)
+    return tree, flight, {**_real_env(flight), "T3_STATE_DB": str(state)}
+
+
+def _229x_payload(
+    tool: str, header: str | None, model: str, instance: str = "codex_229x"
+) -> dict:
+    """Before: tool and model identify one dispatch route.
+    During: places a two-line header in task or message and selects the model.
+    After: returns a payload accepted by the process hook.
+    """
+    text = "consulta de prueba" if header is None else header + "\nconsulta de prueba"
+    if tool == LAUNCH:
+        return {
+            "tool_name": tool,
+            "tool_input": {
+                "modelSelection": {"instanceId": instance, "model": model},
+                "message": text,
+            },
+        }
+    return {
+        "tool_name": tool,
+        "tool_input": {
+            "target": {"providerInstanceId": instance, "model": model},
+            "task": text,
+        },
+    }
+
+
+def _229x_cab(
+    puesto: str = "bucle_consulta",
+    familia: str = "claude",
+    autor: str = "claude-opus-5-6",
+    orden: str | None = _USUARIO_229X,
+) -> str:
+    """Before: receives optional consultation header fields.
+    During: emits fields in the canonical order.
+    After: returns one valid or intentionally partial CELDA header.
+    """
+    parts = [f"CELDA puesto={puesto}"]
+    if familia is not None:
+        parts.append(f"familia_autor={familia}")
+    if autor is not None:
+        parts.append(f"autor={autor}")
+    if orden is not None:
+        parts.append(f"orden={orden}")
+    return " ".join(parts)
+
+
+def _229x_model(config: dict, key: str) -> tuple[str, str]:
+    """Before: key names a declared backend entry.
+    During: resolves its model and provider backend from the panel registry.
+    After: returns model and provider instance.
+    """
+    entry = config["ensemble_registry"]["backend_keys"][key]
+    return entry["model"], entry["backend"] + "_229x"
+
+
+@pytest.mark.parametrize("tool", [DELEGATE, LAUNCH], ids=["delegate", "launch"])
+def test_229x_x01_pasa_cualquier_declarado(tmp_path, tool):
+    """Before: the real consultation candidates and a toy user store exist.
+    During: dispatches every declared candidate with a complete consultation header.
+    After: every candidate passes without creating a reserve receipt.
+    """
+    tree, flight = _real_cell_fixture(tmp_path)
+    _copy_cell_resolver(tree)
+    state = tmp_path / "x01.sqlite"
+    _229x_store(state)
+    env = {**_real_env(flight), "T3_STATE_DB": str(state)}
+    config = json.loads(
+        (tree / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    candidates = config["asignaciones"]["bucle_consulta"]["candidatos"]
+    assert len(candidates) >= 2, "x-01: expected at least two consultation candidates"
+    for candidate in candidates:
+        code = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        model, instance = _229x_model(config, code)
+        result = _run(
+            _229x_payload(tool, _229x_cab(orden=_USUARIO_229X), model, instance),
+            tree,
+            tool,
+            env,
+        )
+        assert result.returncode == 0, (
+            f"x-01: rc={result.returncode} stderr={result.stderr}"
+        )
+    for name in (
+        "reserve-receipts.jsonl",
+        "reserve_receipts.jsonl",
+        "registry_changes.jsonl",
+    ):
+        assert not (flight / name).exists(), f"x-01: unexpected receipt {name}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["sin_declarar", "pendiente", "inactivo", "con_recibo"],
+    ids=["sin_declarar", "pendiente", "inactivo", "con_recibo"],
+)
+def test_229x_x02_modelo_no_admitido(tmp_path, case):
+    """Before: a toy panel contains undeclared, pending, and inactive candidates.
+    During: dispatches one invalid candidate, optionally with a current receipt.
+    After: rejects it because the model is not declared as eligible.
+    """
+    tree, flight, env = _229x_mundo(tmp_path)
+    config = json.loads(
+        (tree / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    if case == "sin_declarar":
+        model, instance = "gpt-5.6-luna", "codex_229x"
+    else:
+        key = {"pendiente": "X229W", "inactivo": "X229I", "con_recibo": "X229F"}[case]
+        model, instance = _229x_model(config, key)
+    if case == "con_recibo":
+        receipt = {
+            "puesto": "bucle_consulta",
+            "motivo": "caida",
+            "rc": 0,
+            "hora": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "fallido": [model],
+        }
+        (flight / "reserve-receipts.jsonl").write_text(
+            json.dumps(receipt) + "\n", encoding="utf-8"
+        )
+    result = _run(
+        _229x_payload(DELEGATE, _229x_cab(orden=_USUARIO_229X), model, instance),
+        tree,
+        DELEGATE,
+        env,
+    )
+    text = result.stdout + result.stderr
+    assert result.returncode == 2, (
+        f"x-02: rc={result.returncode} stderr={result.stderr}"
+    )
+    assert "modelo no declarado" in text, (
+        f"x-02: rc={result.returncode} stderr={result.stderr}"
+    )
+    assert "Produce el recibo" not in text, (
+        f"x-02: rc={result.returncode} stderr={result.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "sin_orden",
+        "mal_formada",
+        "inexistente",
+        "de_agente",
+        "base_ausente",
+        "user_msgs_roto",
+        "resolvedor_roto",
+    ],
+    ids=[
+        "sin_orden",
+        "mal_formada",
+        "inexistente",
+        "de_agente",
+        "base_ausente",
+        "user_msgs_roto",
+        "resolvedor_roto",
+    ],
+)
+def test_229x_x03_orden_del_usuario(tmp_path, case):
+    """Before: a valid Fable consultation dispatch and toy store are prepared.
+    During: repeats it with one malformed, missing, foreign, or unreadable order.
+    After: rejects the bad order with its specific verification reason.
+    """
+    tree, _flight, env = _229x_mundo(tmp_path)
+    model = "claude-fable-5-2"
+    good = _229x_payload(DELEGATE, _229x_cab(orden=_USUARIO_229X), model, "claude_229x")
+    first = _run(good, tree, DELEGATE, env)
+    assert first.returncode == 0, f"x-03: rc={first.returncode} stderr={first.stderr}"
+    order = {
+        "sin_orden": None,
+        "mal_formada": "no-es-uuid",
+        "inexistente": _INEXISTENTE_229X,
+        "de_agente": _AGENTE_229X,
+        "base_ausente": _USUARIO_229X,
+        "user_msgs_roto": _USUARIO_229X,
+        "resolvedor_roto": _USUARIO_229X,
+    }[case]
+    bad_env = dict(env)
+    if case == "base_ausente":
+        bad_env["T3_STATE_DB"] = str(tmp_path / "absent.sqlite")
+    if case == "user_msgs_roto":
+        (tree / "scripts" / "flight" / "user_msgs.py").write_text(
+            "raise ImportError('broken user msgs')", encoding="utf-8"
+        )
+    if case == "resolvedor_roto":
+        (tree / "scripts" / "flight" / "resolver_asignacion.py").write_text(
+            "raise ImportError('broken resolver')", encoding="utf-8"
+        )
+    header = _229x_cab(orden=order)
+    if case == "sin_orden":
+        header = _229x_cab(orden=None)
+    result = _run(
+        _229x_payload(DELEGATE, header, model, "claude_229x"), tree, DELEGATE, bad_env
+    )
+    text = result.stdout + result.stderr
+    expected = {
+        "sin_orden": "falta orden=",
+        "mal_formada": "bad-format",
+        "inexistente": "message-missing",
+        "de_agente": "not-user",
+        "base_ausente": "store-error",
+        "user_msgs_roto": "verificacion de consulta fallo",
+        "resolvedor_roto": "verificacion de consulta fallo",
+    }[case]
+    assert result.returncode == 2, (
+        f"x-03: rc={result.returncode} stderr={result.stderr}"
+    )
+    assert expected in text, f"x-03: rc={result.returncode} stderr={result.stderr}"
+    assert "Produce el recibo" not in text, (
+        f"x-03: rc={result.returncode} stderr={result.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "family", ["ninguna", "familia-inventada-229x"], ids=["ninguna", "inventada"]
+)
+def test_229x_x04_autor_siempre(tmp_path, family):
+    """Before: a declared Fable candidate and valid user order exist.
+    During: sends a consultation header with an unknown author family.
+    After: rejects the request as unverifiable.
+    """
+    tree, _flight, env = _229x_mundo(tmp_path)
+    result = _run(
+        _229x_payload(
+            DELEGATE, _229x_cab(familia=family), "claude-fable-5-2", "claude_229x"
+        ),
+        tree,
+        DELEGATE,
+        env,
+    )
+    text = result.stdout + result.stderr
+    assert result.returncode == 2, (
+        f"x-04: rc={result.returncode} stderr={result.stderr}"
+    )
+    assert "familia de autor no verificable" in text, (
+        f"x-04: rc={result.returncode} stderr={result.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "sin_autor",
+        "mismo_modelo",
+        "otra_version",
+        "otra_familia",
+        "sin_registrar",
+        "pase",
+    ],
+    ids=[
+        "sin_autor",
+        "mismo_modelo",
+        "otra_version",
+        "otra_familia",
+        "sin_registrar",
+        "pase",
+    ],
+)
+def test_229x_x05_nadie_se_lee(tmp_path, case):
+    """Before: the Fable reader and toy consultation panel are available.
+    During: varies the declared author family and model relationship.
+    After: rejects self-reading cases and accepts the independent Opus case.
+    """
+    tree, _flight, env = _229x_mundo(tmp_path)
+    values = {
+        "sin_autor": ("claude", None, "es de la familia del autor"),
+        "mismo_modelo": (
+            "claude",
+            "claude-fable-5-2",
+            "es el mismo modelo que el autor",
+        ),
+        "otra_version": (
+            "claude",
+            "claude-fable-5-1",
+            "es el mismo modelo que el autor",
+        ),
+        "otra_familia": ("codex", "claude-opus-5-6", "no es un modelo de codex"),
+        "sin_registrar": ("claude", "claude-opus-9-9", "no es un modelo de claude"),
+        "pase": ("claude", "claude-opus-5-6", None),
+    }
+    family, author, expected = values[case]
+    result = _run(
+        _229x_payload(
+            DELEGATE,
+            _229x_cab(familia=family, autor=author),
+            "claude-fable-5-2",
+            "claude_229x",
+        ),
+        tree,
+        DELEGATE,
+        env,
+    )
+    text = result.stdout + result.stderr
+    wanted_rc = 0 if case == "pase" else 2
+    assert result.returncode == wanted_rc, (
+        f"x-05: rc={result.returncode} stderr={result.stderr}"
+    )
+    if expected:
+        assert expected in text, f"x-05: rc={result.returncode} stderr={result.stderr}"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["orden_delante", "sin_familia", "otro_puesto_delante"],
+    ids=["orden_delante", "sin_familia", "otro_puesto_delante"],
+)
+def test_229x_x06_cabecera_mal_escrita(tmp_path, case):
+    """Before: a flight branch fixture and a valid consultation dispatch exist.
+    During: sends malformed consultation headers or a valid header for another post.
+    After: malformed consultation headers reject while another valid post governs.
+    """
+    _principal, tree, _destination = _real_topology(tmp_path, "vuelo-229x")
+    (tree / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(AGENTS, tree / ".agent" / "config" / "agents.json")
+    state = tmp_path / "x06.sqlite"
+    _229x_store(state)
+    env = {
+        **os.environ,
+        "AGENT_MOTOR_ROOT": str(ROOT),
+        "PYTHONPATH": str(ROOT),
+        "T3_STATE_DB": str(state),
+    }
+    env.pop("FLIGHT_DIR", None)
+    good = _run(
+        _229x_payload(DELEGATE, _229x_cab(), "claude-fable-5-2", "claude_229x"),
+        tree,
+        DELEGATE,
+        env,
+    )
+    assert good.returncode == 0, f"x-06: rc={good.returncode} stderr={good.stderr}"
+    if case == "orden_delante":
+        header = f"CELDA puesto=bucle_consulta familia_autor=claude orden={_USUARIO_229X} autor=claude-opus-5-6"
+        result = _run(
+            _229x_payload(DELEGATE, header, "claude-fable-5-2", "claude_229x"),
+            tree,
+            DELEGATE,
+            env,
+        )
+        text = result.stdout + result.stderr
+        assert result.returncode == 2, (
+            f"x-06: rc={result.returncode} stderr={result.stderr}"
+        )
+        assert "cabecera de consulta mal formada" in text, (
+            f"x-06: rc={result.returncode} stderr={result.stderr}"
+        )
+    elif case == "sin_familia":
+        header = (
+            f"CELDA puesto=bucle_consulta autor=claude-opus-5-6 orden={_USUARIO_229X}"
+        )
+        result = _run(
+            _229x_payload(DELEGATE, header, "claude-fable-5-2", "claude_229x"),
+            tree,
+            DELEGATE,
+            env,
+        )
+        text = result.stdout + result.stderr
+        assert result.returncode == 2, (
+            f"x-06: rc={result.returncode} stderr={result.stderr}"
+        )
+        assert "cabecera de consulta mal formada" in text, (
+            f"x-06: rc={result.returncode} stderr={result.stderr}"
+        )
+    else:
+        malformed = _229x_cab("bucle_consulta", None, "claude-opus-5-6", _USUARIO_229X)
+        first = _run(
+            _229x_payload(
+                DELEGATE,
+                _229x_cab("analisis", "claude", None, None) + "\n" + malformed,
+                "claude-fable-5-2",
+                "claude_229x",
+            ),
+            tree,
+            DELEGATE,
+            env,
+        )
+        assert first.returncode == 0, (
+            f"x-06: rc={first.returncode} stderr={first.stderr}"
+        )
+        config = json.loads(
+            (tree / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+        )
+        candidate = config["asignaciones"]["bucle_consulta"]["candidatos"][1]
+        code = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        entry = config["ensemble_registry"]["backend_keys"][code]
+        second = _run(
+            _229x_payload(
+                DELEGATE,
+                _229x_cab("analisis", "claude", None, None) + "\n" + _229x_cab(),
+                entry["model"],
+                entry["backend"] + "_229x",
+            ),
+            tree,
+            DELEGATE,
+            env,
+        )
+        text = second.stdout + second.stderr
+        assert second.returncode == 2, (
+            f"x-06: rc={second.returncode} stderr={second.stderr}"
+        )
+        assert "no pertenece a la escalera de analisis" in text, (
+            f"x-06: rc={second.returncode} stderr={second.stderr}"
+        )
+
+
+@pytest.mark.parametrize(
+    "puesto",
+    [
+        "co",
+        "co_subagentes",
+        "im.builder",
+        "im.revisor",
+        "tr.revisor",
+        "lentes_p34",
+        "analisis",
+    ],
+    ids=[
+        "co",
+        "co_subagentes",
+        "im.builder",
+        "im.revisor",
+        "tr.revisor",
+        "lentes_p34",
+        "analisis",
+    ],
+)
+def test_229x_x07_los_demas_puestos_igual(tmp_path, puesto):
+    """Before: a synthetic paid model is declared only for consultation.
+    During: dispatches it through another post with and without an order.
+    After: both calls retain the other-post ladder rejection and consultation hint.
+    """
+    tree, _flight, env = _229x_mundo(tmp_path)
+    for order in (_USUARIO_229X, None):
+        header = _229x_cab(puesto, "claude", "claude-opus-5-6", order)
+        result = _run(
+            _229x_payload(DELEGATE, header, "pago-229x", "antigravity_229x"),
+            tree,
+            DELEGATE,
+            env,
+        )
+        text = result.stdout + result.stderr
+        assert result.returncode == 2, (
+            f"x-07: rc={result.returncode} stderr={result.stderr}"
+        )
+        expected = (
+            "modelo no elegible para lentes_p34"
+            if puesto == "lentes_p34"
+            else f"no pertenece a la escalera de {puesto}"
+        )
+        assert expected in text, f"x-07: rc={result.returncode} stderr={result.stderr}"
+        assert "CELDA puesto=bucle_consulta" in text, (
+            f"x-07: rc={result.returncode} stderr={result.stderr}"
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "estricto-con_cabecera",
+        "estricto-sin_cabecera",
+        "estricto-otro_puesto",
+        "estricto-fuera_de_vuelo",
+        "pago-con_cabecera",
+        "pago-sin_cabecera",
+        "pago-otro_puesto",
+        "pago-fuera_de_vuelo",
+    ],
+    ids=[
+        "estricto-con_cabecera",
+        "estricto-sin_cabecera",
+        "estricto-otro_puesto",
+        "estricto-fuera_de_vuelo",
+        "pago-con_cabecera",
+        "pago-sin_cabecera",
+        "pago-otro_puesto",
+        "pago-fuera_de_vuelo",
+    ],
+)
+def test_229x_x08_no_autoriza_fuera(tmp_path, case):
+    """Before: strict and paid synthetic candidates are isolated in consultation.
+    During: dispatches them with missing, foreign, valid, or absent flight context.
+    After: only the complete consultation header authorizes each candidate.
+    """
+    tree, flight, env = _229x_mundo(tmp_path)
+    strict = case.startswith("estricto")
+    model = "nan/estricto-229x" if strict else "pago-229x"
+    instance = "opencode_229x" if strict else "antigravity_229x"
+    mode = case.split("-", 1)[1]
+    header = _229x_cab() if mode == "con_cabecera" else None
+    if mode == "otro_puesto":
+        header = _229x_cab("co")
+        receipt = {
+            "puesto": "co",
+            "motivo": "caida",
+            "rc": 0,
+            "hora": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "fallido": [model],
+        }
+        (flight / "reserve-receipts.jsonl").write_text(
+            json.dumps(receipt) + "\n", encoding="utf-8"
+        )
+    call_env = dict(env)
+    if mode == "fuera_de_vuelo":
+        call_env["FLIGHT_DIR"] = str(tmp_path / "missing-flight")
+    result = _run(
+        _229x_payload(DELEGATE, header, model, instance), tree, DELEGATE, call_env
+    )
+    text = result.stdout + result.stderr
+    if mode == "con_cabecera":
+        assert result.returncode == 0, (
+            f"x-08: rc={result.returncode} stderr={result.stderr}"
+        )
+    else:
+        assert result.returncode == 2, (
+            f"x-08: rc={result.returncode} stderr={result.stderr}"
+        )
+        expected = "nivel no autorizado" if strict else "acceso-externo-pago"
+        assert expected in text, f"x-08: rc={result.returncode} stderr={result.stderr}"
 
 
 def _produce_real_im_alta(tree: Path, flight: Path) -> Path:

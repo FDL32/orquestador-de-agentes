@@ -450,6 +450,10 @@ def test_render_block_counts_hidden_reserves_without_losing_any():
             continue
         post = line[2:].split("[", 1)[0]
         total = len(assignments[post]["candidatos"])
+        if post in resolver.PUESTOS_SIN_ORDEN:
+            expected = f"- {post}[{assignments[post]['nivel']}]:{total} sin orden, en agents.json"
+            assert line == expected, "x-09: no-order post lost its count"
+            continue
         parts = line.split(">")
         if total > visible:
             assert parts[-1] == f"+{total - visible}"
@@ -459,6 +463,42 @@ def test_render_block_counts_hidden_reserves_without_losing_any():
             assert len(parts) == total
             assert not parts[-1].startswith("+")
     assert compacted > 0
+
+
+def test_229x_x09_bloque_sin_orden():
+    """Before: the real panel and render module are available.
+    During: renders the block and runs the productive check command.
+    After: consultation is counted without candidate names and the block stays bounded.
+    """
+    render = _load(RENDER_PATH, "render_229x_no_order")
+    resolver = _resolver()
+    document = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    block = render.render_block(
+        document["asignaciones"], document["ensemble_registry"]["backend_keys"]
+    )
+    data = document["asignaciones"]["bucle_consulta"]
+    line = f"- bucle_consulta[{data['nivel']}]:{len(data['candidatos'])} sin orden, en agents.json"
+    assert line in block.splitlines(), "x-09: consultation count line missing"
+    assert all(
+        candidate["model"] not in line
+        for candidate in data["candidatos"]
+        if "model" in candidate
+    ), "x-09: hidden consultation candidate leaked"
+    assert "bucle_consulta" in resolver.PUESTOS_SIN_ORDEN, (
+        "x-09: resolver no-order set missing consultation"
+    )
+    result = subprocess.run(
+        [sys.executable, str(RENDER_PATH), "--check"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, (
+        f"x-09: rc={result.returncode} stderr={result.stderr}"
+    )
+    assert len(block) <= 2100, "x-09: rendered block exceeds 2100 characters"
 
 
 def test_run_asignaciones_check_wiring_with_fixture(tmp_path, monkeypatch):

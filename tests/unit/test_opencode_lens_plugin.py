@@ -442,7 +442,8 @@ def test_210d_a07_non_lens_headers_do_not_restrict_sessions(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    "puesto", ("lentes_p34", "lente_de_cierre", "im.v1", "bucle_retro")
+    "puesto",
+    ("lentes_p34", "lente_de_cierre", "im.v1", "bucle_retro", "bucle_consulta"),
 )
 def test_210d_a08_all_lens_headers_mark_any_agent(tmp_path: Path, puesto: str) -> None:
     """Before: prepare a session with one canonical lens header.

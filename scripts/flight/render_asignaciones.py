@@ -54,7 +54,10 @@ def _common_refuge(asignaciones, resolver):
 
 
 def render_block(asignaciones, backend_keys):
-    """Before: asignaciones y backends cumplen el contrato. During: compone la vista determinista y resume los puestos alias como alias=canonico. After: devuelve el bloque compacto, con las reservas que exceden MAX_CANDIDATOS_VISIBLES contadas como +k y sin candidatos repetidos para aliases."""
+    """Before: asignaciones y backends cumplen el contrato.
+    During: compone la vista determinista y resume los puestos alias como alias=canonico; un puesto de PUESTOS_SIN_ORDEN se pinta con el numero de sus candidatos, sin nombrarlos.
+    After: devuelve el bloque compacto, con las reservas que exceden MAX_CANDIDATOS_VISIBLES contadas como +k y sin candidatos repetidos para aliases.
+    """
     resolver = _resolver()
     lines = ["**Asignaciones del vuelo**:"]
     common_refuge_data = _common_refuge(asignaciones, resolver)
@@ -68,6 +71,10 @@ def render_block(asignaciones, backend_keys):
             lines.append(f"- {post}={alias_target}")
             continue
         data = asignaciones[post]
+        if post in resolver.PUESTOS_SIN_ORDEN:
+            total = len(data["candidatos"])
+            lines.append(f"- {post}[{data['nivel']}]:{total} sin orden, en agents.json")
+            continue
         candidates = []
         for candidate in data["candidatos"]:
             label = _description(candidate, backend_keys, resolver)
