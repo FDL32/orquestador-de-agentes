@@ -619,3 +619,87 @@ def test_l05_fecha_de_inicio(tmp_path, when, expected):
     assert [(key, level) for key, level, _ in found] == expected_rows, (
         f"l-05 fecha {case_id}: nivel inesperado"
     )
+
+
+@pytest.mark.parametrize(
+    "variante",
+    ["h30", "h50", "fallida", "en_seco", "sin_libro", "vispera"],
+    ids=["h30", "h50", "fallida", "en_seco", "sin_libro", "vispera"],
+)
+def test_480n_n09_el_tick_avisa_si_nadie_poda(tmp_path, variante):
+    """Before: el libro de podas tiene una buena antigua o no existe.
+    During: consulta el tick en la fecha de vigilancia y aplica sus limites.
+    After: avisa solo cuando no hay una poda aplicada y buena en 48 horas.
+    """
+    module = _load_tope()
+    ahora = dt.datetime(2027, 1, 8, 12, tzinfo=dt.timezone.utc)
+    retirada = tmp_path / "retirada.jsonl"
+    retirada.write_text(
+        json.dumps(
+            {
+                "ts": (ahora - dt.timedelta(hours=1)).isoformat(),
+                "aplicado": True,
+                "rc": 0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    podas = tmp_path / "borradores.jsonl"
+    if variante != "sin_libro" and variante != "vispera":
+        filas = [
+            {
+                "ts": (
+                    ahora - dt.timedelta(hours=30 if variante == "h30" else 50)
+                ).isoformat(),
+                "aplicado": True,
+                "rc": 0,
+            }
+        ]
+        if variante in ("fallida", "en_seco"):
+            filas.append(
+                {
+                    "ts": (ahora - dt.timedelta(hours=1)).isoformat(),
+                    "aplicado": variante != "en_seco",
+                    "rc": 1 if variante == "fallida" else 0,
+                }
+            )
+        podas.write_text(
+            "\n".join(json.dumps(fila) for fila in filas) + "\n", encoding="utf-8"
+        )
+    reloj = (
+        ahora
+        if variante != "vispera"
+        else dt.datetime(2027, 1, 7, 23, 59, tzinfo=dt.timezone.utc)
+    )
+    found = module.avisos(tmp_path, reloj, retirada, podas)
+    esperado = (
+        [] if variante in ("h30", "vispera") else [("carpetas-borradores", "AVISO")]
+    )
+    actual = [(clave, nivel) for clave, nivel, _ in found]
+    assert actual == esperado, f"n-09 {variante}: avisos inesperados {actual!r}"
+
+
+def test_480n_n09o_la_orden_escribe_donde_mira_el_tick(tmp_path):
+    """Before: el protocolo contiene la orden diaria de poda.
+    During: localiza la unica linea de aplicacion y extrae su libro.
+    After: la orden incluye flights-root y apunta al mismo libro que el tick.
+    """
+    del tmp_path
+    module = _load_tope()
+    doc = (
+        Path(__file__).resolve().parents[2]
+        / "docs"
+        / "protocol"
+        / "rotacion_disco_vuelo.md"
+    ).read_text(encoding="utf-8")
+    lineas = [
+        linea
+        for linea in doc.splitlines()
+        if 'prune_session_scratch.py" --apply' in linea
+    ]
+    assert len(lineas) == 1, f"n-09o: lineas de orden inesperadas {lineas!r}"
+    linea = lineas[0]
+    assert "--flights-root" in linea, f"n-09o: falta flights-root {linea!r}"
+    libro = linea.split("--libro", 1)[1].strip().split('"', 2)[1].replace("\\", "/")
+    assert libro == module.PODAS.as_posix(), f"n-09o: libro inesperado {libro!r}"

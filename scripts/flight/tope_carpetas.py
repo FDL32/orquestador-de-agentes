@@ -20,6 +20,10 @@ HORAS_URGENTE = 24
 # Desde esta fecha se vigilan las pasadas de la retirada automatica.
 VIGILA_PASADAS_DESDE = "2027-01-05"
 PASADAS = Path("D:/flight_archive/worktrees/barridos.jsonl")
+# Lo mismo para la poda diaria de borradores de sesion.
+HORAS_BORRADORES = 48
+VIGILA_BORRADORES_DESDE = "2027-01-08"
+PODAS = Path("D:/flight_archive/worktrees/borradores.jsonl")
 SIN_TOPE = frozenset({"co", "supervisora"})
 REMEDIO = "retira las de sesiones cerradas: docs/protocol/rotacion_disco_vuelo.md, m-06"
 
@@ -106,7 +110,12 @@ def horas_sin_pasada(libro: Path, ahora: dt.datetime) -> float | None:
     return None
 
 
-def avisos(git_comun: Path, ahora: dt.datetime, libro: Path = PASADAS) -> list:
+def avisos(
+    git_comun: Path,
+    ahora: dt.datetime,
+    libro: Path = PASADAS,
+    podas: Path = PODAS,
+) -> list:
     """Before: ``ahora`` lleva zona horaria.
     During: compara la cuenta y la ultima pasada buena con sus limites.
     After: devuelve hallazgos ``(clave, nivel, texto)`` para el tick; si no hay
@@ -130,4 +139,13 @@ def avisos(git_comun: Path, ahora: dt.datetime, libro: Path = PASADAS) -> list:
                 "mira la tarea «Retirada worktrees del motor» y su registro en D"
             )
             hallazgos.append(("carpetas-retirada", nivel, texto))
+    if ahora.date().isoformat() >= VIGILA_BORRADORES_DESDE:
+        horas = horas_sin_pasada(podas, ahora)
+        if horas is None or horas > HORAS_BORRADORES:
+            cuanto = "nunca" if horas is None else f"hace {horas:.0f} horas"
+            texto = (
+                f"La poda de borradores no acaba bien ({cuanto} la ultima): "
+                "mira la tarea «Poda diaria de borradores» y su registro en D"
+            )
+            hallazgos.append(("carpetas-borradores", "AVISO", texto))
     return hallazgos

@@ -190,6 +190,22 @@ Programa `<python del entorno del vuelo>`; Iniciar en `<repo_motor>`:
 -X utf8 "<repo_motor>\scripts\flight\retire_worktree.py" --sweep --apply --max 10 --minutos-max 40 --log "D:\flight_archive\worktrees\barrido.log" --extra-root "C:\w" --flights-root "<repo_destino>\.agent\runtime\flight"
 ```
 
+**Los borradores de sesion** se podan cada dia con otra tarea, «Poda diaria de borradores»,
+sin modelos: los que llevan `DEFAULT_DAYS` dias sin tocarse, ni ellos ni su conversacion, y
+no son de una sesion en PAUSADA. Alcanza a todas las conversaciones de Claude del equipo,
+tambien las que no son del vuelo. Las conversaciones no se borran. Los borradores se borran
+sin copia: lo que importe se copia antes a los documentos del vuelo.
+
+Si un registro de sesiones o una cuenta no se puede leer, o no hay ninguna conversacion, no
+se borra nada y la pasada acaba con rc 1; tambien si fallan mas de las que se borran. Cada
+pasada deja su linea en `borradores.jsonl`, y el tick avisa si pasan mas de 48 horas sin una
+buena. Mismo programa y misma carpeta de inicio que la orden de arriba; para probarla sin
+borrar, la misma sin `--apply`:
+
+```text
+-X utf8 "<repo_motor>\scripts\prune_session_scratch.py" --apply --flights-root "<repo_destino>\.agent\runtime\flight" --libro "D:\flight_archive\worktrees\borradores.jsonl"
+```
+
 ### m-07 P5, sesiones (TEXTO LITERAL OBLIGATORIO, N3)
 
 Se conserva literalmente el protocolo de cinco puntos:
@@ -233,7 +249,7 @@ archivo fuera de P7. La regla de reutilizacion se refleja en estas herramientas 
 | Sesiones de Claude | 14 dias; cleanupPeriodDays NO se toca | zip o compresion local; nube solo con escaneo de secretos y autorizacion por categoria | tras archivo y export, via P7 | por crear, hija P5 |
 | Logs de Kilo | 7 dias | comprimido | 30 dias | rotate_kilo_logs.py |
 | Reviews, packets, backups y notificaciones | ultimos 20, 20, 10 y 20 | n/a de conteo | resto | prune_runtime_retention.py |
-| Scratch del harness | 14 dias | n/a | despues | prune_session_scratch.py |
+| Scratch del harness | 7 dias | n/a | despues | prune_session_scratch.py |
 | Bases vivas | siempre | n/a | no poda manual; VACUUM INTO pendiente | fuera de alcance |
 
 - prune_git_recoverable.py es un paso MATERIAL dentro del contrato P7: solo tras archivo y hash verificados y con lista aprobada por el usuario con hash; no es una via de eliminacion paralela a P7.
@@ -248,7 +264,7 @@ Frase literal de la clausula: CICLO DE VIDA por familia (SEGUNDA ADENDA 18:42). 
 - scripts/rotate_kilo_logs.py L10-11: locks y excepcion de vuelo activo.
 - scripts/prune_runtime_retention.py L36-40 (exige --dry-run o --apply; nunca borra sin --apply), L78-81 (keep 20/20/10/20).
 - scripts/prune_git_recoverable.py L4-5 (SAFE vs RISKY), L19-20 (sin --confirm-risky borra SOLO SAFE).
-- scripts/prune_session_scratch.py L19 (--dry-run es el defecto), L44 (DEFAULT_DAYS=14).
+- scripts/prune_session_scratch.py (--dry-run es el defecto; DEFAULT_DAYS=7).
 
 ### m-11 LIMITES del archivo (L-1 a L-8)
 
