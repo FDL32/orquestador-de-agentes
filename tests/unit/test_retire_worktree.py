@@ -9,6 +9,7 @@ After: no test touches the real T3 database or any real team worktree.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -2090,6 +2091,289 @@ def test_480d_r02_extra_root_junction_is_not_a_direct_child(tmp_path: Path) -> N
             check=True,
             capture_output=True,
         )
+
+
+def _480j_mundo(tmp_path: Path) -> tuple[Path, list[Path], Path, list[str]]:
+    """Before: ``tmp_path`` is an empty disposable test directory.
+    During: create four settled candidates, an archive, and an empty flight registry.
+    After: return the motor, candidates, archive, and isolated CLI arguments.
+    """
+    motor, t3_root, first, db = _make_repo(tmp_path, name="triaje-a")
+    arboles = [first]
+    arboles.extend(
+        [
+            _add_480c_candidate(motor, t3_root, db, name)
+            for name in ("triaje-b", "triaje-c", "triaje-d")
+        ]
+    )
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [])
+    return motor, arboles, archive, _599e_args(motor, t3_root, db, archive, flights)
+
+
+def _480j_fila(arbol: Path, **cambios: object) -> dict[str, object]:
+    """Before: ``arbol`` is a linked disposable worktree.
+    During: build its approved path, branch, and current HEAD row.
+    After: return that row with any requested test override applied.
+    """
+    fila: dict[str, object] = {
+        "ruta": str(arbol),
+        "rama": arbol.name,
+        "sha": _git(arbol, "rev-parse", "HEAD").stdout.strip(),
+    }
+    fila.update(cambios)
+    return fila
+
+
+def _480j_lista(tmp_path: Path, filas: list[dict[str, object]]) -> list[str]:
+    """Before: ``filas`` contains the rows approved for one pass.
+    During: write UTF-8 JSONL with LF endings and calculate its twelve-character hash.
+    After: return the CLI flags that identify the approved list.
+    """
+    path = tmp_path / "approved.jsonl"
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        for fila in filas:
+            handle.write(json.dumps(fila, sort_keys=True) + "\n")
+    sha12 = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    return ["--lista", str(path), "--huella", sha12]
+
+
+def _480j_quedan(arboles: list[Path]) -> list[int]:
+    """Before: ``arboles`` are the four disposable candidates from one world.
+    During: inspect which original candidate paths still exist.
+    After: return their zero-based indices in original order.
+    """
+    return [indice for indice, arbol in enumerate(arboles) if arbol.exists()]
+
+
+def test_480j_j01_un_listado_por_pasada(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: four eligible candidates are available for a dry-run sweep.
+    During: count Git worktree-list calls made by the complete CLI pass.
+    After: one listing and four dry-run eligibility lines are observed.
+    """
+    _motor, arboles, _archive, args = _480j_mundo(tmp_path)
+    original = retire._run_git
+    listados = 0
+
+    def wrapped(root: Path, *git_args: str) -> subprocess.CompletedProcess[str]:
+        """Before: production is about to execute one Git command.
+        During: count only the worktree-list command and delegate unchanged.
+        After: return the production command result.
+        """
+        nonlocal listados
+        if git_args[:2] == ("worktree", "list"):
+            listados += 1
+        return original(root, *git_args)
+
+    monkeypatch.setattr(retire, "_run_git", wrapped)
+    rc = retire.main(args)
+    out = capsys.readouterr().out
+    assert listados == 1, f"j-01: listados {listados}"
+    assert out.count("ELEGIBLE DRY_RUN") == len(arboles), "j-01: elegibles"
+    assert rc == 0, "j-01: rc"
+
+
+@pytest.mark.parametrize(
+    "caso", ["commit", "sin_rama", "otra_ruta"], ids=["commit", "sin_rama", "otra_ruta"]
+)
+def test_480j_j02_lo_que_cambia_a_mitad_se_conserva(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caso: str,
+) -> None:
+    """Before: four candidates are eligible and the pass will be applied.
+    During: mutate the second candidate immediately after judging the first.
+    After: only the second candidate is conserved and no retirement row names it.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    original = retire.evaluate_candidate
+    juzgadas = 0
+
+    def wrapped(*call_args: object, **call_kwargs: object) -> tuple[bool, str]:
+        """Before: one candidate is entering the production evaluator.
+        During: judge it, then apply the requested mid-pass mutation once.
+        After: return the original evaluator verdict without alteration.
+        """
+        nonlocal juzgadas
+        result = original(*call_args, **call_kwargs)
+        juzgadas += 1
+        if juzgadas == 1:
+            second = arboles[1]
+            if caso == "commit":
+                (second / "midpass.txt").write_text("midpass\n", encoding="utf-8")
+                _git(second, "add", "midpass.txt")
+                _git(second, "commit", "-m", "mid-pass change")
+            elif caso == "sin_rama":
+                _git(second, "checkout", "--detach")
+                (second / "midpass.txt").write_text("midpass\n", encoding="utf-8")
+                _git(second, "add", "midpass.txt")
+                _git(second, "commit", "-m", "mid-pass detached change")
+            else:
+                other = tmp_path / "otra"
+                other.mkdir()
+                other_git = other / ".git"
+                other_git.write_text(
+                    (second / ".git").read_text(encoding="utf-8"), encoding="utf-8"
+                )
+                admin = Path(
+                    _git(second, "rev-parse", "--absolute-git-dir").stdout.strip()
+                )
+                (admin / "gitdir").write_text(str(other_git), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(retire, "evaluate_candidate", wrapped)
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    assert _480j_quedan(arboles) == [1], f"j-02 {caso}: quedan {_480j_quedan(arboles)}"
+    assert all(row.get("worktree") != str(arboles[1]) for row in rows), (
+        f"j-02 {caso}: registro {rows}"
+    )
+    assert any(
+        line.startswith(f"CONSERVADO {arboles[1]}: ") for line in out.splitlines()
+    ), f"j-02 {caso}: salida {out}"
+    assert rc == 0, f"j-02 {caso}: rc {rc}"
+
+
+def test_480j_j03_solo_los_de_la_lista_y_en_su_orden(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: two of four candidates are approved in reverse index order.
+    During: apply the approved-list sweep, including a Windows junction fixture.
+    After: only unapproved trees remain and retirements follow list order.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    outside = tmp_path / "outside-venv"
+    outside_file = outside / "keep.txt"
+    if sys.platform == "win32":
+        outside.mkdir()
+        outside_file.write_text("keep\n", encoding="utf-8")
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(arboles[2] / ".venv"), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+    filas = [_480j_fila(arboles[2]), _480j_fila(arboles[0])]
+    lista_args = _480j_lista(tmp_path, filas)
+    rc = retire.main([*args, "--apply", *lista_args])
+    out = capsys.readouterr().out
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    retirados = [
+        arboles.index(Path(str(row["worktree"])))
+        for row in rows
+        if row.get("status") == "RETIRADO"
+    ]
+    assert _480j_quedan(arboles) == [1, 3], f"j-03: quedan {_480j_quedan(arboles)}"
+    assert retirados == [2, 0], f"j-03: orden {retirados}"
+    assert rc == 0, f"j-03: rc {rc}; salida {out}"
+    if sys.platform == "win32":
+        assert outside_file.read_text(encoding="utf-8") == "keep\n", (
+            "j-03: fuera intacto"
+        )
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["huella_distinta", "sin_huella", "lista_vacia", "huella_sin_lista", "rama_null"],
+    ids=[
+        "huella_distinta",
+        "sin_huella",
+        "lista_vacia",
+        "huella_sin_lista",
+        "rama_null",
+    ],
+)
+def test_480j_j04_sin_lista_buena_no_retira_nada(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caso: str
+) -> None:
+    """Before: four candidates exist and the approved-list input is invalid.
+    During: invoke apply through the CLI for each invalid-list situation.
+    After: rc one is returned, every candidate survives, and no index is made.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    if caso == "huella_distinta":
+        lista_args = _480j_lista(tmp_path, [_480j_fila(arboles[0])])
+        lista_args[-1] = "0" * 12
+    elif caso == "sin_huella":
+        lista_args = _480j_lista(tmp_path, [_480j_fila(arboles[0])])[:-2]
+    elif caso == "lista_vacia":
+        lista_args = _480j_lista(tmp_path, [])
+    elif caso == "huella_sin_lista":
+        lista_args = ["--huella", "0" * 12]
+    else:
+        lista_args = _480j_lista(tmp_path, [_480j_fila(arboles[0], rama=None)])
+    rc = retire.main([*args, "--apply", *lista_args])
+    out = capsys.readouterr().out
+    assert _480j_quedan(arboles) == [0, 1, 2, 3], (
+        f"j-04 {caso}: quedan {_480j_quedan(arboles)}"
+    )
+    assert rc == 1, f"j-04 {caso}: rc {rc}"
+    motivo = (
+        "lista aprobada vacia"
+        if caso == "lista_vacia"
+        else "lista aprobada no legible"
+        if caso == "rama_null"
+        else "la lista no es la aprobada"
+    )
+    assert motivo in out, f"j-04 {caso}: motivo {out}"
+    assert not (archive / "index.jsonl").exists(), f"j-04 {caso}: indice inesperado"
+
+
+@pytest.mark.parametrize(
+    "caso", ["sha", "rama", "rama_vacia"], ids=["sha", "rama", "rama_vacia"]
+)
+def test_480j_j05_si_ha_cambiado_se_conserva(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caso: str
+) -> None:
+    """Before: one approved candidate has a deliberately changed list identity.
+    During: apply the list and let the current-row comparison run.
+    After: all candidates survive and the approved-list change is reported.
+    """
+    _motor, arboles, _archive, args = _480j_mundo(tmp_path)
+    fila = _480j_fila(arboles[0])
+    if caso == "sha":
+        fila["sha"] = "0" * 40
+    elif caso == "rama":
+        fila["rama"] = "otra-rama"
+    else:
+        _git(arboles[0], "checkout", "--detach")
+        fila["rama"] = ""
+        fila["sha"] = _git(arboles[0], "rev-parse", "HEAD").stdout.strip()
+    lista_args = _480j_lista(tmp_path, [fila])
+    rc = retire.main([*args, "--apply", *lista_args])
+    out = capsys.readouterr().out
+    assert _480j_quedan(arboles) == [0, 1, 2, 3], (
+        f"j-05 {caso}: quedan {_480j_quedan(arboles)}"
+    )
+    assert rc == 0, f"j-05 {caso}: rc {rc}"
+    assert "ha cambiado desde la lista aprobada" in out, f"j-05 {caso}: salida {out}"
+
+
+def test_480j_j06_el_no_registrado_se_nombra_y_no_frena(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the approved list names one missing path and one real candidate.
+    During: apply the list through the complete retirement CLI.
+    After: the missing path is named and the real candidate is retired.
+    """
+    _motor, arboles, archive, args = _480j_mundo(tmp_path)
+    missing = tmp_path / "triaje-z"
+    filas = [
+        {"ruta": str(missing), "rama": "triaje-z", "sha": "0" * 40},
+        _480j_fila(arboles[0]),
+    ]
+    lista_args = _480j_lista(tmp_path, filas)
+    rc = retire.main([*args, "--apply", *lista_args])
+    out = capsys.readouterr().out
+    assert _480j_quedan(arboles) == [1, 2, 3], f"j-06: quedan {_480j_quedan(arboles)}"
+    assert f"NO REGISTRADO {missing}" in out, f"j-06: no registrado {out}"
+    assert rc == 0, f"j-06: rc {rc}"
+    assert (archive / "index.jsonl").exists(), "j-06: falta indice"
 
 
 def _599e_registry(

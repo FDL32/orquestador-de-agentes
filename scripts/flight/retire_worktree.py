@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -40,6 +41,7 @@ ACTIVE_STATUSES = {"running", "starting", "queued", "pending", "active", "starte
 TERMINAL_TASK_STATUSES = {"completed", "cancelled", "canceled", "disabled", "failed"}
 REGISTRY_UNREADABLE = "c2: registro de sesiones no legible"
 APPLY_NEEDS_FLIGHTS = "--sweep --apply exige --flights-root; no se retira nada"
+LIST_NOT_APPROVED = "la lista no es la aprobada; no se retira nada"
 PAUSED_NOT_CHECKED = "AVISO: sin --flights-root no se miran las sesiones en pausa"
 TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:auth|token|tokens|credential|credentials)(?![A-Za-z0-9])", re.I
@@ -160,6 +162,65 @@ def list_worktrees(motor_root: Path) -> list[Worktree]:
     return parse_worktree_porcelain(
         _git_output(motor_root, "worktree", "list", "--porcelain")
     )
+
+
+def current_row(candidate: Worktree) -> Worktree:
+    """Before: ``candidate`` came from a listing that may be minutes old.
+    During: ask only that tree for its HEAD, its branch and whether Git still
+        registers it at this path, never for every tree.
+    After: return its current row, or fail closed when Git cannot tell, the tree
+        is registered elsewhere or its branch is no longer the listed one.
+    """
+    head = _git_output(candidate.path, "rev-parse", "HEAD")
+    ref = _run_git(candidate.path, "symbolic-ref", "-q", "HEAD")
+    if ref.returncode not in (0, 1):
+        raise RetirementError(f"rama no medible: {ref.stderr.strip()}")
+    branch = ref.stdout.strip().removeprefix("refs/heads/") or None
+    admin = Path(_git_output(candidate.path, "rev-parse", "--absolute-git-dir"))
+    try:
+        registered = (admin / "gitdir").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError) as exc:
+        raise RetirementError(f"registro de Git no legible: {admin}") from exc
+    if _canonical(Path(registered)) != _canonical(candidate.path / ".git"):
+        raise RetirementError("Git ya no lo registra en esta ruta")
+    if branch != candidate.branch:
+        raise RetirementError("la rama ha cambiado durante la pasada")
+    return Worktree(candidate.path, head, branch, branch is None)
+
+
+def read_approved_list(path: Path, sha12: str) -> list[dict[str, str]]:
+    """Before: ``path`` is the JSONL list a person approved and ``sha12`` its hash.
+    During: compare the hash before parsing, then require path, branch and SHA.
+    After: return its rows in order, or fail closed without a partial list.
+    """
+    try:
+        raw = path.read_bytes()
+        if not sha12 or hashlib.sha256(raw).hexdigest()[:12] != sha12:
+            raise RetirementError(LIST_NOT_APPROVED)
+        rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line]
+        for row in rows:
+            if not all(isinstance(row[key], str) for key in ("ruta", "rama", "sha")):
+                raise TypeError("list row")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise RetirementError(f"lista aprobada no legible: {path}") from exc
+    if not rows:
+        raise RetirementError(f"lista aprobada vacia: {path}")
+    return rows
+
+
+def _approved_candidates(
+    candidates: Iterable[Worktree], approved: Iterable[dict[str, str]]
+) -> tuple[list[Worktree], dict[str, dict[str, str]]]:
+    """Before: ``candidates`` is the pass listing and ``approved`` the read list.
+    During: keep only listed trees, in list order, and name the ones not registered.
+    After: return the selection and the approved rows by canonical path.
+    """
+    linked = {_canonical(row.path): row for row in candidates}
+    expected = {_canonical(row["ruta"]): row for row in approved}
+    for key, row in expected.items():
+        if key not in linked:
+            print(f"NO REGISTRADO {row['ruta']}: esta en la lista y Git no lo conoce")
+    return [linked[key] for key in expected if key in linked], expected
 
 
 def check_scope(
@@ -1290,14 +1351,16 @@ def evaluate_candidate(  # noqa: C901
     now: float | None = None,
     extra_roots: Iterable[Path] = (),
     flights_root: Path | None = None,
+    linked_rows: list[Worktree] | None = None,
 ) -> tuple[bool, str]:
-    """Before: candidate is parsed from the motor's linked-worktree list.
+    """Before: candidate is parsed from the motor's linked-worktree list;
+        ``linked_rows`` holds at least its current row, or ``None`` to ask Git for a new listing.
     During: evaluate c1, c2, c3, c4 and c5 in order, including extra-root
         branch and published-main checks, look at paused sessions after c2 when
         ``flights_root`` is set, and make no mutations; ``None`` means do not look.
     After: return eligibility and the first named blocking reason.
     """
-    linked = list_worktrees(motor_root)
+    linked = list_worktrees(motor_root) if linked_rows is None else linked_rows
     extra_key = _extra_root_key(
         candidate.path, t3_root=t3_root, extra_roots=extra_roots
     )
@@ -1420,13 +1483,15 @@ def sweep(  # noqa: C901
     stats: dict[str, Any] | None = None,
     extra_roots: Iterable[Path] = (),
     flights_root: Path | None = None,
+    approved: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Before: roots are explicit and both sweep limits are positive.
+    """Before: roots are explicit, ``approved`` is ``None`` or a read list, and both sweep limits are positive.
     During: hold one shared P7 lock, read the registries before the first tree
         when ``flights_root`` is set, interleave candidate groups by turns,
         evaluate candidates, and optionally retire no more than the configured
         attempts within the configured time; print conserved reasons and >24h
-        warnings; ``None`` means do not look.
+        warnings; ``None`` means do not look. Git lists every tree once per
+        pass; each candidate is then refreshed alone.
     After: return one result per considered candidate and release the lock.
     """
     inicio = time.monotonic()
@@ -1436,7 +1501,13 @@ def sweep(  # noqa: C901
     if maximum_minutes <= 0:
         raise RetirementError("--minutos-max debe ser positivo")
     candidates = list_worktrees(motor_root)
-    selected = _select_candidates(candidates, t3_root=t3_root, extra_roots=extra_roots)
+    expected: dict[str, dict[str, str]] = {}
+    if approved is None:
+        selected = _select_candidates(
+            candidates, t3_root=t3_root, extra_roots=extra_roots
+        )
+    else:
+        selected, expected = _approved_candidates(candidates, approved)
     if not archive_root.exists():
         print(f"CONSERVADO: archivo ausente {archive_root}")
         return [{"status": "CONSERVADO", "reason": "D: ausente; no se retira"}]
@@ -1455,15 +1526,30 @@ def sweep(  # noqa: C901
             if time.monotonic() - inicio >= maximum_minutes * 60:
                 corte = "tiempo"
                 break
-            eligible, reason = evaluate_candidate(
-                candidate,
-                motor_root=motor_root,
-                t3_root=t3_root,
-                state_db=state_db,
-                now=now,
-                extra_roots=extra_roots,
-                flights_root=flights_root,
-            )
+            eligible, reason = True, ""
+            try:
+                candidate = current_row(candidate)
+            except RetirementError as exc:
+                eligible, reason = False, f"c1: {exc}"
+            row = expected.get(_canonical(candidate.path))
+            if (
+                eligible
+                and row is not None
+                and (candidate.branch, candidate.head) != (row["rama"], row["sha"])
+            ):
+                eligible, reason = False, "ha cambiado desde la lista aprobada"
+            if eligible:
+                eligible, reason = evaluate_candidate(
+                    candidate,
+                    motor_root=motor_root,
+                    t3_root=t3_root,
+                    state_db=state_db,
+                    now=now,
+                    extra_roots=extra_roots,
+                    flights_root=flights_root,
+                    # Cada arbol ya fue refrescado; evaluar solo su propia fila evita resolver todas.
+                    linked_rows=[candidate],
+                )
             owner = read_t3_owners(state_db, candidate.path, now=now)
             age_hours = (
                 None
@@ -1567,6 +1653,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="raiz de vuelos cuyos registros protegen sesiones PAUSADA",
     )
+    parser.add_argument(
+        "--lista",
+        type=Path,
+        default=None,
+        help="JSONL aprobado (ruta, rama, sha): solo se miran sus arboles",
+    )
+    parser.add_argument(
+        "--huella", default=None, help="sha12 de la lista que se aprobo"
+    )
     return parser
 
 
@@ -1599,6 +1694,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 if args.apply:
                     raise RetirementError(APPLY_NEEDS_FLIGHTS)
                 print(PAUSED_NOT_CHECKED)
+            approved = None
+            if args.lista is not None:
+                approved = read_approved_list(args.lista, args.huella or "")
+            elif args.huella is not None:
+                raise RetirementError(LIST_NOT_APPROVED)
             sweep(
                 motor_root=args.motor_root.resolve(),
                 t3_root=args.t3_root,
@@ -1610,6 +1710,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 stats=stats,
                 extra_roots=args.extra_roots,
                 flights_root=args.flights_root,
+                approved=approved,
             )
         except (
             OSError,
