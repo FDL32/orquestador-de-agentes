@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -518,7 +519,7 @@ def test_frontmatter_external_allow_renders_when_injected_in_config(tmp_path):
     assert len(exact) == 1
 
 
-def test_frontmatter_external_allow_is_not_rendered_by_stub(tmp_path, monkeypatch):
+def test_stub_without_external_allow_lists_none(tmp_path, monkeypatch):
     import scripts.check_agent_write_enforced as cawe
 
     root = tmp_path / ".opencode" / "agents"
@@ -647,9 +648,8 @@ def test_external_directory_catchall_respects_order_and_ignores_specific():
     (a) un `"*": allow` GENERICO posterior a un catch-all deny gana ->
         abierto (el orden entre catch-alls se respeta, sin fail-open);
     (b) con el catch-all deny al final, deny -> cerrado;
-    (c) los patrones especificos NO participan aunque sean amplios
-        (`C:\\**`: allow pasa el gate): excepciones de lectura acotadas
-        por diseno, limite declarado;
+    (c) los patrones especificos no cambian el catch-all y se nombran aparte
+        por `_external_allows` (WOT-2026-209c);
     (d) sin ningun catch-all externo, manda el ultimo catch-all generico.
     """
     import scripts.check_agent_write_enforced as cawe
@@ -2233,3 +2233,242 @@ class TestPermissiveAgentDetection:
         assert permissive_pair["permissive_agent"] == "auditor"
         assert permissive_pair["open_permissions"] == list(NON_READ_PERMISSION_KEYS)
         assert missing_pair["missing_agent"] == "ghost"
+
+
+_PROPIA_209C = "C:\\Users\\x\\.local\\share\\opencode\\tool-output\\*"
+
+
+def _ext_209c(pattern: str, action: str, permission: str = "external_directory"):
+    return {"permission": permission, "pattern": pattern, "action": action}
+
+
+def _listado_209c(*de_la_cabecera: dict) -> list[dict]:
+    """Reglas en el orden real de `opencode agent list` 1.18.35.
+
+    Before: `de_la_cabecera` son las reglas de `external_directory` del agente.
+    During: las pone tras las de serie y delante de la que anade OpenCode.
+    After: devuelve la lista completa.
+    """
+    return [
+        _ext_209c("*", "allow", "*"),
+        _ext_209c("*", "ask"),
+        _ext_209c(_PROPIA_209C, "allow"),
+        _ext_209c("C:\\Users\\x\\.claude\\skills\\*", "allow"),
+        _ext_209c("*", "deny", "*"),
+        *(_ext_209c("*", "allow", key) for key in ("read", "glob", "grep", "list")),
+        *de_la_cabecera,
+        _ext_209c(_PROPIA_209C, "allow"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cabecera", "esperado"),
+    [
+        pytest.param([_ext_209c("*", "deny")], [], id="i02_deny"),
+        pytest.param([], [], id="i02_solo_catch_all_generico"),
+        pytest.param(
+            [_ext_209c("D:\\otro\\**", "allow"), _ext_209c("*", "deny")],
+            [],
+            id="i02_tapado_por_un_deny_posterior",
+        ),
+        pytest.param(
+            [_ext_209c("*", "deny"), _ext_209c("D:\\otro\\**", "deny")],
+            [],
+            id="i02_deny_concreto",
+        ),
+        pytest.param(
+            [_ext_209c("*", "deny"), _ext_209c("C:\\**", "allow")],
+            ["external_directory (C:\\**)"],
+            id="i01_allow_amplio",
+        ),
+        pytest.param(
+            [_ext_209c("*", "deny"), _ext_209c("D:/otro/*", "ask")],
+            ["external_directory (D:/otro/*)"],
+            id="i01_ask",
+        ),
+        pytest.param(
+            [_ext_209c("*", "deny"), _ext_209c("D:\\otro\\*", "allow", "*")],
+            ["external_directory (D:\\otro\\*)"],
+            id="i01_permiso_generico",
+        ),
+        pytest.param(
+            [_ext_209c("*", "ask")],
+            ["external_directory"],
+            id="i01_general_abierto",
+        ),
+        pytest.param(
+            [
+                _ext_209c("*", "deny"),
+                _ext_209c("D:\\a\\*", "allow"),
+                _ext_209c("D:\\b\\*", "allow"),
+                _ext_209c("D:\\a\\*", "allow"),
+            ],
+            ["external_directory (D:\\a\\*)", "external_directory (D:\\b\\*)"],
+            id="i01_dos_sin_repetir",
+        ),
+        pytest.param(
+            [_ext_209c("*", "deny"), _ext_209c("D:/a/*", "allow", "external")],
+            [],
+            id="i02_nombre_ajeno",
+        ),
+        pytest.param(
+            [
+                _ext_209c("*", "deny"),
+                _ext_209c("D:/a/**", "allow", "external*"),
+                _ext_209c("D:/b/**", "deny", "external*"),
+            ],
+            ["external_directory (D:/a/**)"],
+            id="i01_nombre_con_comodin",
+        ),
+        pytest.param(
+            [
+                _ext_209c("*", "deny"),
+                _ext_209c("D:/a/*", "allow", "External_Directory"),
+            ],
+            ["external_directory (D:/a/*)"],
+            id="i01_nombre_en_mayusculas",
+        ),
+        pytest.param(
+            [
+                _ext_209c("*", "deny"),
+                _ext_209c("D:/a/*", "allow", "external_director?"),
+            ],
+            ["external_directory (D:/a/*)"],
+            id="i01_nombre_con_interrogacion",
+        ),
+        pytest.param(
+            [
+                _ext_209c("*", "deny"),
+                _ext_209c("D:/a/*", "allow", "external_directory *"),
+            ],
+            ["external_directory (D:/a/*)"],
+            id="i01_nombre_con_espacio",
+        ),
+        pytest.param(
+            [_ext_209c("*", "deny"), _ext_209c("*", "allow", "external*")],
+            ["external_directory (*)"],
+            id="i01_general_por_comodin",
+        ),
+        pytest.param(
+            [_ext_209c("*", "deny"), _ext_209c("D:/x/opencode/tool-output/*", "allow")],
+            ["external_directory (D:/x/opencode/tool-output/*)"],
+            id="i01_carpeta_parecida",
+        ),
+    ],
+)
+def test_209c_el_control_nombra_las_rutas_de_fuera(monkeypatch, cabecera, esperado):
+    """Before: un perfil de solo lectura y el listado de su agente.
+
+    During: corre el control dinamico entero, con el listado de juguete.
+    After: nombra las rutas de fuera que quedan abiertas, y solo esas.
+    """
+    import scripts.check_agent_write_enforced as cawe
+
+    config = {
+        "ensemble_profiles": {
+            "p": {"channel": "agent", "write": False, "backend": "b"},
+        },
+        "backends": {"b": {"executable": "opencode", "readonly_agent": "lector"}},
+    }
+    monkeypatch.setattr(cawe, "_list_agents", lambda *_: ["lector"])
+    monkeypatch.setattr(
+        cawe, "_agent_permission_rules", lambda *_: _listado_209c(*cabecera)
+    )
+    pairs = cawe.find_dynamic_unenforced_pairs(
+        config, motor_root="C:/m", project_root="C:/d"
+    )
+    abiertos = [
+        nombre
+        for pair in pairs
+        for nombre in pair["open_permissions"]
+        if nombre.startswith("external_directory")
+    ]
+    assert abiertos == esperado, f"209c: {abiertos}"
+    assert bool(pairs) is bool(esperado), f"209c: {pairs}"
+
+
+@pytest.mark.parametrize("agente", ["auditor", "verificador"])
+def test_209c_los_lectores_del_motor_no_abren_rutas_de_fuera(agente):
+    """Before: la cabecera real de cada agente de solo lectura del motor.
+
+    During: la convierte en reglas y las pasa por el mismo control.
+    After: ninguna ruta de fuera queda abierta.
+    """
+    from scripts.check_agent_write_enforced import _external_allows
+
+    texto = (_MOTOR_ROOT / ".opencode" / "agents" / f"{agente}.md").read_text(
+        encoding="utf-8"
+    )
+    rules = _permission_map_to_rules(_frontmatter_permission(texto))
+    assert _external_allows(rules) == [], f"209c: {agente}"
+
+
+@pytest.mark.parametrize(
+    "caso", ["cortado_al_final", "cortado_por_otro_agente", "ruta_con_tilde"]
+)
+def test_209c_lo_que_no_se_lee_no_sale_en_verde(tmp_path, caso):
+    """Before: un listado real puede estar cortado o contener una ruta UTF-8.
+
+    During: ejecuta un fichero `agent` con el interprete real y pasa su salida
+        por `find_dynamic_unenforced_pairs` sin sustituir funciones.
+    After: un bloque cortado queda abierto y una ruta con tilde sale nombrada.
+    """
+    import scripts.check_agent_write_enforced as cawe
+
+    cabecera = [_ext_209c("*", "deny")]
+    if caso == "ruta_con_tilde":
+        cabecera.append(_ext_209c("D:/\u00c1/**", "allow"))
+    rules = _listado_209c(*cabecera)
+    if caso.startswith("cortado"):
+        rules = rules[:-1]
+
+    script_lines = [
+        "import json",
+        "import sys",
+        f"rules = {json.dumps(rules, ensure_ascii=True)}",
+        'salida = ["lector (primary)", "["]',
+        "for indice, regla in enumerate(rules):",
+        "    salida.extend(json.dumps(regla, indent=2, ensure_ascii=False).splitlines())",
+        "    if indice < len(rules) - 1:",
+        '        salida[-1] += ","',
+        'salida.append("]")',
+    ]
+    if caso.startswith("cortado"):
+        script_lines.extend(
+            [
+                "salida.pop()",
+                'salida[-1] += ","',
+            ]
+        )
+    if caso == "cortado_por_otro_agente":
+        script_lines.extend(
+            [
+                'salida.extend(["otro (primary)", "[", "  {",',
+                '    \'    "permission": "read",\',',
+                '    \'    "pattern": "*",\',',
+                '    \'    "action": "allow"\',',
+                '    "  }", "]"])',
+            ]
+        )
+    script_lines.append(
+        'sys.stdout.buffer.write(("\\n".join(salida) + "\\n").encode("utf-8"))'
+    )
+    (tmp_path / "agent").write_text("\n".join(script_lines) + "\n", encoding="utf-8")
+
+    config = {
+        "ensemble_profiles": {
+            "p": {"channel": "agent", "write": False, "backend": "b"},
+        },
+        "backends": {"b": {"executable": sys.executable, "readonly_agent": "lector"}},
+    }
+    pairs = cawe.find_dynamic_unenforced_pairs(
+        config, motor_root=str(tmp_path), project_root=str(tmp_path)
+    )
+    esperado = (
+        [list(NON_READ_PERMISSION_KEYS)]
+        if caso.startswith("cortado")
+        else [["external_directory (D:/\u00c1/**)"]]
+    )
+    assert [pair.get("open_permissions") for pair in pairs] == esperado, (
+        f"209c: {pairs}"
+    )

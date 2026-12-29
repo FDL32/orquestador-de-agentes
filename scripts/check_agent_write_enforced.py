@@ -173,8 +173,9 @@ def _parse_agent_permission_blocks(stdout: str) -> dict[str, list[dict]]:
         como JSON valido (el formato real de opencode pone la coma del array
         en linea separada del objeto siguiente).
     After: dict `{agent_name: [perm_dict1, perm_dict2, ...]}` en el orden de
-        aparicion. Un bloque vacio devuelve lista vacia. Si un bloque JSON es
-        invalido se ignora (no se eleva la excepcion: mejor omitir que fallar).
+        aparicion. Un bloque vacio devuelve lista vacia. Un bloque invalido o
+        sin su `]` (listado cortado) tambien: sin reglas legibles, el control
+        da el agente por abierto (WOT-2026-209c).
     """
     result: dict[str, list[dict]] = {}
     current_agent: str | None = None
@@ -184,10 +185,8 @@ def _parse_agent_permission_blocks(stdout: str) -> dict[str, list[dict]]:
     for line in stdout.splitlines():
         m = _AGENT_HEADER_RE.match(line)
         if m:
-            # Bloque anterior: anadir ] si falta (truncado por nuevo header)
+            # Bloque anterior sin cerrar: no es JSON valido y queda sin reglas
             if current_agent is not None:
-                if "]" not in block_lines:
-                    block_lines.append("]")
                 _try_parse_block(current_agent, block_lines, result)
                 block_lines = []
 
@@ -208,12 +207,6 @@ def _parse_agent_permission_blocks(stdout: str) -> dict[str, list[dict]]:
             else:
                 # Recopilar linea del bloque JSON (stripped de indentacion)
                 block_lines.append(stripped)
-
-    # Cerrar ultimo bloque si queda abierto
-    if current_agent is not None and block_lines:
-        if "]" not in block_lines:
-            block_lines.append("]")
-        _try_parse_block(current_agent, block_lines, result)
 
     return result
 
@@ -274,7 +267,8 @@ def _agent_permission_rules(
         [executable, "agent", "list"],
         cwd=cwd,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         shell=False,
         check=False,
@@ -356,7 +350,7 @@ def _permissive_write_permissions(rules: list[dict] | None) -> list[str]:
     During: puro, sin I/O. Resuelve cada clave de
         `NON_READ_PERMISSION_KEYS`; `ask`, `None` y la ausencia de reglas son
         abiertos por fail-closed. `external_directory` solo usa su catch-all
-        final; los patrones específicos son excepciones de lectura.
+        final; las rutas concretas las mira `_external_allows`.
     After: lista (puede ser vacía) de las claves abiertas. Vacía significa
         que todas resuelven a `deny` y que hubo datos verificables.
     """
@@ -384,9 +378,8 @@ def _permission_action(rules: list[dict] | None, permission: str) -> str | None:
         respeta, asi un `"*": allow` posterior a un catch-all deny NO deja el
         gate en verde). Los patrones ESPECIFICOS (tool-output interno,
         skills globales, el allow del motor en la copia destino) no
-        participan NUNCA: son excepciones de LECTURA acotadas declaradas, no
-        la politica global; un allow especifico amplio pasa el gate por
-        diseno y esta documentado como limite.
+        participan NUNCA: no son la politica global. Los que quedan
+        abiertos los mira aparte ``_external_allows`` (WOT-2026-209c).
     After: devuelve la accion efectiva del catch-all o `None` cuando no hay
         ninguna regla con pattern `"*"` aplicable (fail-closed: ausencia de
         deny no es deny).
@@ -400,6 +393,73 @@ def _permission_action(rules: list[dict] | None, permission: str) -> str | None:
         and rule.get("permission") in ("external_directory", "*")
     ]
     return candidates[-1].get("action") if candidates else None
+
+
+# Carpeta donde OpenCode deja sus propias salidas largas: la pone el CLI en las
+# reglas de serie, al principio, y otra vez al final de cada agente.
+_OPENCODE_OWN_OUTPUT_SUFFIX = "/opencode/tool-output/*"
+
+
+def _is_external_permission(name: str) -> bool:
+    """Dice si OpenCode aplica a `external_directory` una regla con ese nombre.
+
+    Before: `name` es el `permission` de una regla, tal como sale en `agent list`.
+    During: puro. Casa el nombre como `Wildcard.match` de OpenCode 1.18.35:
+        `*` es cualquier texto, `?` un caracter, sin mirar mayusculas, y un
+        ` *` final es opcional.
+    After: True para `external_directory`, `*`, `external*`, `External_Directory`...
+    """
+    optional_tail = name.endswith(" *")
+    regex = re.escape(name[:-2] if optional_tail else name)
+    regex = regex.replace(r"\*", ".*").replace(r"\?", ".")
+    if optional_tail:
+        regex += "( .*)?"
+    return bool(re.fullmatch(regex, "external_directory", re.IGNORECASE | re.DOTALL))
+
+
+def _external_allows(rules: list[dict] | None) -> list[str]:
+    """Rutas de fuera del repositorio que un agente de solo lectura tiene abiertas.
+
+    WOT-2026-209c. OpenCode SI carga el ``external_directory`` que un agente
+    lleva en su cabecera (medido con 1.18.35), asi que un allow a una ruta
+    concreta abre esa ruta aunque el catch-all diga ``deny``.
+
+    Before: `rules` es la lista completa y ordenada de `agent list`, o None.
+    During: puro. Localiza el ultimo catch-all (`pattern == "*"`) que decide
+        `external_directory` y mira desde el: solo eso queda en pie, porque
+        gana la ultima regla. Descarta la carpeta de salidas del propio
+        OpenCode, que es la primera con ese final: va en las reglas de serie,
+        delante de lo que escriba nadie.
+    After: devuelve `external_directory (<patron>)` por cada regla que no sea
+        `deny`, en orden y sin repetir. No resta un `deny` posterior mas
+        concreto: ante la duda, se nombra. Si lo abierto es el catch-all con
+        su nombre exacto, lo nombra ya `_permissive_write_permissions`.
+    """
+    external = [
+        rule
+        for rule in (rules or [])
+        if _is_external_permission(str(rule.get("permission")))
+    ]
+    patterns = [str(rule.get("pattern")) for rule in external]
+    own_output = next(
+        (
+            pattern
+            for pattern in patterns
+            if pattern.replace("\\", "/").endswith(_OPENCODE_OWN_OUTPUT_SUFFIX)
+        ),
+        None,
+    )
+    last_catch_all = max((i for i, p in enumerate(patterns) if p == "*"), default=0)
+    still_open = [
+        pattern
+        for rule, pattern in list(zip(external, patterns, strict=True))[last_catch_all:]
+        if rule.get("action") != "deny"
+        and pattern != own_output
+        and not (
+            pattern == "*" and rule.get("permission") in ("external_directory", "*")
+        )
+    ]
+    return [f"external_directory ({pattern})" for pattern in dict.fromkeys(still_open)]
 
 
 def open_permissions_outside_read_universe(
@@ -458,7 +518,8 @@ def _list_agents(executable: str, cwd: str) -> list[str]:
         [executable, "agent", "list"],
         cwd=cwd,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         shell=False,
         check=False,
@@ -498,7 +559,8 @@ def find_dynamic_unenforced_pairs(
         open_permissions, cwd}` para el caso WOT-2026-059j de permiso
         permisivo (`open_permissions` es la lista de permisos de escritura
         cuya accion efectiva resuelve a "allow", ver
-        `_permissive_write_permissions`). Vacia = todo enforceado. Un fallo
+        `_permissive_write_permissions`, y de las rutas de fuera abiertas,
+        ver `_external_allows`). Vacia = todo enforceado. Un fallo
         del subproceso SE REPORTA, nunca se da por bueno en silencio (misma
         disciplina fail-closed del resto del gate).
     """
@@ -558,7 +620,10 @@ def find_dynamic_unenforced_pairs(
                 }
             )
             continue
-        open_permissions = _permissive_write_permissions(rules)
+        open_permissions = [
+            *_permissive_write_permissions(rules),
+            *_external_allows(rules),
+        ]
         if open_permissions:
             out.append(
                 {
