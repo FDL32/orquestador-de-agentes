@@ -98,12 +98,12 @@ def motivos_comparador(serie, paralelo) -> list[str]:
     """Return every comparison mismatch with the producer reason code.
 
     Before: serial and parallel mappings describe one rehearsal.
-    During: delegate comparison with the mandatory 4:loadfile declaration.
+    During: delegate comparison with the mandatory PARALLEL_WORKERS:loadfile declaration.
     After: return all reasons, including malformed-input failures, without raising.
     """
     try:
         reasons = comparador.compare_measurements(
-            serie, paralelo, declared_parallel=(4, "loadfile")
+            serie, paralelo, declared_parallel=(runner.PARALLEL_WORKERS, "loadfile")
         )
     except Exception as exc:  # malformed data is a rejection, never a crash
         return [f"comparador: {exc}"]
@@ -364,9 +364,9 @@ def evaluar_garantias(ids, ensayos) -> dict:
             x.get("xdist"),
             {
                 "requested": True,
-                "requested_value": "4",
+                "requested_value": str(runner.PARALLEL_WORKERS),
                 "enabled": True,
-                "workers": 4,
+                "workers": runner.PARALLEL_WORKERS,
                 "dist": "loadfile",
             },
         )
@@ -504,7 +504,7 @@ def componer_registro(ids, ensayos, huellas_sha) -> dict:
         "guarantees": evaluar_garantias(ids, ensayos),
         "parallel_lane": ["tests"],
         "modo": "loadfile",
-        "procesos": 4,
+        "procesos": runner.PARALLEL_WORKERS,
         "lista_serie": [],
         "huellas": {
             **ensayos[0]["serie"]["huellas"],

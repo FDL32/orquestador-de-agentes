@@ -52,9 +52,9 @@ def _measurement(
         "test_statuses": {item: "passed" for item in nodeids},
         "xdist": {
             "requested": parallel,
-            "requested_value": "4" if parallel else None,
+            "requested_value": str(sar.runner.PARALLEL_WORKERS) if parallel else None,
             "enabled": parallel,
-            "workers": 4 if parallel else None,
+            "workers": sar.runner.PARALLEL_WORKERS if parallel else None,
             "dist": "loadfile" if parallel else "serial",
         },
         "huellas": {
@@ -295,7 +295,11 @@ def _negative_pair(case, tmp_path, monkeypatch, capsys, prefix="n-02"):  # noqa:
     elif case == "interprete":
         parallel["interpreter_kind"] = "other"
     elif case == "trabajadores":
-        parallel["xdist"]["workers"] = 2
+        # The trials saved before WOT-2026-069z had half the workers.
+        parallel["xdist"].update(
+            requested_value=str(sar.runner.PARALLEL_WORKERS // 2),
+            workers=sar.runner.PARALLEL_WORKERS // 2,
+        )
     elif case == "dos_en_serie":
         parallel["xdist"] = series["xdist"].copy()
     elif case == "dos_en_paralelo":
@@ -704,7 +708,7 @@ def test_n07_emite_y_lo_acepta_el_cargador(tmp_path, monkeypatch, capsys):
     loaded, reason, _ = sar.runner._load_shard_acceptance_registry(registry)
     assert reason == "ok", "n-07 loader reason"
     assert loaded.mode == "loadfile", "n-07 loader mode"
-    assert loaded.processes == 4, "n-07 loader processes"
+    assert loaded.processes == sar.runner.PARALLEL_WORKERS, "n-07 loader processes"
     assert loaded.parallel_files == ("tests",), "n-07 loader files"
     output = json.loads(registry.read_text())
     assert output["parallel_lane"] == ["tests"], "n-07 lane"
@@ -949,7 +953,7 @@ def test_n08_condicion_incumplida(case, tmp_path, monkeypatch, capsys):  # noqa:
     elif case == "paralelo_sin_exit_code":
         second["paralelo"].pop("exit_code")
     elif case == "paralelo_dos_trabajadores":
-        second["paralelo"]["xdist"]["workers"] = 2
+        second["paralelo"]["xdist"]["workers"] = sar.runner.PARALLEL_WORKERS // 2
     elif case == "dos_sha_iguales":
         second["paralelo"]["tested_commit_sha"] = "sha-1"
     elif case == "serie_roja":

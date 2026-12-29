@@ -152,9 +152,9 @@ def test_rehearsal_persists_only_private_artifacts(monkeypatch, tmp_path: Path) 
     )
     assert measurement["xdist"] == {
         "requested": True,
-        "requested_value": "4",
+        "requested_value": str(runner.PARALLEL_WORKERS),
         "enabled": True,
-        "workers": 4,
+        "workers": runner.PARALLEL_WORKERS,
         "dist": "loadfile",
     }
     assert measurement["nodeids"] == ["tests/test_x.py::test_x"]

@@ -4379,8 +4379,8 @@ def parse_args() -> argparse.Namespace:
         "--parallel-rehearsal",
         action="store_true",
         help=(
-            "Ejecuta el ensayo paralelo aislado de la suite all con 4 workers "
-            "loadfile; no escribe artefactos canonicos."
+            f"Ejecuta el ensayo paralelo aislado de la suite all con {PARALLEL_WORKERS} "
+            "workers loadfile; no escribe artefactos canonicos."
         ),
     )
     parser.add_argument(
@@ -6445,13 +6445,19 @@ def _rehearsal_leaks(directory: Path) -> list[dict[str, object]]:  # noqa: C901
     return leaks
 
 
+# WOT-2026-069z: workers of the rehearsal, of each accepted trial and of the
+# registry. Same commit, 29 December: 2645 s with 8 and 3097 s with 4, no reds.
+# It lives here so that changing it expires the trials already saved.
+PARALLEL_WORKERS = 8
+
+
 def _run_parallel_rehearsal(args) -> int:
-    """Run the four-worker loadfile rehearsal without canonical side effects.
+    """Run the parallel loadfile rehearsal without canonical side effects.
 
     Before: ``--parallel-rehearsal`` has been parsed and its incompatible
         options have been rejected before any lock or runtime write.
     During: collect the canonical all-level nodeids, execute them with exactly
-        four xdist workers and ``loadfile``, and write all evidence below the
+        ``PARALLEL_WORKERS`` xdist workers and ``loadfile``, and write all evidence below the
         rehearsal run directory.
     After: return pytest's result code (or a fail-closed diagnostic code). Any
         file written under the canonical ``pytest-safe`` meanwhile is a leak.
@@ -6504,7 +6510,7 @@ def _run_parallel_rehearsal(args) -> int:
         command, runner = select_test_runner(
             interpreter,
             pytest_args,
-            ["-n", "4", "--dist", "loadfile"],
+            ["-n", str(PARALLEL_WORKERS), "--dist", "loadfile"],
             run_dir,
         )
         if runner != "pytest":
