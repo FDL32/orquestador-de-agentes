@@ -26,7 +26,10 @@ VIGILA_BORRADORES_DESDE = "2027-01-08"
 PODAS = Path("D:/flight_archive/worktrees/borradores.jsonl")
 # Lo que rota y lo que se copia en D: clave, libro, horas y tarea de Windows.
 VIGILA_ARCHIVO_DESDE = "2027-01-12"
-ARCHIVO = (("archivo-rotacion", "rotacion.jsonl", 48, "Rotacion del archivo en D"),)
+ARCHIVO = (
+    ("archivo-rotacion", "rotacion.jsonl", 48, "Rotacion del archivo en D"),
+    ("archivo-copia", "copias.jsonl", 48, "Copia nocturna en D"),
+)
 SIN_TOPE = frozenset({"co", "supervisora"})
 REMEDIO = "retira las de sesiones cerradas: docs/protocol/rotacion_disco_vuelo.md, m-06"
 

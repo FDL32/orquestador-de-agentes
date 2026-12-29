@@ -15,6 +15,8 @@ Una raiz vigente es una carpeta que contiene zips y al menos un indice maquina d
 
 `D:/flight_archive_kilo` dejo de ser raiz vigente el 2026-12-29; todo lo que sigue sobre ella es historia.
 
+`D:/flight_archive/copias` guarda la copia nocturna; no lleva indice: cada copia tiene su sello, `copia.json`, y su lista; m-13.
+
 El `INDEX.md` es un indice humano cuando existe. El indice maquina no es unico en la raiz de clones: `index_kilo.jsonl` cubre las filas del archivador y `index.jsonl` cubre la fila P7 de `kilo_mut_pilot3`; no se afirma que ninguno cubra todos los lotes. Cada carpeta de familia lleva el zip y el manifiesto hermano. Para encontrar una entrada, localizar primero su familia y fecha en el indice de su raiz, resolver la ruta del zip relativa a esa raiz y verificar `zip_sha256` antes de extraer.
 - El `INDEX.md` de `D:/flight_archive_kilo` [externa] solo lista el lote de P7 (`kilo_mut_pilot3`), no los lotes del archivador de clones: el 2026-11-15 tiene 1 fila frente a 15 carpetas de lote; ninguno de los indices cubre todos los lotes.
 

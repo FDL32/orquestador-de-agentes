@@ -248,6 +248,17 @@ productores:
       herramienta_contiene: "def anota(libro: Path, fila: dict) -> None:"
       parametro: "FILAS: rotacion.jsonl=400, purgas.jsonl=20000"
 
+  - ruta_o_patron: "D:/flight_archive/copias/**|D:/flight_archive/copias.jsonl"
+    tipo_productor: script
+    script_linea: "scripts/flight/nightly_copy.py:330"
+    script_contiene: "final = copias / ahora.strftime(\"%Y%m%dT%H%M%SZ\")"
+    dueno: "nightly_copy.py (WOT-2026-480q)"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/rotate_archive.py:429"
+      herramienta_contiene: "def main(argv: list[str] | None = None) -> int:"
+      parametro: "7 diarias y 4 semanales, en .agent/config/archive_rotation.json; copias.jsonl=400"
+
   - ruta_o_patron: "<project_root>/.agent/collaboration/backlog.md|<project_root>/.agent/planning/ticket_contracts.md|<project_root>/.agent/collaboration/ticket_history/<ticket_id>.md"
     script_linea: "scripts/backlog_admit_atomic.py:49"
     script_contiene: "path.write_bytes(data)"

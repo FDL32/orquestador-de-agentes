@@ -251,7 +251,7 @@ archivo fuera de P7. La regla de reutilizacion se refleja en estas herramientas 
 
 | Familia | USO | ARCHIVADO | ELIMINACION | Herramienta |
 |---|---|---|---|---|
-| Documentacion del vuelo | local mientras es citada | zip + manifiesto a D:; replica Internxt solo si el usuario lo confirma | TTL 90 dias tras cierre sin re-cita | 158c fase 1 (pending) + hija 158c |
+| Documentacion del vuelo | local mientras es citada | copia nocturna en D: (m-13) | por rotacion, 7 diarias y 4 semanales | `nightly_copy.py` y `rotate_archive.py` |
 | Salidas raw y grep_hits | 14 dias | compresion a 14 dias inactivos | lista P7 tras copia verificada; archivo propuesto 90 dias | por crear o ampliar rotate_kilo_logs |
 | Clones y sandboxes | ronda viva | veredicto, ficheros y manifiesto | TTL 7 dias via P7; SAFE via prune_git_recoverable | start_ticket.py + P7 + prune_git_recoverable |
 | Sesiones de Claude | 14 dias; cleanupPeriodDays NO se toca | zip o compresion local; nube solo con escaneo de secretos y autorizacion por categoria | tras archivo y export, via P7 | por crear, hija P5 |
@@ -339,6 +339,45 @@ Orden versionada de la tarea, sin consola intermedia ni variables de entorno:
 
 ```text
 -X utf8 "<repo_motor>\scripts\flight\rotate_archive.py" --archive-root "D:\flight_archive" --flights-root "<repo_destino>\.agent\runtime\flight" --apply
+```
+
+**Copia nocturna**
+
+- Lleva dos bundles y un zip de los papeles del vuelo. Cada copia vale sola.
+- `LISTA.json` esta dentro de `papeles.zip`.
+- Lo que queda fuera se ve en `LISTA.json`, con su ruta y su motivo. Al recuperar tambien se dice.
+- Un bundle se rehace y el zip se relee antes de darle nombre. Sin eso no hay copia.
+- No borra copias: solo quita el `.tmp` de una noche cortada.
+- Hace una copia al dia. Hace otra si la de hoy se ha danado.
+- Espera ante `PARAR`, una puerta o una suite. Esperar da rc 0, `aplicado` falso y no cuenta como hecha.
+- Si otro programa tiene el cerrojo, da rc 1.
+- Rc 0 es buena o espera, rc 1 es copia mala o cerrojo ajeno, rc 2 es orden mala y rc 4 es disco o sitio.
+- Necesita 20 GB libres y nunca usa C:.
+- `copias.jsonl` conserva 400 lineas. El tick avisa a las 48 horas desde el 12 de enero de 2027.
+- Se puede perder un dia. Se pueden perder dos si una noche no hay copia.
+- No van lo que esta en `git stash`, los commits sueltos de otras carpetas de trabajo ni los cambios sin commit.
+- Tampoco van los puntos de control de T3, ni siquiera los que el limpiador conserva porque su contenido solo esta ahi.
+- Las claves se buscan por formas conocidas. Una clave sin forma reconocible entraria.
+- Un `.tmp` que no es suyo, o que lleva un enlace, se queda y se nombra.
+- Para elegir otra noche, usa `--copia <UTC>`.
+- Sin el programa valen `git clone motor.bundle` y abrir el zip.
+
+Orden de copia:
+
+```text
+-X utf8 "<repo_motor>\scripts\flight\nightly_copy.py" --archive-root "D:\flight_archive" --flights-root "<repo_destino>\.agent\runtime\flight" --repo "motor=<repo_principal>" --repo "destino=<repo_destino>" --apply
+```
+
+Orden para recuperar papeles:
+
+```text
+-X utf8 "<repo_motor>\scripts\flight\nightly_copy.py" --archive-root "D:\flight_archive" --restaura "<ruta dentro de flight>" --a "<carpeta nueva>"
+```
+
+Orden para rehacer un repositorio:
+
+```text
+-X utf8 "<repo_motor>\scripts\flight\nightly_copy.py" --archive-root "D:\flight_archive" --rehace motor --a "<carpeta nueva>"
 ```
 
 ### d-01 REGISTRO diario de espacio libre

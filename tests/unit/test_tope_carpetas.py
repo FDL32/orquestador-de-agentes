@@ -756,6 +756,54 @@ def test_480p_el_tick_avisa_si_nadie_rota(tmp_path, caso):
         data / "worktrees" / "barridos.jsonl",
         data / "worktrees" / "borradores.jsonl",
     )
-    actual = [(key, level) for key, level, _ in found if key.startswith("archivo-")]
+    actual = [(key, level) for key, level, _ in found if key == "archivo-rotacion"]
     expected = [] if caso in {"h47", "vispera"} else [("archivo-rotacion", "AVISO")]
     assert actual == expected, f"r-12 {caso}: avisos: {actual!r}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["h47", "h49", "sin_libro", "vispera"],
+    ids=["h47", "h49", "sin_libro", "vispera"],
+)
+def test_480q_el_tick_avisa_si_nadie_copia(tmp_path, caso):
+    """q-10: el tick avisa si no hay una copia nocturna reciente.
+
+    Before: la fecha de vigilancia puede estar antes o después del limite de 48 horas.
+    During: consulta ``avisos`` con un libro de copias bueno, viejo o ausente.
+    After: ``archivo-copia`` aparece solo cuando corresponde.
+    """
+    module = _load_tope()
+    ahora = dt.datetime(2027, 1, 14, 12, tzinfo=dt.timezone.utc)
+    git_common = tmp_path / "git"
+    (git_common / "worktrees").mkdir(parents=True)
+    data = tmp_path / "d"
+    (data / "worktrees").mkdir(parents=True)
+    libro = data / "copias.jsonl"
+    filas = {"h47": 47, "h49": 49}
+    if caso in filas:
+        libro.write_text(
+            json.dumps(
+                {
+                    "ts": (ahora - dt.timedelta(hours=filas[caso])).isoformat(),
+                    "aplicado": True,
+                    "rc": 0,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    reloj = (
+        ahora
+        if caso != "vispera"
+        else dt.datetime(2027, 1, 11, 23, 59, tzinfo=dt.timezone.utc)
+    )
+    found = module.avisos(
+        git_common,
+        reloj,
+        data / "worktrees" / "barridos.jsonl",
+        data / "worktrees" / "borradores.jsonl",
+    )
+    actual = [(key, level) for key, level, _ in found if key == "archivo-copia"]
+    expected = [] if caso in {"h47", "vispera"} else [("archivo-copia", "AVISO")]
+    assert actual == expected, f"q-10 {caso}: avisos: {actual}"
