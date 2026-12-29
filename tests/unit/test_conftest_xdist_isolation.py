@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -733,3 +734,91 @@ def test_run_guard_token_is_shared_within_a_run_and_never_reused(
     assert token(PYTEST_XDIST_TESTRUNUID="r1") == token(PYTEST_XDIST_TESTRUNUID="r1")
     assert token(PYTEST_XDIST_TESTRUNUID="r1") != token(PYTEST_XDIST_TESTRUNUID="r2")
     assert token() != token()
+
+
+# WOT-2026-069y: one process of a parallel run, driven through the real session
+# fixture. The bus and the identity are private, so no repository is needed.
+_FINISHING_PROCESS = """
+import inspect, time
+from pathlib import Path
+
+root, me, other, role = Path({root!r}), {me!r}, {other!r}, {role!r}
+c._MOTOR_EVENTS_FILE = root / "events.jsonl"
+c._read_motor_git_identity = lambda: ("base@example.invalid", "Base")
+look, check = c._live_run_guard_siblings, c._enforce_parallel_run_isolation
+
+def wait(ready, seconds):
+    limit = time.monotonic() + seconds
+    while not ready() and time.monotonic() < limit:
+        time.sleep(0.01)
+    return ready()
+
+def slow_look(kind):
+    (root / ("looks-" + me)).touch()
+    if role == "dies":
+        os._exit(9)
+    # The race: nobody looks until both have withdrawn. If the other one cannot
+    # withdraw meanwhile, the wait runs out; that never turns the test red.
+    wait(lambda: not any(c._RUN_GUARD_ROOT.glob("session-*.marker")), 3)
+    return look(kind)
+
+def counted_check(baseline):
+    (root / ("checks-" + me)).touch()
+    if role == "alone":
+        # Room for the late process to open the run in the middle of this check.
+        wait(lambda: any(c._RUN_GUARD_ROOT.glob("session-*.marker")), 1)
+        wait((root / ("ready-" + other)).exists, 1)
+    check(baseline)
+
+if role == "late":
+    assert wait((root / ("checks-" + other)).exists, 60)
+guard = inspect.unwrap(c._isolate_motor_git_identity_session)()
+next(guard)
+c._live_run_guard_siblings = slow_look
+c._enforce_parallel_run_isolation = counted_check
+if me == "a":
+    c._MOTOR_EVENTS_FILE.write_bytes(b'{{"event_id":"leak"}}\\n')
+(root / ("ready-" + me)).touch()
+if role in ("races", "dies", "follows"):
+    assert wait((root / ("ready-" + other)).exists, 60)
+if role == "follows":
+    assert wait((root / ("looks-" + other)).exists, 60)
+if role == "late":
+    assert wait(lambda: not c._MOTOR_EVENTS_FILE.exists(), 60)
+next(guard, None)
+"""
+
+
+@pytest.mark.parametrize(
+    ("roles", "exits", "checks"),
+    [
+        (("races", "races"), [0, 1], 1),
+        (("dies", "follows"), [1, 9], 1),
+        (("alone", "late"), [0, 1], 2),
+    ],
+    ids=["both_finish_together", "the_first_dies_inside", "one_starts_during_check"],
+)
+def test_processes_of_a_parallel_run_never_check_at_the_same_time(
+    roles: tuple[str, str], exits: list[int], checks: int, outside: Path
+) -> None:
+    """The leak is reported once and removed, whatever the other process does."""
+
+    def finish(index: int) -> subprocess.CompletedProcess:
+        code = _FINISHING_PROCESS.format(
+            root=str(outside), me="ab"[index], other="ba"[index], role=roles[index]
+        )
+        return _import_conftest(
+            "\n" + code,
+            PYTEST_XDIST_WORKER=f"gw{index}",
+            PYTEST_XDIST_TESTRUNUID="race",
+            PYTEST_SAFE_REHEARSAL_ROOT=str(outside / "run"),
+        )
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(finish, range(2)))
+
+    errors = "".join(result.stderr for result in results)
+    assert len(list(outside.glob("checks-*"))) == checks, errors
+    assert sorted(result.returncode for result in results) == exits, errors
+    assert errors.count("event bus, new events ['leak']") == 1, errors
+    assert not (outside / "events.jsonl").exists()

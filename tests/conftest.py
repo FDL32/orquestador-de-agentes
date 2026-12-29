@@ -1661,16 +1661,20 @@ def _isolate_motor_git_identity_session() -> None:
     if _PARALLEL_ISOLATION:
         # Several processes guard the same resource: only the last one to finish
         # may compare and restore (see _enforce_parallel_run_isolation).
-        marker = _write_run_guard_marker("session")
-        baseline = _run_guard_baseline()
+        lock = _run_guard_lock()
+        with lock:
+            marker = _write_run_guard_marker("session")
+            baseline = _run_guard_baseline()
         try:
             yield
         finally:
-            # Withdraw BEFORE looking for siblings: two processes finishing
-            # together would otherwise each defer to the other and neither check.
-            marker.unlink(missing_ok=True)
-            if not _live_run_guard_siblings("session"):
-                _enforce_parallel_run_isolation(baseline)
+            # Withdraw, look and check are ONE step (WOT-2026-069y). Without the
+            # lock, two processes finishing together both see nobody left and
+            # collide while restoring the bus.
+            with lock:
+                marker.unlink(missing_ok=True)
+                if not _live_run_guard_siblings("session"):
+                    _enforce_parallel_run_isolation(baseline)
         return
 
     before = _read_motor_git_identity()
@@ -1728,6 +1732,21 @@ def _write_run_guard_marker(kind: str, suffix: str = "") -> Path:
     return marker
 
 
+def _run_guard_lock():
+    """Return the lock that orders how the processes of one run start and finish.
+
+    Before: called once per process, at session start. During: reuse the bus lock
+        class on a file of the run, never on the bus own lock, which the check
+        may need. The system frees it if its holder dies.
+    After: entering waits up to 60 s and then raises ``TimeoutError``: a run whose
+        check could not be ordered fails, it is never waved through.
+    """
+    from bus.event_bus import _EventBusLock
+
+    _RUN_GUARD_ROOT.mkdir(parents=True, exist_ok=True)
+    return _EventBusLock(_RUN_GUARD_ROOT / "session.lock", timeout=60)
+
+
 def _live_run_guard_siblings(kind: str) -> list[Path]:
     """Return the markers of other live processes and remove the dead ones."""
     siblings: list[Path] = []
@@ -1779,8 +1798,8 @@ def _run_guard_baseline() -> dict[str, object]:
 def _enforce_parallel_run_isolation(baseline: dict[str, object]) -> None:
     """Restore what no test owned up to, and fail the run for it.
 
-    Before: this is the last live process of the run and ``baseline`` is the
-        run's initial snapshot.
+    Before: this is the last live process of the run, it holds the run lock and
+        ``baseline`` is the run's initial snapshot.
     During: identity keys already attributed to a failed test are restored
         without a second accusation. Per-test barriers only see what the test
         did in its own process; a write from a subprocess surfaces here.
