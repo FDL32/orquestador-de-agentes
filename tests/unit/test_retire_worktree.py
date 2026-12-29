@@ -1632,12 +1632,13 @@ def test_480d_r02_t3_priority_ignores_extra_root_branch_rule(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("scenario", ["content", "cherry", "own", "merge"])
 def test_480d_r03_extra_history_is_measured_against_published_main(
-    tmp_path: Path, scenario: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     """Before: one direct extra-root branch and a published-main ref are isolated.
     During: construct content, patch-equivalent, own-commit or merge history.
     After: only history outside origin/main gets its exact c1 conservation reason.
     """
+    monkeypatch.setattr(retire, "EXIGE_PUBLICADO", True)
     motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
     candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
     if scenario == "content":
@@ -1694,11 +1695,14 @@ def test_480d_r03_extra_history_is_measured_against_published_main(
         assert row["reason"] == expected
 
 
-def test_480d_r04_missing_published_main_is_not_measurable(tmp_path: Path) -> None:
+def test_480d_r04_missing_published_main_is_not_measurable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Before: an eligible extra-root branch has no published main reference.
     During: remove only the synthetic remote reference and run the dry-run sweep.
     After: the candidate is conserved with the exact no-medible c1 reason.
     """
+    monkeypatch.setattr(retire, "EXIGE_PUBLICADO", True)
     motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
     candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
     _git(motor, "update-ref", "-d", "refs/remotes/origin/main")
@@ -1732,6 +1736,7 @@ def test_480d_r04_unmeasurable_published_main_probe_conserves(
     During: inject rc, exception or malformed output only for the target command.
     After: every failure form returns the exact no-medible c1 reason.
     """
+    monkeypatch.setattr(retire, "EXIGE_PUBLICADO", True)
     motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
     candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
     original = retire._run_git
@@ -1969,21 +1974,21 @@ def test_480d_r07_documents_have_the_two_exact_c1_clauses() -> None:
     protocol_c1 = (
         "(c1) worktree enlazado y, bajo la raiz T3, nombre permitido; o hijo directo "
         "de una raiz extra declarada en la orden (`--extra-root`), con rama "
-        "`implantador/`, `triaje/` o `t3/` y todos sus commits en `origin/main`, "
-        "contenidos o equivalentes por parche, y nunca el arbol desde el que corre "
-        "el motor;"
+        "`implantador/`, `triaje/` o `t3/` y nunca el arbol desde el que corre el motor;"
     )
     consent_c1 = (
         "(c1) worktree enlazado y, bajo la raiz T3, nombre `implantador-*`, "
         "`triaje-*` o `t3-*`; o hijo directo de una raiz extra declarada en la "
         "orden versionada de m-06, con rama `implantador/`, `triaje/` o `t3/` y "
-        "todos sus commits en `origin/main`, contenidos o equivalentes por parche, "
-        "y nunca el arbol desde el que corre el motor (ampliacion ratificada por el "
+        "nunca el arbol desde el que corre el motor (ampliacion ratificada por el "
         "usuario el 2026-12-23: mensaje web "
-        "`42455fe0-7d2b-42c6-97c9-862c72d5f5a4`);"
+        "`42455fe0-7d2b-42c6-97c9-862c72d5f5a4`; sin esperar a publicar, desde el "
+        "2026-12-29: mensaje web `5a954742-eecd-4e18-a322-52c2b256d57a`);"
     )
     assert protocol_c1 in protocol_compact
     assert consent_c1 in consent_compact
+    for texto in (protocol_compact, consent_compact):
+        assert "todos sus commits en `origin/main`" not in texto
     assert (
         "nombre permitido, worktree enlazado y ruta bajo la raiz T3"
         not in protocol_compact
@@ -2679,8 +2684,6 @@ def test_480m_m02_si_cambia_tras_la_copia_no_se_borra(
         if git_args[:2] == ("worktree", "move"):
             moves.append(git_args)
         if not changed and git_args[:2] == ("worktree", "move"):
-            (nested / "after").write_text("after\n", encoding="utf-8", newline="\n")
-            _git(nested, "add", "after")
             _git(
                 nested,
                 "-c",
@@ -2688,6 +2691,7 @@ def test_480m_m02_si_cambia_tras_la_copia_no_se_borra(
                 "-c",
                 "user.email=x@example.invalid",
                 "commit",
+                "--allow-empty",
                 "-m",
                 "after",
             )
@@ -3066,7 +3070,7 @@ def test_480m_m07_esperar_a_publicar_es_una_linea(
 ) -> None:
     """Before: an extra-root branch commit is local but absent from origin/main.
     During: merge it into the motor and apply the CLI with publication enforcement on or off.
-    After: the default preserves the extra tree, while False retires it successfully.
+    After: True preserves the extra tree, while the default retires it successfully.
     """
     motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
     candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
@@ -3088,8 +3092,8 @@ def test_480m_m07_esperar_a_publicar_es_una_linea(
     args = _599e_args(
         motor, t3_root, db, archive, flights, "--extra-root", str(extra_root)
     )
-    if caso == "no_espera":
-        monkeypatch.setattr(retire, "EXIGE_PUBLICADO", False)
+    if caso == "espera":
+        monkeypatch.setattr(retire, "EXIGE_PUBLICADO", True)
     rc = retire.main([*args, "--apply"])
     out = capsys.readouterr().out
     prefix = f"m-07 {caso}: "
@@ -3099,6 +3103,138 @@ def test_480m_m07_esperar_a_publicar_es_una_linea(
     else:
         assert not candidate.exists(), f"{prefix}arbol {candidate}"
     assert rc == 0, f"{prefix}rc {rc}"
+
+
+@pytest.mark.parametrize("caso", ["sin_integrar", "merge", "no_medible", "integrada"])
+def test_480o_o01_sin_publicar_solo_se_retira_lo_integrado(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caso: str,
+) -> None:
+    """Before: an extra-root branch has its own commit and origin/main lacks it.
+    During: apply the CLI with the factory values, as the Windows task does; only
+        ``integrada`` has its patch in the motor, cherry-picked like the queue does.
+    After: only that tree is retired and its branch still names the commit.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    (motor / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(motor, "add", "base.txt")
+    _git(motor, "commit", "-m", "base")
+    if caso == "merge":
+        _git(candidate, "merge", "--no-ff", "--no-commit", "main")
+    (candidate / "extra.txt").write_text("extra\n", encoding="utf-8")
+    _git(candidate, "add", "extra.txt")
+    _git(candidate, "commit", "-m", "extra")
+    head = _git(candidate, "rev-parse", "HEAD").stdout.strip()
+    if caso in {"integrada", "no_medible"}:
+        _git(motor, "cherry-pick", head)
+    if caso == "no_medible":
+        original = retire._run_git
+
+        def sin_cherry(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            """Before: the pass asks Git whether the work is integrated.
+            During: fail only that question.
+            After: any other command gets its real answer.
+            """
+            if args[:2] == ("cherry", "HEAD"):
+                return subprocess.CompletedProcess([], 128, "", "bad")
+            return original(root, *args)
+
+        monkeypatch.setattr(retire, "_run_git", sin_cherry)
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [])
+    args = _599e_args(
+        motor, t3_root, db, archive, flights, "--extra-root", str(extra_root)
+    )
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    motivo = {
+        "sin_integrar": "c4: 1 commits sin integrar en la troncal",
+        "merge": "c4: 1 merges que la troncal no tiene",
+        "no_medible": "c4: integracion no medible",
+    }.get(caso)
+    assert candidate.exists() is (caso != "integrada"), f"o-01 {caso}: arbol {out}"
+    if motivo:
+        assert f"CONSERVADO {candidate}: {motivo}" in out, f"o-01 {caso}: {out}"
+    rama = _git(motor, "rev-parse", "implantador/x").stdout.strip()
+    assert rama == head, f"o-01 {caso}: rama {rama}"
+    assert rc == 0, f"o-01 {caso}: rc {rc}"
+
+
+@pytest.mark.parametrize(
+    ("caso", "nuevo"),
+    [
+        ("ignorado", "tarde.log"),
+        ("suelto", "sub/tarde.txt"),
+        ("regenerable", "__pycache__/x.pyc"),
+    ],
+    ids=["ignorado", "suelto", "regenerable"],
+)
+def test_480o_o08_lo_que_aparece_tras_la_copia_no_se_borra(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caso: str,
+    nuevo: str,
+) -> None:
+    """Before: an integrated extra-root tree and a Git that ignores ``*.log``.
+    During: write one new file after the evidence is copied, just before the rename.
+    After: the tree is back with its files, unless the new one can be regenerated.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    (motor / ".git" / "info").mkdir(exist_ok=True)
+    (motor / ".git" / "info" / "exclude").write_text(
+        "*.log\n__pycache__/\n", encoding="utf-8"
+    )
+    (candidate / "nota.txt").write_text("nota\n", encoding="utf-8")
+    original = retire._run_git
+
+    def escribe_tarde(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        """Before: the pass runs its fixed Git commands.
+        During: write the late file when this tree is about to be renamed.
+        After: every command, also this one, gets its real answer.
+        """
+        if args[:3] == ("worktree", "move", str(candidate)):
+            (candidate / nuevo).parent.mkdir(exist_ok=True)
+            (candidate / nuevo).write_text("tarde\n", encoding="utf-8")
+        return original(root, *args)
+
+    monkeypatch.setattr(retire, "_run_git", escribe_tarde)
+    flights = tmp_path / "flights"
+    _599e_registry(flights, [])
+    args = _599e_args(
+        motor, t3_root, db, archive, flights, "--extra-root", str(extra_root)
+    )
+    rc = retire.main([*args, "--apply"])
+    out = capsys.readouterr().out
+    prefijo = f"o-08 {caso}: "
+    assert not (extra_root / "i1.retiring").exists(), f"{prefijo}a medias {out}"
+    if caso == "regenerable":
+        assert not candidate.exists(), f"{prefijo}arbol {out}"
+    else:
+        assert candidate.exists(), f"{prefijo}arbol {out}"
+        for nombre, texto in ((nuevo, "tarde\n"), ("nota.txt", "nota\n")):
+            assert (candidate / nombre).is_file(), f"{prefijo}falta {nombre}"
+            assert (candidate / nombre).read_text(encoding="utf-8") == texto
+        assert f"ha aparecido {nuevo}" in out, f"{prefijo}salida {out}"
+    assert rc == 0, f"{prefijo}rc {rc}"
+    if caso != "regenerable":
+        monkeypatch.setattr(retire, "_run_git", original)
+        monkeypatch.setattr(retire, "_now_stamp", lambda now=None: "segunda")
+        rc_segunda = retire.main([*args, "--apply"])
+        out_segunda = capsys.readouterr().out
+        prefijo_segunda = f"o-08 {caso}: "
+        assert not candidate.exists(), f"{prefijo_segunda}segunda arbol {out_segunda}"
+        zip_path = archive / "i1_segunda" / "i1_segunda.zip"
+        with zipfile.ZipFile(zip_path) as bundle:
+            assert nuevo in bundle.namelist(), f"{prefijo_segunda}segunda falta {nuevo}"
+            assert bundle.read(nuevo).split() == [b"tarde"], (
+                f"{prefijo_segunda}segunda contenido {nuevo}"
+            )
+        assert rc_segunda == 0, f"{prefijo_segunda}segunda rc {rc_segunda}"
 
 
 def _599e_registry(

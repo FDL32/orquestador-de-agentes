@@ -181,7 +181,7 @@ def test_all_empty_says_so_explicitly(tmp_path, capsys):
     assert "todas las candidatas estan vacias" in out, out
 
 
-_480N_DIAS = 7
+_480N_DIAS = 3
 _480N_AHORA = time.time()
 
 
@@ -325,7 +325,7 @@ def test_480n_n00_nada_cae_en_las_carpetas_de_verdad(tmp_path):
 
 def test_480n_n01_lo_tocado_muy_adentro_se_conserva(tmp_path):
     """Before: hay dos borradores viejos y uno tiene un fichero profundo reciente.
-    During: aplica la poda de siete dias.
+    During: aplica la poda con el plazo de fabrica.
     After: conserva el tocado y elimina el totalmente viejo.
     """
     mundo = _480n_mundo(tmp_path)
@@ -662,6 +662,23 @@ def test_480n_n07_los_dias_y_el_modo(tmp_path, variante):
     assert fila.get("aplicado") is (variante != "en_seco"), (
         f"n-07 {variante}: aplicado {fila!r}"
     )
+
+
+def test_480o_o02_el_documento_dice_los_mismos_dias():
+    """Before: el programa y el documento de rotacion llevan cada uno su plazo.
+    During: lee los dos sitios de m-10 donde el documento da los dias.
+    After: ambos dicen el plazo del programa, que es el que fijo el usuario.
+    """
+    raiz = Path(__file__).resolve().parents[2]
+    doc = (raiz / "docs" / "protocol" / "rotacion_disco_vuelo.md").read_text(
+        encoding="utf-8"
+    )
+    assert prune.DEFAULT_DAYS == _480N_DIAS, f"o-02: plazo {prune.DEFAULT_DAYS}"
+    for texto in (
+        f"| Scratch del harness | {_480N_DIAS} dias |",
+        f"DEFAULT_DAYS={_480N_DIAS})",
+    ):
+        assert doc.count(texto) == 1, f"o-02: falta {texto!r}"
 
 
 @pytest.mark.parametrize(

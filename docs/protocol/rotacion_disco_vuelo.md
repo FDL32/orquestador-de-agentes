@@ -140,9 +140,8 @@ Frase literal de la clausula: P6, statev2 y kilo.db. El diseno especifica: state
 
 La retirada automatica se limita estrictamente a c1-c5: (c1) worktree enlazado y,
 bajo la raiz T3, nombre permitido; o hijo directo de una raiz extra declarada en
-la orden (`--extra-root`), con rama `implantador/`, `triaje/` o `t3/` y todos sus
-commits en `origin/main`, contenidos o equivalentes por parche, y nunca el arbol
-desde el que corre el motor; (c2) hilos T3 asentados mas de 2 h,
+la orden (`--extra-root`), con rama `implantador/`, `triaje/` o `t3/` y nunca el
+arbol desde el que corre el motor; (c2) hilos T3 asentados mas de 2 h,
 sin runs, subagentes ni tareas programadas activas, y ninguna sesion en PAUSADA
 en los registros de vuelo, que tienen que poder leerse; (c3) sin operacion Git,
 lock pytest ni proceso vivo; (c4) trabajo versionado limpio, punta de rama o
@@ -156,6 +155,9 @@ defecto y tope de 10 intentos de retirada y 40 minutos por pasada. Fuera de
 c1-c5 sigue siendo clase B y queda bajo
 P7. Esta remision no edita las ANCLAS (incluida `P4.worktrees=solo_al_cerrar_ticket`);
 esta clausula m-06 es la especificacion vigente para la clase automatica ratificada.
+
+No se espera a publicar: basta con que el trabajo este integrado (c4). La rama se
+queda. Lo decidio el usuario el 2026-12-29 (mensaje `5a954742-eecd-4e18-a322-52c2b256d57a`).
 
 El cierre de pipeline (L2) avisa si la ultima pasada aplicada falta, fallo o
 tiene mas de 24 h.
@@ -173,6 +175,10 @@ muerto, no la para.
 dentro (`git_anidados.zip`); y una referencia en `refs/retired` por cada commit que solo
 sostenia el diario de la carpeta. Los `.git` guardados se quitan antes de `git worktree
 remove`, que con ellos dentro se niega, y solo si siguen igual que al copiarlos.
+
+**Si aparece algo despues de la copia**, la carpeta vuelve a su nombre sin que se haya
+borrado nada, y se mira otra vez en la pasada siguiente. Si al volver a mirar algo no se
+deja leer, queda a medias, tambien sin borrar nada, y la mira una persona.
 
 **Si algo de eso no se puede guardar**, la carpeta no se toca, se quita la copia a
 medias, la pasada sigue con las demas y acaba con rc 1. Pasa tambien si un `.git` de
@@ -249,7 +255,7 @@ archivo fuera de P7. La regla de reutilizacion se refleja en estas herramientas 
 | Sesiones de Claude | 14 dias; cleanupPeriodDays NO se toca | zip o compresion local; nube solo con escaneo de secretos y autorizacion por categoria | tras archivo y export, via P7 | por crear, hija P5 |
 | Logs de Kilo | 7 dias | comprimido | 30 dias | rotate_kilo_logs.py |
 | Reviews, packets, backups y notificaciones | ultimos 20, 20, 10 y 20 | n/a de conteo | resto | prune_runtime_retention.py |
-| Scratch del harness | 7 dias | n/a | despues | prune_session_scratch.py |
+| Scratch del harness | 3 dias | n/a | despues | prune_session_scratch.py |
 | Bases vivas | siempre | n/a | no poda manual; VACUUM INTO pendiente | fuera de alcance |
 
 - prune_git_recoverable.py es un paso MATERIAL dentro del contrato P7: solo tras archivo y hash verificados y con lista aprobada por el usuario con hash; no es una via de eliminacion paralela a P7.
@@ -264,7 +270,7 @@ Frase literal de la clausula: CICLO DE VIDA por familia (SEGUNDA ADENDA 18:42). 
 - scripts/rotate_kilo_logs.py L10-11: locks y excepcion de vuelo activo.
 - scripts/prune_runtime_retention.py L36-40 (exige --dry-run o --apply; nunca borra sin --apply), L78-81 (keep 20/20/10/20).
 - scripts/prune_git_recoverable.py L4-5 (SAFE vs RISKY), L19-20 (sin --confirm-risky borra SOLO SAFE).
-- scripts/prune_session_scratch.py (--dry-run es el defecto; DEFAULT_DAYS=7).
+- scripts/prune_session_scratch.py (--dry-run es el defecto; DEFAULT_DAYS=3).
 
 ### m-11 LIMITES del archivo (L-1 a L-8)
 

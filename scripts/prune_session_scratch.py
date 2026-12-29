@@ -53,7 +53,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 
-DEFAULT_DAYS = 7
+DEFAULT_DAYS = 3
 _HARNESS_DIRNAME = "claude"
 # Aqui guarda Claude las skills que usan las sesiones abiertas: no es un borrador.
 _NOT_SESSIONS = "bundled-skills"

@@ -40,8 +40,9 @@ from scripts.flight import archive_tree, p7_common  # noqa: E402
 
 ALLOWED_PREFIXES = ("implantador-", "triaje-", "t3-")
 MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
-# True: en una raiz extra se espera a que los commits esten en origin/main.
-EXIGE_PUBLICADO = True
+# False: basta con que el trabajo este integrado en el HEAD del motor (c4).
+# True: en una raiz extra, ademas, sus commits tienen que estar en origin/main.
+EXIGE_PUBLICADO = False
 PAUSA_HORAS = 24
 FIRMES = ("--branches", "--tags", "--remotes", "--glob=refs/retired/*")
 ACTIVE_STATUSES = {"running", "starting", "queued", "pending", "active", "started"}
@@ -978,6 +979,19 @@ def _manifest_for_rows(
     return sorted(manifest, key=lambda item: item["rel"])
 
 
+def _uncopied(retiring: Path, rows: Iterable[dict[str, Any]]) -> list[str]:
+    """Before: the tree was just renamed and ``rows`` is what was listed to copy.
+    During: list it again; what can be regenerated does not count.
+    After: return the entries that nobody copied, so nothing is deleted yet.
+    """
+    listed = {str(row["rel"]) for row in rows}
+    return [
+        str(row["rel"])
+        for row in classify_unversioned(retiring)["rows"]
+        if row["disposition"] != "regenerable" and str(row["rel"]) not in listed
+    ]
+
+
 def _extended(path: Path) -> Path:
     """Before: ``path`` is a validated deletion target.
     During: add the Windows extended-length prefix only on Windows.
@@ -1448,6 +1462,8 @@ def _archive_candidate(  # noqa: C901
             blocked = paused_session_reason(
                 flights_root, candidate.path, renewed.thread_ids
             )
+        if blocked is None and (late := _uncopied(retiring, rows)):
+            blocked = f"ha aparecido {late[0]} despues de la copia"
         if blocked:
             back = _run_git(
                 motor_root, "worktree", "move", str(retiring), str(candidate.path)
