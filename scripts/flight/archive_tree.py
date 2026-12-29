@@ -352,17 +352,51 @@ def _process_detail(value: object | None) -> str:
     return " ".join(str(value).split())[-300:]
 
 
+_PROCESS_SCRIPT = (
+    "$n=0; Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { "
+    "$c=($_.CommandLine -replace '[\\r\\n]+',' '); "
+    "Write-Output ($_.ProcessId.ToString()+'|'+$_.ParentProcessId.ToString()+'|'+$c); "
+    "$n++ }; Write-Output ('FIN|'+$n)"
+)
+
+
+def _parse_process_list(stdout: str) -> list[tuple[int, str, int]]:
+    """Before: PowerShell stdout may be empty, partial, or malformed.
+    During: validate every row, the closing count, and the querying process.
+    After: return complete process rows or raise a reason for retry.
+    """
+    lines = [line for line in stdout.split("\n") if line.strip()]
+    if not lines or not lines[-1].startswith("FIN|"):
+        raise ValueError("no closing line")
+    rows = []
+    for line in lines[:-1]:
+        fields = line.split("|", 2)
+        if len(fields) != 3 or not (fields[0].isdecimal() and fields[1].isdecimal()):
+            raise ValueError("unreadable row")
+        rows.append((int(fields[0]), fields[2], int(fields[1])))
+    if lines[-1] != f"FIN|{len(rows)}":
+        raise ValueError("row count differs")
+    if os.getpid() not in {row[0] for row in rows}:
+        raise ValueError("own process missing")
+    return rows
+
+
 def _process_rows() -> list[tuple[int, str, str | None, int | None]]:
     """Before: the platform may expose process metadata.
     During: query command lines and best-effort Windows current directories.
     After: return pid, command line, and cwd; Windows query failures abort closed
-    with both attempt limits and reasons, while non-Windows keeps its documented
-    empty result.
+    with both attempt limits and reasons, including incomplete lists, while
+    non-Windows keeps its documented empty result.
     """
     if os.name != "nt":
         return []
-    script = "Get-CimInstance Win32_Process | ForEach-Object { $c=$_.CommandLine; Write-Output ($_.ProcessId.ToString()+'|'+$_.ParentProcessId.ToString()+'|'+$c) }"
-    command = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+    command = [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        _PROCESS_SCRIPT,
+    ]
     failures: list[str] = []
     for timeout in PROCESS_LIST_TIMEOUTS_S:
         try:
@@ -376,6 +410,7 @@ def _process_rows() -> list[tuple[int, str, str | None, int | None]]:
                 timeout=timeout,
             )
             if proc.returncode == 0:
+                parsed = _parse_process_list(proc.stdout)
                 break
             stderr = _process_detail(getattr(proc, "stderr", None))
             reason = f"rc {proc.returncode}"
@@ -387,17 +422,11 @@ def _process_rows() -> list[tuple[int, str, str | None, int | None]]:
         except (OSError, subprocess.SubprocessError) as exc:
             detail = _process_detail(exc)
             failures.append(f"{timeout} s: could not start: {detail}")
+        except ValueError as exc:
+            failures.append(f"{timeout} s: incomplete list: {exc}")
     else:
         raise ArchiveTreeError(f"cannot list processes ({'; '.join(failures)})")
-    result = []
-    for line in proc.stdout.splitlines():
-        if line.count("|") < 2:
-            continue
-        pid_text, parent_text, command = line.split("|", 2)
-        with suppress(ValueError):
-            pid = int(pid_text)
-            result.append((pid, command, _windows_cwd(pid), int(parent_text)))
-    return result
+    return [(pid, text, _windows_cwd(pid), parent) for pid, text, parent in parsed]
 
 
 def _windows_cwd(pid: int) -> str | None:

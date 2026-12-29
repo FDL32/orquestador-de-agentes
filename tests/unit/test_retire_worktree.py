@@ -306,6 +306,33 @@ def test_a_04_clean_activity_positive(tmp_path: Path, lista_real: None) -> None:
     assert retire.check_activity(candidate, motor)[0]
 
 
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="process list validation is Windows-only (archive_tree._process_rows)",
+)
+def test_189e_a08_lista_vacia_conserva_el_arbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lista_real: None
+) -> None:
+    """Before: a disposable candidate is otherwise eligible for retirement.
+    During: make the PowerShell process list return empty output.
+    After: check_activity rejects the candidate as not verifiable.
+    """
+    motor, _root, candidate, _db = _make_repo(tmp_path)
+    original = archive_tree.subprocess.run
+
+    def fake_run(command: list[str], *args: object, **kwargs: object) -> object:
+        if command[0] == "powershell":
+            return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        return original(command, *args, **kwargs)
+
+    monkeypatch.setattr(archive_tree.subprocess, "run", fake_run)
+    resultado = retire.check_activity(candidate, motor)
+    assert resultado[0] is False, f"a-08: {resultado!r}"
+    assert resultado[1].startswith(
+        "c3: procesos no verificables: cannot list processes ("
+    ), f"a-08: {resultado!r}"
+
+
 @pytest.mark.parametrize(
     "mode", ["modified", "staged", "added_new", "untracked", "assume", "skip"]
 )

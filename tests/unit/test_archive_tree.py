@@ -3621,7 +3621,7 @@ def test_189d_d05_process_retry_can_succeed(
 ) -> None:
     """Before: 189d d-05 has one failed query followed by a valid row.
     During: retry process listing and replace cwd lookup with a deterministic double.
-    After: the row is returned and no error is raised.
+    After: the complete process list is returned and no error is raised.
     """
     monkeypatch.setattr(archive_tree.os, "name", "nt")
     calls: list[int] = []
@@ -3633,10 +3633,148 @@ def test_189d_d05_process_retry_can_succeed(
                 "Result", (), {"returncode": 1, "stdout": "", "stderr": "busy"}
             )()
         return type(
-            "Result", (), {"returncode": 0, "stdout": "987654321|0|powershell"}
+            "Result",
+            (),
+            {
+                "returncode": 0,
+                "stdout": f"987654321|0|powershell\n{os.getpid()}|0|python\nFIN|2\n",
+            },
         )()
 
     monkeypatch.setattr(archive_tree.subprocess, "run", fake_run)
     monkeypatch.setattr(archive_tree, "_windows_cwd", lambda _pid: "C:/tmp")
-    assert archive_tree._process_rows() == [(987654321, "powershell", "C:/tmp", 0)]
+    assert archive_tree._process_rows() == [
+        (987654321, "powershell", "C:/tmp", 0),
+        (os.getpid(), "python", "C:/tmp", 0),
+    ]
     assert calls == [10, 30]
+
+
+@pytest.mark.parametrize(
+    "salida,motivo",
+    [
+        ("", "no closing line"),
+        ("4|0|\n{yo}|4|python", "no closing line"),
+        ("4|0|\n{yo}|4|python\nFIN|3", "row count differs"),
+        ("4|0|\nFIN|1", "own process missing"),
+        ("basura\n{yo}|4|python\nFIN|1", "unreadable row"),
+    ],
+    ids=(
+        "a01_vacia",
+        "a02_sin_cierre",
+        "a03_numero",
+        "a04_sin_propio",
+        "a05_fila_ilegible",
+    ),
+)
+def test_189e_lista_incompleta_se_niega(
+    salida: str,
+    motivo: str,
+    monkeypatch: pytest.MonkeyPatch,
+    lista_original: None,
+) -> None:
+    """Before: a Windows process-list attempt is incomplete or malformed.
+    During: retry the exact output twice with deterministic cwd lookup.
+    After: both failed attempts produce the specific fail-closed reason.
+    """
+    monkeypatch.setattr(archive_tree.os, "name", "nt")
+    salida = salida.format(yo=os.getpid())
+    calls: list[int] = []
+
+    def fake_run(*_args: object, **kwargs: object) -> object:
+        calls.append(int(kwargs["timeout"]))
+        return type("Result", (), {"returncode": 0, "stdout": salida, "stderr": ""})()
+
+    monkeypatch.setattr(archive_tree.subprocess, "run", fake_run)
+    monkeypatch.setattr(archive_tree, "_windows_cwd", lambda _pid: None)
+    with pytest.raises(archive_tree.ArchiveTreeError) as excinfo:
+        archive_tree._process_rows()
+    assert str(excinfo.value) == (
+        f"cannot list processes (10 s: incomplete list: {motivo}; "
+        f"30 s: incomplete list: {motivo})"
+    )
+    assert calls == [10, 30]
+
+
+def test_189e_a06_el_segundo_intento_vale(
+    monkeypatch: pytest.MonkeyPatch, lista_original: None
+) -> None:
+    """Before: the first process-list attempt is empty and the second is valid.
+    During: return each attempt through the production subprocess boundary.
+    After: the valid second list is accepted and both timeouts were used.
+    """
+    monkeypatch.setattr(archive_tree.os, "name", "nt")
+    calls: list[int] = []
+    salidas = ["", f"4|0|\n{os.getpid()}|4|python\nFIN|2\n"]
+
+    def fake_run(*_args: object, **kwargs: object) -> object:
+        calls.append(int(kwargs["timeout"]))
+        return type(
+            "Result",
+            (),
+            {"returncode": 0, "stdout": salidas[len(calls) - 1], "stderr": ""},
+        )()
+
+    monkeypatch.setattr(archive_tree.subprocess, "run", fake_run)
+    monkeypatch.setattr(archive_tree, "_windows_cwd", lambda _pid: None)
+    filas = archive_tree._process_rows()
+    assert filas == [
+        (4, "", None, 0),
+        (os.getpid(), "python", None, 4),
+    ], f"a-06: filas {filas!r}"
+    assert calls == [10, 30]
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Requires the Windows process table and a live child process.",
+)
+def test_189e_a07_orden_de_varias_lineas(tmp_path: Path, lista_real: None) -> None:
+    """Before: a real child names the clone on the second command line.
+    During: inspect the production process table while the child is alive.
+    After: active_processes detects the child command reference.
+    """
+    clone = tmp_path / "clone"
+    fuera = tmp_path / "fuera"
+    clone.mkdir()
+    fuera.mkdir()
+    child = subprocess.Popen(
+        [sys.executable, "-c", f"import sys\n# usa {clone}\nsys.stdin.read()"],
+        cwd=fuera,
+        stdin=subprocess.PIPE,
+    )
+    try:
+        _wait_for_process_references(clone, [child])
+        assert child.pid in {pid for pid, _ in archive_tree.active_processes(clone)}
+    finally:
+        _kill_process_tree(child)
+        child.stdin.close()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Requires the Windows PowerShell process-list contract.",
+)
+def test_189e_a09_error_a_mitad_no_da_lista(
+    monkeypatch: pytest.MonkeyPatch, lista_real: None
+) -> None:
+    """Before: PowerShell emits one row and then a non-fatal error.
+    During: replace Get-CimInstance while preserving the production command.
+    After: the incomplete attempt fails closed with return code one.
+    """
+    original = archive_tree.subprocess.run
+    prefix = (
+        "function Get-CimInstance { [CmdletBinding()] "
+        "param([Parameter(Position=0)]$Clase) "
+        f"[pscustomobject]@{{ProcessId={os.getpid()};ParentProcessId=4;CommandLine='python'}}; "
+        "Write-Error 'corte a mitad'; "
+        "[pscustomobject]@{ProcessId=4;ParentProcessId=0;CommandLine=$null} }; "
+    )
+
+    def fake_run(command: list[str], *args: object, **kwargs: object) -> object:
+        return original([*command[:-1], prefix + command[-1]], *args, **kwargs)
+
+    monkeypatch.setattr(archive_tree.subprocess, "run", fake_run)
+    with pytest.raises(archive_tree.ArchiveTreeError) as excinfo:
+        archive_tree._process_rows()
+    assert str(excinfo.value).startswith("cannot list processes (300 s: rc 1")
