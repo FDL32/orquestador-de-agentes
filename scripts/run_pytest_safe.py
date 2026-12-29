@@ -2395,23 +2395,93 @@ def build_override(motivo: str, actor: str) -> dict:
     return {"motivo": cleaned, "actor": actor, "ts": iso_now()}
 
 
+def _lock_recovery_try(handle) -> None:
+    """Try to take the non-blocking recovery lock.
+
+    Before: ``handle`` is an open permanent recovery-marker file.
+    During: lock byte zero with the platform advisory primitive without waiting.
+    After: return with the lock held, or raise ``OSError`` when it is occupied.
+    """
+    handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _lock_recovery_release(handle) -> None:
+    """Release the recovery lock held on an open marker file.
+
+    Before: ``handle`` holds the recovery lock at byte zero.
+    During: seek to byte zero and release the platform advisory lock.
+    After: the recovery lock is released, or the platform error is propagated.
+    """
+    handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _reclaim_relevo_suite_mutex(
     path: Path, first_text: str | None, first_pid: int
 ) -> tuple[str, PermissionError | None]:
-    """Reread a stale marker and unlink it only when its content is unchanged.
+    """Reread and conditionally unlink a stale marker under recovery locking.
 
     Before: an acquisition attempt has observed a marker eligible for recovery.
-    During: reread immediately before unlinking and retain a PermissionError for the caller.
-    After: return removed, changed, or denied without deleting a changed marker.
+    During: take the permanent sibling recovery lock, reread, and unlink only unchanged content.
+    After: return removed, changed, busy, or denied without deleting a changed marker.
     """
-    present, second_text, second_pid = _read_relevo_suite_mutex(path)
-    if not present or second_text != first_text or second_pid != first_pid:
-        return "changed", None
+    recovery_path = path.with_name(path.name + ".recover")
     try:
-        path.unlink(missing_ok=True)
+        handle = recovery_path.open("a+b")
     except PermissionError as exc:
         return "denied", exc
-    return "removed", None
+    try:
+        try:
+            _lock_recovery_try(handle)
+        except OSError:
+            return "busy", None
+        try:
+            present, second_text, second_pid = _read_relevo_suite_mutex(path)
+            if not present or second_text != first_text or second_pid != first_pid:
+                return "changed", None
+            try:
+                path.unlink(missing_ok=True)
+            except PermissionError as exc:
+                return "denied", exc
+            return "removed", None
+        finally:
+            with contextlib.suppress(OSError):
+                _lock_recovery_release(handle)
+    finally:
+        handle.close()
+
+
+def _relevo_reclaim_outcome(
+    action: str, error: PermissionError | None, blank: int, denied: int
+) -> tuple[str, int, int, PermissionError | None]:
+    """Translate a reclaim action into the next step and the two streaks.
+
+    Before: ``_reclaim_relevo_suite_mutex`` returned its action and optional error.
+    During: count only a denial; a busy lock keeps the blank streak.
+    After: return the next action, both streaks, and the error only for a denial.
+    """
+    if action == "removed":
+        return "retry", 0, 0, None
+    if action == "denied":
+        return "wait", blank, denied + 1, error
+    if action == "busy":
+        return "wait", blank, 0, None
+    return "wait", 0, 0, None
 
 
 def _existing_relevo_suite_attempt(
@@ -2436,20 +2506,12 @@ def _existing_relevo_suite_attempt(
         if is_pid_running(pid):
             return "wait", blank, 0, None
         action, error = _reclaim_relevo_suite_mutex(path, first_text, pid)
-        if action == "removed":
-            return "retry", 0, 0, None
-        if action == "denied":
-            return "wait", blank, denied + 1, error
-        return "wait", 0, 0, None
+        return _relevo_reclaim_outcome(action, error, blank, denied)
     blank += 1
     if blank < RELEVO_MUTEX_STREAK:
         return "wait", blank, 0, None
     action, error = _reclaim_relevo_suite_mutex(path, first_text, pid)
-    if action == "removed":
-        return "retry", 0, 0, None
-    if action == "denied":
-        return "wait", blank, denied + 1, error
-    return "wait", 0, 0, None
+    return _relevo_reclaim_outcome(action, error, blank, denied)
 
 
 def acquire_relevo_suite_mutex(mutex_file: Path) -> bool:

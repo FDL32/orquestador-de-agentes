@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -8157,3 +8158,383 @@ def test_199b_ensayo_en_paralelo_falla_con_el_detalle(
     assert "vencieron los topes configurados de 5 y 60 segundos" in measurement["error"]
     assert "requires pytest, not unittest" not in measurement["error"]
     assert "requires pytest, not unittest" not in capsys.readouterr().err
+
+
+@contextlib.contextmanager
+def _hold_recovery_lock(path: Path):
+    """Hold a recovery lock with a separate file handle.
+
+    Before: ``path`` identifies the permanent recovery marker.
+    During: take byte zero with the platform primitive directly.
+    After: release the lock and close the separate handle.
+    """
+    handle = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            handle.seek(0)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+class TestRelevoSuiteMutex136s:
+    """Before: recovery can race. During: exercise the permanent lock. After: ownership is single and cleanup is safe."""
+
+    def test_136s_s01_two_recoverers_have_at_most_one_winner(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead marker is shared. During: two recoverers overlap. After: exactly one acquires it."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s01.mutex").resolve()
+        neighbor = mutex.with_name(mutex.name + ".recover")
+        mutex.write_bytes(b'{"pid": 999999}')
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        real_unlink = Path.unlink
+        a_parado = threading.Event()
+        soltar_a = threading.Event()
+        resultados = {}
+        unlink_calls = 0
+
+        def delayed_unlink(path, *args, **kwargs):
+            nonlocal unlink_calls
+            if (
+                Path(path).resolve() == mutex
+                and threading.current_thread().name == "136s-s01-A"
+                and unlink_calls == 0
+            ):
+                unlink_calls += 1
+                a_parado.set()
+                assert soltar_a.wait(15)
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", delayed_unlink)
+
+        def run(name):
+            try:
+                resultados[name] = mod.acquire_relevo_suite_mutex(mutex)
+            except BaseException as exc:
+                resultados[name] = exc
+
+        hilo_a = threading.Thread(
+            target=run, args=("A",), name="136s-s01-A", daemon=True
+        )
+        hilo_b = threading.Thread(
+            target=run, args=("B",), name="136s-s01-B", daemon=True
+        )
+        try:
+            hilo_a.start()
+            assert a_parado.wait(15)
+            hilo_b.start()
+            hilo_b.join(15)
+            assert not hilo_b.is_alive()
+            soltar_a.set()
+            hilo_a.join(15)
+            assert not hilo_a.is_alive()
+        finally:
+            soltar_a.set()
+            hilo_a.join(15)
+            hilo_b.join(15)
+        assert not isinstance(resultados["A"], BaseException)
+        assert not isinstance(resultados["B"], BaseException)
+        assert [resultados["A"], resultados["B"]].count(True) == 1
+        assert resultados["A"] is True
+        assert resultados["B"] is False
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+        mod.release_relevo_suite_mutex(mutex)
+        assert neighbor.exists()
+
+    def test_136s_s02_late_recoverer_rereads_under_the_lock(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead marker is shared. During: the first lock attempt is paused. After: the late reader preserves the winner."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s02.mutex").resolve()
+        mutex.write_bytes(b'{"pid": 999999}')
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        real_try = mod._lock_recovery_try
+        a_entra = threading.Event()
+        soltar_a = threading.Event()
+        resultados = {}
+        primera = True
+
+        def delayed_try(handle):
+            nonlocal primera
+            if threading.current_thread().name == "136s-s02-A" and primera:
+                primera = False
+                a_entra.set()
+                assert soltar_a.wait(15)
+            return real_try(handle)
+
+        monkeypatch.setattr(mod, "_lock_recovery_try", delayed_try)
+
+        def run(name):
+            try:
+                resultados[name] = mod.acquire_relevo_suite_mutex(mutex)
+            except BaseException as exc:
+                resultados[name] = exc
+
+        hilo_a = threading.Thread(
+            target=run, args=("A",), name="136s-s02-A", daemon=True
+        )
+        hilo_b = threading.Thread(
+            target=run, args=("B",), name="136s-s02-B", daemon=True
+        )
+        try:
+            hilo_a.start()
+            assert a_entra.wait(15)
+            hilo_b.start()
+            hilo_b.join(15)
+            assert not hilo_b.is_alive()
+            assert resultados["B"] is True
+            guardado = mutex.read_bytes()
+            soltar_a.set()
+            hilo_a.join(15)
+            assert not hilo_a.is_alive()
+        finally:
+            soltar_a.set()
+            hilo_a.join(15)
+            hilo_b.join(15)
+        assert not isinstance(resultados["A"], BaseException)
+        assert resultados["A"] is False
+        assert mutex.read_bytes() == guardado
+        mod.release_relevo_suite_mutex(mutex)
+
+    def test_136s_s03_busy_lock_is_a_failed_attempt(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead marker has a held recovery lock. During: acquisition retries. After: it fails without changing bytes."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s03.mutex").resolve()
+        neighbor = mutex.with_name(mutex.name + ".recover")
+        original = b'{"pid": 999999}'
+        mutex.write_bytes(original)
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        real_open = mod.os.open
+        calls = 0
+
+        def counted_open(path, flags, *args, **kwargs):
+            nonlocal calls
+            if Path(path).resolve() == mutex:
+                calls += 1
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "open", counted_open)
+        with _hold_recovery_lock(neighbor):
+            assert mod.acquire_relevo_suite_mutex(mutex) is False
+        assert mutex.read_bytes() == original
+        assert calls == 20
+
+    def test_136s_s04_does_not_wait_for_the_lock(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead marker has a held recovery lock. During: acquisition runs concurrently. After: it returns while the lock remains held."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s04.mutex").resolve()
+        neighbor = mutex.with_name(mutex.name + ".recover")
+        mutex.write_bytes(b'{"pid": 999999}')
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        resultado = {}
+
+        def run():
+            try:
+                resultado["value"] = mod.acquire_relevo_suite_mutex(mutex)
+            except BaseException as exc:
+                resultado["error"] = exc
+
+        hilo = threading.Thread(target=run, name="136s-s04", daemon=True)
+        try:
+            with _hold_recovery_lock(neighbor):
+                hilo.start()
+                hilo.join(15)
+                assert not hilo.is_alive()
+                assert resultado.get("value") is False
+                assert "error" not in resultado
+        finally:
+            hilo.join(30)
+        assert mutex.read_bytes() == b'{"pid": 999999}'
+
+    def test_136s_s05_neighbor_file_remains(self, tmp_path: Path, monkeypatch) -> None:
+        """Before: the recovery neighbor may exist or not. During: acquire and release use it. After: it remains unchanged or is created."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s05.mutex").resolve()
+        neighbor = mutex.with_name(mutex.name + ".recover")
+        neighbor.write_bytes(b"previo")
+        mutex.write_bytes(b'{"pid": 999999}')
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        assert mod.acquire_relevo_suite_mutex(mutex) is True
+        assert neighbor.read_bytes() == b"previo"
+        mod.release_relevo_suite_mutex(mutex)
+        assert not mutex.exists()
+        assert neighbor.exists()
+        assert neighbor.read_bytes() == b"previo"
+        second = (tmp_path / "s05-second.mutex").resolve()
+        second_neighbor = second.with_name(second.name + ".recover")
+        assert not second_neighbor.exists()
+        second.write_bytes(b'{"pid": 999999}')
+        assert mod.acquire_relevo_suite_mutex(second) is True
+        assert second_neighbor.exists()
+        mod.release_relevo_suite_mutex(second)
+        assert second_neighbor.exists()
+
+    def test_136s_busy_keeps_the_blank_streak(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: the marker is empty. During: the first recovery lock is busy. After: the blank streak is preserved and acquisition succeeds."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s06.mutex").resolve()
+        mutex.write_bytes(b"")
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        real_try = mod._lock_recovery_try
+        calls = 0
+
+        def busy_once(handle):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PermissionError(errno.EACCES, "ocupado")
+            return real_try(handle)
+
+        monkeypatch.setattr(mod, "_lock_recovery_try", busy_once)
+        assert mod.acquire_relevo_suite_mutex(mutex) is True
+        assert calls == 2
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+        mod.release_relevo_suite_mutex(mutex)
+
+    def test_136s_blank_marker_changed_under_the_lock_is_kept(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: the marker is empty. During: recovery observes a new owner under lock. After: the new marker remains unchanged."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s06-changed.mutex").resolve()
+        mutex.write_bytes(b"")
+        vivo = json.dumps({"pid": os.getpid()}).encode("utf-8")
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        real_try = mod._lock_recovery_try
+        calls = 0
+
+        def change_once(handle):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                mutex.write_bytes(vivo)
+            return real_try(handle)
+
+        monkeypatch.setattr(mod, "_lock_recovery_try", change_once)
+        assert mod.acquire_relevo_suite_mutex(mutex) is False
+        assert mutex.read_bytes() == vivo
+        assert calls == 1
+
+    def test_136s_denied_neighbor_open_counts_as_permission_failure(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead marker exists. During: opening its neighbor is denied. After: the permission failure is raised after twenty attempts."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s07.mutex").resolve()
+        neighbor = mutex.with_name(mutex.name + ".recover")
+        original = b'{"pid": 999999}'
+        mutex.write_bytes(original)
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        real_open = Path.open
+        calls = 0
+
+        def denied_open(path, *args, **kwargs):
+            nonlocal calls
+            if Path(path).resolve() == neighbor:
+                calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(neighbor))
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", denied_open)
+        with pytest.raises(PermissionError) as raised:
+            mod.acquire_relevo_suite_mutex(mutex)
+        assert raised.value.filename == str(neighbor)
+        assert calls == 20
+        assert mutex.read_bytes() == original
+
+    def test_136s_lock_is_free_after_an_unexpected_unlink_error(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead marker is recoverable. During: unlink raises an unexpected error. After: the recovery lock is released."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s08.mutex").resolve()
+        neighbor = mutex.with_name(mutex.name + ".recover")
+        original = b'{"pid": 999999}'
+        mutex.write_bytes(original)
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        monkeypatch.setattr(mod.time, "sleep", lambda seconds: None)
+        real_unlink = Path.unlink
+
+        def failed_unlink(path, *args, **kwargs):
+            if Path(path).resolve() == mutex:
+                raise OSError(errno.EIO, "fallo", str(mutex))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", failed_unlink)
+        with pytest.raises(OSError) as raised:
+            mod.acquire_relevo_suite_mutex(mutex)
+        assert raised.value.errno == errno.EIO
+        with _hold_recovery_lock(neighbor):
+            pass
+        assert mutex.read_bytes() == original
+
+    def test_136s_lock_is_never_held_while_sleeping(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead marker cannot be unlinked. During: each retry probes the neighbor. After: sleeps never occur under the recovery lock."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "s09.mutex").resolve()
+        neighbor = mutex.with_name(mutex.name + ".recover")
+        mutex.write_bytes(b'{"pid": 999999}')
+        neighbor.write_bytes(b"")
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: pid != 999999)
+        real_sleep = mod.time.sleep
+        real_unlink = Path.unlink
+        sleep_calls = 0
+
+        def denied_unlink(path, *args, **kwargs):
+            if Path(path).resolve() == mutex:
+                raise PermissionError(errno.EACCES, "denegado", str(mutex))
+            return real_unlink(path, *args, **kwargs)
+
+        def checked_sleep(seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            with _hold_recovery_lock(neighbor):
+                pass
+            real_sleep(0)
+
+        monkeypatch.setattr(Path, "unlink", denied_unlink)
+        monkeypatch.setattr(mod.time, "sleep", checked_sleep)
+        with pytest.raises(PermissionError) as raised:
+            mod.acquire_relevo_suite_mutex(mutex)
+        assert raised.value.filename == str(mutex)
+        assert sleep_calls > 20
