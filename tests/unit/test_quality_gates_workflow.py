@@ -6,6 +6,7 @@ stay serial. These barriers fail if the pilot disappears OR if the canonical
 run accidentally adopts xdist.
 """
 
+import ast
 import copy
 import re
 import shlex
@@ -279,19 +280,39 @@ class TestQualityGatesLevelAllFilter(TestQualityGatesXdistPilot):
         assert level == "unit", f"c-04 nivel: {level}"
 
 
+# WOT-2026-235g: the only eval tests that GitHub may leave out.
+EVAL_DESELECTED = [
+    "tests/unit/test_check_agent_write_enforced.py::"
+    "test_frontmatter_external_allow_is_not_rendered_by_opencode",
+    "tests/unit/test_check_agent_write_enforced.py::"
+    "test_frontmatter_external_allow_renders_when_injected_in_config",
+    "tests/unit/test_check_agent_write_enforced.py::"
+    "test_real_opencode_auditor_permissions_from_repo_root",
+    "tests/unit/test_ensemble_dispatch.py::"
+    "test_210a_verificador_is_listed_by_real_opencode_metadata",
+    "tests/unit/test_ensemble_dispatch.py::"
+    "test_210a_verificador_permissions_are_effectively_read_only",
+]
+
+
 class TestQualityGatesEvalStep(TestQualityGatesXdistPilot):
     """Barriers for the WOT-2026-235d non-blocking eval workflow step."""
+
+    @staticmethod
+    def _joined_run(step: dict[str, Any]) -> str:
+        """Return the step script with its shell line continuations joined."""
+        return re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
 
     @staticmethod
     def _eval_steps(workflow: dict[str, Any]) -> list[dict[str, Any]]:
         command = (
             r"(?m)^\s*uv run python scripts/run_pytest_safe\.py "
-            r'--level unit (?:--allow-full-unit\s+"[^"]*"\s+)?-- -m eval -q -rA(?:\s+>.*)?\s*$'
+            r'--level unit (?:--allow-full-unit\s+"[^"]*"\s+)?-- -m eval -q -rA(?:\s+--deselect=\S+)*(?:\s+>.*)?\s*$'
         )
         return [
             step
             for step in TestQualityGatesXdistPilot._pytest_steps(workflow)
-            if re.search(command, str(step.get("run", "")))
+            if re.search(command, TestQualityGatesEvalStep._joined_run(step))
         ]
 
     @classmethod
@@ -304,10 +325,10 @@ class TestQualityGatesEvalStep(TestQualityGatesXdistPilot):
 
     @staticmethod
     def _eval_pytest_args(step: dict[str, Any]) -> tuple[str, list[str]]:
-        run = str(step.get("run", ""))
+        run = TestQualityGatesEvalStep._joined_run(step)
         command_match = re.search(
             r"(?m)^\s*(uv run python scripts/run_pytest_safe\.py "
-            r'--level unit (?:--allow-full-unit\s+"[^"]*"\s+)?-- -m eval -q -rA)(?:\s+>.*)?\s*$',
+            r'--level unit (?:--allow-full-unit\s+"[^"]*"\s+)?-- -m eval -q -rA(?:\s+--deselect=\S+)*)(?:\s+>.*)?\s*$',
             run,
         )
         assert command_match, "el paso eval debe contener el comando exacto del runner"
@@ -451,13 +472,40 @@ class TestQualityGatesEvalStep(TestQualityGatesXdistPilot):
         """The exact unit runner command selects marked controls only."""
         level, raw_args = self._eval_pytest_args(self._eval_step(workflow))
         assert level == "unit"
-        assert raw_args == ["-m", "eval", "-q", "-rA"]
+        assert raw_args == [
+            *("-m", "eval", "-q", "-rA"),
+            *(f"--deselect={nodeid}" for nodeid in EVAL_DESELECTED),
+        ]
         normalized_args = normalize_pytest_args(raw_args, level)
         eval_count, plain_count = self._collected_control_counts(
             tmp_path, normalized_args
         )
         assert eval_count == 1
         assert plain_count == 0
+
+    def test_235g_only_the_eval_step_deselects_and_each_entry_hits_one_test(
+        self, workflow
+    ):
+        """GitHub leaves out five existing eval tests, and nothing by accident.
+
+        pytest deselects by PREFIX: an entry must not reach a second eval test.
+        """
+        steps = [
+            str(step.get("run", ""))
+            for step in workflow["jobs"]["quality-gates"]["steps"]
+        ]
+        assert sum(run.count("--deselect") for run in steps) == len(EVAL_DESELECTED)
+        for nodeid in EVAL_DESELECTED:
+            path, name = nodeid.split("::")
+            tree = ast.parse((get_repo_root() / path).read_text(encoding="utf-8"))
+            hits = [
+                node.name
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef)
+                and node.name.startswith(name)
+                and "pytest.mark.eval" in map(ast.unparse, node.decorator_list)
+            ]
+            assert hits == [name], nodeid
 
     def test_mutant_all_level_without_eval_marker_deselects_eval_control(
         self, workflow, tmp_path

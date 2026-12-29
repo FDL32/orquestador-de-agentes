@@ -82,6 +82,13 @@ jobs:
       continue-on-error: true
       run: 'uv run python scripts/run_pytest_safe.py --level unit --xdist-workers auto --allow-full-unit "CI quality-gates: suite unit completa con xdist (piloto no bloqueante)"'
 
+    # WOT-2026-235g: five eval tests call the real `opencode agent list`, which on
+    # this Linux runner exhausted its 30 or 60 s limit in both jobs (2026-12-28) and
+    # says nothing about the change. The user excluded them HERE, not from the
+    # repository (2026-12-29, d9e7a8c8-6324-4bc5-890c-7d985838763a). No other
+    # automatic run selects eval tests: on the development machine they run with
+    # `run_pytest_safe.py --level unit -- -m eval <file>`. The list is fixed by
+    # tests/unit/test_quality_gates_workflow.py.
     - name: Run Pytest (eval, non-blocking)
       continue-on-error: true
       run: |
@@ -89,7 +96,13 @@ jobs:
         eval_output="$(mktemp)"
         summary_output="$(mktemp)"
         trap 'rm -f "$eval_output" "$summary_output"' EXIT
-        uv run python scripts/run_pytest_safe.py --level unit --allow-full-unit "CI quality-gates: job eval con -m eval, sin selector de fichero" -- -m eval -q -rA >"$eval_output" 2>&1
+        uv run python scripts/run_pytest_safe.py --level unit --allow-full-unit "CI quality-gates: job eval con -m eval, sin selector de fichero" -- -m eval -q -rA \
+          --deselect=tests/unit/test_check_agent_write_enforced.py::test_frontmatter_external_allow_is_not_rendered_by_opencode \
+          --deselect=tests/unit/test_check_agent_write_enforced.py::test_frontmatter_external_allow_renders_when_injected_in_config \
+          --deselect=tests/unit/test_check_agent_write_enforced.py::test_real_opencode_auditor_permissions_from_repo_root \
+          --deselect=tests/unit/test_ensemble_dispatch.py::test_210a_verificador_is_listed_by_real_opencode_metadata \
+          --deselect=tests/unit/test_ensemble_dispatch.py::test_210a_verificador_permissions_are_effectively_read_only \
+          >"$eval_output" 2>&1
         eval_rc=$?
         set -e
         cat "$eval_output"
