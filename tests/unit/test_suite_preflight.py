@@ -1979,7 +1979,7 @@ def test_working_tree_parsing_preserves_unstaged_path_and_rename_tokens(
 
 
 def _stub_428a_sources(monkeypatch, *, producer_status="green", tests=None):
-    """Install deterministic five-source fixtures for the 428a turn tests."""
+    """Install deterministic six-source fixtures for the 428a turn tests."""
     selected = (
         tests if tests is not None else ["tests/unit/test_turn_428a.py::test_turn"]
     )
@@ -1995,6 +1995,11 @@ def _stub_428a_sources(monkeypatch, *, producer_status="green", tests=None):
     if producer_status == "partial":
         producer["cause"] = "fuente ilegible"
     monkeypatch.setattr(sp, "_source_producer_citations", lambda *_args: producer)
+    monkeypatch.setattr(
+        sp,
+        "_source_repo_walkers",
+        lambda *_args: {"status": "empty", "tests": [], "files": [], "cause": "stub"},
+    )
 
 
 def test_428a_turn_not_requested_without_candidates(tmp_path, monkeypatch):
@@ -2238,10 +2243,10 @@ def test_428c_direct_cli_still_starts(tmp_path: Path) -> None:
 def _set_428d_sources(
     monkeypatch: pytest.MonkeyPatch, source_tests: dict[str, list[str]]
 ) -> None:
-    """Install stable included five-source payloads for WOT-2026-428d.
+    """Install stable included six-source payloads for WOT-2026-428d.
 
     Before: source names map to candidate node-ids.
-    During: replace the four ticket source readers with those payloads.
+    During: replace all six ticket source readers with those payloads.
     After: each reader returns an included payload without filesystem access.
     """
     for name in (
@@ -2250,9 +2255,207 @@ def _set_428d_sources(
         "_source_non_py_consumers",
         "_source_path_consumers",
         "_source_producer_citations",
+        "_source_repo_walkers",
     ):
         payload = {"status": "included", "tests": source_tests.get(name, [])}
         monkeypatch.setattr(sp, name, lambda *_args, _payload=payload: _payload)
+
+
+def test_428h_real_tree_selects_section_one_tests() -> None:
+    """The real tree derives both repository-walking regressions.
+
+    Before: use the real repository tree and all six production source readers.
+    During: derive one focal set from the motor checkout.
+    After: both exact section-one node-ids are present in candidates.
+    """
+    result = sp.derive_ticket_focales(PROJECT_ROOT, ["README.md"], [])
+    assert result["status"] == "derived"
+    assert (
+        "tests/unit/test_resolver_asignacion.py::test_200b_g19_la_tabla_de_lineas_tiene_un_unico_dueno"
+        in result["candidates"]
+    )
+    assert (
+        "tests/unit/test_check_producer_registry.py::test_h4_cold_subprocess_from_foreign_cwd_without_pythonpath_resolves_import"
+        in result["candidates"]
+    )
+
+
+def test_428h_order_keeps_walker_after_three_groups_and_deduplicates() -> None:
+    """Repository walkers are last, unique, and file-aware.
+
+    Before: provide candidates in all three existing groups and walker variants.
+    During: order the union with changed and module-named paths.
+    After: assert exact ordering, duplicate suppression, whole-file suppression,
+        and same-file node-id preservation.
+    """
+    changed = "tests/unit/test_changed.py::test_changed"
+    named = "tests/unit/test_calc.py::test_calc"
+    ordinary = "tests/unit/test_zeta.py::test_zeta"
+    walker = "tests/unit/test_aaa.py::test_walk"
+    assert sp._order_focal_candidates(
+        {changed, named, ordinary},
+        ["tests/unit/test_changed.py", "lib/calc.py"],
+        [],
+        {walker},
+    ) == [changed, named, ordinary, walker]
+    assert sp._order_focal_candidates(
+        {changed, named, ordinary, walker},
+        ["tests/unit/test_changed.py", "lib/calc.py"],
+        [],
+        {walker},
+    ) == [changed, named, walker, ordinary]
+    assert sp._order_focal_candidates(
+        {changed, named, ordinary, "tests/unit/test_aaa.py"},
+        ["tests/unit/test_changed.py", "lib/calc.py"],
+        [],
+        {walker},
+    ) == [changed, named, "tests/unit/test_aaa.py", ordinary]
+    assert sp._order_focal_candidates(
+        {changed, named, ordinary, "tests/unit/test_aaa.py::test_other"},
+        ["tests/unit/test_changed.py", "lib/calc.py"],
+        [],
+        {walker},
+    ) == [changed, named, "tests/unit/test_aaa.py::test_other", ordinary, walker]
+    assert sp._order_focal_candidates(
+        {changed, named, ordinary, "tests/unit/test_aaa.py::test_other"},
+        ["tests/unit/test_changed.py", "lib/calc.py"],
+        [],
+        {"tests/unit/test_aaa.py"},
+    ) == [changed, named, ordinary, "tests/unit/test_aaa.py"]
+
+
+def test_428h_real_source_failure_is_unverifiable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real source wrapper preserves a recognizer failure and blocks candidates.
+
+    Before: make the public recognizer fail while all other source payloads are empty.
+    During: derive through the production repository-walker source wrapper.
+    After: return unverifiable with no candidates and the exact cause.
+    """
+    empty = {"status": "empty", "tests": [], "files": [], "cause": "stub"}
+    for name in (
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+        "_source_path_consumers",
+        "_source_producer_citations",
+    ):
+        monkeypatch.setattr(sp, name, lambda *_args, _payload=empty: _payload)
+    monkeypatch.setattr(sp, "_test_files", lambda _root: [])
+
+    def fail(_root: Path, _test_files: list[str]) -> list[str]:
+        raise RuntimeError("git ls-files fallo en repo_walk_tests")
+
+    monkeypatch.setattr(sp, "find_repo_walking_tests", fail)
+    result = sp.derive_ticket_focales(tmp_path, ["README.md"], [])
+    assert result["status"] == "unverifiable"
+    assert result["candidates"] == []
+    assert (
+        result["cause"]
+        == "no se pudo reconocer pruebas que recorren el repo: git ls-files fallo en repo_walk_tests"
+    )
+
+
+def test_428h_real_toy_sources_send_walker_and_named_tests_to_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A walker and a path-naming test both reach the candidate runner.
+
+    Before: create one tracked toy test file with a walker and a path literal.
+    During: derive and run without replacing any source reader, capturing runs.
+    After: the first and second runner calls contain the exact two node-ids.
+    """
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "tests" / "unit").mkdir(parents=True)
+    (repo / ".agent" / "config").mkdir(parents=True)
+    (repo / "scripts" / "changed_428h.py").write_text(
+        'VALUE = "old"\n', encoding="utf-8"
+    )
+    (repo / ".agent" / "config" / "producer_registry.yaml").write_text(
+        "productores: []\n", encoding="utf-8"
+    )
+    (repo / "tests" / "unit" / "test_toy_428h.py").write_text(
+        "from pathlib import Path\n\n"
+        "def test_walk():\n"
+        "    root = Path(__file__).resolve().parents[2]\n"
+        "    assert list((root / 'scripts').rglob('*.py'))\n\n"
+        "def test_names_changed_path():\n"
+        "    assert 'scripts/changed_428h.py'\n",
+        encoding="utf-8",
+    )
+    _init_fixture_git(
+        repo,
+        "scripts/changed_428h.py",
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_toy_428h.py",
+    )
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda _root, candidates, **_kwargs: (
+            calls.append(list(candidates)) or {"status": "green", "first_red": None}
+        ),
+    )
+    result = sp.derive_and_run_ticket_focales(repo, ["scripts/changed_428h.py"], [])
+    assert result["status"] == "green"
+    assert calls == [
+        ["tests/unit/test_toy_428h.py::test_walk"],
+        [
+            "tests/unit/test_toy_428h.py::test_names_changed_path",
+            "tests/unit/test_toy_428h.py::test_walk",
+        ],
+    ]
+
+
+def test_428h_without_walker_is_identical_with_or_without_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ordinary path consumer is unchanged when the empty source is present.
+
+    Before: create the same toy repository without any repository walker test.
+    During: derive once with the real empty source and once with that source stubbed.
+    After: status, candidates, and the second tranche are exactly equal.
+    """
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "tests" / "unit").mkdir(parents=True)
+    (repo / ".agent" / "config").mkdir(parents=True)
+    (repo / "scripts" / "changed_428h.py").write_text(
+        'VALUE = "old"\n', encoding="utf-8"
+    )
+    (repo / ".agent" / "config" / "producer_registry.yaml").write_text(
+        "productores: []\n", encoding="utf-8"
+    )
+    (repo / "tests" / "unit" / "test_toy_428h.py").write_text(
+        "def test_names_changed_path():\n    assert 'scripts/changed_428h.py'\n",
+        encoding="utf-8",
+    )
+    _init_fixture_git(
+        repo,
+        "scripts/changed_428h.py",
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_toy_428h.py",
+    )
+    real = sp.derive_ticket_focales(repo, ["scripts/changed_428h.py"], [])
+    monkeypatch.setattr(
+        sp,
+        "_source_repo_walkers",
+        lambda *_args: {"status": "empty", "tests": [], "files": [], "cause": "stub"},
+    )
+    stubbed = sp.derive_ticket_focales(repo, ["scripts/changed_428h.py"], [])
+    assert real["status"] == "derived"
+    assert real["candidates"] == []
+    assert real["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_toy_428h.py"
+    ]
+    assert stubbed["status"] == "derived"
+    assert stubbed["candidates"] == []
+    assert stubbed["sources"]["path_consumers"]["second"] == [
+        "tests/unit/test_toy_428h.py"
+    ]
 
 
 def _stub_428d_runner(monkeypatch: pytest.MonkeyPatch) -> None:

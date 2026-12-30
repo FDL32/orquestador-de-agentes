@@ -26,6 +26,8 @@ _MOTOR_ROOT = Path(__file__).resolve().parents[2]
 if str(_MOTOR_ROOT) not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT))
 
+from scripts.flight.repo_walk_tests import find_repo_walking_tests  # noqa: E402
+
 
 SCHEMA_VERSION = 1
 CMDLINE_BUDGET = 28000
@@ -1270,6 +1272,41 @@ def _source_importers(changed_files: list[str], project_root: Path) -> dict:
     }
 
 
+def _source_repo_walkers(project_root: Path) -> dict:
+    """Build the AST source for tests that walk the real repository tree.
+
+    Before: ``project_root`` is the resultant Git checkout used by the gate.
+    During: enumerate live test files and delegate read-only AST recognition to
+        ``repo_walk_tests``; every exception is retained as a partial source.
+    After: return the standard source shape with included, empty or partial
+        status and the recognized node-ids.
+    """
+    try:
+        test_files = _test_files(project_root)
+        tests = find_repo_walking_tests(project_root, test_files)
+    except Exception as exc:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": f"no se pudo reconocer pruebas que recorren el repo: {exc}",
+        }
+    files = sorted({candidate.split("::", 1)[0] for candidate in tests})
+    if tests:
+        return {
+            "status": "included",
+            "tests": tests,
+            "files": files,
+            "cause": "pruebas que recorren el arbol real detectadas por AST",
+        }
+    return {
+        "status": "empty",
+        "tests": [],
+        "files": [],
+        "cause": "no se detectaron pruebas que recorran el arbol real",
+    }
+
+
 def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
     """Group candidate node-ids by their file, keeping first-seen file order.
 
@@ -1285,17 +1322,21 @@ def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
 
 
 def _order_focal_candidates(
-    candidates: set[str], changed_files: list[str], deleted_files: list[str]
+    candidates: set[str],
+    changed_files: list[str],
+    deleted_files: list[str],
+    repo_walkers: set[str] | None = None,
 ) -> list[str]:
     """Order focal candidates by diff priority and then by file and node-id.
 
     Before: ``candidates`` is the exact union of focal node-ids and paths from
-        the five ticket sources; changed and deleted paths describe the ticket.
+        the current sources; changed and deleted paths describe the ticket.
     During: classify each candidate by its file path, prioritizing changed
         tests, tests named after changed or deleted non-test Python modules,
         and finally all remaining candidates.
-    After: return every candidate exactly once, ordered by group, file path,
-        and the original string within each file.
+    After: return every candidate exactly once. Remove ordered node-ids whose
+        file is a whole-file repo-walker result, then append new walker results
+        while suppressing ids whose file is whole in either remaining source.
     """
     changed = {_normalise_path(path) for path in changed_files}
 
@@ -1309,13 +1350,40 @@ def _order_focal_candidates(
             return 1
         return 2
 
-    return sorted(
+    ordered = sorted(
         candidates,
         key=lambda candidate: (
             _group(candidate),
             _normalise_path(candidate.split("::", 1)[0]),
             candidate,
         ),
+    )
+    if not repo_walkers:
+        return ordered
+    walker_whole_files = {
+        _normalise_path(candidate)
+        for candidate in repo_walkers
+        if "::" not in candidate
+    }
+    candidate_whole_files = {
+        _normalise_path(candidate) for candidate in candidates if "::" not in candidate
+    }
+    without_walker_nodes = [
+        candidate
+        for candidate in ordered
+        if _normalise_path(candidate.split("::", 1)[0]) not in walker_whole_files
+    ]
+    whole_files = walker_whole_files | candidate_whole_files
+    return without_walker_nodes + sorted(
+        {
+            candidate
+            for candidate in repo_walkers
+            if candidate not in without_walker_nodes
+            and (
+                "::" not in candidate
+                or _normalise_path(candidate.split("::", 1)[0]) not in whole_files
+            )
+        }
     )
 
 
@@ -1935,13 +2003,13 @@ def derive_ticket_focales(
 
     Before: ``project_root`` is the tree to inspect and the two file lists are
         the ticket diff window.
-    During: call the five canonical source readers; deleted names join the
+    During: call the six canonical source readers; deleted names join the
         importer and non-Python consumer sources but never the diff source.
-        Only the producer-citations source can report a genuine read failure:
-        ``partial`` there means an illegible registry, while ``partial`` in
-        the other four sources means no match. A genuine failure is
+        Producer citations and repository-walker recognition can report a
+        genuine read failure. A genuine failure is
         fail-closed before any candidate runs. Order candidates as changed
-        tests, module-named tests and the remaining candidates.
+        tests, module-named tests, remaining candidates, and repository-walking
+        tests last.
     After: return ``unverifiable``, ``empty`` or ``derived`` with exactly the
         source and candidate information needed by a caller that may execute.
         A ``derived`` result may have an empty ``candidates`` list when only
@@ -1956,30 +2024,35 @@ def derive_ticket_focales(
     producer_citations = _source_producer_citations(
         changed_files, deleted_files, project_root
     )
+    repo_walkers = _source_repo_walkers(project_root)
     sources = {
         "diff": diff_source,
         "importers": importers,
         "non_py_consumers": non_py_consumers,
         "path_consumers": path_consumers,
         "producer_citations": producer_citations,
+        "repo_walkers": repo_walkers,
     }
-    if producer_citations["status"] == "partial":
+    if producer_citations["status"] == "partial" or repo_walkers["status"] == "partial":
+        cause = (
+            producer_citations["cause"]
+            if producer_citations["status"] == "partial"
+            else repo_walkers["cause"]
+        )
         return {
             "status": "unverifiable",
             "candidates": [],
             "sources": sources,
-            "cause": producer_citations["cause"],
+            "cause": cause,
         }
-    candidates = _order_focal_candidates(
-        set(diff_source["tests"])
-        | set(importers["tests"])
-        | set(non_py_consumers["tests"])
-        | set(path_consumers["tests"])
-        | set(producer_citations["tests"]),
-        changed_files,
-        deleted_files,
-    )
-    first_files = {candidate.split("::", 1)[0] for candidate in candidates}
+    today_candidates = {
+        *diff_source["tests"],
+        *importers["tests"],
+        *non_py_consumers["tests"],
+        *path_consumers["tests"],
+        *producer_citations["tests"],
+    }
+    first_files = {candidate.split("::", 1)[0] for candidate in today_candidates}
     second_files = [
         path for path in path_consumers.get("files", []) if path not in first_files
     ]
@@ -1987,6 +2060,12 @@ def derive_ticket_focales(
         key=lambda path: ((project_root / Path(path)).stat().st_size, path)
     )
     path_consumers["second"] = second_files
+    candidates = _order_focal_candidates(
+        today_candidates,
+        changed_files,
+        deleted_files,
+        set(repo_walkers["tests"]),
+    )
     if not candidates and not second_files:
         return {"status": "empty", "candidates": [], "sources": sources}
     return {"status": "derived", "candidates": candidates, "sources": sources}

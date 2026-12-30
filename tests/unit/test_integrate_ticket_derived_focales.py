@@ -1941,6 +1941,106 @@ def test_428e_r_07e_first_timeout_warns_second(tmp_path: Path, monkeypatch) -> N
     _assert_nothing_integrated(world, head_before)
 
 
+def test_428h_walker_regression_blocks_integration(
+    tmp_path: Path,
+) -> None:
+    """A base-green repository walker turns red and blocks integration.
+
+    Before: the base test rejects a prohibited word in ``scripts/**`` without
+        naming the candidate script.
+    During: add that word in the candidate script and run ``it.integrate``.
+    After: return rc 1, name the walker test, and leave Git and receipts intact.
+    """
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "scripts/base_428h.py": 'VALUE = "clean_428h"\n',
+            "tests/unit/test_repo_walk_guard_428h.py": (
+                "from pathlib import Path\n\n"
+                "def test_repo_marker_428h():\n"
+                "    root = Path(__file__).resolve().parents[2]\n"
+                '    prohibited = "WOT428H_PROHIBITED_MARKER"\n'
+                '    assert all(prohibited not in path.read_text() for path in (root / "scripts").rglob("*.py"))\n'
+            ),
+        },
+        candidate_change=(
+            "scripts/ajeno.py",
+            'VALUE = "WOT428H_PROHIBITED_MARKER"\n',
+            f"{TICKET}: add prohibited marker",
+        ),
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1, lines
+    assert any("test_repo_marker_428h" in line for line in lines), lines
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428h_walker_timeout_is_unverifiable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repository-walker focal that exceeds its first-tranche budget blocks.
+
+    Before: create a real walker test over a changed non-test file.
+    During: make its bounded runner exceed the 3600-second first-tranche budget.
+    After: return rc 2 with ``NO VERIFICABLE`` and preserve the fixture world.
+    """
+    reader = "tests/unit/test_repo_walk_timeout_428h.py"
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "docs/walker_428h.md": "old\n",
+            reader: (
+                "from pathlib import Path\n\n"
+                "def test_repo_walk_timeout_428h():\n"
+                "    root = Path(__file__).resolve().parents[2]\n"
+                '    assert list((root / "scripts").rglob("*.py"))\n'
+            ),
+        },
+        candidate_change=(
+            "docs/walker_428h.md",
+            "new\n",
+            f"{TICKET}: walker timeout",
+        ),
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    calls = _428e_reloj(monkeypatch, {reader: 4000})
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2, lines
+    assert any("NO VERIFICABLE" in line for line in lines), lines
+    assert calls == [(reader, 3600)]
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428h_recognizer_failure_is_unverifiable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recognizer RuntimeError fails closed through the real integration gate.
+
+    Before: patch only the public recognizer to raise its Git cause.
+    During: integrate a real candidate through ``it.integrate``.
+    After: return rc 2 with the cause and no integration side effects.
+    """
+
+    def fail(_root: Path, _test_files: list[str]) -> list[str]:
+        raise RuntimeError("git ls-files fallo en repo_walk_tests")
+
+    monkeypatch.setattr(sp, "find_repo_walking_tests", fail)
+    world = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            "docs/fuente-428h.md",
+            "nuevo\n",
+            f"{TICKET}: walker source failure",
+        ),
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2, lines
+    assert any("git ls-files fallo en repo_walk_tests" in line for line in lines), lines
+    _assert_nothing_integrated(world, head_before)
+
+
 def test_428e_r_08_named_first_uses_3600(tmp_path: Path, monkeypatch) -> None:
     """A module-named focal remains in the first tranche with a 3600s budget."""
     world = _non_ff_world(
