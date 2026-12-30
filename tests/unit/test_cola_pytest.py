@@ -2983,3 +2983,24 @@ def test_428k_k09_the_gate_always_gets_the_list(
     assert len(argvs) == 2, f"k-09 llamadas: {argvs}"
     assert current["estado"] == "integrada", f"k-09 estado: {current}"
     assert vistas["medidas"] == [None], f"k-09 medida: {vistas['medidas']}"
+
+
+def test_440n_no_process_of_the_queue_receives_a_credential(
+    mundo: Mundo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the queue starts with invented credentials in its environment.
+    During: run one entry whole. After: the script, the runner and the gate started
+    without them, and with what a process needs to start.
+    """
+    names = {"ACME_API_KEY", "ACME_PAT", "ACCESO_PROVEEDOR"}
+    for name in names:
+        monkeypatch.setenv(name, "invented")
+    mundo.codigos["m1"] = [1]
+    mundo.apunta("WOT-2026-440n")
+    mundo.corre()
+    assert _state(mundo, "WOT-2026-440n") == "integrada"
+    assert {call["tipo"] for call in mundo.llamadas} == {"guion", "corredor", "puerta"}
+    for call in mundo.llamadas:
+        present = {key.upper() for key in call["env_keys"]}
+        assert not present & names, call["tipo"]
+        assert {"PATH", "TEMP"} <= present, call["tipo"]

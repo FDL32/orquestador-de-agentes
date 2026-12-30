@@ -591,14 +591,14 @@ def _sha256(path: Path) -> str:
 
 def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Before: extra contiene solo variables de proceso autorizadas.
-    During: elimina el contexto de la cola y del destino del hijo.
-    After: devuelve una copia segura con extra aplicado.
+    During: copia solo lo que un proceso de pruebas necesita (child_test_env): ni
+        las claves de la maquina, ni el contexto de la cola, ni el del destino.
+    After: devuelve una copia con extra aplicado.
     """
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key != "AGENT_PROJECT_ROOT" and not key.startswith("COLA_PYTEST_")
-    }
+    from scripts.prefix_resolver import child_test_env
+
+    env = child_test_env()
+    env.pop("AGENT_PROJECT_ROOT", None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if extra:
         env.update(extra)

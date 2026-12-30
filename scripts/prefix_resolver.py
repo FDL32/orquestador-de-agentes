@@ -250,6 +250,58 @@ def _git_env_without_repo_identity(
     }
 
 
+# WOT-2026-440n: what a test process may inherit. A list of what is NEEDED, not of
+# what looks secret: a credential can have any name (one here ends in _PAT). A test
+# that needs another variable sets it itself.
+_TEST_ENV_NAMES = frozenset(
+    """
+    ALLUSERSPROFILE APPDATA COMMONPROGRAMFILES COMMONPROGRAMFILES(X86)
+    COMMONPROGRAMW6432 COMPUTERNAME COMSPEC DRIVERDATA HOMEDRIVE HOMEPATH
+    LOCALAPPDATA NUMBER_OF_PROCESSORS OS PATH PATHEXT PROCESSOR_ARCHITECTURE
+    PROCESSOR_IDENTIFIER PROCESSOR_LEVEL PROCESSOR_REVISION PROGRAMDATA
+    PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 PSMODULEPATH PUBLIC SYSTEMDRIVE
+    SYSTEMROOT TEMP TMP USERDOMAIN USERNAME USERPROFILE WINDIR
+    HOME LANG LANGUAGE LOGNAME SHELL TERM TMPDIR TZ USER
+    CI GITHUB_ACTIONS GITHUB_WORKSPACE RUNNER_OS RUNNER_TEMP
+    COVERAGE_FILE PYTHONDONTWRITEBYTECODE PYTHONHASHSEED PYTHONIOENCODING
+    PYTHONPATH PYTHONUTF8 VIRTUAL_ENV
+    AGENT_PROJECT_ROOT AGENT_VERIFICATION_MODE FAULTHANDLER_WATCHDOG_SECONDS
+    GIT_CEILING_DIRECTORIES MAX_RUNTIME_SECONDS OPENCODE_EXE
+    PRE_COMMIT_HOME RUN_PYTEST_SAFE_MANAGER RUN_SANDBOX_INTEGRATION
+    TRIAJE_LIVE_TRIPWIRE UV_CACHE_DIR
+    """.split()  # noqa: SIM905 - they read better in rows
+)
+_TEST_ENV_PREFIXES = ("LC_", "PYTEST_SAFE_")
+
+
+def child_test_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build the environment of a process that runs tests.
+
+    Before: ``source`` is an environment mapping, or ``os.environ`` when omitted;
+        it may hold the credentials of the machine.
+    During: keep only the names of ``_TEST_ENV_NAMES`` and the two prefixes.
+        Names are compared in upper case, as Windows does. The numbered Git
+        config travels whole, and only if every value has its key and every
+        key is ``core.*``: CI uses it to inject an Authorization header.
+    After: return a new mapping. A name nobody listed never arrives. No value is
+        printed.
+    """
+    environment = os.environ if source is None else source
+    git = {
+        k.upper(): v for k, v in environment.items() if k.upper()[:11] == "GIT_CONFIG_"
+    }
+    keys = [v for k, v in git.items() if k.startswith("GIT_CONFIG_KEY_")]
+    pairs = all(k.replace("VALUE", "KEY", 1) in git for k in git if "_VALUE_" in k)
+    git_config = bool(keys) and pairs and all(v.startswith("core.") for v in keys)
+    return {
+        key: value
+        for key, value in environment.items()
+        if key.upper() in _TEST_ENV_NAMES
+        or key.upper().startswith(_TEST_ENV_PREFIXES)
+        or (git_config and re.match(r"GIT_CONFIG_(COUNT$|KEY_|VALUE_)", key.upper()))
+    }
+
+
 def _git_env() -> dict[str, str]:
     """Environment for a repo-identity probe: inherited, minus the variables that
     substitute the repository, plus ``LC_ALL=C`` (stable git wording)."""

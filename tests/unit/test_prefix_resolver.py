@@ -797,3 +797,44 @@ def test_cli_verify_clean_exits_0(
 
     rc = main(["--verify", "--motor-root", str(motor)])
     assert rc == 0
+
+
+def test_440n_only_what_is_listed_reaches_a_test():
+    """Before: an environment with invented credentials of every shape.
+    During: build the one of a test process. After: what a process needs to start is
+    there, and a name that nobody listed is not, whatever it looks like.
+    """
+    needed = {"Path": "p", "SystemRoot": "r", "TEMP": "t", "PYTEST_SAFE_X": "x"}
+    invented = {
+        name: "invented"
+        for name in ("ACME_API_KEY", "ACME_PAT", "ACCESO", "PATH_TOKEN", "XLC_ALL")
+    }
+    source = {**needed, **invented}
+    assert prefix_resolver.child_test_env(source) == needed
+    assert source == {**needed, **invented}
+
+
+@pytest.mark.parametrize(
+    ("keys", "travels"),
+    [
+        (["core.longpaths", "core.hooksPath"], True),
+        (["core.longpaths", "http.https://example.invalid/.extraheader"], False),
+    ],
+    ids=["core", "header"],
+)
+def test_440n_the_numbered_git_config_travels_whole_or_not_at_all(keys, travels):
+    """Before: CI may inject a header with the same variables as our own settings.
+    During: build the environment. After: one foreign key leaves all of them out.
+    """
+    source = {"GIT_CONFIG_COUNT": str(len(keys))}
+    for index, key in enumerate(keys):
+        source[f"GIT_CONFIG_KEY_{index}"] = key
+        source[f"GIT_CONFIG_VALUE_{index}"] = "invented"
+    for given in (source, {name.lower(): value for name, value in source.items()}):
+        assert prefix_resolver.child_test_env(given) == (given if travels else {})
+    other = {**source, "GIT_CONFIG_PARAMETERS": "invented"}
+    assert prefix_resolver.child_test_env(other) == (source if travels else {})
+    assert (
+        prefix_resolver.child_test_env({**source, "GIT_CONFIG_VALUE_9": "invented"})
+        == {}
+    )
