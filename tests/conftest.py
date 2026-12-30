@@ -402,6 +402,8 @@ _PYTEST_XDIST_INHERIT_ATTEMPTS: list[dict[str, object]] = []
 _SYS_PATH_RESTORED: list[dict[str, object]] = []
 _SESSION_SYS_PATH: list[str] = []
 _SYS_PATH_FILE = ""
+# WOT-2026-370s: the directory of the session, contrasted when each file ends.
+_SESSION_CWD = ""
 
 
 def _isolate_sys_path_between_files(nodeid: str) -> None:
@@ -412,7 +414,7 @@ def _isolate_sys_path_between_files(nodeid: str) -> None:
         in a serial run, because its own fixtures may depend on that.
     After: what a file adds never reaches another one. Serial runs are inert.
     """
-    global _SYS_PATH_FILE
+    global _SESSION_CWD, _SYS_PATH_FILE
     file_name = nodeid.split("::", 1)[0]
     if not _PARALLEL_RUN_MEMBER or file_name == _SYS_PATH_FILE:
         return
@@ -420,6 +422,7 @@ def _isolate_sys_path_between_files(nodeid: str) -> None:
         _restore_session_sys_path()
     else:
         _SESSION_SYS_PATH[:] = sys.path
+        _SESSION_CWD = os.getcwd()
     if sys.path != _SESSION_SYS_PATH:
         # Checked, not assumed: what does reach another file is a leak.
         leak = {
@@ -441,17 +444,30 @@ def _shard_state_snapshot() -> dict[str, object]:
 
     Before: the worker has been isolated by the shard coordinator.
     During: read only process-local state; environment evidence stores names
-        and ``set``/``unset`` states, never variable values.
+        and ``set``/``unset`` states, never variable values. ``sys.path`` is
+        copied as it is: resolving its entries costs one disk access each, and
+        only a difference needs it (``_resolved_sys_path``).
     After: return a serializable baseline or observation snapshot.
     """
     return {
         "cwd": str(Path.cwd().resolve()),
-        "sys_path": [str(Path(value).resolve()) for value in sys.path if value],
+        "sys_path": [value for value in sys.path if value],
         "environment": {
             name: "set" if name in os.environ else "unset"
             for name in _SHARD_STATE_ENV_NAMES
         },
     }
+
+
+def _resolved_sys_path(snapshot: dict[str, object]) -> list[str]:
+    """Resolve the entries of a snapshot against the directory it was taken in.
+
+    Before: ``snapshot`` comes from ``_shard_state_snapshot``. During: a relative
+        entry is read from the directory of THAT moment, not from the current one.
+    After: return absolute paths in the same order.
+    """
+    cwd = str(snapshot.get("cwd"))
+    return [str(Path(cwd, value).resolve()) for value in snapshot.get("sys_path", [])]
 
 
 def _shard_state_diff(
@@ -463,14 +479,13 @@ def _shard_state_diff(
         leaks.append(
             {"kind": "cwd", "before": before.get("cwd"), "after": after.get("cwd")}
         )
-    if before.get("sys_path") != after.get("sys_path"):
-        leaks.append(
-            {
-                "kind": "sys.path",
-                "before": before.get("sys_path"),
-                "after": after.get("sys_path"),
-            }
-        )
+    if (before.get("cwd"), before.get("sys_path")) != (
+        after.get("cwd"),
+        after.get("sys_path"),
+    ):
+        old, new = _resolved_sys_path(before), _resolved_sys_path(after)
+        if old != new:
+            leaks.append({"kind": "sys.path", "before": old, "after": new})
     before_env = before.get("environment", {})
     after_env = after.get("environment", {})
     if isinstance(before_env, dict) and isinstance(after_env, dict):
@@ -524,13 +539,19 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
     keeps only what survived: a ``monkeypatch.chdir`` is undone there and cannot
     reach the next test, so counting it would make every rehearsal fail. A
     surviving ``sys.path`` is published apart: it ends with the file
-    (``_isolate_sys_path_between_files``).
+    (``_isolate_sys_path_between_files``). The record is filed after the
+    fixtures: a test that replaces the list must not take its own evidence away.
+    Serial records keep the resolved paths they always saved. A changed spelling
+    of the session directory is restored without being reported as a leak.
+    When a file ends, the directory must be the one of the session, whatever
+    fixture moved it: ``loadfile`` gives the next file to this same process.
     """
-    del nextitem
     if not _SHARD_STATE_REPORT:
         yield
         return
-    before = _SHARD_STATE_BASELINES.pop(item.nodeid, _shard_state_snapshot())
+    before = _SHARD_STATE_BASELINES.pop(item.nodeid, None)
+    if before is None:
+        before = _shard_state_snapshot()
     after = _shard_state_snapshot()
     leaks = _shard_state_diff(before, after)
     record = {
@@ -539,18 +560,23 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
         "observed": after,
         "leaks": leaks,
     }
-    _SHARD_STATE_RECORDS.append(record)
     if not _PARALLEL_RUN_MEMBER:
+        # A serial run saves what it always saved: resolved paths.
+        for name, photo in (("baseline", before), ("observed", after)):
+            record[name] = {**photo, "sys_path": _resolved_sys_path(photo)}
+        _SHARD_STATE_RECORDS.append(record)
         _write_shard_state_report()
         yield
         return
     yield
+    _SHARD_STATE_RECORDS.append(record)
     if leaks:
         survived = _shard_state_diff(before, _shard_state_snapshot())
         leaks = [leak for leak in leaks if leak in survived]
         record["leaks"] = [leak for leak in leaks if leak["kind"] != "sys.path"]
         if len(record["leaks"]) != len(leaks):
-            old, new = before["sys_path"], _shard_state_snapshot()["sys_path"]
+            old = _resolved_sys_path(before)
+            new = _resolved_sys_path(_shard_state_snapshot())
             _SYS_PATH_RESTORED.append(
                 {
                     "nodeid": item.nodeid,
@@ -559,6 +585,18 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
                     "entries_after": len(new),
                 }
             )
+    file_name = item.nodeid.split("::", 1)[0]
+    file_ends = nextitem is None or nextitem.nodeid.split("::", 1)[0] != file_name
+    if file_ends and _SESSION_CWD and os.getcwd() != _SESSION_CWD:
+        if Path.cwd().resolve() != Path(_SESSION_CWD).resolve():
+            record["leaks"].append(
+                {
+                    "kind": "cwd_at_file_end",
+                    "before": _SESSION_CWD,
+                    "after": os.getcwd(),
+                }
+            )
+        os.chdir(_SESSION_CWD)
     if record["leaks"]:
         _write_shard_state_report()
     else:

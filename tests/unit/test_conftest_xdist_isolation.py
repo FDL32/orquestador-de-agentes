@@ -11,6 +11,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from scripts import run_pytest_safe as runner
@@ -822,3 +823,150 @@ def test_processes_of_a_parallel_run_never_check_at_the_same_time(
     assert sorted(result.returncode for result in results) == exits, errors
     assert errors.count("event bus, new events ['leak']") == 1, errors
     assert not (outside / "events.jsonl").exists()
+
+
+@pytest.fixture
+def worker_teardown(monkeypatch, tmp_path):
+    """Drive the real teardown hook as a worker of a parallel run would.
+
+    Before: the module keeps its own state. During: give it a private one.
+    After: ``run(node, next_node, body, fixtures)`` returns the record it filed.
+    """
+    start = os.getcwd()
+    monkeypatch.setattr(conftest, "_SHARD_STATE_REPORT", str(tmp_path / "state.json"))
+    monkeypatch.setattr(conftest, "_PARALLEL_RUN_MEMBER", True)
+    monkeypatch.setattr(conftest, "_SESSION_CWD", start, raising=False)
+    for name in ("_SHARD_STATE_RECORDS", "_SYS_PATH_RESTORED"):
+        monkeypatch.setattr(conftest, name, [])
+    monkeypatch.setattr(conftest, "_SHARD_STATE_BASELINES", {})
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    def run(node, next_node, body=lambda: None, fixtures=lambda: None):
+        item = SimpleNamespace(nodeid=node)
+        following = SimpleNamespace(nodeid=next_node) if next_node else None
+        conftest._SHARD_STATE_BASELINES[node] = conftest._shard_state_snapshot()
+        body()
+        records = conftest._SHARD_STATE_RECORDS
+        hook = conftest.pytest_runtest_teardown(item, following)
+        next(hook)
+        fixtures()
+        next(hook, None)
+        return records
+
+    yield run
+    os.chdir(start)
+
+
+def test_370s_a_fixture_that_moves_the_directory_is_caught_when_the_file_ends(
+    worker_teardown, tmp_path
+) -> None:
+    """Before: a module fixture changes directory in its own teardown, after both
+    photos of the test were equal. During: end a test inside the file, then the last.
+    After: only the last one is a leak, and the next file starts where it should.
+    """
+    start = os.getcwd()
+    [inside] = worker_teardown(
+        "a.py::one", "a.py::two", fixtures=lambda: os.chdir(tmp_path)
+    )
+    assert inside["leaks"] == [], "inside its own file it may depend on that"
+    assert Path.cwd() == tmp_path
+    records = worker_teardown("a.py::two", "b.py::one")
+    [leak] = records[-1]["leaks"]
+    assert leak == {"kind": "cwd_at_file_end", "before": start, "after": str(tmp_path)}
+    assert os.getcwd() == start
+
+
+def test_370s_a_test_cannot_take_its_own_record_away(
+    worker_teardown, monkeypatch
+) -> None:
+    """Before: a test replaces the list of records, as one of this file does.
+    During: its fixtures give the list back. After: its record is in the real one.
+    """
+    real = conftest._SHARD_STATE_RECORDS
+    worker_teardown(
+        "a.py::one",
+        "a.py::two",
+        body=lambda: monkeypatch.setattr(conftest, "_SHARD_STATE_RECORDS", []),
+        fixtures=lambda: monkeypatch.setattr(conftest, "_SHARD_STATE_RECORDS", real),
+    )
+    assert [record["nodeid"] for record in real] == ["a.py::one"]
+
+
+@pytest.mark.parametrize(
+    ("change", "seen"),
+    [
+        (lambda _p: sys.path.append("added"), True),
+        (lambda _p: sys.path.insert(1, sys.path.pop()), True),
+        (lambda _p: sys.path.__setitem__(-1, sys.path[-1] + os.sep), False),
+        (lambda p: (sys.path.append(""), os.chdir(p)), False),
+    ],
+    ids=["added", "reordered", "same_folder", "empty_and_moved"],
+)
+def test_370s_the_cheap_photo_sees_what_the_dear_one_saw(
+    worker_teardown, tmp_path, change, seen
+) -> None:
+    """Before: ``sys.path`` is copied as it is. During: change it, or only how one
+    entry is written. After: a real difference is evidence and a spelling is not.
+    """
+    start = os.getcwd()
+    worker_teardown(
+        "a.py::one", "a.py::two", lambda: change(tmp_path), lambda: os.chdir(start)
+    )
+    assert bool(conftest._SYS_PATH_RESTORED) is seen
+    photo = {"cwd": str(tmp_path), "sys_path": ["own"]}
+    assert conftest._resolved_sys_path(photo) == [str(tmp_path / "own")]
+
+
+def test_370s_the_photo_is_taken_once_before_and_once_after(
+    worker_teardown, monkeypatch
+) -> None:
+    """Before: the baseline of the test exists. During: count the photos of its
+    teardown. After: one; the second one would only be thrown away.
+    """
+    photos = []
+    real = conftest._shard_state_snapshot
+    monkeypatch.setattr(
+        conftest, "_shard_state_snapshot", lambda: photos.append(1) or real()
+    )
+    worker_teardown("a.py::one", "a.py::two")
+    assert len(photos) == 2, "one for the baseline that the driver takes, one more"
+
+
+def test_370s_another_spelling_of_the_directory_is_not_a_leak(worker_teardown) -> None:
+    """Before: the session starts in one spelling of its directory.
+    During: a fixture changes only that spelling before the file ends. After: the
+    record is clean and the process returns to the session spelling.
+    """
+    start = os.getcwd()
+    records = worker_teardown(
+        "a.py::one",
+        "b.py::one",
+        fixtures=lambda: (
+            os.chdir(start.swapcase()) if os.name == "nt" else os.chdir(start)
+        ),
+    )
+    assert records[0]["leaks"] == [], "two spellings of one folder"
+    assert os.getcwd() == start, "the next file starts where the session did"
+
+
+def test_370s_a_serial_run_saves_what_it_always_saved(
+    worker_teardown, monkeypatch, tmp_path
+) -> None:
+    """Before: a serial test adds relative and absolute-looking path entries.
+    During: run the real teardown hook in serial mode. After: both saved photos
+    contain the resolved paths that serial runs have always recorded.
+    """
+    sys.path.append("own")
+    sys.path.append(os.getcwd() + os.sep + "tests" + os.sep + "..")
+    # Mandatory scope: restore parallel mode before this test returns.
+    with monkeypatch.context() as serial:
+        serial.setattr(conftest, "_PARALLEL_RUN_MEMBER", False)
+        worker_teardown("a.py::one", "a.py::two")
+
+    payload = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert len(payload["tests"]) == 1
+    expected = [str(Path(value).resolve()) for value in sys.path if value]
+    for name in ("baseline", "observed"):
+        assert payload["tests"][0][name]["sys_path"] == expected, (
+            "a serial run saves resolved paths"
+        )
