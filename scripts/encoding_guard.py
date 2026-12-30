@@ -144,10 +144,16 @@ EXCLUDE_PATTERNS = {
     "**/runtime/review_packets/**",
 }
 
+# WOT-2026-060v: allowlisted files whose mojibake is the object of the test.
+# Skipped whole while they carry it.
+CORRUPT_ON_PURPOSE = frozenset({"tests/test_encoding_integrity.py"})
+
 ALLOWLIST = {
     # WOT-2026-060t: legacy typographic punctuation (pre-existing em-dashes /
     # curly quotes) that the new check catches.  These files are known dirty
     # but pre-date the guard; the ticket does not require fixing them.
+    # WOT-2026-060v: the entry excuses ONLY that punctuation. BOM, mojibake,
+    # question marks, control characters and mixed line endings still fail.
     ".agent/agent_controller.py",
     ".agent/decisions/ADR-001.md",
     ".agent/hooks/native_post_tool_hook.py",
@@ -514,6 +520,18 @@ def is_excluded(relative: str) -> bool:
 
 def is_allowlisted(relative: str) -> bool:
     return relative in ALLOWLIST
+
+
+def without_excused_typography(relative: str, text_corruption: list[str]) -> list[str]:
+    """Drop from the findings only what an allowlist entry excuses.
+
+    Before: ``text_corruption`` comes from ``file_issues`` for ``relative``.
+    During: an allowlisted file loses its typographic snippets and nothing else.
+    After: return the findings that must still fail; other files, unchanged.
+    """
+    if not is_allowlisted(relative):
+        return text_corruption
+    return [item for item in text_corruption if not item.startswith(_TYPEO_PREFIX)]
 
 
 # WOT-2026-043d: el scope ya no esta anclado al MOTOR por construccion. Toda

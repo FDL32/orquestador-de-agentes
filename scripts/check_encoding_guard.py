@@ -202,10 +202,12 @@ def _destino_allowlist(file_path: Path) -> tuple[set[str], str | None]:
 def _collect_file_errors(file_path) -> list[str]:  # noqa: C901
     """Return all encoding errors for one file (BOM/mojibake/q-mark/text corruption)."""
     from scripts.encoding_guard import (
+        CORRUPT_ON_PURPOSE,
         file_issues,
         find_mixed_line_endings,
         has_utf8_bom,
         is_allowlisted,
+        without_excused_typography,
     )
 
     rel = _display_path(file_path)
@@ -223,20 +225,16 @@ def _collect_file_errors(file_path) -> list[str]:  # noqa: C901
         print(f"[encoding-guard] allowlisted by destino: {rel} [owner: {owner}]")
         return []
 
+    errors: list[str] = []
     rel_for_allowlist = _allowlist_relative(file_path)
     if rel_for_allowlist is not None and is_allowlisted(rel_for_allowlist):
-        # WOT-2026-069i (latente): allowlist is opt-out explicit by operator.
-        # The Mixed check runs AFTER this early return, so an allowlisted
-        # file NEVER reports "Mixed" here. A mixed-ONLY allowlisted file
-        # hits the "now clean" branch below (rc=1 - the message blames
-        # cleanliness instead of the mixture, misleading but fail-closed);
-        # a mixed file that ALSO carries mojibake/q-mark/text_corruption
-        # returns [] and is fully silent. Documented, not fixed (opt-out
-        # is intent). Probed by Revisor pasada 2 (patch in-memory).
+        # WOT-2026-060v: the entry excuses only typographic punctuation; every
+        # other check below runs as for any other file, entry needed or not.
+        if rel_for_allowlist in CORRUPT_ON_PURPOSE and mojibake:
+            return []
         if not mojibake and not q_in_word and not text_corruption:
-            return [f"Allowlist entry is now clean and should be removed: {rel}"]
-        return []
-    errors: list[str] = []
+            errors.append(f"Allowlist entry is now clean and should be removed: {rel}")
+        text_corruption = without_excused_typography(rel_for_allowlist, text_corruption)
     if has_utf8_bom(file_path):
         errors.append(f"UTF-8 BOM detected in {rel}")
     if mojibake:

@@ -6,6 +6,7 @@ import sys
 import pytest
 from scripts.encoding_guard import (
     ALLOWLIST,
+    CORRUPT_ON_PURPOSE,
     ROOT,
     collect_files_to_check,
     file_issues,
@@ -13,6 +14,7 @@ from scripts.encoding_guard import (
     has_utf8_bom,
     is_in_scope,
     relative_path,
+    without_excused_typography,
 )
 
 
@@ -29,10 +31,13 @@ def test_no_encoding_corruption_in_file(file_path):
         pytest.skip(f"File {file_path} does not exist")
 
     rel = relative_path(file_path)
-    if rel in ALLOWLIST:
-        pytest.skip(f"Known dirty file pending cleanup: {rel}")
+    if rel in CORRUPT_ON_PURPOSE:
+        pytest.skip(f"Corrupt on purpose: {rel}")
 
     mojibake, q_in_word, text_corruption = file_issues(file_path)
+    text_corruption = without_excused_typography(rel, text_corruption)
+    if rel in ALLOWLIST:
+        assert not has_utf8_bom(file_path), f"UTF-8 BOM detected in {rel}"
     assert not mojibake, f"Mojibake detected in {rel}: {mojibake[:12]}"
     assert not q_in_word, (
         f"Question-mark corruption detected in {rel}: {q_in_word[:12]}"

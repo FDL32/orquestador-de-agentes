@@ -344,3 +344,118 @@ class TestDetectionIntact:
             f"REGRESSION: find_control_chars did not detect control chars. "
             f"Result: {result}"
         )
+
+
+_060V_TYPO = "guion \u2014 largo\n"
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (b"", None),
+        (b"\xef\xbb\xbf", "UTF-8 BOM"),
+        ("\u00c3\u00b3\n".encode(), "Mojibake"),
+        (b"autom\x3ftico\n", "Question-mark"),
+        (b"agent\x07x\n", "Text corruption"),
+        (b"fin\r\n", "Mixed line endings"),
+    ],
+    ids=["typo-only", "bom", "mojibake", "question", "control", "mixed"],
+)
+def test_060v_allowlist_excuses_only_typography(tmp_path, monkeypatch, extra, expected):
+    """Before: an allowlisted file with an em-dash and one more defect.
+    During: collect its errors as the guard does.
+    After: the em-dash alone passes; the other defect is named, never the dash."""
+    import scripts.check_encoding_guard as guard
+
+    path = tmp_path / "CHANGELOG.md"
+    path.write_bytes(extra + _060V_TYPO.encode("utf-8"))
+    monkeypatch.setattr(guard, "_allowlist_relative", lambda _: "CHANGELOG.md")
+
+    errors = guard._collect_file_errors(path)
+
+    if expected is None:
+        assert errors == []
+    else:
+        assert len(errors) == 1
+        assert expected in errors[0]
+        assert "<typo:" not in errors[0]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(b"\xef\xbb\xbflimpio\n", "UTF-8 BOM"), (b"uno\r\ndos\n", "Mixed line endings")],
+    ids=["bom", "mixed"],
+)
+def test_060v_entry_without_typography_names_the_real_defect(
+    tmp_path, monkeypatch, raw, expected
+):
+    """Before: an allowlisted file with no dash and a BOM or mixed endings.
+    During: collect its errors. After: the defect is named, not only the entry."""
+    import scripts.check_encoding_guard as guard
+
+    path = tmp_path / "CHANGELOG.md"
+    path.write_bytes(raw)
+    monkeypatch.setattr(guard, "_allowlist_relative", lambda _: "CHANGELOG.md")
+
+    errors = guard._collect_file_errors(path)
+
+    assert any(expected in item for item in errors)
+    assert any("now clean" in item for item in errors)
+
+
+def test_060v_file_outside_the_allowlist_still_fails_on_typography(
+    tmp_path, monkeypatch
+):
+    """Before: the same em-dash in a file without an entry.
+    During: collect its errors. After: the dash is reported, as always."""
+    import scripts.check_encoding_guard as guard
+
+    path = tmp_path / "otro.md"
+    path.write_text(_060V_TYPO, encoding="utf-8")
+    monkeypatch.setattr(guard, "_allowlist_relative", lambda _: "otro.md")
+
+    errors = guard._collect_file_errors(path)
+
+    assert any("Typographic punctuation" in item for item in errors)
+
+
+def test_060v_file_corrupt_on_purpose_is_skipped_whole():
+    """Before: the integrity test carries mojibake as its own material.
+    During: audit it by path. After: no findings, with its entry in place."""
+    import scripts.check_encoding_guard as guard
+    from scripts.encoding_guard import ROOT
+
+    assert guard._collect_file_errors(ROOT / "tests/test_encoding_integrity.py") == []
+
+
+def test_060v_corrupt_on_purpose_needs_its_mojibake_to_be_skipped(
+    tmp_path, monkeypatch
+):
+    """Before: the purpose file has a BOM and only the allowed dash.
+    During: audit it through the purpose-file allowlist. After: the BOM remains.
+    """
+    import scripts.check_encoding_guard as guard
+
+    path = tmp_path / "test_encoding_integrity.py"
+    path.write_bytes(b"\xef\xbb\xbf" + _060V_TYPO.encode("utf-8"))
+    monkeypatch.setattr(
+        guard, "_allowlist_relative", lambda _: "tests/test_encoding_integrity.py"
+    )
+
+    errors = guard._collect_file_errors(path)
+
+    assert any("UTF-8 BOM" in item for item in errors)
+
+
+def test_060v_entry_without_typography_is_still_reported(tmp_path, monkeypatch):
+    """Before: an allowlisted file that no longer has any dash.
+    During: collect its errors. After: the guard asks to remove the entry."""
+    import scripts.check_encoding_guard as guard
+
+    path = tmp_path / "CHANGELOG.md"
+    path.write_text("limpio\n", encoding="utf-8")
+    monkeypatch.setattr(guard, "_allowlist_relative", lambda _: "CHANGELOG.md")
+
+    errors = guard._collect_file_errors(path)
+
+    assert any("now clean" in item for item in errors)

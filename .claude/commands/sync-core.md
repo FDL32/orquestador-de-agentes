@@ -1,4 +1,4 @@
-﻿# Sync Agent Core — Sincronización Portable del Núcleo Multi-Agente
+# Sync Agent Core — Sincronización Portable del Núcleo Multi-Agente
 
 ## Descripción
 Sincroniza el directorio `.agent/` desde la plantilla canónica `orquestador_de_agentes/` hacia la instancia local. **Por política de "sin drift", `--strict-sync` es el comportamiento por defecto:** elimina automáticamente archivos residuales que no existen en la plantilla.
