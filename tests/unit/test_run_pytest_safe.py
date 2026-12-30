@@ -453,6 +453,39 @@ def test_junit_parser_reconstructs_all_supported_node_ids(tmp_path: Path) -> Non
     assert result["enumeration_status"] == "complete"
 
 
+def test_370t_a_red_case_is_not_hidden_by_another_with_other_bars(
+    tmp_path: Path,
+) -> None:
+    """Before: two cases of one test differ only in their bars; the first fails.
+    During: read their results for the seal and for the list of red tests.
+    After: both keep their result, and the red one has the same name in both.
+    """
+    runner = load_runner_module()
+    target = tmp_path / "tests" / "test_bars.py"
+    target.parent.mkdir()
+    target.write_text("", encoding="utf-8")
+    report = tmp_path / "junit.xml"
+    cases = """
+    <testcase classname="tests.test_bars" name="test_t[reports\\\\]">
+      <failure message="assert 0">E   AssertionError: assert 0</failure>
+    </testcase>
+    <testcase classname="tests.test_bars" name="test_t[reports//]" />
+"""
+    _write_junit_xml(report, cases, failures=1, errors=0)
+
+    _xml, names, statuses = runner._sanitized_junit_payload(report, tmp_path)
+    red = runner._parse_junit_report(
+        report, project_root=tmp_path, failed_count=1, errors=0
+    )["failed_test_ids"]
+
+    assert red == ["tests/test_bars.py::test_t[reports\\\\]"]
+    assert statuses == {
+        red[0]: "failed",
+        "tests/test_bars.py::test_t[reports//]": "passed",
+    }
+    assert names == sorted(statuses)
+
+
 @pytest.mark.parametrize("contents", ["", "<testsuites><testsuite>"])
 def test_junit_parser_is_fail_closed_for_missing_or_truncated_xml(
     tmp_path: Path, contents: str

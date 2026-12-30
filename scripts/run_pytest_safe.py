@@ -3980,17 +3980,17 @@ def _safe_telemetry_component(value: object, fallback: str) -> str:
 
 
 def _telemetry_node_id(testcase: ElementTree.Element, project_root: Path) -> str:
-    """Reconstruct one relative node-id without carrying absolute XML paths."""
-    node_id = _junit_node_id(
+    """Before: one result of this run. During: make its path relative, without any
+    absolute part. After: the id of the collection, parameter untouched (370t)."""
+    node_id, separator, name = _junit_node_id(
         testcase.get("classname", ""), testcase.get("name", ""), project_root
-    ).replace("\\", "/")
+    ).partition("::")
     root_text = str(project_root.resolve()).replace("\\", "/").rstrip("/")
-    if node_id.startswith(root_text + "/"):
-        node_id = node_id[len(root_text) + 1 :]
+    node_id = node_id.replace("\\", "/").removeprefix(root_text + "/")
     if re.match(r"^[A-Za-z]:/", node_id) or node_id.startswith("/"):
         marker = node_id.find("tests/")
         node_id = node_id[marker:] if marker >= 0 else Path(node_id).name
-    return node_id
+    return node_id + separator + name
 
 
 def _sanitized_junit_payload(

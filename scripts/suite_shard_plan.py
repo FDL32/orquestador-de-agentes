@@ -12,6 +12,7 @@ import json
 import statistics
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -28,10 +29,13 @@ def _normalise_nodeid(nodeid: str) -> str:
     """Return the stable pytest spelling used in the collection hash.
 
     Before: ``nodeid`` is one non-empty line emitted by pytest collection.
-    During: whitespace is trimmed and Windows separators are normalised.
+    During: whitespace is trimmed and Windows separators are normalised in the
+        path only. The bars of a parameter are part of its name: changing them
+        made one test of ``reports\\`` and ``reports//`` (WOT-2026-370t).
     After: the same logical nodeid has one portable representation.
     """
-    return nodeid.strip().replace("\\", "/")
+    path, separator, name = nodeid.strip().partition("::")
+    return path.replace("\\", "/") + separator + name
 
 
 def collection_hash(nodeids: Sequence[str]) -> str:
@@ -63,8 +67,12 @@ def _parse_collect_only(stdout: str) -> list[str]:
             continue
         if "::" in line:
             nodeids.append(line)
-    if len(nodeids) != len(set(nodeids)):
-        raise CaptureError("collect-only returned duplicate nodeids")
+    repeated = sorted(name for name, times in Counter(nodeids).items() if times > 1)
+    if repeated:
+        raise CaptureError(
+            f"collect-only returned duplicate nodeids: {len(repeated)}, "
+            f"starting with {', '.join(repeated[:3])}"
+        )
     return sorted(nodeids)
 
 

@@ -219,3 +219,25 @@ def test_unreadable_collection_is_not_reported_as_an_empty_one(
         sp.capture(tmp_path, ["tests"])
 
     assert str(error.value) == message
+
+
+def test_370t_the_bars_of_a_parameter_are_part_of_its_name() -> None:
+    """Before: two cases of one test differ only in their bars, as in 589a.
+    During: read the collection as Windows prints it, and plan it.
+    After: they are two tests; only the path has changed its bars.
+    """
+    names = sp._parse_collect_only(
+        "tests\\a.py::t[reports\\\\]\ntests/a.py::t[reports//]\n"
+    )
+    assert names == ["tests/a.py::t[reports//]", "tests/a.py::t[reports\\\\]"]
+    assert sp.collection_hash(names) != sp.collection_hash(names[:1])
+    [shard] = sp.plan_shards(names, {}, 1)
+    assert sorted(shard["nodeids"]) == names
+
+
+def test_370t_a_name_that_is_really_repeated_is_still_rejected_and_named() -> None:
+    """Before: two stacked parameters can give the same name twice. During: read
+    them. After: the census is refused and says which test it is.
+    """
+    with pytest.raises(sp.CaptureError, match=r"duplicate nodeids: 1, .*t\[a-b-c\]"):
+        sp._parse_collect_only("tests/a.py::t[a-b-c]\ntests\\a.py::t[a-b-c]\n")
