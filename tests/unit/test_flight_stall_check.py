@@ -5962,7 +5962,12 @@ def test_co_sin_asentar_mutation_terna_parcial_y_orden(box):
     _co_roster(
         box,
         1,
-        cadena_contexto=[{"threadId": "co:110", "session_code": "CO-110"}],
+        cadena_contexto=[
+            {"threadId": "co:110", "session_code": "CO-110"},
+            {"threadId": "co:111", "session_code": "CO-111"},
+            {"threadId": "co:112", "session_code": "CO-112"},
+            {"threadId": "co:113", "session_code": "CO-113"},
+        ],
     )
     _co_cfg(box)
     out = {}
@@ -6411,6 +6416,355 @@ def test_co_sin_asentar_ancestro_directo_ilegible_no_cae_a_cadena(box):
     assert found[0][0:2] == ("co-sin-asentar", "AVISO")
     assert out["co_sin_asentar_ciego"] == "roster no medido"
     assert "CO-102" not in found[0][2]
+
+
+def _146m_entrada(numero):
+    """Before: ``numero`` identifica una coordinadora relevada.
+    During: construir la entrada literal que espera ``cadena_contexto``.
+    After: devolver un objeto con ``threadId`` y ``session_code`` coherentes.
+    """
+    return {"threadId": f"co:{numero}", "session_code": f"CO-{numero}"}
+
+
+def _146m_huerfanos(box, titulos, activa="CO-100"):
+    """Before: ``titulos`` describe hilos huerfanos de una foto de 60 minutos.
+    During: crear filas full-access, roster legible y configurar el detector.
+    After: dejar listo el fixture para que la persona llamadora ejecute el detector.
+    """
+    rows = []
+    for index, title in enumerate(titulos):
+        row = _co_row(
+            box,
+            110 + index,
+            age_min=60,
+            thread_id=f"h{index}",
+        )
+        row["title"] = title
+        row["runtime_mode"] = "full-access"
+        rows.append(row)
+    _co_store(box, rows)
+    _co_roster(box, 60, cadena_contexto=[_146m_entrada(99)])
+    roster = json.loads((box.flight / "flight_roster.json").read_text(encoding="utf-8"))
+    roster["active_roles"]["orquestador"]["session_code"] = activa
+    (box.flight / "flight_roster.json").write_text(json.dumps(roster), encoding="utf-8")
+    _co_cfg(box)
+
+
+def test_146m_c01_la_entrante_no_se_manda_asentar(box):
+    """Before: CO-110 is incoming and CO-98 is already in the relief chain.
+    During: medir el detector con la gracia vencida y sin ancestro explicito.
+    After: solo CO-98 se manda asentar y CO-110 queda nombrada aparte.
+    """
+    _co_store(box, [_co_row(box, 110), _co_row(box, 98)])
+    _co_roster(
+        box,
+        20,
+        cadena_contexto=[_146m_entrada(99), _146m_entrada(98)],
+    )
+    _co_cfg(box)
+    out = {}
+    found = box.m.check_co_sin_asentar(out, {})
+    assert out["co_sin_asentar"] == [{"code": "CO-98", "threadId": "co:98"}]
+    text = found[0][2]
+    detail = text.split("): ", 1)[1]
+    assert detail.split("asentar ", 1)[1].split(";", 1)[0] == "CO-98"
+    assert text.endswith("; fuera de la terna y sin relevar: CO-110")
+
+
+def test_146m_c02_la_relevada_se_sigue_listando(box):
+    """Before: CO-98 and CO-97 are both present in the relief chain.
+    During: medir dos CO maduras fuera de la terna.
+    After: ambas se listan y no aparece la marca de no relevada.
+    """
+    _co_store(box, [_co_row(box, 98), _co_row(box, 97)])
+    _co_roster(
+        box,
+        20,
+        cadena_contexto=[_146m_entrada(99), _146m_entrada(98), _146m_entrada(97)],
+    )
+    _co_cfg(box)
+    out = {}
+    found = box.m.check_co_sin_asentar(out, {})
+    assert [item["code"] for item in out["co_sin_asentar"]] == ["CO-98", "CO-97"]
+    text = found[0][2]
+    detail = text.split("): ", 1)[1]
+    assert detail.split("asentar ", 1)[1].split(";", 1)[0] == "CO-98, CO-97"
+    assert "sin relevar" not in text
+
+
+@pytest.mark.parametrize(
+    "cadena_case", ["ausente", "nula", "vacia"], ids=["ausente", "nula", "vacia"]
+)
+def test_146m_c03_sin_cadena_como_antes(box, cadena_case):
+    """Before: dos CO sin asentar usan una cadena ausente, nula o vacia.
+    During: ejecutar la medicion despues de preparar la variante del roster.
+    After: las dos CO siguen siendo candidatas, como antes del cambio.
+    """
+    _co_store(box, [_co_row(box, 110), _co_row(box, 111)])
+    _co_roster(box, 20, cadena_contexto=[] if cadena_case == "vacia" else None)
+    roster_path = box.flight / "flight_roster.json"
+    if cadena_case == "nula":
+        roster = json.loads(roster_path.read_text(encoding="utf-8"))
+        roster["cadena_contexto"] = None
+        roster_path.write_text(json.dumps(roster), encoding="utf-8")
+    _co_cfg(box)
+    out = {}
+    found = box.m.check_co_sin_asentar(out, {})
+    assert [item["code"] for item in out["co_sin_asentar"]] == ["CO-111", "CO-110"]
+    text = found[0][2]
+    detail = text.split("): ", 1)[1]
+    assert detail.split("asentar ", 1)[1].split(";", 1)[0] == "CO-111, CO-110"
+    assert "sin relevar" not in text
+
+
+@pytest.mark.parametrize(
+    "ancestro",
+    [None, {"threadId": "co:99", "session_code": "CO-99"}],
+    ids=["sin_ancestro", "con_ancestro"],
+)
+@pytest.mark.parametrize(
+    "cadena",
+    [
+        [_146m_entrada(99), "texto plano"],
+        [_146m_entrada(99), {"session_code": "CO-98"}],
+        [_146m_entrada(99), {"threadId": "co:98"}],
+        {"threadId": "co:99", "session_code": "CO-99"},
+    ],
+    ids=["texto", "sin_hilo", "sin_codigo", "no_lista"],
+)
+def test_146m_c04_la_cadena_ilegible_ciega(box, cadena, ancestro):
+    """Before: una entrada posterior de la cadena o la propia cadena es ilegible.
+    During: medir con y sin ``ancestro_directo`` declarado.
+    After: el detector queda ciego con la causa observable de roster no medido.
+    """
+    _co_store(box, [_co_row(box, 110)])
+    _co_roster(box, 20, ancestro=ancestro, cadena_contexto=cadena)
+    _co_cfg(box)
+    out = {}
+    found = box.m.check_co_sin_asentar(out, {})
+
+    assert out.get("co_sin_asentar_ciego") == "roster no medido"
+    assert found == [("co-sin-asentar", "AVISO", "CO sin asentar: roster no medido")]
+
+
+@pytest.mark.parametrize("case", ["hilo", "codigo"], ids=["hilo", "codigo"])
+def test_146m_c05_la_pertenencia_vale_por_hilo_o_por_codigo(box, case):
+    """Before: la coincidencia con una entrada relevada ocurre solo por hilo o codigo.
+    During: preparar cada variante y ejecutar la medicion con la gracia vencida.
+    After: la CO coincidente queda listada en ambos modos.
+    """
+    row = (
+        _co_row(box, 97, thread_id="co:98")
+        if case == "hilo"
+        else _co_row(box, 98, thread_id="otro")
+    )
+    _co_store(box, [row])
+    _co_roster(box, 20, cadena_contexto=[_146m_entrada(99), _146m_entrada(98)])
+    _co_cfg(box)
+    out = {}
+    found = box.m.check_co_sin_asentar(out, {})
+    expected = (
+        {"code": "CO-97", "threadId": "co:98"}
+        if case == "hilo"
+        else {"code": "CO-98", "threadId": "otro"}
+    )
+
+    assert out["co_sin_asentar"] == [expected]
+    detail = found[0][2].split("): ", 1)[1]
+    assert detail.split("asentar ", 1)[1].split(";", 1)[0] == expected["code"]
+
+
+@pytest.mark.parametrize(
+    "with_candidate",
+    [False, True],
+    ids=["sin_candidatas", "con_candidata"],
+)
+def test_146m_c06_las_no_relevadas_se_nombran_aparte(box, with_candidate):
+    """Before: cuatro CO no relevadas superan el tope y la 113 sigue running.
+    During: medir sin candidata asentable y despues con CO-98 relevada.
+    After: las no relevadas se nombran aparte y solo CO-98 queda para asentar.
+    """
+    rows = [_co_row(box, number) for number in range(110, 114)]
+    if with_candidate:
+        rows.append(_co_row(box, 98))
+    _co_store(box, rows, [("co:113", "running", 1)])
+    _co_roster(box, 1, cadena_contexto=[_146m_entrada(99), _146m_entrada(98)])
+    _co_cfg(box)
+    out = {}
+    found = box.m.check_co_sin_asentar(out, {})
+    text = found[0][2]
+
+    assert [item["code"] for item in out["co_sin_asentar"]] == (
+        ["CO-98"] if with_candidate else []
+    )
+    assert text.endswith(
+        "; fuera de la terna y sin relevar: CO-113, CO-112, CO-111, CO-110"
+    )
+    if with_candidate:
+        detail = text.split("): ", 1)[1]
+        assert detail.split("asentar ", 1)[1].split(";", 1)[0] == "CO-98"
+    else:
+        assert "ninguno asentable" in text
+        assert ": asentar " not in text
+
+
+def test_146m_c07_las_no_relevadas_no_disparan_por_gracia(box):
+    """Before: tres CO no relevadas completan exactamente el tope.
+    During: ejecutar el detector sesenta minutos despues del activo.
+    After: no hay aviso ni candidatas asentables por la sola presencia entrante.
+    """
+    _co_store(box, [_co_row(box, number) for number in (110, 111, 112)])
+    _co_roster(box, 60, cadena_contexto=[_146m_entrada(99)])
+    _co_cfg(box)
+    out = {}
+
+    assert box.m.check_co_sin_asentar(out, {}) == []
+    assert out["co_sin_asentar"] == []
+
+
+def test_146m_h01_la_siguiente_en_reposo_no_avisa(box):
+    """Before: el unico hilo es una CO siguiente titulada en reposo.
+    During: ejecutar un tick entero de produccion.
+    After: no aparece hallazgo huerfano, co-sin-asentar ni ceguera.
+    """
+    _146m_huerfanos(
+        box,
+        ["CO-110 · coordinadora en reposo · relevo CO-100"],
+    )
+
+    result = box.tick()
+    summary = _orphan_summary(result)
+
+    assert [key for key in result.keys if key.startswith("huerfano-")] == []
+    assert "co-sin-asentar" not in result.keys
+    assert summary["huerfano_activos"] == []
+    assert "huerfano_ciego" not in summary
+    assert "co_sin_asentar_ciego" not in summary
+
+
+def test_146m_h02_se_dice_a_quien_se_calla(box, capsys):
+    """Before: dos CO siguientes estan en reposo y aun no han relevado.
+    During: llamar directamente al detector y capturar su linea informativa.
+    After: ninguna avisa, ambas quedan registradas y sus codigos se imprimen.
+    """
+    _146m_huerfanos(
+        box,
+        [
+            "CO-111 · coordinadora en reposo · relevo CO-110",
+            "CO-110 · coordinadora en reposo · relevo CO-100",
+        ],
+    )
+    out = {}
+    found = box.m.check_huerfano(out, {})
+
+    assert found == []
+    assert out["huerfano_en_reposo"] == ["CO-110", "CO-111"]
+    assert (
+        "huerfano: en reposo y sin relevar, no avisa: CO-110, CO-111"
+        in capsys.readouterr().out.splitlines()
+    )
+
+
+def test_146m_h03_otro_huerfano_sigue_saliendo(box):
+    """Before: una CO en reposo comparte la foto con un hilo suelto.
+    During: medir todos los hilos huerfanos de primer nivel.
+    After: solo h1 avisa con nivel URGENTE y la CO queda eximida.
+    """
+    _146m_huerfanos(
+        box,
+        ["CO-110 · coordinadora en reposo · relevo CO-100", "hilo suelto"],
+    )
+    out = {}
+    found = box.m.check_huerfano(out, {})
+
+    assert [(level, text) for _, level, text in found] == [
+        ("URGENTE", "Hilo huerfano h1 fuera del registry")
+    ]
+    assert out["huerfano_en_reposo"] == ["CO-110"]
+
+
+@pytest.mark.parametrize("activa", ["CO-110", "CO-111"], ids=["igual", "mayor"])
+def test_146m_h04_activa_o_relevada_avisa(box, activa):
+    """Before: el titulo CO-110 en reposo ya es activa o fue relevada.
+    During: cambiar el codigo activo y medir el detector.
+    After: el hilo h0 avisa porque no cumple la exencion estricta.
+    """
+    _146m_huerfanos(
+        box,
+        ["CO-110 · coordinadora en reposo · relevo CO-100"],
+        activa=activa,
+    )
+    out = {}
+    found = box.m.check_huerfano(out, {})
+
+    assert [(level, text) for _, level, text in found] == [
+        ("URGENTE", "Hilo huerfano h0 fuera del registry")
+    ]
+    assert out["huerfano_en_reposo"] == []
+
+
+def test_146m_h05_sin_en_reposo_avisa(box):
+    """Before: el titulo CO-110 no contiene la frase en reposo.
+    During: medir un hilo full-access con activo anterior.
+    After: el hilo h0 avisa y no se guarda como exento.
+    """
+    _146m_huerfanos(box, ["CO-110 · coordinadora"])
+    out = {}
+    found = box.m.check_huerfano(out, {})
+
+    assert [(level, text) for _, level, text in found] == [
+        ("URGENTE", "Hilo huerfano h0 fuera del registry")
+    ]
+    assert out["huerfano_en_reposo"] == []
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["IM-110-1 · implantador en reposo", "VP CO-110 · en reposo"],
+    ids=["otro_puesto", "no_empieza"],
+)
+def test_146m_h06_otro_puesto_no_se_exime(box, title):
+    """Before: un titulo en reposo no empieza exactamente por CO-<n>.
+    During: medir el hilo contra un roster activo anterior.
+    After: el hilo h0 avisa porque el patron de CO no coincide.
+    """
+    _146m_huerfanos(box, [title])
+    out = {}
+    found = box.m.check_huerfano(out, {})
+
+    assert [(level, text) for _, level, text in found] == [
+        ("URGENTE", "Hilo huerfano h0 fuera del registry")
+    ]
+    assert out["huerfano_en_reposo"] == []
+
+
+@pytest.mark.parametrize(
+    "roster_case",
+    ["ausente", "ilegible", "codigo_raro"],
+    ids=["ausente", "ilegible", "codigo_raro"],
+)
+def test_146m_h07_sin_roster_legible_avisa(box, roster_case):
+    """Before: una CO siguiente usa un roster ausente, ilegible o con codigo raro.
+    During: corromper la fuente solo despues de construir el fixture productivo.
+    After: la falta de roster legible conserva el aviso URGENTE.
+    """
+    _146m_huerfanos(
+        box,
+        ["CO-110 · coordinadora en reposo · relevo CO-100"],
+        activa="COORD-100" if roster_case == "codigo_raro" else "CO-100",
+    )
+    roster_path = box.flight / "flight_roster.json"
+    if roster_case == "ausente":
+        roster_path.unlink()
+    elif roster_case == "ilegible":
+        roster_path.write_text("{", encoding="utf-8")
+    out = {}
+    found = box.m.check_huerfano(out, {})
+
+    assert [(level, text) for _, level, text in found] == [
+        ("URGENTE", "Hilo huerfano h0 fuera del registry")
+    ]
+    assert out["huerfano_en_reposo"] == []
 
 
 # ------------------------------------------------------------------ WOT-2026-230b: calculo de gasto Nan por tokens y tarifas

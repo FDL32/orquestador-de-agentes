@@ -247,6 +247,7 @@ IM_TOPE = 2
 TR_TOPE = 2
 CO_GRACIA_MIN = 15
 CO_TITLE_RE = re.compile(r"^CO-\d{1,4}(?:\s|$)")
+CO_REPOSO_RE = re.compile(r"^CO-(\d{1,4})\s.*\ben reposo\b", re.IGNORECASE)
 _SUPERVISORA_ORDER_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -3515,6 +3516,33 @@ def _huerfano_date(raw, current):
     return age if age >= 0 else None
 
 
+def _active_coordinator_number():
+    """Read the number of the active coordinator from the flight roster.
+
+    Before: ``CFG.registry`` is the session registry; the roster sits beside it.
+    During: read the roster once and take the code of its orchestrator entry.
+    After: return the number, or ``None`` when the roster or the code is unreadable.
+    """
+    try:
+        path = CFG.registry.parent / FLIGHT_ROSTER_NAME
+        roles = json.loads(path.read_text(encoding="utf-8"))["active_roles"]
+        match = re.fullmatch(r"CO-(\d{1,4})", orchestrator_entry(roles)["session_code"])
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        return None
+    return int(match[1]) if match else None
+
+
+def _is_resting_coordinator(title, active):
+    """Tell whether a title declares a coordinator launched at rest and not yet active.
+
+    Before: ``title`` is a thread title and ``active`` the active coordinator's number.
+    During: require the ``CO-<n>`` prefix, the words ``en reposo`` and ``n > active``.
+    After: return ``False`` on any doubt, ``active`` unreadable included, so it is reported.
+    """
+    match = CO_REPOSO_RE.match(title) if isinstance(title, str) else None
+    return match is not None and active is not None and int(match[1]) > active
+
+
 def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are contractual
     """Find first-level agent threads absent from the literal session registry.
 
@@ -3523,6 +3551,8 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
     During: read projection rows and pending approvals in SQLite read-only mode, validate the
         payload/date contract, classify the UTC window, and calculate stable SHA-1 alert keys.
         The cap applies only to emitted findings while ``huerfano_activos`` retains every live key.
+        A coordinator titled ``en reposo`` and numbered above the active one is not reported:
+        its code is printed and kept in ``out["huerfano_en_reposo"]``.
     After: return AVISO/URGENTE findings, expose active keys and counters, or return an observable
         fail-closed finding with ``out["huerfano_ciego"]``; mark a missing pending-approval
         projection as ``out["huerfano_pending_esquema_cambiado"]``; never mutate ``st``.
@@ -3542,7 +3572,7 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
     try:
         try:
             rows = connection.execute(
-                "SELECT thread_id, runtime_mode, created_at, deleted_at, payload_json "
+                "SELECT thread_id, title, runtime_mode, created_at, deleted_at, payload_json "
                 "FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL"
             ).fetchall()
         except sqlite3.OperationalError as exc:
@@ -3583,6 +3613,8 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
     current = now_utc()
     illegible = 0
     bad_dates = 0
+    resting = []
+    active = _active_coordinator_number()
     candidates = []
     for row in rows:
         try:
@@ -3612,12 +3644,20 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
             or age > EXPOSICION_H * 60
         ):
             continue
+        if _is_resting_coordinator(row["title"], active):
+            resting.append(row["title"].split()[0])
+            continue
         thread_id = str(row["thread_id"])
         key = "huerfano-" + hashlib.sha1(str(thread_id).encode("utf-8")).hexdigest()[:12]  # noqa: S324  # fmt: skip
         level = (
             "URGENTE" if pending or row["runtime_mode"] == "full-access" else "AVISO"
         )
         candidates.append((key, level, thread_id, row["created_at"]))
+    out["huerfano_en_reposo"] = sorted(resting)
+    if resting:
+        print(
+            f"huerfano: en reposo y sin relevar, no avisa: {', '.join(sorted(resting))}"
+        )
     out["huerfano_ilegibles"] = illegible
     out["huerfano_fecha_ilegible"] = bad_dates
     if illegible / len(rows) >= ILEGIBLES_MAX_FRAC:
@@ -4566,6 +4606,31 @@ def check_nan_budget(out, st):
     return _nan_measured_findings(projection, user_request, records, ceilings, used)
 
 
+def _relieved_coordinators(chain):
+    """Validate the whole relief chain of the roster.
+
+    Before: ``chain`` is the raw ``cadena_contexto``, or ``None`` when absent.
+    During: require a list whose entries all carry ``threadId`` and ``session_code``.
+    After: return the (threadId, code) pairs, empty without a chain; raise ``ValueError``
+        on any unreadable entry.
+    """
+    if chain in (None, []):
+        return []
+    if not isinstance(chain, list):
+        raise ValueError("cadena_contexto ilegible")
+    pairs = []
+    for entry in chain:
+        pair = (
+            (entry.get("threadId"), entry.get("session_code"))
+            if isinstance(entry, dict)
+            else ()
+        )
+        if not pair or not all(isinstance(x, str) and x.strip() for x in pair):
+            raise ValueError("cadena_contexto con una entrada ilegible")
+        pairs.append(pair)
+    return pairs
+
+
 def check_co_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrato
     """Detect first-level unsettled coordinator threads outside the active triad.
 
@@ -4573,7 +4638,8 @@ def check_co_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
         identifies the flight directory; ``st`` is the heartbeat state.
     During: read the store through the canonical read-only checker, classify first-level
         CO rows and their latest runs, then reread the flight roster and apply the cap/
-        grace rules without writing any state.
+        grace rules without writing any state. With a relief chain, only a CO in it is
+        listed to settle; the others outside the triad are named apart.
     After: return one stable AVISO or an observable fail-closed AVISO, preserving the
         blindness cause in ``out`` for reconciliation.
     """
@@ -4711,22 +4777,10 @@ def check_co_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
                 raise ValueError("ancestro_directo ilegible")
             effective_ancestro = ancestro
             ancestro_source = "ancestro_directo"
-        else:
-            cadena_contexto = roster.get("cadena_contexto")
-            if cadena_contexto not in (None, []):
-                if not isinstance(cadena_contexto, list) or not cadena_contexto:
-                    raise ValueError("cadena_contexto ilegible")
-                candidate = cadena_contexto[0]
-                if (
-                    not isinstance(candidate, dict)
-                    or not isinstance(candidate.get("threadId"), str)
-                    or not candidate["threadId"].strip()
-                    or not isinstance(candidate.get("session_code"), str)
-                    or not candidate["session_code"].strip()
-                ):
-                    raise ValueError("cadena_contexto[0] ilegible")
-                effective_ancestro = candidate
-                ancestro_source = "cadena_contexto[0]"
+        relieved = _relieved_coordinators(roster.get("cadena_contexto"))
+        if relieved and "ancestro_directo" not in roles:
+            effective_ancestro = roster["cadena_contexto"][0]
+            ancestro_source = "cadena_contexto[0]"
         since_raw = orchestrator.get("since")
         since = (
             dt.datetime.fromisoformat(since_raw.strip().replace("Z", "+00:00"))
@@ -4759,10 +4813,24 @@ def check_co_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             for thread_id, code in triad
         )
 
+    def was_relieved(item):
+        """Return whether a coordinator has already been relieved.
+
+        Before: ``item`` is an unsettled CO and ``relieved`` holds the relief chain.
+        During: compare its exact thread ID and code with every entry of the chain.
+        After: return the membership; without a chain every CO counts, as before.
+        """
+        return not relieved or any(
+            item["threadId"] == thread_id or item["code"] == code
+            for thread_id, code in relieved
+        )
+
+    outside = [item for item in unsettled if not in_triad(item)]
+    outside.sort(key=lambda item: (item["created"], item["code"]), reverse=True)
     candidates = [
-        item for item in unsettled if not item["running"] and not in_triad(item)
+        item for item in outside if not item["running"] and was_relieved(item)
     ]
-    candidates.sort(key=lambda item: (item["created"], item["code"]), reverse=True)
+    incoming = [item["code"] for item in outside if not was_relieved(item)]
     out["co_sin_asentar"] = [
         {"code": item["code"], "threadId": item["threadId"]} for item in candidates
     ]
@@ -4786,6 +4854,8 @@ def check_co_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             f"; ancestro directo excluido {effective_ancestro['session_code']}"
             f" (fuente {ancestro_source})"
         )
+    if incoming:
+        text += "; fuera de la terna y sin relevar: " + ", ".join(incoming)
     return [("co-sin-asentar", "AVISO", text)]
 
 
