@@ -1,16 +1,16 @@
-"""Tests for the role-gate that protects `run_pytest_safe.py --level all`.
+"""Tests for the declarative suite role gate and its self-service message.
 
-WOT-2026-117a: demuestra que la barrera BLOQUEA cuando TURN.md declara un rol
-no-Manager y PERMITE cuando declara Manager o cuando TURN.md esta ausente
-(caso motor CODE-ONLY / sesion de un solo Builder, ver docstring del modulo
-bajo prueba para el limite declarado).
+WOT-2026-160x: TURN.md no autoriza; solo puede aportar el dato ROL al motivo.
+La exencion explicita y la marca no vacia son las unicas vias permitidas.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from scripts.check_manager_role_for_suite import (
+    MANAGER_MARK_ENV,
     SELFCHECK_EXEMPT_ENV,
     evaluate_role_gate,
     read_turn_role,
@@ -68,32 +68,34 @@ def test_gate_blocks_when_role_is_revisor(tmp_path: Path) -> None:
     assert "REVISOR" in reason
 
 
-def test_gate_allows_when_role_is_manager(tmp_path: Path) -> None:
+def test_gate_blocks_when_role_is_manager_without_mark(tmp_path: Path) -> None:
     _write_turn(tmp_path, "MANAGER")
     allowed, reason = evaluate_role_gate(tmp_path, env={})
-    assert allowed is True
-    assert "Manager autorizado" in reason
+    assert allowed is False
+    assert "ROL='MANAGER'" in reason
 
 
-def test_gate_allows_when_role_is_manager_lowercase(tmp_path: Path) -> None:
+def test_gate_blocks_when_role_is_manager_lowercase_without_mark(
+    tmp_path: Path,
+) -> None:
     _write_turn(tmp_path, "manager")
     allowed, _reason = evaluate_role_gate(tmp_path, env={})
-    assert allowed is True
+    assert allowed is False
 
 
-def test_gate_allows_when_turn_file_absent(tmp_path: Path) -> None:
+def test_gate_blocks_when_turn_file_absent(tmp_path: Path) -> None:
     allowed, reason = evaluate_role_gate(tmp_path, env={})
-    assert allowed is True
-    assert "ausente" in reason
+    assert allowed is False
+    assert "BLOQUEADO" in reason
 
 
-def test_gate_allows_when_turn_file_unparseable(tmp_path: Path) -> None:
+def test_gate_blocks_when_turn_file_unparseable(tmp_path: Path) -> None:
     turn_dir = tmp_path / ".agent" / "collaboration"
     turn_dir.mkdir(parents=True)
     (turn_dir / "TURN.md").write_text("ruido sin tabla\n", encoding="utf-8")
     allowed, reason = evaluate_role_gate(tmp_path, env={})
-    assert allowed is True
-    assert "no se bloquea" in reason
+    assert allowed is False
+    assert "BLOQUEADO" in reason
 
 
 # WOT-2026-117a (fix post-revision adversarial): regresion confirmada por
@@ -144,9 +146,67 @@ def test_read_turn_role_handles_invalid_utf8_without_raising(tmp_path: Path) -> 
     assert read_turn_role(turn_path) is None
 
 
-def test_gate_allows_when_turn_file_has_invalid_utf8(tmp_path: Path) -> None:
+def test_gate_blocks_when_turn_file_has_invalid_utf8(
+    tmp_path: Path,
+) -> None:
     turn_dir = tmp_path / ".agent" / "collaboration"
     turn_dir.mkdir(parents=True)
     (turn_dir / "TURN.md").write_bytes(b"\xff\xfe invalid utf-8 \x80\x81")
     allowed, _reason = evaluate_role_gate(tmp_path, env={})
-    assert allowed is True
+    assert allowed is False
+
+
+@pytest.mark.parametrize("caso", ["ausente", "sin_rol", "manager", "builder", "utf8"])
+def test_160x_b_turn_never_decides(caso: str, tmp_path: Path, monkeypatch) -> None:
+    """Before: TURN.md varies. During: compare marked and unmarked evaluation. After: only the mark decides."""
+    monkeypatch.delenv(MANAGER_MARK_ENV, raising=False)
+    monkeypatch.delenv(SELFCHECK_EXEMPT_ENV, raising=False)
+    turn_path = tmp_path / ".agent" / "collaboration" / "TURN.md"
+    if caso == "manager":
+        _write_turn(tmp_path, "MANAGER")
+    elif caso == "builder":
+        _write_turn(tmp_path, "BUILDER")
+    elif caso == "sin_rol":
+        turn_path.parent.mkdir(parents=True, exist_ok=True)
+        turn_path.write_text("sin fila\n", encoding="utf-8")
+    elif caso == "utf8":
+        turn_path.parent.mkdir(parents=True, exist_ok=True)
+        turn_path.write_bytes(b"\xff\xfe")
+
+    allowed_without, _ = evaluate_role_gate(tmp_path, env={})
+    allowed_with, _ = evaluate_role_gate(tmp_path, env={MANAGER_MARK_ENV: "marca"})
+
+    assert allowed_without is False
+    assert allowed_with is True
+
+
+def test_160x_c_message_is_self_service(tmp_path: Path, monkeypatch) -> None:
+    """Before: BUILDER is declared without a mark. During: inspect the blocking reason. After: all recovery hints exist."""
+    monkeypatch.delenv(MANAGER_MARK_ENV, raising=False)
+    monkeypatch.delenv(SELFCHECK_EXEMPT_ENV, raising=False)
+    _write_turn(tmp_path, "BUILDER")
+
+    allowed, reason = evaluate_role_gate(tmp_path, env={})
+
+    assert allowed is False
+    for expected in (
+        "BLOQUEADO",
+        MANAGER_MARK_ENV,
+        f'$env:{MANAGER_MARK_ENV} = "',
+        f"export {MANAGER_MARK_ENV}=",
+        "python scripts/run_pytest_safe.py -- tests/unit/test_<fichero>.py",
+        "ROL='BUILDER'",
+    ):
+        assert expected in reason
+
+
+@pytest.mark.parametrize("caso", ["vacia", "espacios"])
+def test_160x_c_blank_mark_blocks(caso: str, tmp_path: Path, monkeypatch) -> None:
+    """Before: the mark is empty or whitespace. During: evaluate it explicitly. After: the gate remains closed."""
+    monkeypatch.delenv(MANAGER_MARK_ENV, raising=False)
+    monkeypatch.delenv(SELFCHECK_EXEMPT_ENV, raising=False)
+    value = "" if caso == "vacia" else "   "
+
+    allowed, _reason = evaluate_role_gate(tmp_path, env={MANAGER_MARK_ENV: value})
+
+    assert allowed is False

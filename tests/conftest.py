@@ -33,6 +33,18 @@ for _git_environment_name in _GIT_REPO_SUBSTITUTING_ENV:
     os.environ.pop(_git_environment_name, None)
 
 
+@pytest.fixture(autouse=True)
+def _manager_mark_for_runner_harnesses(monkeypatch):
+    """Keep runner harnesses focused on their own behavior.
+
+    Before: a test invoking ``run_pytest_safe.main`` may inherit no manager
+        mark from the host environment.
+    During: install the declared mark for the duration of each test function.
+    After: pytest restores the prior environment through ``monkeypatch``.
+    """
+    monkeypatch.setenv("RUN_PYTEST_SAFE_MANAGER", "test harness")
+
+
 # WOT-2026-070o: Python-thread hang watchdog with a long native safety ceiling.
 # The Python thread writes the per-test stack at N seconds; the native
 # dump_traceback_later timer remains armed at 10 x N for GIL/lock deadlocks.

@@ -7079,6 +7079,7 @@ def test_191a_p2_04_sin_variable_ni_otros_modos_bloquean(
 
 def test_191a_p2_05a_rol_77_gana_a_78(tmp_path, monkeypatch, capsys):
     mod, _ = _harness_191a(tmp_path, monkeypatch, capsys, ["--level", "all"])
+    monkeypatch.delenv("RUN_PYTEST_SAFE_MANAGER", raising=False)
     turn = tmp_path / ".agent/collaboration/TURN.md"
     turn.parent.mkdir(parents=True, exist_ok=True)
     turn.write_text("| **ROL** | **BUILDER** |\n", encoding="utf-8")

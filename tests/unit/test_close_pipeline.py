@@ -4209,6 +4209,7 @@ def test_422b_f07_preflight_failures_create_nothing(  # noqa: C901
 ) -> None:
     """Before: one preflight invariant is broken. During: call run. After: rc2 and no state directory."""
     monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    monkeypatch.delenv("RUN_PYTEST_SAFE_MANAGER", raising=False)
     sandbox: Path | None = None
     extra: Path | None = None
     if failure == "head-unreadable":

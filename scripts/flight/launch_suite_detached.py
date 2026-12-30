@@ -106,6 +106,9 @@ def _write_json_atomic(path: Path, data: dict, retry_seconds: float) -> None:
             pass
 
 
+MANAGER_MARK_ENV = "RUN_PYTEST_SAFE_MANAGER"
+
+
 def _read_json(path: Path) -> dict | None:
     """Read a JSON object, tolerating a short Windows sharing window.
 
@@ -756,6 +759,7 @@ def _launch_locked(
         "clone": str(clone),
         "cmd": command,
         "path": os.environ.get("PATH", ""),
+        "run_pytest_safe_manager": os.environ.get(MANAGER_MARK_ENV, ""),
     }
     launch_path = _json_path(base, ".launch.json")
     try:
@@ -866,16 +870,21 @@ def _child_command(launch: dict) -> list[str] | None:
 
 
 def _child_env(launch: dict) -> dict[str, str]:
-    """Build the child environment with only the caller PATH retained.
+    """Build the child environment with saved PATH and manager mark.
 
-    Before: launch metadata has a saved PATH.
-    During: copies the environment then removes session-only variables.
+    Before: launch metadata has a saved PATH and may have a saved manager mark.
+    During: copies the environment, removes session-only variables and the
+        inherited manager mark, then restores only the saved mark when nonblank.
     After: returns an environment suitable for the inocuous detached child.
     """
     environment = os.environ.copy()
     environment["PATH"] = str(launch.get("path", ""))
     for name in ("AGENT_PROJECT_ROOT", "PYTHONIOENCODING", "PYTHONUTF8"):
         environment.pop(name, None)
+    environment.pop(MANAGER_MARK_ENV, None)
+    saved_mark = launch.get("run_pytest_safe_manager")
+    if isinstance(saved_mark, str) and saved_mark.strip():
+        environment[MANAGER_MARK_ENV] = saved_mark
     return environment
 
 

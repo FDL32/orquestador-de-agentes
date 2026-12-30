@@ -86,7 +86,7 @@ productores:
       criterio_salida: "telemetria saneada ligada a SHA/run_id; la retencion y rotacion posterior quedan pendientes de un ticket especifico"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:7401"
+    script_linea: "scripts/run_pytest_safe.py:7492"
     script_contiene: "write_json(LAST_RUN_JSON, summary, fsync=True)"
     dueno: "run_pytest_safe.py"
     clase: rotacion

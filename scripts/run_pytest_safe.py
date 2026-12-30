@@ -5017,6 +5017,90 @@ def strip_pytest_separator(raw_args: list[str]) -> list[str]:
     return args
 
 
+def _has_concrete_test_file(raw_args: list[str]) -> bool:
+    """Return whether pytest arguments contain a concrete ``test_*.py`` file.
+
+    Before: ``raw_args`` are the positional remainder passed to pytest, with
+        an optional leading separator and option values mixed in.
+    During: ignore values belonging to ``-k``, ``--ignore``,
+        ``--ignore-glob`` and ``--deselect``; normalize nodeids and Windows
+        separators, and reject any positional directory.
+    After: return ``True`` only when at least one positional target has a
+        ``test_*.py`` basename and no positional target is a directory.
+    """
+    args = strip_pytest_separator(raw_args)
+    ignored_with_value = {"-k", "--ignore", "--ignore-glob", "--deselect"}
+    found_file = False
+    skip_next = False
+    project_root = Path(PROJECT_ROOT).resolve()
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in ignored_with_value:
+            skip_next = True
+            continue
+        if any(token.startswith(f"{option}=") for option in ignored_with_value):
+            continue
+        if not token or token.startswith("-"):
+            continue
+
+        normalized = token.split("::", 1)[0].replace("\\", "/")
+        if normalized.endswith("/"):
+            return False
+        candidate = Path(normalized)
+        if not candidate.is_absolute():
+            candidate = project_root / candidate
+        try:
+            if candidate.resolve().is_dir():
+                return False
+        except OSError:
+            pass
+        name = Path(normalized).name
+        found_file = found_file or (name.startswith("test_") and name.endswith(".py"))
+    return found_file
+
+
+def _role_gate_exit(args) -> int | None:
+    """Apply the role gate before any operation that can execute or simulate tests.
+
+    Before: parsed runner arguments exist and no lock, preflight, rehearsal or
+        calibration work has started.
+    During: leave status/cleanup-only free, resolve focal selectors once for
+        all other paths (except rehearsal, which intentionally inspects only
+        raw arguments), and require a concrete test file or an allowed mark.
+    After: return ``EX_ROLE_NOT_PERMITTED`` on a blocked invocation, otherwise
+        ``None``; the effective focal tuple is cached on ``args`` for reuse.
+    """
+    status = bool(getattr(args, "status", False))
+    cleanup_only = bool(getattr(args, "cleanup_only", False))
+    shards_calibration = bool(getattr(args, "shards_calibration", False))
+    parallel_rehearsal = bool(getattr(args, "parallel_rehearsal", False))
+    if (status or cleanup_only) and not (shards_calibration or parallel_rehearsal):
+        return None
+
+    raw_args = list(getattr(args, "pytest_args", []))
+    if parallel_rehearsal:
+        effective_args = raw_args
+    else:
+        effective_focal = resolve_effective_focal_args(
+            raw_args,
+            select_from_diff=bool(getattr(args, "select_from_diff", False)),
+            focal_range=getattr(args, "focal_range", None),
+        )
+        args.effective_focal = effective_focal
+        effective_args = effective_focal[0]
+
+    if _has_concrete_test_file(effective_args):
+        return None
+
+    role_allowed, role_reason = _evaluate_role_gate(Path(PROJECT_ROOT.resolve()))
+    print(f"[role-gate] {role_reason}")
+    if not role_allowed:
+        return EX_ROLE_NOT_PERMITTED
+    return None
+
+
 def pytest_args_mode(raw_args: list[str]) -> str:
     return EXPLICIT_ARGS_MODE if strip_pytest_separator(raw_args) else DEFAULT_ARGS_MODE
 
@@ -5973,11 +6057,15 @@ def _shard_lane_manifest(lane: Iterable[str]) -> dict[str, dict[str, object]]:
 
 def _prepare_shard_inputs(args) -> tuple[list[str], str | None, str, str]:
     """Resolve the same normalized pytest arguments used by capture/children."""
-    raw_args, focal_reason = resolve_effective_focal_args(
-        list(args.pytest_args),
-        select_from_diff=args.select_from_diff,
-        focal_range=args.focal_range,
-    )
+    effective_focal = getattr(args, "effective_focal", None)
+    if effective_focal is None:
+        raw_args, focal_reason = resolve_effective_focal_args(
+            list(getattr(args, "pytest_args", [])),
+            select_from_diff=bool(getattr(args, "select_from_diff", False)),
+            focal_range=getattr(args, "focal_range", None),
+        )
+    else:
+        raw_args, focal_reason = effective_focal
     normalized = normalize_pytest_args(raw_args, args.level)
     return normalized, focal_reason, pytest_args_mode(raw_args), str(PROJECT_ROOT)
 
@@ -6899,14 +6987,18 @@ def main() -> int:  # noqa: C901
     """Run the safe pytest coordinator.
 
     Before: command-line arguments are parsed but no focal selection or shared
-        lock operation has been performed.
-    During: resolve focal arguments before the lock; a unit run without a
-        selector is rejected unless it has a non-empty full-suite reason.
-        ``--dry-run`` is explicitly exempt because it does not execute tests.
+        lock, preflight, rehearsal or calibration operation has been performed.
+    During: apply the role gate immediately after parsing, resolve focal
+        arguments once before the lock, and reuse that result for the run.
+        Status and cleanup-only remain free unless paired with a test-running
+        rehearsal or calibration mode.
     After: return the runner exit code and persist normal run evidence when a
         real run proceeds.
     """
     args = parse_args()
+    role_gate_exit = _role_gate_exit(args)
+    if role_gate_exit is not None:
+        return role_gate_exit
     # This branch must run before any canonical registry, lock, preflight or
     # last-run operation: incompatible rehearsal invocations are rejected with
     # zero effects on pytest-safe state.
@@ -6946,11 +7038,6 @@ def main() -> int:  # noqa: C901
             file=sys.stderr,
         )
         return EX_SHARDS_BLOCKED
-    if args.level == "all":
-        role_allowed, role_reason = _evaluate_role_gate(Path(PROJECT_ROOT.resolve()))
-        print(f"[role-gate] {role_reason}")
-        if not role_allowed:
-            return EX_ROLE_NOT_PERMITTED
     _abort_on_mismatch()
     ensure_runtime_dir()
     if _runs_suite(args):
@@ -6998,11 +7085,15 @@ def main() -> int:  # noqa: C901
             return 1
         return 0
 
-    raw_pytest_args, focal_reason = resolve_effective_focal_args(
-        list(args.pytest_args),
-        select_from_diff=args.select_from_diff,
-        focal_range=args.focal_range,
-    )
+    effective_focal = getattr(args, "effective_focal", None)
+    if effective_focal is None:
+        raw_pytest_args, focal_reason = resolve_effective_focal_args(
+            list(args.pytest_args),
+            select_from_diff=args.select_from_diff,
+            focal_range=args.focal_range,
+        )
+    else:
+        raw_pytest_args, focal_reason = effective_focal
     allow_full_unit_reason = (
         getattr(args, "allow_full_unit", None) or ""
     ).strip() or None

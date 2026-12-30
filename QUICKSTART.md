@@ -186,8 +186,13 @@ uv sync
 La suite canonica se corre desde la worktree, con su propio interprete:
 
 ```powershell
+$env:RUN_PYTEST_SAFE_MANAGER = "<quien la lanza>"
 .venv\Scripts\python.exe scripts\run_pytest_safe.py --level all
 ```
+
+`--level all`, y cualquier corrida sin un fichero concreto `test_*.py`, requiere
+esa marca autodeclarada antes de la orden; sin ella el runner sale con 77. La
+marca evita una corrida accidental, no acredita una identidad.
 
 Ciclo de cierre de un ticket trabajado en la worktree-dev: el push es
 normal (`git push origin main`, sin cambios, porque `main` ya vive ahi) (desarrollo sin vuelo activo; con vuelo activo el push queda diferido: `.agent/rules/common/flight_push_policy.md`).
@@ -418,12 +423,13 @@ Si el preflight falla:
 ### Quality gates diarios
 
 ```powershell
-python scripts/run_pytest_safe.py
+python scripts/run_pytest_safe.py -- tests/unit/test_<fichero>.py
 ruff check .
 python scripts/pip_audit_project.py
 python .agent/agent_controller.py --health
 ```
 
+Esta orden focal no pide la marca; para la suite entera, usa el bloque «Suite canónica» de la sección 0d.
 Prefer `scripts/run_pytest_safe.py` for normal Windows runs. Use raw `pytest` only for targeted diagnostics when the environment is already safe.
 
 **Loop rapido vs cierre canonico (WOT-2026-011g).** El `pytest` crudo, `-k`,

@@ -4094,6 +4094,7 @@ def test_ps0b_destination_role_declaration_preserves_declared_and_other_checks(
     )
     monkeypatch.delenv("PYTHONIOENCODING", raising=False)
     monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.delenv("RUN_PYTEST_SAFE_MANAGER", raising=False)
     monkeypatch.setattr(
         check_presuite.shutil,
         "disk_usage",
@@ -9434,3 +9435,26 @@ def test_074f_f06(tmp_path: Path, monkeypatch) -> None:
     assert result["PS13"] == (0, "not-applicable", 0.0), (
         f"f-06 PS13: visto={result['PS13']!r}"
     )
+
+
+@pytest.mark.parametrize("caso", ["con_marca", "sin_marca", "sin_turn"])
+def test_160x_e_ps0b_needs_the_mark(caso: str, tmp_path: Path, monkeypatch) -> None:
+    """Before: PS0b sees a Manager projection or no TURN. During: vary only the mark. After: return 0, 1, or NO_VERIFICABLE as contracted."""
+    monkeypatch.delenv("RUN_PYTEST_SAFE_MANAGER", raising=False)
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    turn_path = tmp_path / ".agent" / "collaboration" / "TURN.md"
+    if caso != "sin_turn":
+        turn_path.parent.mkdir(parents=True, exist_ok=True)
+        turn_path.write_text("| **ROL** | **MANAGER** |\n", encoding="utf-8")
+    if caso == "con_marca":
+        monkeypatch.setenv("RUN_PYTEST_SAFE_MANAGER", "160x")
+
+    rc, output = check_presuite._ps0b_role_gate(tmp_path, ROOT)
+
+    if caso == "con_marca":
+        assert rc == 0
+    elif caso == "sin_marca":
+        assert rc == 1
+    else:
+        assert rc == 3
+        assert "NO_VERIFICABLE" in output

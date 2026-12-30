@@ -762,6 +762,7 @@ def test_s09_path_environment_window_and_bare_command(tmp_path, monkeypatch, lim
         "clone",
         "cmd",
         "path",
+        "run_pytest_safe_manager",
     }
     assert "secret-value" not in launch_text
 
@@ -1276,3 +1277,131 @@ def test_extra_say_ascii(monkeypatch):
     monkeypatch.setattr(launcher.sys, "stdout", stream)
     launcher._say("linea " + chr(0xF1))
     assert "\\xf1" in stream.value
+
+
+@win
+@pytest.mark.parametrize("caso", ["con_marca", "sin_marca"])
+def test_160x_g1_wmi_carries_the_mark(caso, tmp_path, monkeypatch, capsys, limpieza):
+    """G1 transports the caller mark through a real WMI launch.
+
+    Before: WMI launches a harmless child with the mark present or absent in the caller.
+    During: waits for the child JSON and reads the launch metadata.
+    After: the child and launch file agree on the caller mark in both cases.
+    """
+    from scripts.check_manager_role_for_suite import MANAGER_MARK_ENV as GATE_MARK_ENV
+
+    assert launcher.MANAGER_MARK_ENV == GATE_MARK_ENV == "RUN_PYTEST_SAFE_MANAGER"
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    probe = clone / "probe.json"
+    base = tmp_path / "g1"
+    limpieza(base)
+    if caso == "con_marca":
+        monkeypatch.setenv(launcher.MANAGER_MARK_ENV, "corte de prueba")
+    else:
+        monkeypatch.delenv(launcher.MANAGER_MARK_ENV, raising=False)
+    probe_code = (
+        "import json,os; from pathlib import Path; "
+        f"Path({str(probe)!r}).write_text(json.dumps({{"
+        f"'present': {launcher.MANAGER_MARK_ENV!r} in os.environ, "
+        f"'value': os.environ.get({launcher.MANAGER_MARK_ENV!r})"
+        "}), encoding='utf-8')"
+    )
+    assert (
+        launcher.main(
+            [
+                "launch",
+                "--clone",
+                str(clone),
+                "--out-base",
+                str(base),
+                "--",
+                sys.executable,
+                "-c",
+                probe_code,
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert _hasta(lambda: probe.exists())
+    assert _hasta(lambda: launcher.evaluate(base)["rc"] == 10)
+    probe_data = json.loads(probe.read_text(encoding="utf-8"))
+    launch = launcher._read_json(launcher._json_path(base, ".launch.json"))
+    assert isinstance(launch, dict)
+    if caso == "con_marca":
+        assert probe_data.get("present") is True
+        assert probe_data.get("value") == "corte de prueba"
+        assert launch.get("run_pytest_safe_manager") == "corte de prueba"
+    else:
+        assert probe_data.get("present") is False
+        assert probe_data.get("value") is None
+        assert launch.get("run_pytest_safe_manager") == ""
+
+
+@pytest.mark.parametrize(
+    "caso", ["gana_la_guardada", "vacia", "espacios", "no_texto", "sin_clave"]
+)
+def test_160x_g2_child_env(caso, monkeypatch):
+    """G2 restores only a meaningful saved manager mark.
+
+    Before: the supervisor has its own mark and launch metadata covers each saved value.
+    During: builds the child environment through the production helper.
+    After: the saved nonblank text wins and all other cases omit the mark.
+    """
+    monkeypatch.setenv(launcher.MANAGER_MARK_ENV, "del supervisor")
+    launch = {"path": os.environ.get("PATH", "")}
+    if caso == "gana_la_guardada":
+        launch["run_pytest_safe_manager"] = " corte 1 "
+    elif caso == "vacia":
+        launch["run_pytest_safe_manager"] = ""
+    elif caso == "espacios":
+        launch["run_pytest_safe_manager"] = "   "
+    elif caso == "no_texto":
+        launch["run_pytest_safe_manager"] = 5
+    environment = launcher._child_env(launch)
+    if caso == "gana_la_guardada":
+        assert environment.get(launcher.MANAGER_MARK_ENV) == " corte 1 "
+    else:
+        assert environment.get(launcher.MANAGER_MARK_ENV) is None
+
+
+@win
+@pytest.mark.parametrize("caso", ["sin_clave", "sin_path"])
+def test_160x_g3_old_launch_file(caso, tmp_path, monkeypatch, capsys):
+    """G3 keeps old launch files valid while retaining path validation.
+
+    Before: a launch file contains a command that exits 7, with one legacy variant.
+    During: _supervise validates and runs the launch metadata.
+    After: the legacy file records 7, while a file without PATH is rejected at rc 3.
+    """
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    base = tmp_path / f"g3-{caso}"
+    launch = _launch_meta(clone, f"g3-{caso}")
+    launch["cmd"] = [sys.executable, "-c", "raise SystemExit(7)"]
+    monkeypatch.setenv(launcher.MANAGER_MARK_ENV, "del supervisor")
+    if caso == "sin_clave":
+        launch.pop("run_pytest_safe_manager", None)
+        expected = 0
+    else:
+        launch.pop("path")
+        launch["run_pytest_safe_manager"] = "corte de prueba"
+        expected = 3
+    _write_json(launcher._json_path(base, ".launch.json"), launch)
+    assert launcher._supervisor_launch_valid(launch, launch.get("run_id")) is (
+        caso == "sin_clave"
+    )
+    assert (
+        launcher.main(
+            ["_supervise", "--out-base", str(base), "--run-id", launch["run_id"]]
+        )
+        == expected
+    )
+    capsys.readouterr()
+    if caso == "sin_clave":
+        state = launcher._read_json(launcher._json_path(base, ".state.json"))
+        assert isinstance(state, dict)
+        assert state.get("exit_code") == 7
+    else:
+        assert not launcher._json_path(base, ".state.json").exists()
