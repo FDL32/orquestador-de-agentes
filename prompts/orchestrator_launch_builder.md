@@ -512,7 +512,7 @@ como la suite canonica del paso de Cierre final, que corre solo despues de
 la aprobacion del Manager y el permiso del usuario (ver "Cierre final tras
 aprobacion").
 
-Ejecuta y registra salida real en `execution_log.md`:
+Ejecuta y registra salida real en `execution_log.md` (`--level unit` no corre las pruebas marcadas `eval`, y una lista mezclada sale verde sin ellas, con `deselected` en la ultima linea de pytest: si el cambio toca una de esas pruebas o lo que comprueba, correla aparte, `--level unit -- -m eval <fichero>`):
 
 ```powershell
 python <MOTOR_ROOT>/scripts/run_pytest_safe.py --level unit -- {{TEST_FILES}}

@@ -38,6 +38,10 @@ Las pruebas focales se ejecutan con `scripts/run_pytest_safe.py --level unit -- 
 `prompts/vuelo_pilares_views/vista_IM.md`. `--level unit` sin ficheros
 (nivel entero) NO es un focal; un comando focal nombra al menos un fichero o
 nodeid.
+Ese nivel no corre las pruebas marcadas `eval`, y una lista mezclada sale verde sin
+ellas: mira `deselected` en la última línea de pytest. Si el cambio toca una prueba `eval`
+o lo que comprueba, se corre aparte, `--level unit -- -m eval <fichero>`, y el LISTO lo
+dice.
 
 Si el ticket lleva pruebas, el encargo de pruebas al Builder trae una lista cerrada: cada caso
 con el nombre exacto de su prueba, la situación de partida, el valor esperado y su rotura, que

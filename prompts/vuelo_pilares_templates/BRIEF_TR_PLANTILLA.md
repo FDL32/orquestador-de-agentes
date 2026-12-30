@@ -61,6 +61,10 @@ y `.agent/rules/common/comandos_tests_runner_detail.md`; no se usa
 `prompts/vuelo_pilares_views/vista_TR.md`. `--level unit` sin ficheros
 (nivel entero) NO es un focal; un comando focal nombra al menos un fichero o
 nodeid.
+Ese nivel no corre las pruebas marcadas `eval`, y una lista mezclada sale verde sin
+ellas: mira `deselected` en la última línea de pytest. Si el cambio toca una prueba `eval`
+o lo que comprueba, se corre aparte, `--level unit -- -m eval <fichero>`, y el LISTO lo
+dice.
 
 ## Avisos de la coordinadora (fallos de las tandas anteriores)
 
