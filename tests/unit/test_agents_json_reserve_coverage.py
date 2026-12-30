@@ -84,14 +84,17 @@ def _derived_view(config):
     return _resolver().derive_eligible(config["asignaciones"], config)
 
 
-def _entry(config):
-    """Obtiene la entrada de cobertura de la fase y autoridad auditadas.
+def _entry(config, authority="repo_motor"):
+    """Obtiene la entrada de cobertura de una autoridad de entrega.
 
-    Before: ``config`` contiene el registro ``ensemble_registry``.
-    During: navega hasta la clave canonica de MANAGER_REVIEW en repo_motor.
+    Before: ``config`` contiene el registro ``ensemble_registry`` y la autoridad
+        identifica un repositorio de entrega.
+    During: construye la clave canonica de ``MANAGER_REVIEW`` y navega hasta ella.
     After: devuelve el diccionario de cobertura que se debe validar o auditar.
     """
-    return config["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"]
+    return config["ensemble_registry"]["eligible_coverage"][
+        f"MANAGER_REVIEW:{authority}"
+    ]
 
 
 def _config_for(view):
@@ -158,13 +161,22 @@ def _rs_hang(backend, *, times=2, nonce="N1", mode=_RS_WATCHDOG_MODE, start=10):
     ]
 
 
-def audit_real(monkeypatch, rows, config):
+def audit_real(
+    monkeypatch,
+    rows,
+    config,
+    *,
+    delivery_authority="repo_motor",
+    deliverable_type="code",
+    min_distinct=None,
+):
     """Ejecuta cle.audit con evidencia parcheada y config recibida.
 
     Before: ``rows`` tiene la forma de _rs_row, ``config`` es la entrada a
         auditar y monkeypatch esta activo.
     During: parchea _read_scorecard y read_emitted_nonces sin usar disco, y fija
-        phase y delivery_authority para activar la cobertura declarada.
+        phase, delivery_authority, tipo y override para activar la cobertura
+        declarada.
     After: devuelve el primer veredicto para el unico commit ``abc``.
     """
     monkeypatch.setattr(cle, "_read_scorecard", lambda root: (list(rows), "x"))
@@ -172,9 +184,10 @@ def audit_real(monkeypatch, rows, config):
     verdicts = cle.audit(
         Path("dummy"),
         commit_shas=["abc"],
-        deliverable_type="code",
+        deliverable_type=deliverable_type,
+        min_distinct=min_distinct,
         phase="MANAGER_REVIEW",
-        delivery_authority="repo_motor",
+        delivery_authority=delivery_authority,
         config=config,
     )
     return verdicts[0]
@@ -437,3 +450,123 @@ def test_note_documents_derived_view_and_family_rule():
         assert text in note
     for stale in ("BA02", "BA03", "BA06", "BA254"):
         assert stale not in note
+
+
+@pytest.mark.parametrize("tipo", ["code", "mixed", "analysis", "inventado", None])
+def test_143n_n01_dos_del_panel_bastan_en_el_destino(monkeypatch, tipo):
+    """Dos respuestas del panel satisfacen el minimo declarado del destino.
+
+    Before: el panel real contiene dos claves elegibles para MANAGER_REVIEW.
+    During: audita dos respuestas en repo_destino con cada tipo solicitado.
+    After: el destino acepta las dos claves y aplica el minimo declarado de dos.
+    """
+    config = _config()
+    # Estas claves salen de la entrada del MOTOR; n05 prueba que ambas listas son iguales.
+    k1, k2 = _select_keys(_entry(config))
+    verdict = audit_real(
+        monkeypatch,
+        _rows_two_answered(k1, k2),
+        config,
+        delivery_authority="repo_destino",
+        deliverable_type=tipo,
+    )
+
+    assert verdict["min_aplicado"] == 2
+    assert verdict["min_origen"] == "eligible_coverage"
+    assert verdict["ok"] is True
+    assert verdict["distinct_backends"] == sorted([k1, k2])
+
+
+@pytest.mark.parametrize("segunda", ["sola", "excluida", "ajena"])
+def test_143n_n02_lo_que_no_es_del_panel_no_cuenta(monkeypatch, segunda):
+    """Una lente del panel no se completa con claves externas o excluidas.
+
+    Before: el panel real declara dos claves y una exclusión explícita.
+    During: audita una clave elegible y el segundo escenario seleccionado.
+    After: solo cuenta la clave elegible y publica el motivo de cada no elegible.
+    """
+    config = _config()
+    # Estas claves salen de la entrada del MOTOR; n05 prueba que ambas listas son iguales.
+    k1, k2 = _select_keys(_entry(config))
+    entry = _entry(config)
+    rows = [_rs_row(k1)]
+    expected = []
+    if segunda == "excluida":
+        second = entry["excluded_backend_keys"][0]
+        rows.append(_rs_row(second, sec=6))
+        expected = [{"backend_key": second, "reason": "excluded"}]
+    elif segunda == "ajena":
+        declared = set(entry["backend_keys"]) | set(entry["excluded_backend_keys"])
+        issuer = _emitted()["issuer_backend_key"]
+        second = next(
+            key
+            for key, value in config["ensemble_registry"]["backend_keys"].items()
+            if value.get("status") == "active" and key not in declared and key != issuer
+        )
+        rows.append(_rs_row(second, sec=6))
+        expected = [{"backend_key": second, "reason": "not_in_eligible_set"}]
+    else:
+        del k2
+
+    verdict = audit_real(
+        monkeypatch,
+        rows,
+        config,
+        delivery_authority="repo_destino",
+    )
+
+    assert verdict["distinct_backends"] == [k1]
+    assert verdict["min_aplicado"] == 2
+    assert verdict["not_eligible_backends"] == expected
+    assert verdict["ok"] is False
+
+
+@pytest.mark.parametrize("pedido", [1, 3])
+def test_143n_n03_el_minimo_no_se_baja_a_mano(monkeypatch, pedido):
+    """El override manual no puede bajar el minimo declarado.
+
+    Before: dos lentes del panel responden para repo_destino.
+    During: audita el mismo caso con un override inferior o superior a dos.
+    After: el piso declarado bloquea uno y tres se aplica como override estricto.
+    """
+    config = _config()
+    # Estas claves salen de la entrada del MOTOR; n05 prueba que ambas listas son iguales.
+    k1, k2 = _select_keys(_entry(config))
+    verdict = audit_real(
+        monkeypatch,
+        _rows_two_answered(k1, k2),
+        config,
+        delivery_authority="repo_destino",
+        min_distinct=pedido,
+    )
+
+    assert verdict["ok"] is False
+    if pedido == 1:
+        assert verdict["min_aplicado"] == 2
+        assert verdict["coverage_error"].startswith("override_below_declared_min")
+    else:
+        assert verdict["min_aplicado"] == 3
+        assert verdict["min_origen"] == "cli-override"
+
+
+def test_143n_n05_las_dos_entradas_reales_son_iguales():
+    """Las dos autoridades reales declaran el mismo panel y minimo.
+
+    Before: agents.json contiene las entradas de motor y destino.
+    During: compara sus campos contractuales y valida ambas declaraciones.
+    After: las listas, exclusiones, minimo y politica son iguales sin exentos en destino.
+    """
+    config = _config()
+    destino = _entry(config, "repo_destino")
+    motor = _entry(config)
+
+    assert destino["min_distinct"] == 2
+    assert motor["min_distinct"] == 2
+    assert destino["policy"] == "declared"
+    assert motor["policy"] == "declared"
+    assert destino["backend_keys"] == motor["backend_keys"]
+    assert destino["excluded_backend_keys"] == motor["excluded_backend_keys"]
+    assert "exempt_tickets" not in destino
+    assert cle.validate_coverage_entry(destino, config) is None
+    assert cle.validate_coverage_entry(motor, config) is None
+    assert destino["note"] != motor["note"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import os
@@ -1637,11 +1638,16 @@ def test_check_eligible_reports_eligible_for_ba273(capsys):
     assert output.split()[0] == "ELEGIBLE"
 
 
-def test_check_eligible_reports_no_coverage_declared(capsys):
-    """Before: repo_destino no tiene entrada de cobertura declarada.
-    During: consulta la autoridad alternativa sin modificar configuración.
+def test_check_eligible_reports_no_coverage_declared(monkeypatch, capsys):
+    """Before: la configuración de prueba no tiene entrada para repo_destino.
+    During: consulta la autoridad alternativa sin modificar la configuración real.
     After: informa ausencia declarada y devuelve rc 0.
     """
+    config = copy.deepcopy(rtl._load_config())
+    config["ensemble_registry"]["eligible_coverage"].pop(
+        "MANAGER_REVIEW:repo_destino", None
+    )
+    monkeypatch.setattr(rtl, "_load_config", lambda: config)
     result = rtl.main(
         [
             "check-eligible",
@@ -1656,6 +1662,31 @@ def test_check_eligible_reports_no_coverage_declared(capsys):
 
     assert result == 0
     assert "SIN_COBERTURA_DECLARADA" in capsys.readouterr().out
+
+
+def test_143n_check_eligible_del_destino_mira_la_lista(capsys):
+    """La consulta de destino usa la lista declarada de cobertura.
+
+    Before: agents.json real declara MANAGER_REVIEW para repo_destino.
+    During: consulta BA273 por la ruta check-eligible del registrador.
+    After: devuelve ELEGIBLE y nombra la entrada de repo_destino.
+    """
+    result = rtl.main(
+        [
+            "check-eligible",
+            "--candidato",
+            "BA273",
+            "--loop-id",
+            "UNI-2",
+            "--delivery-authority",
+            "repo_destino",
+        ]
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert output.split()[0] == "ELEGIBLE"
+    assert "clave=MANAGER_REVIEW:repo_destino" in output
 
 
 def test_check_eligible_default_delivery_authority_is_repo_motor(capsys):

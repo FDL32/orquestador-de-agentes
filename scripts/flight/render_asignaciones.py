@@ -244,12 +244,18 @@ def _expected(document, assignments):
     return block, eligible, builder_model, builder_backend
 
 
+def _coverage_keys(coverage):
+    """Before: coverage es eligible_coverage. During: elige las entradas MANAGER_REVIEW, una por repositorio de entrega. After: las devuelve, con la del motor delante y siempre: si falta, quien la lea da KeyError."""
+    motor = "MANAGER_REVIEW:repo_motor"
+    others = (k for k in coverage if k.startswith("MANAGER_REVIEW:") and k != motor)
+    return [motor, *others]
+
+
 def _apply_agents(path, document, eligible, builder_model, builder_backend):
     """Before: document es JSON parseado. During: cambia solo claves derivadas y escribe JSON. After: agents.json queda materializado."""
-    coverage = document["ensemble_registry"]["eligible_coverage"][
-        "MANAGER_REVIEW:repo_motor"
-    ]
-    coverage["backend_keys"] = eligible
+    coverage = document["ensemble_registry"]["eligible_coverage"]
+    for key in _coverage_keys(coverage):
+        coverage[key]["backend_keys"] = list(eligible)
     document["role_models"]["BUILDER"] = builder_model
     document["role_assignments"]["BUILDER"] = builder_backend
     path.write_text(
@@ -260,15 +266,16 @@ def _apply_agents(path, document, eligible, builder_model, builder_backend):
 
 
 def _check_agents(document, eligible, builder_model, builder_backend):
-    """Before: document contiene posibles vistas derivadas. During: compara cuatro valores. After: devuelve motivos de deriva."""
+    """Before: document contiene posibles vistas derivadas. During: compara las vistas derivadas. After: devuelve motivos de deriva."""
     errors = []
-    actual = document["ensemble_registry"]["eligible_coverage"][
-        "MANAGER_REVIEW:repo_motor"
-    ].get("backend_keys")
-    if actual != eligible:
-        errors.append(
-            "ensemble_registry.eligible_coverage.MANAGER_REVIEW:repo_motor.backend_keys"
-        )
+    coverage = document["ensemble_registry"]["eligible_coverage"]
+    errors.extend(
+        [
+            f"ensemble_registry.eligible_coverage.{key}.backend_keys"
+            for key in _coverage_keys(coverage)
+            if coverage[key].get("backend_keys") != eligible
+        ]
+    )
     if document.get("role_models", {}).get("BUILDER") != builder_model:
         errors.append("role_models.BUILDER")
     if document.get("role_assignments", {}).get("BUILDER") != builder_backend:

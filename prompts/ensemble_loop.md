@@ -389,7 +389,9 @@ de `distinct_execution_backends` ni bloquean nada por si solas.
 Los fija `check_loop_execution.min_distinct_for(deliverable_type)`: `code`/`mixed` 4, `analysis` 3,
 `research`/`documentation` 2. `EXPLORATORY` no tiene barrera. Si tras las sustituciones no se llega al
 minimo: reintentar una vez con el siguiente candidato (nunca `BA01`); si sigue sin llegar, el informe declara
-el bucle `INSUFICIENTE` y no vale como gobierno.
+el bucle `INSUFICIENTE` y no vale como gobierno. Si `agents.json::ensemble_registry.eligible_coverage`
+declara cobertura para esa fase y ese repositorio de entrega, manda su `min_distinct` y solo cuentan las
+claves de su lista; hoy, `MANAGER_REVIEW` en `repo_motor` y en `repo_destino`, 2 en los dos.
 
 ## 6. Informe de cada bucle
 

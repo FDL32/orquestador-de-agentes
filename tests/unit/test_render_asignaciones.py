@@ -105,6 +105,22 @@ def _agents(tmp_path, lens_keys=("BA04", "BA07")):
     return path
 
 
+def _agents_dos_entradas(tmp_path):
+    """Before: existe un fixture con la entrada del motor. During: anade destino con una vista cortada. After: devuelve el panel sintetico de dos autoridades."""
+    path = _agents(tmp_path)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["ensemble_registry"]["eligible_coverage"][
+        "MANAGER_REVIEW:repo_destino"
+    ] = {
+        "backend_keys": ["CORTADA"],
+        "min_distinct": 2,
+        "policy": "declared",
+        "other": {"keep": "destino"},
+    }
+    path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    return path
+
+
 def _marked_files(tmp_path):
     """Before: no fixtures de marcadores. During: crea tres superficies con exterior distinguible. After: devuelve sus rutas y bytes exteriores."""
     paths = {
@@ -160,6 +176,87 @@ def test_m02_apply_projects_eligible_backend_keys_and_preserves_other_fields(tmp
     assert (
         json.dumps(second["ensemble_registry"]["other_registry_field"]) == before_other
     )
+
+
+def test_143n_n04_apply_deja_las_dos_entradas_iguales(tmp_path):
+    """Apply proyecta el mismo panel derivado en motor y destino.
+
+    Before: el fixture tiene dos entradas y la del destino esta cortada.
+    During: ejecuta apply, compara ambas vistas y comprueba el campo ajeno.
+    After: las dos listas coinciden con derive_eligible y check devuelve cero.
+    """
+    render = _load(RENDER_PATH, "render_143n_n04_apply")
+    agents = _agents_dos_entradas(tmp_path)
+    files = _marked_files(tmp_path)
+
+    assert render.main(_render_args(render, agents, files, "--apply")) == 0
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    expected = _resolver().derive_eligible(document["asignaciones"], document)
+    for authority in ("repo_motor", "repo_destino"):
+        actual = document["ensemble_registry"]["eligible_coverage"][
+            f"MANAGER_REVIEW:{authority}"
+        ]["backend_keys"]
+        assert actual == expected
+    assert document["ensemble_registry"]["eligible_coverage"][
+        "MANAGER_REVIEW:repo_destino"
+    ]["other"] == {"keep": "destino"}
+    assert render.main(_render_args(render, agents, files, "--check")) == 0
+
+
+@pytest.mark.parametrize("cortada", ["repo_motor", "repo_destino"])
+def test_143n_n04_check_nombra_la_entrada_cortada(tmp_path, capsys, cortada):
+    """Check identifica exactamente la vista derivada cortada.
+
+    Before: apply sincroniza las dos entradas del fixture.
+    During: quita una clave de la autoridad indicada y ejecuta check.
+    After: rc uno nombra la entrada cortada y no acusa la otra.
+    """
+    render = _load(RENDER_PATH, "render_143n_n04_check")
+    agents = _agents_dos_entradas(tmp_path)
+    files = _marked_files(tmp_path)
+    assert render.main(_render_args(render, agents, files, "--apply")) == 0
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    document["ensemble_registry"]["eligible_coverage"][f"MANAGER_REVIEW:{cortada}"][
+        "backend_keys"
+    ].pop()
+    agents.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    capsys.readouterr()
+
+    code = render.main(_render_args(render, agents, files, "--check"))
+    output = capsys.readouterr().err
+
+    assert code == 1
+    assert f"MANAGER_REVIEW:{cortada}.backend_keys" in output
+    other = "repo_destino" if cortada == "repo_motor" else "repo_motor"
+    assert f"MANAGER_REVIEW:{other}.backend_keys" not in output
+
+
+@pytest.mark.parametrize("modo", ["--apply", "--check"])
+def test_143n_n04_sin_la_del_motor_rc3(tmp_path, capsys, modo):
+    """La entrada del motor sigue siendo obligatoria para ambos modos.
+
+    Before: apply sincroniza un fixture con motor y destino.
+    During: borra la entrada del motor y ejecuta apply o check sin editar superficies.
+    After: rc tres nombra la clave ausente y conserva los cuatro ficheros.
+    """
+    render = _load(RENDER_PATH, "render_143n_n04_missing_motor")
+    agents = _agents_dos_entradas(tmp_path)
+    files = _marked_files(tmp_path)
+    assert render.main(_render_args(render, agents, files, "--apply")) == 0
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    del document["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"]
+    agents.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    before = {"agents": agents.read_bytes()}
+    before.update(files={key: path.read_bytes() for key, path in files.items()})
+    capsys.readouterr()
+
+    code = render.main(_render_args(render, agents, files, modo))
+    output = capsys.readouterr().err
+
+    assert code == 3
+    assert "MANAGER_REVIEW:repo_motor" in output
+    assert agents.read_bytes() == before["agents"]
+    assert {key: path.read_bytes() for key, path in files.items()} == before["files"]
 
 
 def test_mutation_hand_edited_eligible_coverage_fails_check(tmp_path):

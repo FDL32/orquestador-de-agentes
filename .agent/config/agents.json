@@ -3060,6 +3060,29 @@
           "WOT-2026-129d"
         ],
         "note": "backend_keys es VISTA DERIVADA de asignaciones.lentes_p34; se regenera con scripts/flight/render_asignaciones.py --apply y no se edita a mano. BA05 excluida por WOT-2026-129r: no puede revisar repo_motor via loop-round. WOT-2026-129d exento: esta entrada no re-adjudica su evidencia. min_distinct=2. NO se declara reserva y reserve_* sigue ausente: mecanismo de WOT-2026-152t apagado. La independencia por familia la aplica la coordinadora, no el codigo."
+      },
+      "MANAGER_REVIEW:repo_destino": {
+        "backend_keys": [
+          "BA256",
+          "BA273",
+          "BA264",
+          "BA257",
+          "BA267",
+          "BA259",
+          "BA150",
+          "BA151",
+          "BA261",
+          "BA268",
+          "BA06",
+          "BA283",
+          "BA281"
+        ],
+        "min_distinct": 2,
+        "policy": "declared",
+        "excluded_backend_keys": [
+          "BA05"
+        ],
+        "note": "Mismo minimo y mismo panel que repo_motor (P34; usuario efba19ca-5c6e-4842-8c8d-31b02260d772, 2026-12-27). backend_keys es VISTA DERIVADA: render_asignaciones.py --apply."
       }
     },
     "uso_maximo_por_tipo": {
