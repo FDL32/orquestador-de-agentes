@@ -27,6 +27,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._repo_templates import RepoTemplates, tree_manifest
+
 
 FSC_PATH = Path(
     os.environ.get("STALL_CHECK_UNDER_TEST")
@@ -162,6 +164,17 @@ def make_repo(path):
     return path
 
 
+_TEMPLATES = RepoTemplates("w069u-")
+
+
+def _copy_repo(motor):
+    """Before: ``motor`` does not hold ``wt`` yet.
+    During: build the toy repository once per process, check it and copy it.
+    After: ``motor/wt`` belongs to the caller; return the template root.
+    """
+    return _TEMPLATES.copy("repo", lambda root: make_repo(root / "wt"), motor)
+
+
 class Clock:
     """Reloj inyectable (modulo ``time`` de stall y de comms_alert)."""
 
@@ -211,7 +224,7 @@ class Box:
         connection.close()
         self.quota = self.ops / "quota_last.txt"
         self.quota.write_text(OK_QUOTA, encoding="utf-8")
-        make_repo(self.wt)
+        _copy_repo(self.wt.parent)
         for var in (
             "FLIGHT_OPS_DIR",
             "FLIGHT_DIR",
@@ -15909,3 +15922,151 @@ def test_599d_d04_cortada_en_el_tick(box, dirty) -> None:
             "ESPERA IM-599-1 hilo=thread-599 parada=31min motivo=ultima ejecucion no completada"
         ]
         assert asiento_lines == []
+
+
+def test_069u_b04_la_copia_es_como_la_plantilla(box):
+    """Before: la caja acaba de copiar la plantilla.
+    During: compara el árbol y consulta Git en la copia.
+    After: la copia conserva el repositorio y solo deja ``.agent`` sin seguir.
+    """
+    assert tree_manifest(box.wt.parent) == tree_manifest(_TEMPLATES.built["repo"][0])
+    status = subprocess.run(
+        ["git", "-C", str(box.wt), "status", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert status.stdout == "?? .agent/\n"
+    subprocess.run(
+        ["git", "-C", str(box.wt), "fsck"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    rev_list = subprocess.run(
+        ["git", "-C", str(box.wt), "rev-list", "--count", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert rev_list.stdout == "1\n"
+    assert (box.wt / ".agent" / "hooks" / "claude_guard_entry.py").exists()
+
+
+def test_069u_b05_una_caja_no_toca_a_otra(tmp_path, monkeypatch):
+    """Before: dos cajas independientes comparten la plantilla de proceso.
+    During: altera el fichero, el índice y el gancho de la primera.
+    After: la segunda caja y la plantilla conservan su estado original.
+    """
+    uno = tmp_path / "uno"
+    dos = tmp_path / "dos"
+    uno.mkdir()
+    dos.mkdir()
+    primera = Box(uno, monkeypatch)
+    segunda = Box(dos, monkeypatch)
+
+    (primera.wt / "f.txt").write_text("b\n", encoding="utf-8")
+    (primera.wt / ".git" / "index.lock").write_text("lock", encoding="utf-8")
+    (primera.wt / ".agent" / "hooks" / "claude_guard_entry.py").unlink()
+
+    plantilla = _TEMPLATES.built["repo"][0] / "wt"
+    for arbol in (segunda.wt, plantilla):
+        assert (arbol / "f.txt").read_text(encoding="utf-8") == "a\n"
+        assert not (arbol / ".git" / "index.lock").exists()
+        assert (arbol / ".agent" / "hooks" / "claude_guard_entry.py").exists()
+
+
+@pytest.mark.parametrize("cambio", ["cambiar", "borrar", "anadir"])
+def test_069u_b06_una_plantilla_cambiada_se_nota(tmp_path, monkeypatch, cambio):
+    """Before: una caché propia contiene una plantilla válida.
+    During: cambia, borra o añade un fichero de la plantilla.
+    After: la siguiente caja falla y nombra la ruta divergente.
+    """
+    monkeypatch.setitem(globals(), "_TEMPLATES", RepoTemplates("w069u-b06-"))
+    uno = tmp_path / "uno"
+    dos = tmp_path / "dos"
+    uno.mkdir()
+    dos.mkdir()
+    Box(uno, monkeypatch)
+    plantilla = _TEMPLATES.built["repo"][0] / "wt"
+    ruta = plantilla / ("nuevo.txt" if cambio == "anadir" else "f.txt")
+    if cambio == "cambiar":
+        stat = ruta.stat()
+        ruta.write_bytes(ruta.read_bytes().replace(b"a", b"b"))
+        os.utime(ruta, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    elif cambio == "borrar":
+        ruta.unlink()
+    else:
+        ruta.write_text("nuevo\n", encoding="utf-8")
+
+    with pytest.raises(AssertionError, match=f"wt/{ruta.name}"):
+        Box(dos, monkeypatch)
+
+
+def test_069u_b07_se_construye_una_vez(tmp_path, monkeypatch):
+    """Before: una caché propia aún no tiene repositorio construido.
+    During: cuenta la construcción al crear dos cajas.
+    After: ``make_repo`` solo se ejecuta una vez.
+    """
+    monkeypatch.setitem(globals(), "_TEMPLATES", RepoTemplates("w069u-b07-"))
+    real = make_repo
+    llamadas = []
+
+    def doble(path):
+        llamadas.append(path)
+        return real(path)
+
+    monkeypatch.setitem(globals(), "make_repo", doble)
+    uno = tmp_path / "uno"
+    dos = tmp_path / "dos"
+    uno.mkdir()
+    dos.mkdir()
+    Box(uno, monkeypatch)
+    Box(dos, monkeypatch)
+    assert len(llamadas) == 1
+
+
+def test_069u_b08_un_fallo_al_construir_no_se_guarda(tmp_path, monkeypatch):
+    """Before: la primera construcción falla después de escribir parcialmente.
+    During: reintenta la construcción al crear la segunda caja.
+    After: el fallo sale, la plantilla no se guarda y el reintento termina bien.
+    """
+    monkeypatch.setitem(globals(), "_TEMPLATES", RepoTemplates("w069u-b08-"))
+    real = make_repo
+    llamadas = []
+
+    def doble(path):
+        llamadas.append(path)
+        if len(llamadas) == 1:
+            path.mkdir(parents=True)
+            (path / "f.txt").write_text("parcial\n", encoding="utf-8")
+            raise RuntimeError("fallo al construir")
+        return real(path)
+
+    monkeypatch.setitem(globals(), "make_repo", doble)
+    uno = tmp_path / "uno"
+    dos = tmp_path / "dos"
+    uno.mkdir()
+    dos.mkdir()
+    with pytest.raises(RuntimeError, match="fallo al construir"):
+        Box(uno, monkeypatch)
+    segunda = Box(dos, monkeypatch)
+    assert len(llamadas) == 2
+    rev_list = subprocess.run(
+        ["git", "-C", str(segunda.wt), "rev-list", "--count", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert rev_list.stdout == "1\n"
+    assert (segunda.wt / ".agent" / "hooks" / "claude_guard_entry.py").exists()
+
+
+def test_069u_b09_la_plantilla_cuelga_de_la_sesion(box):
+    """Before: la plantilla ya se construyó durante la sesión de pruebas.
+    During: importa la raíz de runtime canónica.
+    After: la fábrica de plantillas cuelga de esa raíz.
+    """
+    from tests.conftest import SESSION_RUNTIME_ROOT
+
+    assert _TEMPLATES.built["repo"][0].parent == SESSION_RUNTIME_ROOT / "factory"
