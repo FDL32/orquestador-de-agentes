@@ -27,6 +27,8 @@ from pathlib import Path
 import pytest
 from scripts.flight import paquete_relevo as pr
 
+from tests._repo_templates import RepoTemplates
+
 
 OUT = "CO-10"
 IN = "CO-11"
@@ -465,7 +467,20 @@ def _real_step(
     return _run_real(command, base, state_db=base / "t3.sqlite")
 
 
+_PLANTILLAS = RepoTemplates("w601d-paquete-")
+
+
 def _world(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Before: ``tmp_path`` no tiene ni motor ni destino.
+    During: copia los dos, montados una vez por proceso.
+    After: devuelve motor, destino y vuelo que solo son de esta prueba.
+    """
+    _PLANTILLAS.copy("world", _build_world, tmp_path)
+    destino = tmp_path / "destino"
+    return tmp_path / "motor", destino, destino / ".agent/runtime/flight/vuelo-toy"
+
+
+def _build_world(tmp_path: Path) -> None:
     """Monta motor, destino y vuelo efimeros con las identidades del relevo."""
     motor = tmp_path / "motor"
     flight = tmp_path / "destino" / ".agent" / "runtime" / "flight" / "vuelo-toy"
@@ -498,7 +513,6 @@ def _world(tmp_path: Path) -> tuple[Path, Path, Path]:
     _git(destino, "init", "-q", "-b", "main")
     _git(destino, "add", "-A", "-f")
     _git(destino, "commit", "-qm", "base", "--no-verify")
-    return motor, destino, flight
 
 
 def _invoke(

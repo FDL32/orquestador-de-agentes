@@ -25,6 +25,7 @@ import pytest
 from scripts.flight import archive_tree, p7_common, retire_worktree as retire
 
 from tests import _process_probe
+from tests._repo_templates import RepoTemplates
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,13 +68,13 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     return result
 
 
-def _make_repo(
-    tmp_path: Path, *, name: str = "triaje-good"
-) -> tuple[Path, Path, Path, Path]:
-    """Before: ``tmp_path`` is an empty pytest directory.
-    During: create a motor, one linked worktree below a synthetic T3 root, and
-        an SQLite state store with settled ownership.
-    After: return motor, worktree root, candidate and state database paths.
+_TEMPLATES = RepoTemplates("w601d-retire-")
+
+
+def _build_repo(tmp_path: Path, name: str) -> None:
+    """Before: ``tmp_path`` is an empty directory.
+    During: create a motor and one linked worktree below a synthetic T3 root.
+    After: the two pointers of the worktree are absolute paths below ``tmp_path``.
     """
     motor = tmp_path / "motor"
     t3_root = tmp_path / "t3" / "worktrees"
@@ -87,6 +88,29 @@ def _make_repo(
     _git(motor, "add", "tracked.txt")
     _git(motor, "commit", "-m", "initial")
     _git(motor, "worktree", "add", "-b", name, str(candidate))
+
+
+def _make_repo(
+    tmp_path: Path, *, name: str = "triaje-good"
+) -> tuple[Path, Path, Path, Path]:
+    """Before: ``tmp_path`` is an empty pytest directory.
+    During: copy the motor and its linked worktree, built once per name, point
+        both ends of the link at this copy, and create an SQLite state store
+        with settled ownership.
+    After: return motor, worktree root, candidate and state database paths.
+    """
+    root = _TEMPLATES.copy(name, lambda path: _build_repo(path, name), tmp_path)
+    motor = tmp_path / "motor"
+    t3_root = tmp_path / "t3" / "worktrees"
+    candidate = t3_root / name
+    for pointer in (motor / ".git/worktrees" / name / "gitdir", candidate / ".git"):
+        text = pointer.read_text(encoding="utf-8")
+        assert root.as_posix() in text, text
+        pointer.write_text(
+            text.replace(root.as_posix(), tmp_path.as_posix()),
+            encoding="utf-8",
+            newline="\n",
+        )
     db = tmp_path / "statev2.sqlite"
     _make_db(db, candidate)
     return motor, t3_root, candidate, db

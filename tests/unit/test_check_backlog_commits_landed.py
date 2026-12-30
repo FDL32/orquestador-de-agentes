@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.prefix_resolver import ticket_prefix_alternation
 
+from tests._repo_templates import RepoTemplates
+
 
 _SPEC = importlib.util.spec_from_file_location(
     "check_backlog_commits_landed",
@@ -80,7 +82,7 @@ def _commit_with_message(work, fname, body, message):
     return _sha(work)
 
 
-def _make_repo(tmp_path):
+def _build_repo(tmp_path):
     """A repo with a real ``origin/main`` remote-tracking ref.
 
     Bare origin + a work clone; main gets one base commit pushed so origin/main
@@ -95,6 +97,21 @@ def _make_repo(tmp_path):
     _commit(work, "base.txt", "base\n", "base")
     _g(["push", "-q", "origin", "main"], work)
     _g(["fetch", "-q", "origin"], work)
+    # Git writes here the path of this origin, and the copies have their own.
+    (work / ".git" / "FETCH_HEAD").unlink()
+
+
+_TEMPLATES = RepoTemplates("w601d-landed-")
+
+
+def _make_repo(tmp_path):
+    """Before: ``tmp_path`` holds neither repository.
+    During: copy the pair built once and point ``origin`` at this copy.
+    After: return an origin and a work clone that belong to this test alone.
+    """
+    _TEMPLATES.copy("repo", _build_repo, tmp_path)
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    _g(["remote", "set-url", "origin", str(origin)], work)
     return origin, work
 
 
