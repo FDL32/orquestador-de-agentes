@@ -130,9 +130,16 @@ conservan las copias y se avisa al usuario. Ese corte no lo deshace ninguna orde
 
 Cada fase, mientras corre, deja un marcador `relevo.lock` y se rechaza si ve otro rotador
 vivo o una suite canonica viva de otro worktree (la salida es
-`--force-rotacion-con-suite-viva`, con motivo). Entre A y B no hay marcador vigente, y el
-escritor del roster no lo mira. La herramienta no usa la autorizacion de cadena: la lee
-`scripts/ensemble_dispatch.py`, y su caducidad y su tope de doce horas los mira
+`--force-rotacion-con-suite-viva`, con motivo). El marcador vive en el `.git` del motor
+(`agent-runtime/`), el mismo sitio que miran el corredor de pytest, la cola y la puerta; el
+motor sale de `motor_destination_link.json` y, si ese enlace no lleva a un repositorio git,
+la fase se rechaza sin escribir nada. Un ensayo o una copia fuera de `.agent/runtime/flight/`
+lo deja en su propia carpeta. Quien pide turno de pytest con la opcion de espera del corredor
+espera a que acabe el relevo; sin ella sale con rc 76. Cada fase suelta su marcador al
+acabar, tambien la A: entre A y B no hay marcador vigente. Si no puede soltarlo, lo dice por
+stderr y deja de contar cuando muere su proceso. El escritor del roster no lo mira. La
+herramienta no usa la autorizacion de cadena: la lee `scripts/ensemble_dispatch.py`, y su
+caducidad y su tope de doce horas los mira
 `scripts/flight/verify_user_authorization.py`. El ledger
 `autorizacion_cadena.ledger.jsonl` y sus locks no se borran ni se editan a mano, ni se
 rehabilita un paso consumido. La separacion de treinta minutos y el tope de doce pasos no

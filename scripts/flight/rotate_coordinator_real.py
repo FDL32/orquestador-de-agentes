@@ -1557,7 +1557,10 @@ def _suite_override(args, actor: str) -> str | None:
 
 def _start_relevo(fl, phase: str, actor: str, args):
     """Atomically check suite state and write the handoff marker."""
-    paths = _coordination.resolve_coordination_paths(fl)
+    try:
+        paths = _coordination.resolve_flight_coordination_paths(fl)
+    except _coordination.CoordinationUnresolvedError as exc:
+        raise RotationRejectedError(str(exc)) from exc
     if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
         raise RotationRejectedError("mutex de coordinacion no disponible")
     try:
@@ -1602,8 +1605,19 @@ def _start_relevo(fl, phase: str, actor: str, args):
 
 
 def _finish_relevo(paths) -> None:
-    """Remove only this process's handoff marker under the short mutex."""
+    """Remove only this process's handoff marker under the short mutex.
+
+    Before: ``paths`` are the ones ``_start_relevo`` returned.
+    During: take the mutex, reread the marker, and delete it only if it is ours.
+    After: a busy mutex leaves the marker and says so on stderr; an ``OSError``
+        reaches the caller.
+    """
     if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
+        print(
+            "no se pudo liberar el marcador de relevo: mutex ocupado; "
+            f"queda {paths.relevo_lock}",
+            file=sys.stderr,
+        )
         return
     try:
         holder = _coordination.read_live_relevo_holder(paths.relevo_lock)
@@ -1633,14 +1647,15 @@ def _append_override(log_path: Path, override: dict) -> None:
 
 
 def phase_a(fl, a, backups, actor):  # noqa: C901
-    """Run phase A behind the suite barrier and leave its marker for phase B.
+    """Run phase A behind the suite barrier and release its marker at the end.
 
     Before: ``fl`` has a roster, registry, and optional journal; ``a`` carries
         the requested handoff and ``actor`` is the current supervisor code.
     During: validate every input before copying, then track and atomically
         restore the three phase-A durable surfaces around all writes.
-    After: leave an ``A_DONE`` journal and marker for phase B, or re-raise the
-        original failure after best-effort restoration and marker release.
+    After: leave an ``A_DONE`` journal for phase B and no marker, or re-raise the
+        original failure after best-effort restoration and marker release. A
+        marker that cannot be released is reported on stderr and undoes nothing.
     """
     actor_thread = _require_actor_thread(a, "A")
     pre_rc, pre_out = guard(fl, actor_thread, role=ACTOR_ROLE_SUPERVISOR)
@@ -1797,6 +1812,13 @@ def phase_a(fl, a, backups, actor):  # noqa: C901
                 file=sys.stderr,
             )
         raise
+    try:
+        _finish_relevo(paths)
+    except OSError as exc:
+        print(
+            f"FASE A HECHA; no se pudo liberar el marcador de relevo: {exc}",
+            file=sys.stderr,
+        )
 
 
 def phase_b(fl, a, actor, t3_note=None):

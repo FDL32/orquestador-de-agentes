@@ -2507,7 +2507,12 @@ def _validated_suite_motive(args):
 
 def _start_relevo(args):
     """Atomically gate R6 and write the handoff marker for apply mode."""
-    paths = _coordination.resolve_coordination_paths(Path(args.registry).parent)
+    try:
+        paths = _coordination.resolve_flight_coordination_paths(
+            Path(args.registry).parent
+        )
+    except _coordination.CoordinationUnresolvedError as exc:
+        raise RegistryError(str(exc), RC_LOCK) from exc
     if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
         raise RegistryError("mutex de coordinacion no disponible", RC_LOCK)
     try:

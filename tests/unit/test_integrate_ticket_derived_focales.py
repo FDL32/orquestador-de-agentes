@@ -252,6 +252,43 @@ def _assert_nothing_integrated(w, head_before: str) -> None:
     _assert_only_fixture_worktrees(w.motor)
 
 
+class _Clock586d:
+    """Injected clock for the runner's turn wait; no test really sleeps.
+
+    Before: installed as ``runner.time`` with no wait recorded.
+    During: a wait of one second or more is recorded, moves ``monotonic`` by
+        that much and calls ``on_wait``; the mutex's short retries cost nothing.
+    After: ``waits`` holds every long wait; anything else is the real ``time``.
+    """
+
+    def __init__(self, on_wait=None) -> None:
+        self.now = 100.0
+        self.waits: list[float] = []
+        self._on_wait = on_wait
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        if seconds < 1.0:
+            return
+        self.waits.append(seconds)
+        self.now += seconds
+        if self._on_wait is not None:
+            self._on_wait()
+
+
+def _wait_586d(monkeypatch, on_wait=None) -> _Clock586d:
+    """Give the gate a 15-second turn wait measured by an injected clock."""
+    clock = _Clock586d(on_wait)
+    monkeypatch.setattr(it, "DERIVED_FOCALES_TURN_WAIT_SECONDS", 15)
+    monkeypatch.setattr(runner, "time", clock)
+    return clock
+
+
 @contextmanager
 def _releasing_holder(signal_path: Path, lock_path: Path, released_path: Path):
     """Yield a real process that releases its own lock after a signal."""
@@ -832,8 +869,9 @@ def test_i11_holder_releases_in_time(tmp_path, monkeypatch):
 
 
 def test_i12_relevo_in_progress_blocks(tmp_path, monkeypatch):
-    """i-12 un relevo de coordinadora vivo bloquea antes de ejecutar."""
+    """i-12 un relevo de coordinadora que no acaba en plazo bloquea sin ejecutar."""
     w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    clock = _wait_586d(monkeypatch)
     calls = []
     _spy_run_candidates(monkeypatch, calls)
     with _live_holder() as holder:
@@ -855,15 +893,55 @@ def test_i12_relevo_in_progress_blocks(tmp_path, monkeypatch):
             "NO VERIFICABLE turno de pytest no concedido: relevo de coordinadora "
             f"en curso (pid={holder.pid} fase=traspaso)"
         )
+        assert clock.waits == [10.0, 5.0]
         assert calls == []
         _assert_nothing_integrated(w, head)
         assert relevo.exists()
         relevo.unlink(missing_ok=True)
 
 
-def test_i13_busy_mutex_blocks(tmp_path, monkeypatch):
-    """i-13 un mutex de coordinación ocupado bloquea sin borrar el mutex ajeno."""
+def test_586d_gate_goes_on_when_the_handoff_ends_in_time(tmp_path, monkeypatch):
+    """The gate waits for a handoff and integrates once it is over.
+
+    Before: a live process holds the handoff marker of the toy motor.
+    During: the injected clock removes the marker in the first wait, inside the
+        15-second limit, and the gate asks for its turn again.
+    After: rc 0 after exactly one wait; the candidates ran once, without the
+        marker, and the receipt exists.
+    """
     w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    relevo = _agent_runtime(w.motor) / "relevo.lock"
+    clock = _wait_586d(monkeypatch, on_wait=relevo.unlink)
+    marker_seen = []
+
+    def _run(_root, _candidates, **_kwargs):
+        marker_seen.append(relevo.exists())
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", _run)
+    with _live_holder() as holder:
+        relevo.write_text(
+            json.dumps(
+                {
+                    "pid": holder.pid,
+                    "started_at": "2026-12-24T00:00:00+00:00",
+                    "phase": "traspaso",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert holder.poll() is None
+    assert clock.waits == [10.0], lines
+    assert rc == 0, lines
+    assert marker_seen == [False]
+    assert (w.destino / it.RECEIPTS_REL).exists()
+
+
+def test_i13_busy_mutex_blocks(tmp_path, monkeypatch):
+    """i-13 un mutex ocupado todo el plazo bloquea sin borrar el mutex ajeno."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    clock = _wait_586d(monkeypatch)
     calls = []
     _spy_run_candidates(monkeypatch, calls)
     with _live_holder() as holder:
@@ -878,6 +956,7 @@ def test_i13_busy_mutex_blocks(tmp_path, monkeypatch):
         assert lines[0] == (
             "NO VERIFICABLE turno de pytest no concedido: mutex de coordinacion ocupado"
         )
+        assert clock.waits == [10.0, 5.0]
         assert calls == []
         _assert_nothing_integrated(w, head)
         assert mutex.exists()
@@ -1002,6 +1081,7 @@ def test_i16_globals_are_restored(tmp_path, monkeypatch, kind):
     relevo = _agent_runtime(w.motor) / "relevo.lock"
     try:
         if kind == "rechazo":
+            clock = _wait_586d(monkeypatch)
             process = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(120)"]
             )
@@ -1030,6 +1110,7 @@ def test_i16_globals_are_restored(tmp_path, monkeypatch, kind):
                 assert rc == 0, lines
             else:
                 assert rc == 2, lines
+                assert clock.waits == [10.0, 5.0]
     finally:
         if process is not None:
             process.kill()

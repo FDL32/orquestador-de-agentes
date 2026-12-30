@@ -8574,3 +8574,258 @@ class TestRelevoSuiteMutex136s:
             mod.acquire_relevo_suite_mutex(mutex)
         assert raised.value.filename == str(mutex)
         assert sleep_calls > 20
+
+
+def _git_init_586d(path: Path) -> None:
+    """Create one isolated toy repository for WOT-2026-586d.
+
+    Before: ``path`` is an empty temporary directory.
+    During: initialize Git using the directory as the process cwd.
+    After: leave a repository whose common directory can be resolved safely.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["git", "init", "-q"], cwd=path, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _write_link_586d(dest: Path, motor: Path, *, bom: bool = False, **values) -> None:
+    """Write the destination-to-motor link used by the coordination resolver.
+
+    Before: ``dest`` is the toy destination and ``motor`` is the toy motor.
+    During: serialize explicit link fields, optionally with a UTF-8 BOM.
+    After: ``motor_destination_link.json`` contains exactly the requested link.
+    """
+    link = {"motor_checkout": str(motor), "motor_root": str(motor)}
+    link.update(values)
+    data = json.dumps(link).encode("utf-8")
+    if bom:
+        data = b"\xef\xbb\xbf" + data
+    target = dest / ".agent" / "config" / "motor_destination_link.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+
+
+def _world_586d(tmp_path: Path, *, init_dest: bool = True, link: dict | None = None):
+    """Build the two-repository WOT-2026-586d coordination world.
+
+    Before: ``tmp_path`` is an empty pytest temporary root.
+    During: create motor, destination, flight, and an optional link without using
+        any repository outside the temporary root.
+    After: return ``(motor, dest, flight)`` with the requested topology.
+    """
+    motor = tmp_path / "motor"
+    dest = tmp_path / "dest"
+    _git_init_586d(motor)
+    dest.mkdir()
+    if init_dest:
+        _git_init_586d(dest)
+    flight = dest / ".agent" / "runtime" / "flight" / "v1"
+    flight.mkdir(parents=True)
+    if link is not None:
+        target = dest / ".agent" / "config" / "motor_destination_link.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(link), encoding="utf-8")
+    return motor, dest, flight
+
+
+def _wire_cross_lock_586d(module, motor: Path, monkeypatch):
+    """Point a freshly loaded runner at one toy motor lock directory.
+
+    Before: ``module`` has the production defaults and ``motor`` is a toy Git repo.
+    During: redirect every coordination global used by the acquisition path.
+    After: return the motor ``agent-runtime`` directory for fixture writes.
+    """
+    lock_dir = motor / ".git" / "agent-runtime"
+    monkeypatch.setattr(module, "PROJECT_ROOT", motor)
+    monkeypatch.setattr(module, "CROSS_WORKTREE_LOCK_DIR", lock_dir)
+    monkeypatch.setattr(
+        module, "CROSS_WORKTREE_LOCK_FILE", lock_dir / "pytest-canonical.lock"
+    )
+    monkeypatch.setattr(module, "RELEVO_LOCK_FILE", lock_dir / "relevo.lock")
+    monkeypatch.setattr(module, "RELEVO_SUITE_MUTEX", lock_dir / "relevo_suite.mutex")
+    return lock_dir
+
+
+def _write_lock_586d(path: Path, payload: dict) -> None:
+    """Write one live coordination payload for a WOT-2026-586d case.
+
+    Before: ``path`` is inside the temporary toy motor.
+    During: create its parent and serialize the supplied holder payload.
+    After: the lock can be read by the production coordination functions.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", ["checkout", "motor_root", "bom", "sin_git"])
+def test_586d_a_real_flight_uses_the_motor_locks(case, tmp_path) -> None:
+    """A real flight shares all three coordination locks with its motor.
+
+    Before: two toy repositories are independent and the destination link varies
+        across checkout, fallback, BOM, and destination-without-Git cases.
+    During: resolve the flight coordination paths and compare every lock to the
+        motor's manually computed ``.git/agent-runtime`` directory.
+    After: the destination worktree identity is retained and no destination lock
+        directory is created.
+    """
+    module = load_runner_module()
+    motor, dest, flight = _world_586d(tmp_path, init_dest=case != "sin_git")
+    if case == "checkout":
+        _write_link_586d(dest, motor, motor_root=str(tmp_path / "missing"))
+    elif case == "motor_root":
+        _write_link_586d(dest, motor, motor_checkout=str(tmp_path / "missing"))
+    else:
+        _write_link_586d(dest, motor, bom=case == "bom")
+    paths = module.resolve_flight_coordination_paths(flight)
+    expected = motor / ".git" / "agent-runtime"
+    assert paths.cross_worktree_lock == expected / "pytest-canonical.lock"
+    assert paths.relevo_lock == expected / "relevo.lock"
+    assert paths.relevo_suite_mutex == expected / "relevo_suite.mutex"
+    assert paths.worktree_root == dest.resolve()
+    assert not (dest / ".git" / "agent-runtime").exists()
+
+
+@pytest.mark.parametrize("case", ["suelta", "sin_enlace", "copia"])
+def test_586d_any_other_folder_keeps_its_own_locks(case, tmp_path) -> None:
+    """Non-flight folders retain their own coordination location.
+
+    Before: a loose folder, a real flight without a link, or a copy below
+        ``diseno`` is selected.
+    During: resolve paths through the production resolver.
+    After: the expected local ``agent-runtime`` directory is returned and no
+        motor lock is selected.
+    """
+    module = load_runner_module()
+    motor, dest, flight = _world_586d(tmp_path)
+    if case == "suelta":
+        folder = tmp_path / "suelta"
+        folder.mkdir()
+        expected = folder / "agent-runtime"
+    elif case == "sin_enlace":
+        folder = flight
+        expected = dest / ".git" / "agent-runtime"
+    else:
+        _write_link_586d(dest, motor)
+        folder = flight / "diseno" / "copia"
+        folder.mkdir(parents=True)
+        expected = dest / ".git" / "agent-runtime"
+    paths = module.resolve_flight_coordination_paths(folder)
+    assert paths.cross_worktree_lock.parent == expected
+    assert paths.relevo_lock.parent == expected
+    assert paths.relevo_suite_mutex.parent == expected
+    assert paths.worktree_root == (dest if case != "suelta" else folder).resolve()
+    assert paths.cross_worktree_lock.parent != motor / ".git" / "agent-runtime"
+
+
+@pytest.mark.parametrize("case", ["ilegible", "sin_motor", "no_git"])
+def test_586d_a_broken_link_is_an_error(case, tmp_path) -> None:
+    """A present but unusable motor link fails closed without writing locks.
+
+    Before: the real-flight link is malformed, empty, or points only to a
+        non-repository directory.
+    During: resolve the flight paths and require the documented unresolved error.
+    After: no ``agent-runtime`` directory exists in either Git directory or the
+        flight tree.
+    """
+    module = load_runner_module()
+    motor, dest, flight = _world_586d(tmp_path)
+    target = dest / ".agent" / "config" / "motor_destination_link.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if case == "ilegible":
+        target.write_bytes(b"{roto")
+    else:
+        link = (
+            {}
+            if case == "sin_motor"
+            else {
+                "motor_checkout": str(tmp_path / "not-a-repository"),
+                "motor_root": str(tmp_path / "not-a-repository"),
+            }
+        )
+        if case == "no_git":
+            (tmp_path / "not-a-repository").mkdir()
+        target.write_text(json.dumps(link), encoding="utf-8")
+    with pytest.raises(
+        module.CoordinationUnresolvedError, match="cerrojos del motor sin resolver"
+    ):
+        module.resolve_flight_coordination_paths(flight)
+    assert not (motor / ".git" / "agent-runtime").exists()
+    assert not (dest / ".git" / "agent-runtime").exists()
+    assert not (flight / "agent-runtime").exists()
+
+
+@pytest.mark.parametrize("case", ["relevo", "mutex"])
+def test_586d_wait_lock_waits_for_the_handoff(case, tmp_path, monkeypatch) -> None:
+    """The wait option retries after a live handoff or short mutex.
+
+    Before: the toy motor contains the selected live handoff marker.
+    During: use a monotonic clock that releases the marker on the first ten
+        second wait and call ``ensure_cross_worktree_slot`` with 30 seconds.
+    After: the slot is acquired, rc is ``None``, and only one wait of 10 seconds
+        or more was requested.
+    """
+    module = load_runner_module()
+    motor, _dest, _flight = _world_586d(tmp_path)
+    lock_dir = _wire_cross_lock_586d(module, motor, monkeypatch)
+    if case == "relevo":
+        relevo_path = lock_dir / "relevo.lock"
+        _write_lock_586d(relevo_path, {"pid": os.getpid(), "phase": "A"})
+    else:
+        relevo_path = lock_dir / "relevo_suite.mutex"
+        _write_lock_586d(relevo_path, {"pid": os.getpid()})
+    clock = [100.0]
+    sleeps = []
+
+    def monotonic():
+        return clock[0]
+
+    def sleep(seconds):
+        if seconds >= 1.0:
+            sleeps.append(seconds)
+            clock[0] += seconds
+            relevo_path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(module.time, "monotonic", monotonic)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    rc, result = module.ensure_cross_worktree_slot(False, 30, level="unit")
+    assert rc is None
+    assert result.acquired is True
+    assert sleeps == [10.0]
+    module.release_cross_worktree_lock()
+
+
+def test_586d_wait_lock_gives_up_on_time(tmp_path, monkeypatch) -> None:
+    """The wait option returns rc 76 when the handoff never releases.
+
+    Before: a live handoff marker remains in the toy motor for the whole wait.
+    During: inject a monotonic clock and record the two bounded sleeps for a
+        15-second deadline.
+    After: rc is ``EX_RELEVO_IN_PROGRESS``, the marker remains, and no suite lock
+        was acquired.
+    """
+    module = load_runner_module()
+    motor, _dest, _flight = _world_586d(tmp_path)
+    lock_dir = _wire_cross_lock_586d(module, motor, monkeypatch)
+    marker = lock_dir / "relevo.lock"
+    _write_lock_586d(marker, {"pid": os.getpid(), "phase": "A"})
+    clock = [100.0]
+    sleeps = []
+
+    def monotonic():
+        return clock[0]
+
+    def sleep(seconds):
+        if seconds >= 1.0:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+    monkeypatch.setattr(module.time, "monotonic", monotonic)
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    rc, result = module.ensure_cross_worktree_slot(False, 15, level="unit")
+    assert rc == module.EX_RELEVO_IN_PROGRESS
+    assert result.acquired is False
+    assert sleeps == [10.0, 5.0]
+    assert marker.exists()
+    assert not (lock_dir / "pytest-canonical.lock").exists()

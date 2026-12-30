@@ -11781,3 +11781,202 @@ def test_384b_b05_tr_sin_lentes_calcula_la_pareja(tmp_path):
     assert row.get("lentes_previstas") == expected, (
         f"b-05 pareja {row.get('lentes_previstas')!r} != {expected!r}"
     )
+
+
+def _git_init_586d_registry(path: Path) -> None:
+    """Initialize an isolated registry-test repository.
+
+    Before: ``path`` is an empty temporary directory.
+    During: run Git initialization with an explicit cwd and no global changes.
+    After: the toy repository has a resolvable ``.git`` directory.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["git", "init", "-q"], cwd=path, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _world_586d_registry(tmp_path: Path):
+    """Build a real-flight registry transfer world on two toy repositories.
+
+    Before: ``tmp_path`` is an empty pytest temporary root.
+    During: initialize motor/destination, create the flight link, and write the
+        normal transfer registry, roster, ledger, and communications fixtures.
+    After: return all paths needed by ``main(argv)`` and lock assertions.
+    """
+    motor = tmp_path / "motor"
+    dest = tmp_path / "dest"
+    _git_init_586d_registry(motor)
+    _git_init_586d_registry(dest)
+    flight = dest / ".agent" / "runtime" / "flight" / "v1"
+    flight.mkdir(parents=True)
+    link = dest / ".agent" / "config" / "motor_destination_link.json"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.write_text(
+        json.dumps({"motor_checkout": str(motor), "motor_root": str(motor)}),
+        encoding="utf-8",
+    )
+    registry = flight / "session_registry.json"
+    ledger = flight / "registry_changes.jsonl"
+    comms = flight / "comms_ledger.jsonl"
+    roster = flight / "flight_roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    comms.write_text("", encoding="utf-8")
+    return motor, dest, flight, registry, ledger, comms, roster
+
+
+def _write_suite_586d_registry(motor: Path, worktree: Path | str, level: str) -> Path:
+    """Write a live synthetic suite lock under the toy motor.
+
+    Before: ``motor`` is an isolated Git repository.
+    During: serialize the current process and requested suite level.
+    After: return the motor lock path used by registry transfer admission.
+    """
+    path = motor / ".git" / "agent-runtime" / "pytest-canonical.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-12-01T10:00:00+00:00",
+                "cwd": str(worktree),
+                "worktree": str(worktree),
+                "level": level,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _transfer_argv_586d(
+    registry: Path, ledger: Path, comms: Path, roster: Path
+) -> list[str]:
+    """Build the direct ``registry_ops.main`` transfer command.
+
+    Before: all four operational paths belong to one temporary flight.
+    During: compose the two live IM/TR selectors and apply flags.
+    After: return an argv list that does not depend on process cwd.
+    """
+    return [
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        "--sin-aviso",
+        "TR-LIVE",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--comms-ledger",
+        str(comms),
+        "--roster",
+        str(roster),
+    ]
+
+
+def _moved_586c_586d(registry: Path) -> list[str]:
+    """Return the live rows moved to CO-B by a transfer.
+
+    Before: ``registry`` contains the four-row transfer fixture.
+    During: read the real registry projection after the operation.
+    After: return only the two expected live IM/TR codes in file order.
+    """
+    rows = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    return [
+        row["code"]
+        for row in rows
+        if row["code"] in {"IM-LIVE", "TR-LIVE"} and row.get("reporta_a") == "CO-B"
+    ]
+
+
+@pytest.mark.parametrize("where", ["otro", "enlace"])
+def test_586d_the_transfer_sees_the_motor_suite(where, tmp_path, capsys) -> None:
+    """A live canonical motor suite blocks registry transfer.
+
+    Before: the transfer registry lives in a real destination flight and the
+        motor has a live ``all`` suite in another or linked worktree.
+    During: call ``registry_ops.main(argv)`` directly in apply mode.
+    After: rc 5 names the suite, the registry is byte-identical, and no ledger or
+        motor handoff marker is written.
+    """
+    motor, _dest, _flight, registry, ledger, comms, roster = _world_586d_registry(
+        tmp_path
+    )
+    worktree = tmp_path / "otro" if where == "otro" else motor
+    suite = _write_suite_586d_registry(motor, worktree, "all")
+    before = registry.read_bytes()
+    rc = _REGISTRY_OPS_MODULE.main(
+        [
+            *_transfer_argv_586d(registry, ledger, comms, roster),
+        ]
+    )
+    assert rc == 5
+    assert "suite canonica viva" in capsys.readouterr().err
+    assert registry.read_bytes() == before
+    assert suite.exists()
+    assert not ledger.exists()
+    assert not (motor / ".git" / "agent-runtime" / "relevo.lock").exists()
+
+
+def test_586d_a_unit_run_does_not_stop_the_transfer(tmp_path, monkeypatch) -> None:
+    """A unit suite does not block the real registry transfer.
+
+    Before: the motor has a live focal suite and the destination has two live
+        transfer candidates.
+    During: point a wrapper at the handoff marker while the real handler runs.
+    After: rc 0 moves both rows, the handler saw the motor marker, and cleanup
+        removed it.
+    """
+    motor, _dest, _flight, registry, ledger, comms, roster = _world_586d_registry(
+        tmp_path
+    )
+    suite = _write_suite_586d_registry(motor, tmp_path / "otro", "unit")
+    marker = motor / ".git" / "agent-runtime" / "relevo.lock"
+    seen = []
+    real_handle = _REGISTRY_OPS_MODULE._handle_traspaso
+
+    def pointed_handle(args, forced_suite_override=None, written=None):
+        seen.append(marker.exists())
+        return real_handle(args, forced_suite_override, written=written)
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_handle_traspaso", pointed_handle)
+    rc = _REGISTRY_OPS_MODULE.main(_transfer_argv_586d(registry, ledger, comms, roster))
+    assert rc == 0
+    assert seen == [True]
+    assert _moved_586c_586d(registry) == ["IM-LIVE", "TR-LIVE"]
+    assert suite.exists()
+    assert not marker.exists()
+
+
+def test_586d_a_broken_link_stops_the_transfer(tmp_path, capsys) -> None:
+    """A broken motor link rejects transfer before creating a ledger.
+
+    Before: a valid real-flight transfer world has its motor link replaced by
+        malformed JSON.
+    During: call the transfer through ``main(argv)``.
+    After: rc 5 reports unresolved motor locks, the registry is unchanged, and
+        no ledger is created.
+    """
+    motor, dest, _flight, registry, ledger, comms, roster = _world_586d_registry(
+        tmp_path
+    )
+    (dest / ".agent" / "config" / "motor_destination_link.json").write_bytes(b"{roto")
+    before = registry.read_bytes()
+    rc = _REGISTRY_OPS_MODULE.main(_transfer_argv_586d(registry, ledger, comms, roster))
+    assert rc == 5
+    assert "cerrojos del motor sin resolver" in capsys.readouterr().err
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+    assert not (motor / ".git" / "agent-runtime" / "relevo.lock").exists()

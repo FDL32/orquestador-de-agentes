@@ -64,7 +64,9 @@ from scripts.pre_handoff_guard import (  # noqa: E402
 # WOT-2026-201b: pytest children must not inherit another repository's Git
 # identity; this helper intentionally does not alter locale or numbered config.
 from scripts.prefix_resolver import (  # noqa: E402
+    LINK_REL,
     _git_env_without_repo_identity,
+    _read_link,
 )
 
 # WOT-2026-370b: the planner is deliberately separate from this coordinator;
@@ -722,6 +724,49 @@ def resolve_coordination_paths(project_root: Path) -> CoordinationPaths:
         relevo_lock=lock_dir / "relevo.lock",
         relevo_suite_mutex=lock_dir / "relevo_suite.mutex",
         worktree_root=worktree_root,
+    )
+
+
+class CoordinationUnresolvedError(RuntimeError):
+    """A real flight whose link does not lead to the motor's pytest locks."""
+
+
+def resolve_flight_coordination_paths(flight_dir: Path) -> CoordinationPaths:
+    """Resolve the locks a coordinator handoff shares with the motor's runner.
+
+    Before: ``flight_dir`` is a real flight, ``<root>/.agent/runtime/flight/<id>``
+        with a motor link in ``<root>``, or any other folder (a rehearsal, a copy).
+    During: only for a real flight, read the link and ask Git for the common dir
+        of ``motor_checkout`` or, failing that, of ``motor_root``. Writes nothing.
+    After: return the motor's three locks with ``worktree_root`` still naming the
+        flight's repository, so a suite in any motor tree stays visible. Another
+        folder keeps its own locks. A link that leads to no Git repository raises
+        ``CoordinationUnresolvedError``; it never falls back to the old place.
+    """
+    flight = Path(flight_dir).resolve()
+    own = resolve_coordination_paths(flight)
+    if flight.parts[-4:-1] != (".agent", "runtime", "flight"):
+        return own
+    root = flight.parents[3]
+    link, reason = _read_link(root / LINK_REL)
+    if link is None and reason == "missing":
+        return own
+    for key in ("motor_checkout", "motor_root"):
+        value = (link or {}).get(key)
+        if not isinstance(value, str) or not Path(value).is_dir():
+            continue
+        common_dir, _ = _resolve_coordination_git_root(Path(value))
+        if common_dir is not None:
+            lock_dir = common_dir / "agent-runtime"
+            return CoordinationPaths(
+                cross_worktree_lock=lock_dir / own.cross_worktree_lock.name,
+                relevo_lock=lock_dir / own.relevo_lock.name,
+                relevo_suite_mutex=lock_dir / own.relevo_suite_mutex.name,
+                worktree_root=root,
+            )
+    raise CoordinationUnresolvedError(
+        "cerrojos del motor sin resolver: "
+        f"{root / LINK_REL} ({reason or 'no lleva a un repositorio git'})"
     )
 
 
@@ -2838,7 +2883,8 @@ def ensure_cross_worktree_slot(
 
     Before: CLI flags ya resueltos (`--force-parallel`, `--wait-lock`).
     During: intenta `acquire_cross_worktree_lock()`. Si hay conflicto:
-    - `--wait-lock N`: reintenta cada <=10s hasta agotar N segundos.
+    - `--wait-lock N`: reintenta cada <=10s hasta agotar N segundos, tambien
+      ante un relevo de coordinadora o el mutex breve que comparten.
     - `--force-parallel`: imprime el riesgo declarado y continua SIN
       sostener el lock (nunca escribe sobre el lock ajeno).
     - ninguno de los dos: imprime el diagnostico y falla cerrado.
@@ -2855,6 +2901,14 @@ def ensure_cross_worktree_slot(
         else:
             result = acquire_cross_worktree_lock(level=level, force_relevo=force_relevo)
         if result.relevo_holder is not None and result.forced_relevo_override is None:
+            if deadline is not None and time.monotonic() < deadline:
+                print(
+                    "[run_pytest_safe] Esperando fin del relevo de coordinadora... "
+                    f"pid={result.relevo_holder.pid}, "
+                    f"fase={result.relevo_holder.phase}"
+                )
+                time.sleep(min(10.0, max(1.0, deadline - time.monotonic())))
+                continue
             print(
                 f"[run_pytest_safe] FALLO CERRADO (exit {EX_RELEVO_IN_PROGRESS}): "
                 "relevo de coordinadora en curso: "
@@ -4394,9 +4448,9 @@ def parse_args() -> argparse.Namespace:
         default=None,
         metavar="SEGUNDOS",
         help=(
-            "Si otro worktree tiene la suite canonica en vuelo, espera hasta "
-            "SEGUNDOS reintentando antes de fallar cerrado (en vez de fallar "
-            "de inmediato con exit 75)."
+            "Si otro worktree tiene la suite canonica en vuelo, o hay un relevo "
+            "de coordinadora, espera hasta SEGUNDOS reintentando antes de fallar "
+            "cerrado (en vez de fallar de inmediato con exit 75 o 76)."
         ),
     )
     parser.add_argument(

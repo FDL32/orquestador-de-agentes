@@ -1755,7 +1755,7 @@ def test_586c_c02_healthy_phase_a(with_journal, tmp_path, capsys) -> None:
     assert roster["active_roles"]["orquestador"]["session_code"] == IN_CODE
     assert roster["active_roles"]["orquestador"]["estado"] == "PENDIENTE_ACK"
     assert registry["orquestador_activo"] == IN_CODE
-    assert _marker_586c(module, fl).exists()
+    assert not _marker_586c(module, fl).exists()
     assert (backups / "flight_roster.json.pre_rotacion_co11").read_bytes() == before[
         "flight_roster.json"
     ]
@@ -1825,7 +1825,7 @@ def test_586c_c07_retry_keeps_backups(tmp_path, capsys) -> None:
     """Reject a retry and preserve all artifacts from the first phase A."""
     module, fl, backups = _world_586c(tmp_path)
     _run_a_586c(module, fl, backups)
-    assert _marker_586c(module, fl).exists()
+    assert not _marker_586c(module, fl).exists()
     after_first = _state_586c(fl)
     log_after_first = (fl / "roster_changes.jsonl").read_bytes()
     backups_after_first = {path.name: path.read_bytes() for path in backups.iterdir()}
@@ -4363,3 +4363,312 @@ def test_232v_v16_all_other_actor_fields_and_worlds_match(
             )
         )
     assert worlds[0] == worlds[1] == worlds[2], repr(worlds)
+
+
+def _git_init_586d_rotate(path: Path) -> None:
+    """Initialize an isolated Git repository for a rotation fixture.
+
+    Before: ``path`` is an empty temporary directory.
+    During: run ``git init`` with that directory as cwd.
+    After: Git can resolve the repository common directory from the fixture.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["git", "init", "-q"], cwd=path, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _copy_fixture_586d(source: Path, target: Path) -> None:
+    """Copy fixture files into the real-flight-shaped temporary directory.
+
+    Before: ``source`` contains the valid 586c fixture files.
+    During: copy only files and recreate their relative parent directories.
+    After: ``target`` contains an independent byte-for-byte fixture tree.
+    """
+    for item in source.rglob("*"):
+        if item.is_file():
+            destination = target / item.relative_to(source)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(item.read_bytes())
+
+
+def _write_link_586d_rotate(dest: Path, motor: Path, *, bom: bool = False) -> Path:
+    """Create the destination link used by the real-flight resolver.
+
+    Before: ``dest`` and ``motor`` are isolated toy repositories.
+    During: write both motor link keys with an optional UTF-8 BOM.
+    After: return the link path for later mutation in broken-link tests.
+    """
+    path = dest / ".agent" / "config" / "motor_destination_link.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps({"motor_checkout": str(motor), "motor_root": str(motor)}).encode(
+        "utf-8"
+    )
+    path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + data)
+    return path
+
+
+def _world_586d_rotate(tmp_path: Path):
+    """Build a valid two-repository real-flight rotation world.
+
+    Before: ``tmp_path`` is an empty pytest temporary root.
+    During: initialize motor and destination, copy the valid 586c fixture into
+        ``dest/.agent/runtime/flight/v1``, and add the motor link.
+    After: return the loaded module, both roots, flight, and backup directory.
+    """
+    motor = tmp_path / "motor"
+    dest = tmp_path / "dest"
+    _git_init_586d_rotate(motor)
+    _git_init_586d_rotate(dest)
+    flight = dest / ".agent" / "runtime" / "flight" / "v1"
+    flight.mkdir(parents=True)
+    seed_root = tmp_path / "seed"
+    seed_root.mkdir()
+    seed = _make_fixtures(seed_root)
+    _copy_fixture_586d(seed, flight)
+    _write_link_586d_rotate(dest, motor)
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    return _load_module_under_test(), motor, dest, flight, backups
+
+
+def _write_suite_586d(motor: Path, worktree: Path | str, level: str) -> Path:
+    """Write one synthetic live suite lock in the toy motor.
+
+    Before: ``motor`` is an initialized toy repository.
+    During: create the shared lock with the current process and requested level.
+    After: return the exact motor lock path used by the rotator.
+    """
+    path = motor / ".git" / "agent-runtime" / "pytest-canonical.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-12-01T10:00:00+00:00",
+                "cwd": str(worktree),
+                "worktree": str(worktree),
+                "level": level,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _state_586d(fl: Path, backups: Path) -> dict:
+    """Capture all phase-A durable bytes for a rejection comparison.
+
+    Before: ``fl`` and ``backups`` contain the current isolated fixture.
+    During: read roster, registry, journal, change log, and backup entries.
+    After: return a stable byte snapshot suitable for exact equality checks.
+    """
+    names = (*FILES, "relevo_journal.json")
+    return {
+        "flight": {
+            name: (fl / name).read_bytes() if (fl / name).exists() else None
+            for name in names
+        },
+        "backups": {
+            item.name: item.read_bytes() for item in backups.iterdir() if item.is_file()
+        },
+    }
+
+
+def _wire_coordination_586d(module, motor: Path, monkeypatch) -> None:
+    """Redirect the dynamically loaded coordination module to the toy motor.
+
+    Before: the module's globals may point at the real checkout.
+    During: replace project and all three lock paths with toy paths.
+    After: every direct coordination probe targets ``motor/.git/agent-runtime``.
+    """
+    lock_dir = motor / ".git" / "agent-runtime"
+    coordination = module._coordination
+    monkeypatch.setattr(coordination, "PROJECT_ROOT", motor)
+    monkeypatch.setattr(coordination, "CROSS_WORKTREE_LOCK_DIR", lock_dir)
+    monkeypatch.setattr(
+        coordination, "CROSS_WORKTREE_LOCK_FILE", lock_dir / "pytest-canonical.lock"
+    )
+    monkeypatch.setattr(coordination, "RELEVO_LOCK_FILE", lock_dir / "relevo.lock")
+    monkeypatch.setattr(
+        coordination, "RELEVO_SUITE_MUTEX", lock_dir / "relevo_suite.mutex"
+    )
+
+
+@pytest.mark.parametrize(
+    ("phase", "where"),
+    [
+        ("A", "otro"),
+        ("A", "enlace"),
+        ("B", "otro"),
+        ("B", "enlace"),
+        ("RB", "otro"),
+        ("RB", "enlace"),
+    ],
+)
+def test_586d_the_rotator_sees_the_motor_suite(phase, where, tmp_path) -> None:
+    """A live canonical motor suite rejects every rotator phase.
+
+    Before: the motor owns a live ``all`` suite whose worktree is another tree
+        or the motor named by the link.
+    During: invoke the real rotator admission for A, B, or rollback.
+    After: rejection names the live suite and every flight/backup byte is intact.
+    """
+    module, motor, dest, flight, backups = _world_586d_rotate(tmp_path)
+    worktree = tmp_path / "otro" if where == "otro" else motor
+    suite = _write_suite_586d(motor, worktree, "all")
+    before = _state_586d(flight, backups)
+    args = _make_phase_a_args()
+    with pytest.raises(module.RotationRejectedError, match="suite canonica viva"):
+        if phase == "A":
+            module.phase_a(flight, args, backups, "TEST")
+        elif phase == "B":
+            module.phase_b(flight, args, "TEST")
+        else:
+            module.rollback(flight, args, "TEST")
+    assert _state_586d(flight, backups) == before
+    assert suite.exists()
+    assert not (motor / ".git" / "agent-runtime" / "relevo.lock").exists()
+    assert not (dest / ".git" / "agent-runtime").exists()
+
+
+def test_586d_a_unit_run_does_not_stop_the_rotator(tmp_path) -> None:
+    """A focal unit suite does not block a real phase A.
+
+    Before: a unit-level suite lock is live in the motor.
+    During: run phase A through the existing durable fixture path.
+    After: the journal is ``A_DONE`` and the phase-A marker is released.
+    """
+    module, motor, _dest, flight, backups = _world_586d_rotate(tmp_path)
+    suite = _write_suite_586d(motor, tmp_path / "otro", "unit")
+    module.phase_a(flight, _make_phase_a_args(), backups, "TEST")
+    assert module._read_journal(flight)["state"] == "A_DONE"
+    assert not (motor / ".git" / "agent-runtime" / "relevo.lock").exists()
+    assert suite.exists()
+
+
+def test_586d_pytest_sees_the_handoff(tmp_path, monkeypatch) -> None:
+    """The runner and queue observe a phase-A marker in the motor.
+
+    Before: a valid real flight links a destination to a toy motor.
+    During: while phase A writes its journal, probe the runner lock and the
+        queue's ``_holders`` view without asserting inside the wrapper.
+    After: the phase releases the marker and the queue reports no live holders.
+    """
+    module, motor, _dest, flight, backups = _world_586d_rotate(tmp_path)
+    _wire_coordination_586d(module, motor, monkeypatch)
+    from scripts.flight import cola_pytest
+
+    observed = []
+    real_write = module._write_journal
+
+    def pointed_write(path, payload):
+        result = module._coordination.acquire_cross_worktree_lock(level="unit")
+        observed.append(
+            (
+                result.acquired,
+                result.relevo_holder.pid if result.relevo_holder else None,
+                "A",
+                cola_pytest._holders(motor),
+            )
+        )
+        if result.acquired:
+            module._coordination.release_cross_worktree_lock()
+        return real_write(path, payload)
+
+    monkeypatch.setattr(module, "_write_journal", pointed_write)
+    module.phase_a(flight, _make_phase_a_args(), backups, "TEST")
+    assert observed == [(False, os.getpid(), "A", (False, True))]
+    assert cola_pytest._holders(motor) == (False, False)
+
+
+def test_586d_a_broken_link_stops_the_rotator(tmp_path) -> None:
+    """A malformed real-flight link rejects phase A before any write.
+
+    Before: the valid fixture has its motor link replaced with malformed bytes.
+    During: call the rotator's phase-A admission.
+    After: the unresolved motor-lock error is raised and all durable state is
+        byte-for-byte unchanged.
+    """
+    module, motor, dest, flight, backups = _world_586d_rotate(tmp_path)
+    (dest / ".agent" / "config" / "motor_destination_link.json").write_bytes(b"{roto")
+    before = _state_586d(flight, backups)
+    with pytest.raises(
+        module.RotationRejectedError, match="cerrojos del motor sin resolver"
+    ):
+        module.phase_a(flight, _make_phase_a_args(), backups, "TEST")
+    assert _state_586d(flight, backups) == before
+    assert not (motor / ".git" / "agent-runtime").exists()
+    assert not (dest / ".git" / "agent-runtime").exists()
+
+
+def test_586d_phase_a_releases_its_marker(tmp_path, monkeypatch) -> None:
+    """A completed phase A releases its motor marker before phase B starts.
+
+    Before: a valid real flight can complete phase A using the shared motor lock.
+    During: start a subsequent phase with a distinct synthetic PID and inspect
+        the marker written by that admission.
+    After: A left no marker, B enters, and the synthetic marker is cleaned up.
+    """
+    module, motor, dest, flight, backups = _world_586d_rotate(tmp_path)
+    module.phase_a(flight, _make_phase_a_args(), backups, "TEST")
+    motor_marker = motor / ".git" / "agent-runtime" / "relevo.lock"
+    dest_marker = dest / ".git" / "agent-runtime" / "relevo.lock"
+    assert not motor_marker.exists()
+    assert not dest_marker.exists()
+    monkeypatch.setattr(module.os, "getpid", lambda: 999999)
+    paths, _ = module._start_relevo(flight, "B", "TEST", _make_phase_a_args())
+    assert paths.relevo_lock == motor_marker
+    assert json.loads(paths.relevo_lock.read_text(encoding="utf-8"))["pid"] == 999999
+    paths.relevo_lock.unlink()
+
+
+@pytest.mark.parametrize("case", ["borrado", "mutex"])
+def test_586d_a_marker_left_behind_does_not_undo_phase_a(
+    case, tmp_path, monkeypatch, capsys
+) -> None:
+    """A cleanup failure leaves successful phase-A state intact.
+
+    Before: phase A has a valid real-flight fixture and will encounter either a
+        denied marker unlink or a busy final mutex.
+    During: run phase A with only its final cleanup seam changed.
+    After: the journal is ``A_DONE``, the roster contains the entrant, stderr
+        reports the marker cleanup issue, and the marker remains.
+    """
+    module, motor, _dest, flight, backups = _world_586d_rotate(tmp_path)
+    marker = motor / ".git" / "agent-runtime" / "relevo.lock"
+    if case == "borrado":
+        real_unlink = Path.unlink
+
+        def denied_unlink(path, *args, **kwargs):
+            if Path(path).resolve() == marker.resolve():
+                raise PermissionError("fixture unlink denied")
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", denied_unlink)
+    else:
+        real_acquire = module._coordination.acquire_relevo_suite_mutex
+        calls = []
+
+        def busy_on_second(path):
+            calls.append(path)
+            if len(calls) == 2:
+                return False
+            return real_acquire(path)
+
+        monkeypatch.setattr(
+            module._coordination, "acquire_relevo_suite_mutex", busy_on_second
+        )
+    module.phase_a(flight, _make_phase_a_args(), backups, "TEST")
+    assert module._read_journal(flight)["state"] == "A_DONE"
+    roster = json.loads((flight / "flight_roster.json").read_text(encoding="utf-8"))
+    assert roster["active_roles"]["orquestador"]["session_code"] == IN_CODE
+    error = capsys.readouterr().err
+    assert "no se pudo liberar el marcador de relevo" in error
+    assert "FASE A FALLIDA" not in error
+    assert marker.exists()
+    if case == "borrado":
+        real_unlink(marker)
+    else:
+        marker.unlink()
