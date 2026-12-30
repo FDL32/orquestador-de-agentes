@@ -314,12 +314,12 @@ productores:
       criterio_salida: "politica de retencion y archivado para entradas, eventos, salidas y cerrojos de la cola; sin rotacion propia hasta entonces, sin alta de backlog"
 
   - ruta_o_patron: "<ops_dir>/tick_<rol>_<codigo>_<fecha>.txt|<ops_dir>/latido_ticks.jsonl"
-    script_linea: "scripts/flight/tick_latido.py:1346"
+    script_linea: "scripts/flight/tick_latido.py:1367"
     script_contiene: "with output_path.open(\"wb\") as handle:"
     dueno: "tick_latido.py (WOT-2026-599b)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/tick_latido.py:985"
+      herramienta_linea: "scripts/flight/tick_latido.py:1006"
       herramienta_contiene: "path.unlink()"
       parametro: "los .txt se borran a los 7 dias por mtime; latido_ticks.jsonl conserva una linea por tick y no rota"
 
@@ -331,6 +331,15 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "un fichero por puesto que se reemplaza y las huellas de ficheros borrados se quitan"
+
+  - ruta_o_patron: "<flight_dir>/ci_publicado.json"
+    script_linea: "scripts/flight/ci_publicado.py:232"
+    script_contiene: "os.replace(temporal, ruta)"
+    dueno: "ci_publicado.py (WOT-2026-195b)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "un fichero por vuelo que se reemplaza; solo guarda la ultima publicacion de cada repositorio y las que siguen sin resultado"
 
   - ruta_o_patron: "<ops_dir>/relevo_pasos.jsonl"
     script_linea: "scripts/flight/paquete_relevo.py:280"

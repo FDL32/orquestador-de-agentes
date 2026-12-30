@@ -50,6 +50,7 @@ _OUTPUT_RE = re.compile(
 _WIRING: Any | None = None
 _ROSTER_ROLE_KEY: Any | None = None
 _GUIONES: Any | None = None
+_CI: Any | None = None
 
 
 def _wiring():
@@ -109,6 +110,26 @@ def _guiones():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     _GUIONES = module
+    return module
+
+
+def _ci():
+    """Carga el control del CI de lo publicado por la ruta del motor.
+
+    Before: ``ci_publicado.py`` vive junto a este guion.
+    During: carga una unica vez el modulo sin usar imports globales.
+    After: devuelve el modulo cargado o propaga un error legible.
+    """
+    global _CI
+    if _CI is not None:
+        return _CI
+    path = Path(__file__).with_name("ci_publicado.py")
+    spec = importlib.util.spec_from_file_location("tick_latido_ci_publicado", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"control del CI ilegible: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _CI = module
     return module
 
 
@@ -1430,6 +1451,12 @@ def _main_engine(  # noqa: C901
             )
         control_lines.extend(own_lines)
         control_rc = max(control_rc, own_rc)
+        try:
+            ci_lines, ci_rc = _ci().revisa(args.rol, roster.parent, MOTOR, now)
+        except Exception as exc:
+            ci_lines, ci_rc = [f"NO_MEDIDO ci: {type(exc).__name__}: {exc}"], 1
+        control_lines.extend(ci_lines)
+        control_rc = max(control_rc, ci_rc)
         if not bindings.get("{{COMANDO_CUPO_OPCIONAL}}"):
             control_lines.append("NO_MEDIDO cupo: el latido no trae orden de cupo")
             control_rc = max(control_rc, 1)

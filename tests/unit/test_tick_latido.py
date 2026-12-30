@@ -89,6 +89,7 @@ class Mundo:
                 }
             },
         )
+        monkeypatch.setattr(tick_latido._ci(), "revisa", lambda *_args: ([], 0))
         self.motor = motor
         for role, cadence in (("coordinadora", 15), ("supervisora", 30)):
             self.render(role, cadence, cupo, template)
@@ -2314,3 +2315,81 @@ def test_599b_b15_proceso_sin_argumentos(tmp_path) -> None:
     result = _ejecuta_tick_como_proceso(tmp_path)
     assert result.returncode == 2
     assert "--latido" in result.stderr
+
+
+def test_195b_p09_tick_pendiente(tmp_path, monkeypatch) -> None:
+    """El tick coordinador muestra CI pendiente y guarda su estado."""
+    real = tick_latido._ci().revisa
+    world = Mundo(tmp_path, monkeypatch)
+    seen = []
+
+    def doble(orden):
+        seen.append(orden)
+        if orden[0] == "git":
+            if "rev-parse" in orden:
+                sha = "a" if orden[2] == str(tick_latido.MOTOR) else "d"
+                return 0, sha * 40 + "\n"
+            return 0, "https://github.com/x/repo.git\n"
+        if orden[0:3] == ["gh", "run", "list"]:
+            return 0, "[]"
+        return 0, ""
+
+    monkeypatch.setattr(
+        tick_latido._ci(),
+        "revisa",
+        lambda *args: real(*args, corre=doble),
+    )
+
+    rc = world.tick()
+    vio = repr((rc, world.output))
+
+    assert rc == 1, vio
+    assert "PENDIENTE ci motor" in world.output, vio
+    assert "PENDIENTE ci destino" in world.output, vio
+    assert (world.flight / "ci_publicado.json").exists(), vio
+    assert world.receipts()[-1]["rc"] == 1, vio
+    assert any(orden[:3] == ["git", "-C", str(tick_latido.MOTOR)] for orden in seen), (
+        vio
+    )
+
+
+def test_195b_p09_tick_revienta(tmp_path, monkeypatch) -> None:
+    """Un fallo del control CI no detiene el tick y deja recibo con rc uno."""
+    world = Mundo(tmp_path, monkeypatch)
+
+    def revienta(*_args, **_kwargs):
+        raise RuntimeError("fallo sintetico")
+
+    monkeypatch.setattr(tick_latido._ci(), "revisa", revienta)
+
+    rc = world.tick()
+    vio = repr((rc, world.output))
+
+    assert rc == 1, vio
+    assert "NO_MEDIDO ci: RuntimeError: fallo sintetico" in world.output, vio
+    assert world.receipts()[-1]["rc"] == 1, vio
+
+
+def test_195b_p09_tick_supervisora(tmp_path, monkeypatch) -> None:
+    """La supervisora no llama al control CI ni crea su estado."""
+    real = tick_latido._ci().revisa
+    world = Mundo(tmp_path, monkeypatch)
+    llamadas = []
+
+    def doble(orden):
+        llamadas.append(orden)
+        return 0, ""
+
+    monkeypatch.setattr(
+        tick_latido._ci(),
+        "revisa",
+        lambda *args: real(*args, corre=doble),
+    )
+
+    rc = world.tick("supervisora")
+    vio = repr((rc, world.output))
+
+    assert rc == 0, vio
+    assert not llamadas, vio
+    assert not (world.flight / "ci_publicado.json").exists(), vio
+    assert "ci motor" not in world.output and "CI motor" not in world.output, vio
