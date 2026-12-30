@@ -72,6 +72,7 @@ _EMPTY_POLICY = {"known_unwired": {}, "extra_guards": {}, "wired_via": {}}
 # call-site and picks up a bogus one prints the same number).
 EXPECTED_WIRED_REAL = {
     "guard_co_agent_tool",  # cableado en .claude/settings.json
+    "guard_canon_first",  # cableado en .claude/settings.json
     "check_pipeline_close_receipt",
     "render_asignaciones",
     "guard_model_level",

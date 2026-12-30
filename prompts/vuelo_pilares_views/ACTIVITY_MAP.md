@@ -1,6 +1,6 @@
 <!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
-<!-- TIPIFICADAS: 21; con control: 13 -->
+<!-- TIPIFICADAS: 22; con control: 14 -->
 
 | id | nombre | dueno | estado | programa | control | deuda |
 |---|---|---|---|---|---|---|
@@ -13,7 +13,7 @@
 | A-07 | settle P24 | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md#Asiento de coordinadoras relevadas (paso manual aprobado por el usuario, | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-08 | lanzar un IM | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md### Procedimiento | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-09 | lanzar un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md### Procedimiento | TIPIFICADA | ninguno | ninguno | ninguna |
-| A-10 | brief IM desde el borrador de un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md#ACTIVIDAD: A-10 | TIPIFICADA | scripts/flight/gen_brief_roles.py brief-im | ninguno | ninguna |
+| A-10 | brief IM desde el borrador de un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md#ACTIVIDAD: A-10 | TIPIFICADA | scripts/flight/gen_brief_roles.py brief-im,scripts/flight/gen_brief_roles.py brief-tr | ninguno | ninguna |
 | A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | .agent/rules/common/arranque_coordinadora_agnostica.md#ACTIVIDAD: A-11 | TIPIFICADA | scripts/flight/integrate_ticket.py --check-family | ninguno | ninguna |
 | A-12 | integrar un IM y verificar | .agent/rules/common/arranque_coordinadora_agnostica.md#ACTIVIDAD: A-12 | TIPIFICADA | scripts/flight/integrate_ticket.py | scripts/closeout_steps/gates.py#integration_receipts | ninguna |
 | A-13 | alta de backlog con recibo | prompts/backlog_admit.md### Flujo | TIPIFICADA | scripts/backlog_admit_atomic.py | scripts/check_backlog_admission.py#BACKLOG-ADMISSION-RECIBO | ninguna |
@@ -29,3 +29,4 @@
 | A-23 | tick_trace, stall y post_relevo | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md#<!-- LATIDO_TICK_BLOCK_VERSION: | TIPIFICADA | scripts/flight/flight_stall_check.py,scripts/flight/tick_trace.py,scripts/flight/post_relevo_check.py | scripts/flight/flight_stall_check.py#tick-fuera-de-guion | ninguna |
 | A-24 | asentar IM, TR o VP terminada | .agent/rules/common/arranque_coordinadora_agnostica.md#ACTIVIDAD: A-24 | TIPIFICADA | ninguno | ninguno | ninguna |
 | A-25 | poner en pausa y reanudar una IM o un TR | .agent/rules/common/arranque_coordinadora_agnostica.md#ACTIVIDAD: A-25 | TIPIFICADA | scripts/flight/registry_ops.py asiento | scripts/flight/flight_stall_check.py#im-sin-asentar-pausada | ninguna |
+| A-26 | cruzar las entregas de la cola antes de apuntar o integrar | .agent/rules/common/espera_trabajo_paralelo.md#ACTIVIDAD: A-26 | TIPIFICADA | scripts/flight/cola_pytest.py apuntar,scripts/flight/cola_pytest.py correr,scripts/flight/integrate_ticket.py | .agent/hooks/guard_canon_first.py#pending | ninguna |

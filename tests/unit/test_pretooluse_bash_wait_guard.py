@@ -88,11 +88,12 @@ def test_settings_registra_hook_bash_canonico():
     groups = settings["hooks"]["PreToolUse"]
     bash = [group for group in groups if "Bash" in group["matcher"]]
     write = [group for group in groups if group["matcher"] == "Write|Edit|MultiEdit"]
-    assert len(bash) == 2
+    assert len(bash) == 3
     commands = {hook["command"] for group in bash for hook in group["hooks"]}
     assert commands == {
         entry.canonical_command_for("pretooluse_bash_wait_guard.py"),
         entry.canonical_command_for("guard_bash_env_dump.py"),
+        entry.canonical_command_for("guard_canon_first.py"),
     }
     assert entry.canonical_command_for("pretooluse_bash_wait_guard.py") in commands
     assert len(write) == 1

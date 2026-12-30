@@ -103,6 +103,7 @@ recoge `scripts/pre_handoff_guard.py:770`; no hay commits entre esa suite y la f
 los tickets del vuelo, o uno intermedio solo con la frase canonica verificada por
 `scripts/flight/verify_user_authorization.py`. La rama prep/ NUNCA se publica.
 
+<!-- ACTIVIDAD: A-26 | cruzar las entregas de la cola antes de apuntar o integrar | TIPIFICADA | dueno=aqui | programa=scripts/flight/cola_pytest.py apuntar,scripts/flight/cola_pytest.py correr,scripts/flight/integrate_ticket.py | control=.agent/hooks/guard_canon_first.py#pending | deuda=ninguna -->
 **Varias entregas en cola:** antes de integrar la primera se simula la cola en orden con
 `git merge-tree --write-tree` y se cruzan las rutas de todas (`git diff --name-only
 <base>...<rama>`). Un merge limpio no basta: si dos tocan el mismo fichero, la segunda se recoloca

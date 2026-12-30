@@ -137,8 +137,9 @@ Condiciones comunes:
 Por clase:
 - IM: LISTO entregado y P28 cerrado, aunque aun no este integrada. La fila del
   registry no pasa a ASENTADA hasta verificar, integrar y anotar el backlog
-  (orden de P10); mientras, va en la cola como pendiente de integrar (C). Si la
-  integracion falla, revalidar cupo y cuenta (P1, P10) y reabrir el hilo o
+  (orden de P10); mientras, va en la cola como pendiente de integrar (C) y su
+  fila pasa a PAUSADA («Poner en pausa y reanudar una IM o un TR») ANTES del
+  settle. Si la integracion falla, revalidar cupo y cuenta (P1, P10) y reabrir el hilo o
   lanzar una IM de correccion.
 - TR: LISTO entregado y sus ficheros escritos en la carpeta del vuelo; aplicar
   sus ordenes queda en la cola de la coordinadora (condicion C).
