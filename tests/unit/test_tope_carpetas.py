@@ -258,14 +258,16 @@ def test_l02_puesto_exento_pasa(tmp_path, puesto):
 def test_l02_carpeta_registrada_pasa(tmp_path):
     """L-02: una carpeta existente en el registro se puede reutilizar.
 
-    Before: el registro contiene la ruta vieja con mayusculas y barras invertidas.
-    During: lanza a la misma ruta normalizada como carpeta existente.
+    Before: el registro contiene la ruta vieja.
+    During: lanza a la misma carpeta, escrita de otra forma que su sistema iguala.
     After: el gancho acepta el lanzamiento aunque haya 300 carpetas.
     """
     tree = _tree(tmp_path, 300)
     _flight(tree, [{"worktree": "C:/juguete/vieja"}, {}])
     payload = _payload("tr.triador")
-    payload["tool_input"]["workspaceStrategy"]["worktreePath"] = "c:\\JUGUETE\\Vieja\\"
+    # Case and backslashes name the same folder only on Windows.
+    same = "c:\\JUGUETE\\Vieja\\" if os.name == "nt" else "C:/juguete/./vieja/"
+    payload["tool_input"]["workspaceStrategy"]["worktreePath"] = same
     result = _run(payload, tree)
     assert result.returncode == 0, (
         f"l-02 registrada: rc inesperado {result.stdout} {result.stderr}"

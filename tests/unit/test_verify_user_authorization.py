@@ -3387,7 +3387,11 @@ def _fake_cli_git_runner(context, reconciliation_state):
         ("rev-parse", "--is-inside-work-tree"): (0, "true\n", ""),
         ("rev-parse", "HEAD"): (0, f"{context.full_sha}\n", ""),
         ("pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"): (0, "", ""),
-        ("fetch", "--prune", context.remote): (0, "", ""),
+        ("-c", "maintenance.auto=false", "fetch", "--prune", context.remote): (
+            0,
+            "",
+            "",
+        ),
         ("rev-parse", "--verify", "origin/main^{commit}"): (
             0,
             f"{context.remote_sha}\n",
@@ -4966,16 +4970,26 @@ def test_582d_p03_packing_runs_right_before_fetch(tmp_path) -> None:
     assert context is not None
     assert reason is None
     pack = ["pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"]
-    fetch = ["fetch", "--prune", "origin"]
+    fetch = ["-c", "maintenance.auto=false", "fetch", "--prune", "origin"]
     assert calls.count(pack) == 1
     assert calls.count(fetch) == 1
     assert calls[calls.index(pack) + 1] == fetch
+
+
+def _geometric_maintenance(root: Path) -> None:
+    """Before: ``root`` is a repository. During: ask for the maintenance that
+    git 2.54 and later run by default, in the foreground. After: a fetch that
+    allows auto maintenance packs every loose ref, on any git that knows it.
+    """
+    _git(root, "config", "maintenance.strategy", "geometric")
+    _git(root, "config", "maintenance.autoDetach", "false")
 
 
 def test_480k_branches_stay_loose_while_the_rest_is_packed(tmp_path) -> None:
     """DoD k-01: con sueltas de sobra se empaqueta todo menos las ramas."""
     root, _bare = make_git_repo(tmp_path)
     head = advance(root)
+    _geometric_maintenance(root)
     probe = subprocess.run(
         ["git", "pack-refs", "--all", "--exclude", "refs/heads/*", "--auto"],
         cwd=str(root),
@@ -5010,6 +5024,7 @@ def test_480k_loose_branches_alone_do_not_trigger_packing(tmp_path) -> None:
     """DoD k-02: las ramas sueltas no cuentan para el umbral de --auto."""
     root, _bare = make_git_repo(tmp_path)
     head = advance(root)
+    _geometric_maintenance(root)
     commands = "".join(
         f"create refs/heads/flight/r{index:03d} {head}\n" for index in range(200)
     )

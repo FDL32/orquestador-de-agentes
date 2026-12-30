@@ -2553,7 +2553,7 @@ def _range_commit_count(
     Before: runner de git y remoto/rama.
     During: empaqueta las referencias sueltas menos las ramas
         (`_PACK_REFS_ARGS`) sin bloquear el flujo si falla, despues ejecuta
-        `git fetch --prune`, resuelve
+        `git fetch --prune` sin mantenimiento automatico, resuelve
         `<remote>/<branch>` y guarda su SHA completo (base esperada para
         `--force-with-lease`), comprueba ancestro y cuenta `remoto/rama..HEAD`.
     After: (count, remote_sha, None) o (0, remote_sha, motivo). Un fallo de
@@ -2567,7 +2567,8 @@ def _range_commit_count(
             f"git pack-refs fallo (rc={rc}): {reason}; se sigue.",
             file=sys.stderr,
         )
-    rc, _out, err = run(["fetch", "--prune", remote])
+    # Since git 2.54 a plain fetch packs every branch in its auto maintenance.
+    rc, _out, err = run(["-c", "maintenance.auto=false", "fetch", "--prune", remote])
     if rc != 0:
         raise InfraError("git-fetch-failed", err.strip()[:300])
     remote_ref = f"{remote}/{branch}"

@@ -2630,7 +2630,8 @@ def test_480m_m02_si_la_copia_falla_no_se_toca(
             During: deny every production scan of the named unreadable folder.
             After: raise PermissionError for that folder and delegate every other scan.
             """
-            if Path(path) == ciega:
+            # POSIX rmtree scans an open descriptor, not a path.
+            if not isinstance(path, int) and Path(path) == ciega:
                 raise PermissionError("x")
             return original_scandir(path)
 

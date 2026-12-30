@@ -380,7 +380,8 @@ def _extract_section_paths(
         if in_section and line and not line.startswith("---"):
             normalized = _normalize_flt_line(line)
             if normalized and _looks_like_path_token(normalized):
-                path = (project_root / normalized).resolve()
+                # "\\" is a separator for the author, also where the OS says no.
+                path = (project_root / _normalize_raw_flt_path(normalized)).resolve()
                 files.add(str(path))
     return files
 
