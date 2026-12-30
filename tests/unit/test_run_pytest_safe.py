@@ -7251,10 +7251,11 @@ def test_stream_pytest_removes_control_variables_from_overrides(
     assert seen == {"PYTEST_ADDOPTS": None}
 
 
-def test_stream_pytest_keeps_every_other_variable(tmp_path: Path, monkeypatch):
-    """Before: unrelated variables and a caller PYTHONPATH are present.
+def test_stream_pytest_passes_only_listed_variables(tmp_path: Path, monkeypatch):
+    """Before: unlisted variables, a caller PYTHONPATH and TEMP are present.
     During: inspect those keys in a real stream_pytest child.
-    After: unrelated values survive and the runner prepends its .agent path.
+    After: only the listed ones arrive (WOT-2026-370r), and the runner prepends
+        its .agent path.
     """
     for control in (
         "PYTEST_ADDOPTS",
@@ -7272,11 +7273,12 @@ def test_stream_pytest_keeps_every_other_variable(tmp_path: Path, monkeypatch):
     seen = _run_stream_pytest_child_370p(
         mod,
         tmp_path,
-        ["AJENA_370P", "PYTEST_AJENA_370P", "PYTHONPATH"],
+        ["AJENA_370P", "PYTEST_AJENA_370P", "PYTHONPATH", "PATH"],
     )
     assert seen == {
-        "AJENA_370P": foreign_value,
-        "PYTEST_AJENA_370P": pytest_adjacent_value,
+        "AJENA_370P": None,
+        "PYTEST_AJENA_370P": None,
+        "PATH": os.environ["PATH"],
         "PYTHONPATH": f"{mod._PROJECT_ROOT_BOOTSTRAP / '.agent'}{os.pathsep}{pythonpath_value}",
     }
 

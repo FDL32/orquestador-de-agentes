@@ -4543,7 +4543,13 @@ def _attempt_record(**overrides):
     return record
 
 
-def _seal_files(root: Path, sha: str, *, history_row: dict | None = None) -> None:
+def _seal_files(
+    root: Path,
+    sha: str,
+    *,
+    history_row: dict | None = None,
+    changes: dict | None = None,
+) -> None:
     runtime = root / ".agent" / "runtime" / "pytest-safe"
     runtime.mkdir(parents=True, exist_ok=True)
     seal = {
@@ -4554,6 +4560,9 @@ def _seal_files(root: Path, sha: str, *, history_row: dict | None = None) -> Non
         "args_mode": "default_discovery",
         "started_at": "2026-11-27T10:00:00+00:00",
         "finished_at": "2026-11-27T10:10:00+00:00",
+        "stamp_scope": "revalidated_at_window_close",
+        "stamp_tree_dirty": False,
+        **(changes or {}),
     }
     (runtime / "last-run.json").write_text(json.dumps(seal), encoding="utf-8")
     row = history_row or seal
@@ -4668,6 +4677,33 @@ def test_m03_suite_seal_rejects_missing_or_unreadable_run_history(
     ok, reason = vua._verify_suite_seal(tmp_path, sha)
     assert ok is False
     assert reason == "run-history-unreadable"
+
+
+@pytest.mark.parametrize(
+    ("changes", "accepted"),
+    [
+        ({}, True),
+        ({"stamp_tree_dirty": True}, False),
+        ({"stamp_tree_dirty": None}, False),
+        ({"stamp_scope": "window_open_only"}, False),
+    ],
+    ids=["limpio", "sucio", "sin_leer", "sin_revalidar"],
+)
+def test_370r_suite_seal_requires_the_clean_tree_of_its_commit(
+    tmp_path, monkeypatch, changes, accepted
+):
+    """A green suite of a dirty tree is not a green suite of the commit it names."""
+    sha = "a" * 40
+    _seal_files(tmp_path, sha, changes=changes)
+    monkeypatch.setattr(
+        vua,
+        "assert_canonical_suite_green",
+        lambda *_: (True, {"reason": "fresh_green"}),
+    )
+    ok, reason = vua._verify_suite_seal(tmp_path, sha)
+    assert ok is accepted, reason
+    if not accepted:
+        assert reason == "suite-not-fresh-green"
 
 
 def test_m04_suite_seal_requires_fresh_green_reason(tmp_path, monkeypatch):

@@ -6371,6 +6371,8 @@ def _370q_measurement(
     status: str = "finished",
     exit_code: object = 0,
     leaks: list[object] | object | None = None,
+    dirty: object = False,
+    census: object = "completo",
     suffix: str = "20261225T000000.000000Z-370q",
 ) -> Path:
     """Before: a PS13 rehearsal result is described by its measured fields.
@@ -6413,6 +6415,10 @@ def _370q_measurement(
         "failed_test_ids": failed_ids,
         "error_test_ids": error_ids,
         "xdist": {"workers": 4},
+        "stamp_tree_dirty": dirty,
+        "workers_observed": (
+            {f"gw{n}": 1 for n in range(4)} if census == "completo" else census
+        ),
         "leaks": [] if leaks is None else leaks,
         "xdist_inherit_attempts": [],
         "sys_path_restored_total": 0,
@@ -6872,6 +6878,10 @@ def test_370q_invalid_declarations_are_reported(
     ("bad_kind", "expected"),
     [
         ("leaks", "leak-370q"),
+        ("dirty", "no dice que el arbol estuviera limpio"),
+        ("undated_tree", "no dice que el arbol estuviera limpio"),
+        ("one_process_less", "procesos contados="),
+        ("uncounted", "procesos contados=None"),
         ("partial", "faltan 1 nodeids"),
         ("aborted", "status no es finished"),
         ("exit2", "exit_code invalido"),
@@ -6891,6 +6901,13 @@ def test_370q_declaration_never_forgives_measurement_contract(
         else [red]
     )
     kwargs: dict[str, object] = {"failed_test_ids": [red], "exit_code": 1}
+    uncounted: dict[str, dict[str, object]] = {
+        "dirty": {"dirty": True},
+        "undated_tree": {"dirty": None},
+        "one_process_less": {"census": {"gw0": 1, "gw1": 1, "gw2": 1}},
+        "uncounted": {"census": None},
+    }
+    kwargs.update(uncounted.get(bad_kind, {}))
     if bad_kind == "leaks":
         kwargs.update(leaks=["leak-370q"])
     elif bad_kind == "partial":
@@ -7308,6 +7325,7 @@ def test_370q_collection_uses_root_venv_probe_without_resolve_interpreter(
     tmp_path: Path, monkeypatch, probe_result: bool
 ) -> None:
     """PS13 selects the root venv only after its probe, never the resolver."""
+    monkeypatch.setenv("ACME_PAT", "invented")
     sha = "a" * 40
     _370q_measurement(tmp_path, sha)
     venv_python = tmp_path / ".venv" / "Scripts" / "python.exe"
@@ -7340,6 +7358,8 @@ def test_370q_collection_uses_root_venv_probe_without_resolve_interpreter(
         def _without_verbosity(args):
             return args
 
+        _child_test_env = staticmethod(lambda: {"PATH": "listed"})
+
         @staticmethod
         def resolve_test_interpreter():
             return resolve_test_interpreter()
@@ -7351,6 +7371,7 @@ def test_370q_collection_uses_root_venv_probe_without_resolve_interpreter(
 
     def capture(argv, cwd, env):
         seen["argv"] = argv
+        seen["env"] = env
         return 0, _370q_collect_output(["tests/test_a.py::test_a"]), 0.0
 
     monkeypatch.setattr(check_presuite, "_load_script", load_script)
@@ -7362,6 +7383,8 @@ def test_370q_collection_uses_root_venv_probe_without_resolve_interpreter(
     assert seen["argv"][0] == (str(venv_python) if probe_result else sys.executable)
     assert seen["argv"][0] != other_python
     assert resolve_calls == 0
+    assert "ACME_PAT" not in seen["env"], "PS13 passes a credential to pytest"
+    assert seen["env"]["PATH"] == "listed"
 
 
 def test_370q_measurement_directory_and_null_declaration_root_are_no_verificable(
@@ -9079,6 +9102,7 @@ class _World074f:
                 self.root / name,
                 ignore=shutil.ignore_patterns("__pycache__"),
             )
+        shutil.copyfile(ROOT / "pytest.ini", self.root / "pytest.ini")
         (self.root / "tests").mkdir()
         shutil.copy2(
             ROOT / "tests" / "conftest.py", self.root / "tests" / "conftest.py"
@@ -9097,6 +9121,26 @@ class _World074f:
         )
         return destination
 
+    def _huellas_074f(self) -> dict[str, str]:
+        """Before: the tree is copied. During: read what the registry depends on.
+        After: return the six fingerprints that its own runner would compute.
+        """
+        import importlib.metadata
+
+        from scripts.parallel_contract import decisive_fingerprint
+
+        files = ("tests/conftest.py", "pytest.ini")
+        return {
+            **{
+                f: hashlib.sha256((self.root / f).read_bytes()).hexdigest()
+                for f in files
+            },
+            "parallel_contract": decisive_fingerprint(self.root),
+            "pytest_version": importlib.metadata.version("pytest"),
+            "pytest_xdist_version": importlib.metadata.version("pytest-xdist"),
+            "python_version": ".".join(str(n) for n in sys.version_info[:3]),
+        }
+
     def _trial_074f(
         self, sha: str, parallel: bool, processes: int
     ) -> dict[str, object]:
@@ -9108,8 +9152,6 @@ class _World074f:
         suite = check_presuite._load_script(
             ROOT, "scripts/suite_shard_plan.py", "suite_shard_plan_074f"
         )
-        import importlib.metadata
-
         return {
             "tested_commit_sha": sha,
             "interpreter_kind": "venv-local",
@@ -9119,15 +9161,7 @@ class _World074f:
             "skipped": 0,
             "failed_count": 0,
             "errors": 0,
-            "huellas": {
-                "tests/conftest.py": hashlib.sha256(
-                    (self.root / "tests" / "conftest.py").read_bytes()
-                ).hexdigest(),
-                "scripts/run_pytest_safe.py": hashlib.sha256(
-                    (self.root / "scripts" / "run_pytest_safe.py").read_bytes()
-                ).hexdigest(),
-                "pytest_xdist_version": importlib.metadata.version("pytest-xdist"),
-            },
+            "huellas": self._huellas_074f(),
             "collection_hash": suite.collection_hash(nodeids),
             "nodeids": nodeids,
             "statuses": {nodeids[0]: "passed"},
@@ -9147,15 +9181,6 @@ class _World074f:
         """
         path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        import importlib.metadata
-
-        conftest_hash = hashlib.sha256(
-            (self.root / "tests" / "conftest.py").read_bytes()
-        ).hexdigest()
-        runner_hash = hashlib.sha256(
-            (self.root / "scripts" / "run_pytest_safe.py").read_bytes()
-        ).hexdigest()
-        xdist_version = importlib.metadata.version("pytest-xdist")
         trials = []
         for number in (1, 2, 3):
             artifact = {
@@ -9193,10 +9218,8 @@ class _World074f:
             "procesos": processes,
             "lista_serie": [],
             "huellas": {
-                "tests/conftest.py": conftest_hash,
-                "scripts/run_pytest_safe.py": runner_hash,
+                **self._huellas_074f(),
                 "lista_serie": hashlib.sha256(b"[]").hexdigest(),
-                "pytest_xdist_version": xdist_version,
             },
             "medido_en": {"sha": "d3dd4e417913", "fecha": "2026-12-22"},
             "ensayos": trials,

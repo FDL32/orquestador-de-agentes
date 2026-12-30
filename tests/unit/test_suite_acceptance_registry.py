@@ -59,8 +59,11 @@ def _measurement(
         },
         "huellas": {
             "tests/conftest.py": _hash(b"c"),
-            "scripts/run_pytest_safe.py": _hash(b"r"),
+            "pytest.ini": _hash(b"i"),
+            "parallel_contract": _hash(b"r"),
+            "pytest_version": importlib.metadata.version("pytest"),
             "pytest_xdist_version": XDIST,
+            "python_version": ".".join(str(part) for part in sys.version_info[:3]),
         },
         "level": "all",
         "args_mode": "default_discovery",
@@ -78,11 +81,13 @@ def _measurement(
     else:
         value["leaks"] = []
         value["sys_path_restored_total"] = 1
+        value["workers_observed"] = {
+            f"gw{number}": 1 for number in range(sar.runner.PARALLEL_WORKERS)
+        }
         for key in (
             "level",
             "args_mode",
             "stamp_scope",
-            "stamp_tree_dirty",
             "finished_at",
             "audit_window_invalidated",
             "audit_window_check_error",
@@ -107,11 +112,12 @@ def _setup(tmp_path, monkeypatch, *, count=1):
     (repo / "tests").mkdir()
     (repo / "scripts").mkdir()
     (repo / "tests" / "conftest.py").write_bytes(b"c")
-    (repo / "scripts" / "run_pytest_safe.py").write_bytes(b"r")
+    (repo / "pytest.ini").write_bytes(b"i")
     (repo / "pyproject.toml").write_text(
         f'[dependency-groups]\ndev = ["pytest-xdist=={XDIST}"]\n', encoding="utf-8"
     )
     monkeypatch.setattr(sar.runner, "PROJECT_ROOT", repo)
+    monkeypatch.setattr(sar.runner, "_decisive_fingerprint", lambda _root: _hash(b"r"))
     monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
     monkeypatch.delenv(sar.runner.SHARD_ACCEPTANCE_REGISTRY_ENV, raising=False)
     registry = tmp_path / "acceptance" / "registry.json"
@@ -207,7 +213,13 @@ def test_n01_guarda_solo_lo_que_se_lee(tmp_path, monkeypatch, capsys):
             "stamp_tree_dirty",
         ],
     ]
-    parallel_keys = [*common, "leaks", "sys_path_restored_total"]
+    parallel_keys = [
+        *common,
+        "leaks",
+        "stamp_tree_dirty",
+        "sys_path_restored_total",
+        "workers_observed",
+    ]
     assert set(data["serie"]) == set(serial_keys), "n-01 serie keys"
     assert set(data["paralelo"]) == set(parallel_keys), "n-01 paralelo keys"
     assert data["serie"]["audit_window_check_error"] is None, "n-01 absent optional"
@@ -355,6 +367,16 @@ def _negative_pair(case, tmp_path, monkeypatch, capsys, prefix="n-02"):  # noqa:
         parallel.pop("sys_path_restored_total")
     elif case == "sys_path_bool":
         parallel["sys_path_restored_total"] = True
+    elif case == "arbol_sucio":
+        parallel["stamp_tree_dirty"] = True
+    elif case == "arbol_ilegible":
+        parallel["stamp_tree_dirty"] = None
+    elif case == "arbol_ausente":
+        parallel.pop("stamp_tree_dirty")
+    elif case == "procesos_ausentes":
+        parallel.pop("workers_observed")
+    elif case == "procesos_de_menos":
+        parallel["workers_observed"].popitem()
     serial.write_text(json.dumps(series), encoding="utf-8")
     (rehearsal / "measurement.json").write_text(json.dumps(parallel), encoding="utf-8")
     if prefix == "n-02" and case in {"dos_en_serie", "dos_en_paralelo"}:
@@ -400,6 +422,10 @@ def _negative_pair(case, tmp_path, monkeypatch, capsys, prefix="n-02"):  # noqa:
         expected = (
             {"paralelo.sys_path_restored_total"}
             if case.startswith("sys_path")
+            else {"paralelo.stamp_tree_dirty"}
+            if case.startswith("arbol")
+            else {"paralelo.workers_observed"}
+            if case.startswith("procesos")
             else ({"fugas"} if case.startswith("fichero") else {"paralelo.leaks"})
         )
     assert rc == 1, f"{prefix} {case} rc"
@@ -560,6 +586,11 @@ def test_n04_sello_canonico(case, tmp_path, monkeypatch, capsys):
         "leaks_con_entrada",
         "sys_path_ausente",
         "sys_path_bool",
+        "arbol_sucio",
+        "arbol_ilegible",
+        "arbol_ausente",
+        "procesos_ausentes",
+        "procesos_de_menos",
     ],
     ids=[
         "fichero_ausente",
@@ -570,6 +601,11 @@ def test_n04_sello_canonico(case, tmp_path, monkeypatch, capsys):
         "leaks_con_entrada",
         "sys_path_ausente",
         "sys_path_bool",
+        "arbol_sucio",
+        "arbol_ilegible",
+        "arbol_ausente",
+        "procesos_ausentes",
+        "procesos_de_menos",
     ],
 )
 def test_n05_fugas(case, tmp_path, monkeypatch, capsys):
@@ -583,30 +619,54 @@ def test_n05_fugas(case, tmp_path, monkeypatch, capsys):
     "case",
     [
         "ausente-conftest",
-        "ausente-corredor",
+        "ausente-contrato",
+        "ausente-ini",
+        "ausente-pytest",
+        "ausente-python",
         "ausente-xdist",
         "null-conftest",
-        "null-corredor",
+        "null-contrato",
+        "null-ini",
+        "null-pytest",
+        "null-python",
         "null-xdist",
         "mal_formada-conftest",
-        "mal_formada-corredor",
+        "mal_formada-contrato",
+        "mal_formada-ini",
+        "mal_formada-pytest",
+        "mal_formada-python",
         "mal_formada-xdist",
         "distinta-conftest",
-        "distinta-corredor",
+        "distinta-contrato",
+        "distinta-ini",
+        "distinta-pytest",
+        "distinta-python",
         "distinta-xdist",
     ],
     ids=[
         "ausente-conftest",
-        "ausente-corredor",
+        "ausente-contrato",
+        "ausente-ini",
+        "ausente-pytest",
+        "ausente-python",
         "ausente-xdist",
         "null-conftest",
-        "null-corredor",
+        "null-contrato",
+        "null-ini",
+        "null-pytest",
+        "null-python",
         "null-xdist",
         "mal_formada-conftest",
-        "mal_formada-corredor",
+        "mal_formada-contrato",
+        "mal_formada-ini",
+        "mal_formada-pytest",
+        "mal_formada-python",
         "mal_formada-xdist",
         "distinta-conftest",
-        "distinta-corredor",
+        "distinta-contrato",
+        "distinta-ini",
+        "distinta-pytest",
+        "distinta-python",
         "distinta-xdist",
     ],
 )
@@ -619,7 +679,10 @@ def test_n06_huellas(case, tmp_path, monkeypatch, capsys):
     parallel = json.loads((rehearsal / "measurement.json").read_text())
     name = {
         "conftest": "tests/conftest.py",
-        "corredor": "scripts/run_pytest_safe.py",
+        "contrato": "parallel_contract",
+        "ini": "pytest.ini",
+        "pytest": "pytest_version",
+        "python": "python_version",
         "xdist": "pytest_xdist_version",
     }[key]
     if form == "ausente":
@@ -630,7 +693,9 @@ def test_n06_huellas(case, tmp_path, monkeypatch, capsys):
     elif form == "mal_formada":
         data["huellas"][name] = parallel["huellas"][name] = "bad"
     else:
-        parallel["huellas"][name] = "9.9.9" if key == "xdist" else _hash(b"other")
+        parallel["huellas"][name] = (
+            "9.9.9" if name.endswith("_version") else _hash(b"other")
+        )
     serial.write_text(json.dumps(data))
     (rehearsal / "measurement.json").write_text(json.dumps(parallel))
     before = _snapshot(tmp_path)
@@ -638,7 +703,10 @@ def test_n06_huellas(case, tmp_path, monkeypatch, capsys):
     form, key = case.split("-")
     name = {
         "conftest": "tests/conftest.py",
-        "corredor": "scripts/run_pytest_safe.py",
+        "contrato": "parallel_contract",
+        "ini": "pytest.ini",
+        "pytest": "pytest_version",
+        "python": "python_version",
         "xdist": "pytest_xdist_version",
     }[key]
     expected = (
@@ -714,8 +782,11 @@ def test_n07_emite_y_lo_acepta_el_cargador(tmp_path, monkeypatch, capsys):
     assert output["parallel_lane"] == ["tests"], "n-07 lane"
     assert set(output["huellas"]) == {
         "tests/conftest.py",
-        "scripts/run_pytest_safe.py",
+        "pytest.ini",
+        "parallel_contract",
+        "pytest_version",
         "pytest_xdist_version",
+        "python_version",
         "lista_serie",
     }, "n-07 fingerprints"
     assert [item["id"] for item in output["ensayos"]] == ids, "n-07 trial ids"

@@ -54,6 +54,11 @@ from runtime.project_root import get_agent_dir, resolve_project_root  # noqa: E4
 from scripts.check_manager_role_for_suite import (  # noqa: E402
     evaluate_role_gate as _evaluate_role_gate,
 )
+from scripts.parallel_contract import (  # noqa: E402
+    decisive_fingerprint as _decisive_fingerprint,
+    noncanonical_command as _noncanonical_command,
+    worker_census as _worker_census,
+)
 
 # WOT-2026-079c: reutiliza la fuente canonica de superficies vivas del guard
 # para que el sello del runner comparta EL MISMO set que pre_handoff_guard.
@@ -67,6 +72,7 @@ from scripts.prefix_resolver import (  # noqa: E402
     LINK_REL,
     _git_env_without_repo_identity,
     _read_link,
+    child_test_env as _child_test_env,
 )
 
 # WOT-2026-370b: the planner is deliberately separate from this coordinator;
@@ -145,10 +151,18 @@ class ShardAcceptanceRegistry:
     processes: int | None = None
 
 
+_FINGERPRINT_FILES = ("tests/conftest.py", "pytest.ini")
+_FINGERPRINT_DISTRIBUTIONS = {
+    "pytest_version": "pytest",
+    "pytest_xdist_version": "pytest-xdist",
+}
+# WOT-2026-370r: "parallel_contract" replaces the digest of this whole file. A
+# registry written before it lacks four of these keys and is rejected.
 _TREE_FINGERPRINT_KEYS = (
-    "tests/conftest.py",
-    "scripts/run_pytest_safe.py",
-    "pytest_xdist_version",
+    *_FINGERPRINT_FILES,
+    "parallel_contract",
+    *_FINGERPRINT_DISTRIBUTIONS,
+    "python_version",
 )
 
 
@@ -296,17 +310,16 @@ def _validate_extended_acceptance_registry(payload: dict) -> tuple[bool, str]:  
     fingerprints = payload.get("huellas")
     if not isinstance(fingerprints, dict):
         return False, "huellas ausentes o invalidas"
-    for key in ("tests/conftest.py", "scripts/run_pytest_safe.py", "lista_serie"):
+    for key in (*_FINGERPRINT_FILES, "parallel_contract", "lista_serie"):
         value = fingerprints.get(key)
         if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
             return False, f"huella sha256 invalida: {key}"
     # Only the shape: the value is contrasted with pyproject.toml and with the
     # installed distribution by _validate_current_extended_fingerprints.
-    xdist_version = fingerprints.get("pytest_xdist_version")
-    if not isinstance(xdist_version, str) or not _EXACT_VERSION.fullmatch(
-        xdist_version
-    ):
-        return False, "huella pytest_xdist_version debe ser una version exacta"
+    for key in (*_FINGERPRINT_DISTRIBUTIONS, "python_version"):
+        version = fingerprints.get(key)
+        if not isinstance(version, str) or not _EXACT_VERSION.fullmatch(version):
+            return False, f"huella {key} debe ser una version exacta"
     measured = payload.get("medido_en")
     if not isinstance(measured, dict) or not isinstance(measured.get("sha"), str):
         return False, "medido_en debe declarar sha"
@@ -423,8 +436,8 @@ def _validate_current_extended_fingerprints(payload: dict) -> str | None:
     """Require extended acceptance fingerprints to match this repository.
 
     Before: ``payload`` has passed the structural extended-registry checks.
-    During: hashes the two guarded source files and the canonical serial lane,
-        and requires one same pytest-xdist version in ``pyproject.toml`` (exact
+    During: compares every tree fingerprint and the canonical serial lane, and
+        requires one same pytest-xdist version in ``pyproject.toml`` (exact
         pin), in the installed distribution and in the registry.
     After: returns ``None`` only when every fingerprint matches the current
         tree and dependency version.
@@ -433,14 +446,14 @@ def _validate_current_extended_fingerprints(payload: dict) -> str | None:
     if not isinstance(fingerprints, dict):
         return "huellas ausentes o invalidas"
     root = Path(PROJECT_ROOT).resolve()
-    for relative in ("tests/conftest.py", "scripts/run_pytest_safe.py"):
-        target = root / relative
-        try:
-            digest = hashlib.sha256(target.read_bytes()).hexdigest()
-        except OSError:
-            return f"fichero huellado ilegible: {relative}"
-        if digest != fingerprints.get(relative):
-            return f"huella divergente: {relative}"
+    current = _tree_fingerprints()
+    for key in _TREE_FINGERPRINT_KEYS:
+        if key == "pytest_xdist_version":
+            continue  # contrasted below with the pin as well
+        if current[key] is None:
+            return f"huella ilegible: {key}"
+        if current[key] != fingerprints.get(key):
+            return f"huella divergente: {key}"
 
     serial_files = payload.get("lista_serie")
     if not isinstance(serial_files, list) or not all(
@@ -457,26 +470,35 @@ def _validate_current_extended_fingerprints(payload: dict) -> str | None:
     return _validate_xdist_version(root, fingerprints.get("pytest_xdist_version"))
 
 
-def _tree_fingerprints() -> dict[str, str | None]:
-    """Return the guarded source and installed xdist fingerprints.
+def _tree_fingerprints(interpreter: str | None = None) -> dict[str, str | None]:
+    """Return what the acceptance of a parallel run depends on.
 
     Before: the current project root and its dependency environment are
         available, but one or more files or distributions may be absent.
-    During: hash each guarded file independently and read the installed xdist
-        version, degrading only the affected key to ``None``.
-    After: return all three canonical keys and never raise an exception.
+        ``interpreter`` is the one that will run pytest, when it is known.
+    During: hash each guarded file and the decisive code, and read the versions
+        of this process. They describe pytest only if it runs with this same
+        interpreter; otherwise they stay unknown. Only the affected key is lost.
+    After: return every canonical key and never raise an exception. ``None``
+        never matches a registry nor lets a trial be saved.
     """
     fingerprints: dict[str, str | None] = {key: None for key in _TREE_FINGERPRINT_KEYS}
-    root = Path(PROJECT_ROOT)
-    for relative in _TREE_FINGERPRINT_KEYS[:2]:
+    root = Path(PROJECT_ROOT).resolve()
+    for relative in _FINGERPRINT_FILES:
         with contextlib.suppress(Exception):
             fingerprints[relative] = hashlib.sha256(
                 (root / relative).read_bytes()
             ).hexdigest()
     with contextlib.suppress(Exception):
-        fingerprints["pytest_xdist_version"] = importlib.metadata.version(
-            "pytest-xdist"
-        )
+        fingerprints["parallel_contract"] = _decisive_fingerprint(root)
+    if interpreter is not None and _noncanonical_command(
+        [interpreter], [sys.executable]
+    ):
+        return fingerprints
+    fingerprints["python_version"] = ".".join(str(n) for n in sys.version_info[:3])
+    for key, distribution in _FINGERPRINT_DISTRIBUTIONS.items():
+        with contextlib.suppress(Exception):
+            fingerprints[key] = importlib.metadata.version(distribution)
     return fingerprints
 
 
@@ -3448,13 +3470,17 @@ def stream_pytest(  # noqa: C901
     _failed_re = re.compile(r"^FAILED\s+(\S+)")
     _error_re = re.compile(r"^ERROR\s+(\S+)")
 
-    # Ensure .agent is in PYTHONPATH for the subprocess
-    env = _git_env_without_repo_identity()
+    # WOT-2026-370r: a closed list of names. No credential of the machine
+    # reaches a test, and nothing nobody listed can alter a run.
+    env = _child_test_env()
     if env_overrides:
         env.update(env_overrides)
-    removed_pytest_control = [name for name in _PYTEST_CONTROL_ENV if name in env]
+    # The list already leaves them out; an override could still bring them back.
+    removed_pytest_control = [
+        name for name in _PYTEST_CONTROL_ENV if name in env or name in os.environ
+    ]
     for name in removed_pytest_control:
-        env.pop(name)
+        env.pop(name, None)
     if removed_pytest_control:
         print(
             "[pytest-safe] removed pytest control variables: "
@@ -6410,16 +6436,21 @@ def _open_parallel_isolation() -> _ParallelIsolation:
     )
 
 
-def _collect_parallel_evidence(isolation: _ParallelIsolation) -> dict[str, object]:
+def _collect_parallel_evidence(
+    isolation: _ParallelIsolation, tests: Iterable[str]
+) -> dict[str, object]:
     """Collect and persist all shared parallel isolation evidence.
 
     Before: the child has finished and its state reports are in the private
-        evidence directory.
+        evidence directory. ``tests`` are the ids with a result.
     During: combine process leaks, sandbox mismatches, canonical writes, xdist
-        inheritance attempts, and sys.path restoration reports.
-    After: write the two evidence JSON files and return the four summary fields.
+        inheritance attempts, sys.path restoration reports, and the count of
+        who ran each test: evidence nobody delivered is a leak nobody saw.
+    After: write the two evidence JSON files and return the summary fields.
     """
+    census, census_leaks = _worker_census(isolation.directory, PARALLEL_WORKERS, tests)
     leaks = [
+        *census_leaks,
         *_rehearsal_leaks(isolation.directory),
         *_rehearsal_sandbox_mismatches(isolation.directory, isolation.sandbox_root),
         *_canonical_runtime_writes(isolation.canonical_before),
@@ -6436,10 +6467,33 @@ def _collect_parallel_evidence(isolation: _ParallelIsolation) -> dict[str, objec
     )
     return {
         "leaks": leaks,
+        "workers_observed": census,
         "xdist_inherit_attempts": inherit_attempts,
         "sys_path_restored_total": len(restored),
         "sys_path_restored": restored,
     }
+
+
+def _canonical_parallel_command(command: list[str]) -> tuple[list[str], Path]:
+    """Rebuild the only order that may run in parallel as the whole suite.
+
+    Before: ``command`` is the order the caller wants to launch.
+    During: take nothing from it but its private ``--basetemp``.
+    After: return the expected order and that directory; without exactly one
+        directory, an empty order, which matches nothing.
+    """
+    declared = [a for a in command if a.startswith("--basetemp=")]
+    if len(declared) != 1:
+        return [], Path()
+    run_dir = Path(declared[0].split("=", 1)[1])
+    expected, _runner = select_test_runner(
+        sys.executable,
+        normalize_pytest_args([], "all"),
+        ["-n", str(PARALLEL_WORKERS), "--dist", "loadfile"],
+        run_dir,
+        _probe=True,
+    )
+    return expected, run_dir
 
 
 def _stream_canonical_parallel(
@@ -6449,11 +6503,19 @@ def _stream_canonical_parallel(
 
     Before: ``command`` is the selected pytest command and ``summary`` already
         identifies the canonical parallel run.
-    During: stream to private evidence, publish evidence before canonical log
-        copying, and fail closed on detected leaks.
+    During: refuse any order but the canonical one; stream to private evidence,
+        publish evidence before canonical log copying, and fail closed on
+        detected leaks. ``parallel_result`` keeps what this code saw, so that the
+        seal can be contrasted with it (``parallel_contract.seal_problem``).
     After: return the same four-tuple as :func:`stream_pytest`; remove the
         sandbox after copying the fresh log and retain the evidence directory.
     """
+    expected, run_dir = _canonical_parallel_command(command)
+    problem = _noncanonical_command(command, expected)
+    if problem:
+        print(f"[pytest-safe] BLOQUEADO: {problem}", file=sys.stderr)
+        summary["leaks"] = [{"kind": "noncanonical_command", "detail": problem}]
+        return 1, [], [], False
     isolation = _open_parallel_isolation()
     private_log = isolation.directory / "pytest.log"
     result: tuple[int, list[str], list[str], bool] | None = None
@@ -6464,7 +6526,10 @@ def _stream_canonical_parallel(
             env_overrides=isolation.env_overrides,
             terminate_tree=True,
         )
-        evidence = _collect_parallel_evidence(isolation)
+        _xml, _nodes, statuses = _sanitized_junit_payload(
+            run_dir / "junit.xml", Path(PROJECT_ROOT)
+        )
+        evidence = _collect_parallel_evidence(isolation, statuses)
         summary.update(evidence)
         summary["parallel_evidence_dir"] = str(isolation.directory)
         if evidence["leaks"]:
@@ -6474,6 +6539,12 @@ def _stream_canonical_parallel(
             )
             if result[0] == 0:
                 result = (1, result[1], result[2], result[3])
+        summary["parallel_result"] = {
+            "exit_code": result[0],
+            "tests": len(statuses),
+            "passed": sum(state == "passed" for state in statuses.values()),
+            "workers": evidence["workers_observed"],
+        }
         return result
     finally:
         try:
@@ -6674,6 +6745,22 @@ def _rehearsal_leaks(directory: Path) -> list[dict[str, object]]:  # noqa: C901
 PARALLEL_WORKERS = 8
 
 
+def _tree_state() -> tuple[str, str] | None:
+    """Read HEAD and the pending changes of the measured tree.
+
+    Before: the project root is a git checkout. During: the same reading that the
+        serial seal does, without the live collaboration files.
+    After: return ``(head, status)``, or ``None`` when git cannot answer.
+    """
+    try:
+        state = _invariant_capture_state(
+            Path(PROJECT_ROOT).resolve(), ignore_paths=frozenset(_LIVE_SURFACES_REL)
+        )
+    except Exception:
+        return None
+    return state.head, state.status.strip()
+
+
 def _run_parallel_rehearsal(args) -> int:
     """Run the parallel loadfile rehearsal without canonical side effects.
 
@@ -6685,7 +6772,6 @@ def _run_parallel_rehearsal(args) -> int:
     After: return pytest's result code (or a fail-closed diagnostic code). Any
         file written under the canonical ``pytest-safe`` meanwhile is a leak.
     """
-    fingerprints = _tree_fingerprints()
     if args.level != "all":
         print("--parallel-rehearsal requiere --level all", file=sys.stderr)
         return 2
@@ -6708,6 +6794,8 @@ def _run_parallel_rehearsal(args) -> int:
         return lock_exit
 
     interpreter = resolve_test_interpreter()
+    fingerprints = _tree_fingerprints(interpreter)
+    tree_before = _tree_state()
     pytest_args = normalize_pytest_args([], "all")
     command: list[str] = []
     isolation = _open_parallel_isolation()
@@ -6752,8 +6840,9 @@ def _run_parallel_rehearsal(args) -> int:
         )
         if safe_xml is not None:
             (directory / "junit-sanitized.xml").write_bytes(safe_xml)
-        evidence = _collect_parallel_evidence(isolation)
+        evidence = _collect_parallel_evidence(isolation, statuses)
         leaks = evidence["leaks"]
+        tree_after = _tree_state()
         inherit_attempts = evidence["xdist_inherit_attempts"]
         measurement = {
             "tested_commit_sha": collection["head_sha"],
@@ -6777,6 +6866,11 @@ def _run_parallel_rehearsal(args) -> int:
             or sorted(node for node, state in statuses.items() if state == "error"),
             "xdist": _xdist_measurement_from_command(command),
             "leaks": leaks,
+            "workers_observed": evidence["workers_observed"],
+            # None: it could not be read. Only False says the commit was measured.
+            "stamp_tree_dirty": None
+            if tree_before is None or tree_after is None
+            else tree_before != tree_after or bool(tree_after[1]),
             "xdist_inherit_attempts": inherit_attempts,
             "sys_path_restored_total": evidence["sys_path_restored_total"],
             "sys_path_restored": evidence["sys_path_restored"],
@@ -7445,7 +7539,7 @@ def main() -> int:  # noqa: C901
         # WOT-2026-011e: xdist request/enablement metadata so review can see
         # whether parallelization ran, with how many workers, or why it fell back.
         "xdist": xdist_meta,
-        "huellas": _tree_fingerprints(),
+        "huellas": _tree_fingerprints(_chosen_interpreter),
         "command": command,
         "cleanup_before": cleanup,
         "run_id": uuid.uuid4().hex,

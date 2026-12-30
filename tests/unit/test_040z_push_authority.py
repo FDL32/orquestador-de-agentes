@@ -236,6 +236,8 @@ def test_test_branch_gate_realistic_fresh_seal_and_clean_gitleaks(
         "tested_commit_sha": sha,
         "level": "all",
         "args_mode": "default_discovery",
+        "stamp_scope": "revalidated_at_window_close",
+        "stamp_tree_dirty": False,
         "started_at": started_at,
         "finished_at": finished_at,
     }

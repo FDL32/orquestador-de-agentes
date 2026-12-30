@@ -58,7 +58,12 @@ _COMMON_KEYS = (
     "tested_commit_sha",
     "xdist",
 )
-_PARALLEL_KEYS = ("leaks", "sys_path_restored_total")
+_PARALLEL_KEYS = (
+    "leaks",
+    "stamp_tree_dirty",
+    "sys_path_restored_total",
+    "workers_observed",
+)
 
 
 def serializar(objeto) -> bytes:
@@ -188,6 +193,11 @@ def _leak_reasons(ensayo) -> list[str]:
         out.append("paralelo.leaks: informe no vacio o ausente")
     if type(parallel.get("sys_path_restored_total")) is not int:
         out.append("paralelo.sys_path_restored_total: no es entero")
+    if parallel.get("stamp_tree_dirty") is not False:
+        out.append("paralelo.stamp_tree_dirty: arbol sucio o ausente")
+    census = parallel.get("workers_observed")
+    if not isinstance(census, Mapping) or len(census) != runner.PARALLEL_WORKERS:
+        out.append("paralelo.workers_observed: no son los procesos pedidos")
     return out
 
 
@@ -207,7 +217,7 @@ def _fingerprint_reasons(ensayo) -> list[str]:
             return False
         return (
             re.fullmatch(r"\d+(?:\.\d+)+", value) is not None
-            if key == "pytest_xdist_version"
+            if key.endswith("_version")
             else _SHA.fullmatch(value) is not None
         )
 

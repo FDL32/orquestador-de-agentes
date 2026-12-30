@@ -2635,6 +2635,15 @@ class TestPreExistingSuiteRed:
 _LEAK_NODE_ID = "tests/foo/test_bar.py::TestFoo::test_one"
 _LEAK = {"report": "state-gw0.json", "nodeid": _LEAK_NODE_ID, "kind": "env"}
 _XDIST_PARALLEL = {"requested": True, "enabled": True, "workers": 8, "dist": "loadfile"}
+# WOT-2026-370r: what the run itself saw, next to what the seal says.
+_PARALLEL_RESULT = {
+    "passed": 8,
+    "parallel_result": {
+        "exit_code": 0,
+        "passed": 8,
+        "workers": {f"gw{number}": 1 for number in range(8)},
+    },
+}
 _XDIST_SERIAL = {
     "requested": False,
     "enabled": False,
@@ -2732,7 +2741,7 @@ class TestParallelLeaksRejected:
     @pytest.mark.parametrize(
         "fields",
         [
-            {"xdist": _XDIST_PARALLEL, "leaks": []},
+            {"xdist": _XDIST_PARALLEL, "leaks": [], **_PARALLEL_RESULT},
             {"xdist": _XDIST_SERIAL},
             {"xdist": None},
             {},
@@ -2747,6 +2756,19 @@ class TestParallelLeaksRejected:
 
         assert ok is True, f"i-04: {diag}"
         assert diag["reason"] == reason, f"i-04: {diag}"
+
+    @pytest.mark.parametrize(
+        "change", [{"passed": 9}, {"parallel_result": None}], ids=["more", "absent"]
+    )
+    def test_370r_a_parallel_seal_that_says_more_than_its_run_blocks(
+        self, tmp_path: Path, change: dict
+    ) -> None:
+        """Without leaks, the seal still has to agree with its own evidence."""
+        fields = {"xdist": _XDIST_PARALLEL, "leaks": [], **_PARALLEL_RESULT, **change}
+        ok, diag = self._run(tmp_path, exit_code=0, **fields)
+
+        assert ok is False, diag
+        assert diag["reason"] == "parallel_result_mismatch", diag
 
     @pytest.mark.parametrize("fields", [{"level": "unit"}, {"args_mode": "explicit"}])
     def test_partial_parallel_run_keeps_its_own_reason(

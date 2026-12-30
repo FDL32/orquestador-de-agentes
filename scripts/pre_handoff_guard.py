@@ -827,16 +827,26 @@ def _parallel_leaks_block(data: dict, base_diag: dict) -> dict | None:
     Before: data is the parsed last-run.json payload; base_diag carries the
             shared canonical_suite_required/last_run_json/remediation fields.
     During: reads `leaks`, which only the canonical parallel run writes. An
-            empty list is acceptable and any other value blocks. When the field
-            is missing, only a canonical parallel run blocks: serial runs and
-            older artifacts never had it.
+            empty list is acceptable if the seal agrees with the result its own
+            evidence recorded (WOT-2026-370r); any other value blocks. When the
+            field is missing, only a canonical parallel run blocks: serial runs
+            and older artifacts never had it.
     After: returns None when the run is acceptable, or a block diag with
-           reason="parallel_leaks" or "parallel_leaks_unknown".
+           reason="parallel_leaks", "parallel_leaks_unknown" or
+           "parallel_result_mismatch".
     """
     leaks = data.get("leaks")
-    if isinstance(leaks, list):
-        if not leaks:
+    if isinstance(leaks, list) and not leaks:
+        root = Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from scripts.parallel_contract import seal_problem
+
+        problem = seal_problem(data)
+        if problem is None:
             return None
+        reason, detail = "parallel_result_mismatch", problem
+    elif isinstance(leaks, list):
         reason = "parallel_leaks"
         detail = f"{len(leaks)} leak(s) between tests in a parallel run"
     elif "leaks" in data:

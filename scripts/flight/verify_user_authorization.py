@@ -2733,6 +2733,10 @@ def _verify_suite_seal(  # noqa: C901
                 ("tested_commit_sha", expected_sha),
                 ("level", "all"),
                 ("args_mode", "default_discovery"),
+                # WOT-2026-370r: the seal names a commit; a dirty tree, or a
+                # window nobody revalidated, was not that commit.
+                ("stamp_scope", "revalidated_at_window_close"),
+                ("stamp_tree_dirty", False),
             )
         ):
             return False, "suite-not-fresh-green"

@@ -1282,6 +1282,12 @@ def _ps13_measurement_errors(measurement: dict[str, Any]) -> list[str]:  # noqa:
         errors.append("leaks no es una lista")
     elif leaks:
         errors.append(f"leaks no vacias: {leaks!r}")
+    if measurement.get("stamp_tree_dirty") is not False:
+        errors.append("el ensayo no dice que el arbol estuviera limpio")
+    census, xdist = measurement.get("workers_observed"), measurement.get("xdist")
+    asked = xdist.get("workers") if isinstance(xdist, dict) else None
+    if not isinstance(census, dict) or not census or len(census) != asked:
+        errors.append(f"procesos contados={census!r}, pedidos={asked!r}")
     for field in ("failed_test_ids", "error_test_ids"):
         value = measurement.get(field)
         if not isinstance(value, list) or any(
@@ -1433,7 +1439,7 @@ def _ps13_collect(root: Path, motor_root: Path) -> tuple[int, str, list[str]]:
             "-q",
             *pytest_args,
         ]
-        env = os.environ.copy()
+        env = runner._child_test_env()
         for name in list(env):
             if name == "AGENT_PROJECT_ROOT" or name.startswith("PYTEST_"):
                 env.pop(name, None)

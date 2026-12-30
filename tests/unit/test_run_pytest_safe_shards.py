@@ -465,9 +465,12 @@ def test_extended_acceptance_registry_requires_three_hashed_rehearsals() -> None
         lista_serie=[],
         huellas={
             "tests/conftest.py": "a" * 64,
-            "scripts/run_pytest_safe.py": "b" * 64,
+            "pytest.ini": "d" * 64,
+            "parallel_contract": "b" * 64,
             "lista_serie": "c" * 64,
+            "pytest_version": "9.0.2",
             "pytest_xdist_version": "3.8.0",
+            "python_version": "3.12.10",
         },
         medido_en={"sha": "d3dd4e417913", "fecha": "2026-12-22"},
         ensayos=[
@@ -493,6 +496,27 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _digest(relative: str) -> str:
+    return _sha256(relative.encode())
+
+
+# Every guarded file of the toy repository holds its own name.
+_FINGERPRINTED_FILES = ("tests/conftest.py", "pytest.ini", "scripts/run_pytest_safe.py")
+_TOY_FINGERPRINTS = {
+    "tests/conftest.py": _digest("tests/conftest.py"),
+    "pytest.ini": _digest("pytest.ini"),
+    "parallel_contract": _digest("scripts/run_pytest_safe.py"),
+    "pytest_version": importlib.metadata.version("pytest"),
+    "pytest_xdist_version": _XDIST_VERSION,
+    "python_version": ".".join(str(part) for part in sys.version_info[:3]),
+}
+
+
+def _toy_decisive_fingerprint(root: Path) -> str:
+    """The toy runner is one line; the real reading is in test_parallel_contract."""
+    return _sha256((root / "scripts/run_pytest_safe.py").read_bytes())
+
+
 def _trial_measurement(sha: str, *, parallel: bool) -> dict[str, object]:
     nodeids = ["tests/test_x.py::test_x"]
     return {
@@ -504,11 +528,7 @@ def _trial_measurement(sha: str, *, parallel: bool) -> dict[str, object]:
         "skipped": 0,
         "failed_count": 0,
         "errors": 0,
-        "huellas": {
-            "tests/conftest.py": _sha256(b"tests/conftest.py"),
-            "scripts/run_pytest_safe.py": _sha256(b"scripts/run_pytest_safe.py"),
-            "pytest_xdist_version": _XDIST_VERSION,
-        },
+        "huellas": dict(_TOY_FINGERPRINTS),
         "collection_hash": rps.collection_hash(nodeids),
         "nodeids": nodeids,
         "statuses": {nodeids[0]: "passed"},
@@ -529,20 +549,15 @@ class _ExtendedAcceptance:
         self.repo = base / "repo"
         self.path = base / "acceptance" / "registry.json"
         self.path.parent.mkdir()
-        for name in ("tests/conftest.py", "scripts/run_pytest_safe.py"):
-            (self.repo / name).parent.mkdir(parents=True)
+        for name in _FINGERPRINTED_FILES:
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / name).write_bytes(name.encode())
         self.pin(f"=={_XDIST_VERSION}")
         self.payload = _acceptance_registry(
             modo="loadfile",
             procesos=4,
             lista_serie=[],
-            huellas={
-                "tests/conftest.py": _sha256(b"tests/conftest.py"),
-                "scripts/run_pytest_safe.py": _sha256(b"scripts/run_pytest_safe.py"),
-                "lista_serie": _sha256(b"[]"),
-                "pytest_xdist_version": _XDIST_VERSION,
-            },
+            huellas={**_TOY_FINGERPRINTS, "lista_serie": _sha256(b"[]")},
             medido_en={"sha": "sha-3", "fecha": "2026-12-22"},
             ensayos=[{"id": f"e{n}", "ruta": f"e{n}.json"} for n in (1, 2, 3)],
         )
@@ -581,6 +596,7 @@ class _ExtendedAcceptance:
 def extended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _ExtendedAcceptance:
     acceptance = _ExtendedAcceptance(tmp_path)
     monkeypatch.setattr(rps, "PROJECT_ROOT", acceptance.repo)
+    monkeypatch.setattr(rps, "_decisive_fingerprint", _toy_decisive_fingerprint)
     return acceptance
 
 
@@ -606,19 +622,29 @@ if state:
     if mode == "foreign-root":
         runtime_root = os.environ["HIJO_FOREIGN_ROOT"]
     leak = {"kind": "synthetic_leak"} if mode == "test-leak" else None
+    ids = [
+        f"tests/test_child.py::test_child_{index}"
+        for index in range(int(os.environ.get("HIJO_CASOS", "4")))
+    ]
     payload = {
         "process_role": "controller",
-        "tests": [{"nodeid": "tests/test_child.py::test_child", "leaks": [leak] if leak else []}],
+        "tests": [{"nodeid": ids[0], "leaks": [leak] if leak else []}],
         "runtime_root": str(Path(runtime_root) / "sandbox" / "test_runtime"),
         "xdist_inherit_attempts": [],
         "sys_path_restored": [],
     }
     (state_path.parent / "state-controller-1.json").write_text(json.dumps(payload), encoding="utf-8")
-    if mode != "missing-worker":
+    for number in range(4):
+        if mode == "missing-worker" or (mode == "lost-worker" and number == 3):
+            continue
         worker = dict(payload)
         worker["process_role"] = "worker"
-        worker["sys_path_restored"] = [{"nodeid": "tests/test_child.py::test_child"}]
-        (state_path.parent / "state-gw0-1.json").write_text(json.dumps(worker), encoding="utf-8")
+        worker["worker_id"] = f"gw{number}"
+        worker["tests"] = [{"nodeid": node, "leaks": []} for node in ids[number::4]]
+        if number == 0:
+            worker["tests"][0]["leaks"] = [leak] if leak else []
+            worker["sys_path_restored"] = [{"nodeid": ids[0]}]
+        (state_path.parent / f"state-gw{number}-1.json").write_text(json.dumps(worker), encoding="utf-8")
     if mode == "new-runtime":
         Path(os.environ["HIJO_CANONICAL_RUNTIME"], "child-new.json").write_text("new", encoding="utf-8")
     elif mode == "rewrite-last-run":
@@ -632,21 +658,21 @@ if junit:
     report.parent.mkdir(parents=True, exist_ok=True)
     root = ElementTree.Element("testsuites")
     suite = ElementTree.SubElement(root, "testsuite")
-    cases = int(os.environ.get("HIJO_CASOS", "1"))
+    cases = int(os.environ.get("HIJO_CASOS", "4"))
     for index in range(cases):
         testcase = ElementTree.SubElement(
             suite,
             "testcase",
-            {"classname": "tests/test_child.py", "name": f"test_child_{index}"},
+            {"classname": "tests.test_child", "name": f"test_child_{index}"},
         )
         if result == "red":
             ElementTree.SubElement(testcase, "failure", {"message": "synthetic"})
     ElementTree.ElementTree(root).write(report, encoding="utf-8", xml_declaration=True)
 if result == "red":
     print("FAILED tests/test_child.py::test_child")
-    print(f"{os.environ.get('HIJO_CASOS', '1')} failed in 0.10s")
+    print(f"{os.environ.get('HIJO_CASOS', '4')} failed in 0.10s")
     raise SystemExit(1)
-print(f"{os.environ.get('HIJO_CASOS', '1')} passed in 0.10s")
+print(f"{os.environ.get('HIJO_CASOS', '4')} passed in 0.10s")
 """
 
 
@@ -732,6 +758,7 @@ class _CanonicalMainHarness:
         monkeypatch.setenv("HIJO_LAST_LOG", str(self.runtime / "last-run.log"))
         monkeypatch.setenv("HIJO_FOREIGN_ROOT", str(base / "foreign-root"))
         monkeypatch.setattr(rps, "PROJECT_ROOT", self.repo)
+        monkeypatch.setattr(rps, "PARALLEL_WORKERS", 4)
         monkeypatch.setattr(rps, "_PROJECT_ROOT", self.repo)
         monkeypatch.setattr(rps, "_AGENT_DIR", self.repo / ".agent")
         monkeypatch.setattr(rps, "_delivery_repo_root", lambda: self.repo)
@@ -808,16 +835,15 @@ class _CanonicalMainHarness:
             run_dir: Path,
             **kwargs,
         ) -> tuple[list[str], str]:
+            # The parallel route rebuilds the order it is about to run.
+            rebuilt = "_probe" in kwargs
+            kwargs.setdefault("_probe", self.probe_pytest)
             order, runner = real_select(
-                interpreter,
-                pytest_args,
-                xdist_flags,
-                run_dir,
-                _probe=self.probe_pytest,
-                **kwargs,
+                interpreter, pytest_args, xdist_flags, run_dir, **kwargs
             )
-            self.orders.append(order)
-            self.run_dirs.append(run_dir)
+            if not rebuilt:
+                self.orders.append(order)
+                self.run_dirs.append(run_dir)
             return [sys.executable, str(self.child), *order[3:]], runner
 
         monkeypatch.setattr(rps, "select_test_runner", select)
@@ -827,6 +853,9 @@ class _CanonicalMainHarness:
             self.launches += 1
             self.commands.append(list(command))
             self.kwargs.append(dict(kwargs))
+            # The names of this synthetic child are not in the closed list.
+            own = {k: v for k, v in os.environ.items() if k.startswith("HIJO_")}
+            kwargs["env_overrides"] = {**own, **(kwargs.get("env_overrides") or {})}
             return real_stream(command, **kwargs)
 
         monkeypatch.setattr(rps, "stream_pytest", stream)
@@ -841,7 +870,7 @@ class _CanonicalMainHarness:
         probe_pytest: bool | None = True,
         preflight_current: bool = True,
         gate_blocked: bool = False,
-        cases: int = 1,
+        cases: int = 4,
     ) -> dict[str, object]:
         """Run ``main`` and return the persisted evidence."""
         self.probe_pytest = probe_pytest
@@ -970,6 +999,12 @@ def test_m02_main_parallel_publishes_isolation_and_history(
     ), "m-02 tested commit sha"
     assert summary["stamp_scope"] == "revalidated_at_window_close", "m-02 stamp scope"
     assert summary["stamp_tree_dirty"] is False, "m-02 clean tree stamp"
+    assert summary.get("parallel_result") == {
+        "exit_code": 0,
+        "tests": 4,
+        "passed": 4,
+        "workers": {f"gw{number}": 1 for number in range(4)},
+    }, "the seal carries what the run itself saw (370r)"
     assert "audit_window_invalidated" not in summary, "m-02 audit window remains valid"
     assert summary["xdist"]["enabled"] is True, "m-02 summary xdist"
     assert result["history"][-1]["xdist"]["enabled"] is True, "m-02 history xdist"
@@ -977,7 +1012,7 @@ def test_m02_main_parallel_publishes_isolation_and_history(
         "m-02 history distribution"
     )
     assert (
-        "1 passed"
+        "4 passed"
         in (
             extended.repo / ".agent" / "runtime" / "pytest-safe" / "last-run.log"
         ).read_text()
@@ -1135,6 +1170,7 @@ def test_m04_main_parallel_publishes_clean_worker_evidence(
             {"kind": "canonical_runtime_write", "path": "last-run.log"},
         ),
         ("missing-worker", {"kind": "missing_state_report"}),
+        ("lost-worker", {"kind": "workers_missing", "examples": ["gw3"]}),
     ],
     ids=[
         "test-leak",
@@ -1143,6 +1179,7 @@ def test_m04_main_parallel_publishes_clean_worker_evidence(
         "rewrite-last-run",
         "rewrite-last-log",
         "missing-worker",
+        "lost-worker",
     ],
 )
 def test_m04_main_rejects_each_real_leak_kind(
@@ -1444,8 +1481,8 @@ def test_m06_main_persists_tree_fingerprints_in_series_and_parallel(
         "m-06 missing conftest is null"
     )
     assert (
-        missing["summary"]["huellas"]["scripts/run_pytest_safe.py"]
-        == expected["scripts/run_pytest_safe.py"]
+        missing["summary"]["huellas"]["parallel_contract"]
+        == expected["parallel_contract"]
     ), "m-06 runner fingerprint remains available"
 
 
@@ -1767,11 +1804,23 @@ def test_m07_trial_fingerprint_none_is_not_accepted(
         ),
         (
             lambda x: (x.repo / "scripts/run_pytest_safe.py").write_bytes(b"changed"),
-            "huella divergente: scripts/run_pytest_safe.py",
+            "huella divergente: parallel_contract",
         ),
         (
             lambda x: (x.repo / "tests/conftest.py").unlink(),
-            "fichero huellado ilegible: tests/conftest.py",
+            "huella ilegible: tests/conftest.py",
+        ),
+        (
+            lambda x: (x.repo / "pytest.ini").write_bytes(b"changed"),
+            "huella divergente: pytest.ini",
+        ),
+        (
+            lambda x: x.payload["huellas"].update(pytest_version="0.0.1"),
+            "huella divergente: pytest_version",
+        ),
+        (
+            lambda x: x.payload["huellas"].update(python_version="3.0.1"),
+            "huella divergente: python_version",
         ),
         (
             lambda x: x.payload["huellas"].update(lista_serie="c" * 64),
@@ -1891,7 +1940,12 @@ def test_xdist_range_is_rejected_even_if_the_installed_version_matches(
 def test_xdist_pin_must_exist_and_match_the_installation(
     extended: _ExtendedAcceptance, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(rps.importlib.metadata, "version", lambda _name: "0.0.1")
+    real = importlib.metadata.version
+    monkeypatch.setattr(
+        rps.importlib.metadata,
+        "version",
+        lambda name: "0.0.1" if name == "pytest-xdist" else real(name),
+    )
     assert "pytest-xdist instalado 0.0.1 difiere" in extended.verdict()
 
     extended.pin("-other==1.0")  # another distribution, not pytest-xdist

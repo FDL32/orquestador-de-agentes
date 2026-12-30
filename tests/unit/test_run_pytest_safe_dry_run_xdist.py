@@ -61,6 +61,7 @@ def _patch_rehearsal(
     # A serial session redirects TEMP into its in-repository sandbox.
     monkeypatch.setenv("TEMP", str(REAL_SYSTEM_TEMP))
     monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "PARALLEL_WORKERS", 1)  # the only one that reports
     monkeypatch.setattr(runner, "_wait_for_rehearsal_admission", lambda _wait: None)
     monkeypatch.setattr(runner, "resolve_test_interpreter", lambda: "python-test")
     monkeypatch.setattr(
@@ -95,7 +96,6 @@ def _patch_rehearsal(
         assert basetemp not in log_path.parents
         log_path.write_text("1 passed in 0.1s\n", encoding="utf-8")
         evidence = {
-            "tests": [],
             "runtime_root": str(sandbox_roots[0] / "sandbox" / "test_runtime"),
         }
         attempt = {"nodeid": "tests/test_x.py::test_x", "variables": ["PYTEST_XDIST_"]}
@@ -105,6 +105,8 @@ def _patch_rehearsal(
                     {
                         **evidence,
                         "process_role": role,
+                        "worker_id": "gw0" if attempts else "controller",
+                        "tests": [{"nodeid": attempt["nodeid"]}] if attempts else [],
                         "xdist_inherit_attempts": attempts,
                         "sys_path_restored": [{"nodeid": "tests/test_x.py::test_x"}]
                         if attempts
@@ -153,12 +155,14 @@ def test_rehearsal_persists_only_private_artifacts(monkeypatch, tmp_path: Path) 
     assert measurement["xdist"] == {
         "requested": True,
         "requested_value": str(runner.PARALLEL_WORKERS),
-        "enabled": True,
+        "enabled": False,  # one process is not a parallel run
         "workers": runner.PARALLEL_WORKERS,
         "dist": "loadfile",
     }
     assert measurement["nodeids"] == ["tests/test_x.py::test_x"]
     assert measurement["leaks"] == []
+    assert measurement["workers_observed"] == {"gw0": 1}
+    assert measurement["stamp_tree_dirty"] is None, "without git nobody knows"
     # A cut inheritance is exposed as attributed evidence, not as a leak.
     attempts = json.loads(
         (rehearsal_runs[0] / "intentos-herencia-xdist.json").read_text("utf-8")
@@ -180,16 +184,64 @@ def test_rehearsal_persists_only_private_artifacts(monkeypatch, tmp_path: Path) 
     assert not sandbox_roots[0].exists()
 
 
+@pytest.mark.parametrize(
+    ("before", "during", "dirty"),
+    [(None, None, False), ("x", None, True), (None, "x", True), ("x", "", True)],
+    ids=["clean", "dirty", "touched_meanwhile", "cleaned_meanwhile"],
+)
+def test_370r_the_measurement_says_if_the_tree_was_the_commit(
+    monkeypatch, tmp_path: Path, before: str | None, during: str | None, dirty: bool
+) -> None:
+    """Before: a real repository, clean or not. During: rehearse, and change it or
+    not in the middle. After: only a tree that was clean all the time is clean.
+    """
+    code = tmp_path / "code.py"
+
+    def write(text: str | None) -> None:
+        if text is not None:
+            code.write_text(text, encoding="utf-8")
+
+    runtime, _roots = _patch_rehearsal(monkeypatch, tmp_path, lambda _r: write(during))
+    write("")
+    (tmp_path / ".gitignore").write_text(".agent/\n", encoding="utf-8")
+    for order in (
+        ["init", "-q"],
+        ["config", "core.autocrlf", "false"],
+        ["add", "-A"],
+        [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "t",
+        ],
+    ):
+        subprocess.run(["git", *order], cwd=tmp_path, check=True, capture_output=True)
+    write(before)
+    assert runner._run_parallel_rehearsal(_args()) == 0
+    (run,) = (runtime.parent / "pytest-rehearsal").iterdir()
+    measurement = json.loads((run / "measurement.json").read_text("utf-8"))
+    assert measurement["stamp_tree_dirty"] is dirty
+
+
 @pytest.mark.parametrize("present", [False, True], ids=["missing", "present"])
 def test_rehearsal_measurement_records_huellas(
     monkeypatch, tmp_path: Path, present: bool
 ) -> None:
     """m-06: normal rehearsal evidence always carries the source fingerprints."""
+    runner_name = "scripts/run_pytest_safe.py"
     if present:
         (tmp_path / "tests").mkdir()
         (tmp_path / "scripts").mkdir()
         (tmp_path / "tests" / "conftest.py").write_bytes(b"conftest")
         (tmp_path / "scripts" / "run_pytest_safe.py").write_bytes(b"runner")
+        monkeypatch.setattr(
+            runner,
+            "_decisive_fingerprint",
+            lambda root: hashlib.sha256((root / runner_name).read_bytes()).hexdigest(),
+        )
     runtime, _roots = _patch_rehearsal(monkeypatch, tmp_path)
     assert runner._run_parallel_rehearsal(_args()) == 0, "m-06 rehearsal succeeds"
     (run,) = (runtime.parent / "pytest-rehearsal").iterdir()
@@ -201,7 +253,7 @@ def test_rehearsal_measurement_records_huellas(
         assert measurement["huellas"]["tests/conftest.py"] is None, (
             "m-06 missing conftest fingerprint"
         )
-        assert measurement["huellas"]["scripts/run_pytest_safe.py"] is None, (
+        assert measurement["huellas"]["parallel_contract"] is None, (
             "m-06 missing runner fingerprint"
         )
     else:
@@ -210,7 +262,7 @@ def test_rehearsal_measurement_records_huellas(
             == hashlib.sha256(b"conftest").hexdigest()
         ), "m-06 rehearsal conftest fingerprint"
         assert (
-            measurement["huellas"]["scripts/run_pytest_safe.py"]
+            measurement["huellas"]["parallel_contract"]
             == hashlib.sha256(b"runner").hexdigest()
         ), "m-06 rehearsal runner fingerprint"
 
