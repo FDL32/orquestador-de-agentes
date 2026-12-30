@@ -690,7 +690,7 @@ def _ensure_utf8_stdout() -> None:
     """Ensure stdout uses UTF-8 encoding to avoid UnicodeEncodeError."""
     try:
         if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8")
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (OSError, AttributeError):
         pass
 

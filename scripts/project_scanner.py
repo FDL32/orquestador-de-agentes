@@ -31,8 +31,8 @@ from typing import Any
 # Fix encoding issues on Windows
 if sys.platform == "win32":
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, UnicodeEncodeError):
         # Reconfigure may fail when stdout is redirected or not a text stream
         pass

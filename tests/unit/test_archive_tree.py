@@ -1371,11 +1371,13 @@ def test_real_process_cwd_guard(tmp_path: Path, lista_real: None) -> None:
     reason="Requires COMSPEC cmd.exe and live Windows command-line inspection.",
 )
 def test_real_shell_and_claude_commandline_guard(
-    tmp_path: Path, lista_real: None
+    tmp_path: Path, lista_real: None, capfd: pytest.CaptureFixture[str]
 ) -> None:
     """Before: real cmd and a copied claude.exe reference a clone.
     During: inspect both live command lines while each process is alive.
-    After: both PIDs are detected and always terminated in the cleanup block.
+    After: both PIDs are detected and always terminated in the cleanup block, and
+    neither child writes to the inherited output: the copied cmd.exe lacks its
+    message file and emits a byte that is not UTF-8.
     """
     if sys.platform != "win32":
         pytest.fail("Windows real-process contract is required")
@@ -1387,11 +1389,13 @@ def test_real_shell_and_claude_commandline_guard(
     command = f"echo {clone} & set /p x="
     children = [
         subprocess.Popen(
-            [str(command_shell), "/c", command], cwd=clone, stdin=subprocess.PIPE
-        ),
-        subprocess.Popen(
-            [str(claude), "/c", command], cwd=clone, stdin=subprocess.PIPE
-        ),
+            [str(shell), "/c", command],
+            cwd=clone,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for shell in (command_shell, claude)
     ]
     try:
         _wait_for_process_references(clone, children)
@@ -1401,6 +1405,7 @@ def test_real_shell_and_claude_commandline_guard(
         for child in children:
             _kill_process_tree(child)
             child.stdin.close()
+    assert capfd.readouterr() == ("", "")
 
 
 def test_shell_and_claude_commandline_guard_is_not_excluded(
@@ -2095,11 +2100,12 @@ def test_b03_real_shell_cwd_abort_keeps_origin(
     reason="Requires a COMSPEC copy named claude.exe with clone cwd.",
 )
 def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(
-    tmp_path: Path, lista_real: None
+    tmp_path: Path, lista_real: None, capfd: pytest.CaptureFixture[str]
 ) -> None:
     """Before: a copied COMSPEC named claude.exe has cwd inside the clone.
     During: combined apply must reject it through cwd detection before any write.
-    After: rc, diagnostic, hashes, artifact absence, and the complete tree cleanup hold.
+    After: rc, diagnostic, hashes, artifact absence, and the complete tree cleanup hold;
+    the child does not write to inherited output.
     """
     origin, archive, approved = _fixture(tmp_path)
     archive.mkdir()
@@ -2113,6 +2119,8 @@ def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(
         [str(claude_fixture), "/c", "set /p x="],
         cwd=origin / "clone-a",
         stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     try:
         _wait_for_process_references(origin, [child])
@@ -2133,6 +2141,7 @@ def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(
         _kill_process_tree(child)
         child.stdin.close()
     assert child.pid not in {pid for pid, *_ in archive_tree._process_rows()}
+    assert capfd.readouterr() == ("", "")
 
 
 def _archived_fixture(
