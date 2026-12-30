@@ -801,7 +801,8 @@ def _classify_one(item, connection, motor_root, receipt_dirs, now, flight_dir):
     Before: ``item`` procede de una lista seleccionada.
     During: contiene la medicion en un limite de excepciones por sesion.
     After: devuelve ASENTAR, ESPERA, PAUSADA, VIVA o NO_MEDIDO sin cegar
-        hermanas; PAUSADA sustituye solo ESPERA o ASENTAR.
+        hermanas; PAUSADA sustituye solo ESPERA o ASENTAR, y una VP sin su
+        fichero de cierre se queda en ESPERA.
     """
     if item.get("pre_error"):
         return Resultado(
@@ -827,6 +828,8 @@ def _classify_one(item, connection, motor_root, receipt_dirs, now, flight_dir):
                 motivo=_paused_motive(item.get("session", {}).get("pausa")),
                 pendiente=False,
             )
+        if result.clase == "VP" and result.estado == "ASENTAR":
+            return _vp_sin_cierre(result, flight_dir)
         return result
     except (
         MeasurementError,
@@ -846,6 +849,26 @@ def _classify_one(item, connection, motor_root, receipt_dirs, now, flight_dir):
             None,
             False,
         )
+
+
+def _vp_sin_cierre(result, flight_dir):
+    """Deja en ESPERA una VP que nadie ha declarado cerrada.
+
+    Before: ``result`` es una VP que por su arbol se podria asentar.
+    During: busca ``diseno/vp<n>/CIERRE_VP<n>.md`` en la carpeta del vuelo; el
+        arbol no dice si le queda una entrega en la cola o un ticket sin empezar.
+    After: devuelve ``result`` si el fichero esta; si no, ESPERA no pendiente.
+    """
+    number = re.search(r"\d+", result.codigo).group(0)
+    marker = flight_dir / "diseno" / f"vp{number}" / f"CIERRE_VP{number}.md"
+    if marker.is_file():
+        return result
+    return dataclasses.replace(
+        result,
+        estado="ESPERA",
+        motivo=f"{result.motivo}; sin {marker.name}",
+        pendiente=False,
+    )
 
 
 def _paused_motive(pause):

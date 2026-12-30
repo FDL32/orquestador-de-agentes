@@ -15098,6 +15098,9 @@ def test_599a_a06_im_asentable(box):
 def test_599a_a06_vp_sin_aviso(box):
     """Un VP asentable no crea aviso de IM."""
     _599a_tf_session(box, code="VP-7", thread="vp-7", commit=False, fila=False)
+    marker = box.flight / "diseno" / "vp7"
+    marker.mkdir(parents=True, exist_ok=True)
+    (marker / "CIERRE_VP7.md").write_text("cierre\n", encoding="utf-8")
     result = box.tick()
     lines = [
         line

@@ -144,7 +144,9 @@ Por clase:
 - TR: LISTO entregado y sus ficheros escritos en la carpeta del vuelo; aplicar
   sus ordenes queda en la cola de la coordinadora (condicion C).
 - VP: solo cuando esta cerrado: entregas integradas con recibo y backlog al dia.
-  No tiene fila en el registry.
+  No tiene fila en el registry. Con todo eso hecho, la coordinadora activa lo
+  declara en `diseno/vp<n>/CIERRE_VP<n>.md`: que entrego, con sus commits, y que no
+  queda nada. Sin ese fichero, el tick la lista en ESPERA y no pide asentarla.
 
 Receta:
 1. Por defecto NINGUN mensaje a la sesion tras su LISTO; si hace falta (orden

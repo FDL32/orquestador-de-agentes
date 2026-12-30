@@ -893,9 +893,20 @@ def test_599a_a04_im_por_cherry_pick(mundo, tmp_path):
     assert rc == 1
 
 
+def _cierra_vp(mundo, carpeta="vp7", nombre="CIERRE_VP7.md"):
+    """Before: el vuelo aun no tiene el cierre de la VP.
+    During: escribe el marcador solicitado bajo el diseno del vuelo.
+    After: el marcador queda disponible para la clasificacion.
+    """
+    destino = mundo.flight / "diseno" / carpeta
+    destino.mkdir(parents=True, exist_ok=True)
+    (destino / nombre).write_text("cierre\n", encoding="utf-8")
+
+
 @pytest.mark.parametrize("case", ["una-de-dos", "las-dos", "avance-rapido"])
 def test_599a_a04_vp(case, mundo, tmp_path):
     """VP requiere todos sus commits integrados o una antepasada."""
+    _cierra_vp(mundo)
     _thread, tree = mundo.sesion(
         codigo="VP-7", titulo="VP-7 algo", fila=False, commit=False
     )
@@ -918,6 +929,55 @@ def test_599a_a04_vp(case, mundo, tmp_path):
     assert row.estado == expected
     assert reason in row.motivo, row.motivo
     assert rc == (1 if expected == "ASENTAR" else 0)
+
+
+@pytest.mark.parametrize("case", ["todo", "antepasada", "custodia"])
+def test_599g_g01_vp_sin_cierre_espera(case, mundo):
+    """Before: una VP tiene una entrega propia y aun no tiene cierre.
+    During: prepara integracion, antepasada o custodia y clasifica la VP.
+    After: sin su cierre espera; con el cierre propio se puede asentar.
+    """
+    _thread, tree = mundo.sesion(
+        codigo="VP-7", titulo="VP-7 algo", fila=False, commit=True
+    )
+    propio = _git(tree, "rev-parse", "HEAD").stdout.strip()
+    if case == "todo":
+        mundo.commit(mundo.motor, "motor.txt", "motor")
+        _git(mundo.motor, "cherry-pick", propio)
+        reason = "todo integrado"
+    elif case == "antepasada":
+        _git(mundo.motor, "merge", "--ff-only", "branch-1")
+        reason = "antepasada del motor"
+    else:
+        (tree / "sin-commit.txt").write_text("sin commit\n", encoding="utf-8")
+        assert mundo.cli("--custodia", "VP-7") == 0
+        reason = "custodia vigente"
+
+    row, rc = mundo.una()
+    assert (row.estado, rc) == ("ESPERA", 0)
+    assert row.motivo == f"{reason}; sin CIERRE_VP7.md"
+    assert mundo.cli("--code", "VP-7") == 1
+    _cierra_vp(mundo, "vp70", "CIERRE_VP70.md")
+    assert mundo.una()[0].estado == "ESPERA"
+    _cierra_vp(mundo)
+    row, rc = mundo.una()
+    assert (row.estado, row.motivo, rc) == ("ASENTAR", reason, 1)
+    assert mundo.cli("--code", "VP-7") == 0
+
+
+def test_599g_g03_el_cierre_no_tapa_un_commit_sin_integrar(mundo):
+    """Before: una VP conserva un commit propio no integrado.
+    During: declara el cierre y vuelve a medir el arbol contra el motor.
+    After: sigue en ESPERA con el motivo del commit pendiente.
+    """
+    _thread, _tree = mundo.sesion(
+        codigo="VP-7", titulo="VP-7 algo", fila=False, commit=True
+    )
+    mundo.commit(mundo.motor, "motor.txt", "motor")
+    _cierra_vp(mundo)
+    row, rc = mundo.una()
+    assert (row.estado, rc) == ("ESPERA", 0)
+    assert row.motivo == "1 commits sin integrar"
 
 
 def test_599a_a04_vp_con_padre_no_sale(mundo, tmp_path):
