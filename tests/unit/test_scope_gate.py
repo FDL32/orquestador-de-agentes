@@ -909,7 +909,15 @@ class TestFltCarpeta589a:
         assert result["out_of_scope"] == {str((root / file).resolve())}
 
     @pytest.mark.parametrize(
-        "token", ["reports\\", ".\\reports\\", "./reports/", "reports//"]
+        # Los nombres evitan duplicados al normalizar las barras del nodeid.
+        "token",
+        ["reports\\", ".\\reports\\", "./reports/", "reports//"],
+        ids=[
+            "contrabarra_final",
+            "punto_contrabarra",
+            "punto_barra",
+            "doble_barra",
+        ],
     )
     def test_589a_barra_de_windows_y_punto_barra(
         self, tmp_path: Path, token: str
