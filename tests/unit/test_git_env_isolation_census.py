@@ -29,6 +29,8 @@ from scripts.prefix_resolver import (
 _KNOWN_SITES = {
     ("scripts/flight/build_ticket.py", "_clone_at_tip"): (1, "g-01/g-02"),
     ("scripts/flight/start_ticket.py", "_clone_at_tip"): (1, "g-01/g-02"),
+    ("scripts/flight/nightly_copy.py", "copia_repo"): (1, "480u; test_nightly_copy.py"),
+    ("scripts/flight/nightly_copy.py", "recupera"): (1, "480u; test_nightly_copy.py"),
     ("scripts/probe_landed_guard_unpushed.py", "build_repo"): (2, "g-01"),
     (
         "scripts/probe_sandbox_git_ascension.py",

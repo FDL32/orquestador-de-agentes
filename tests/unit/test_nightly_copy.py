@@ -318,6 +318,76 @@ def test_q01_se_recupera(entorno, reloj, modo):
     )
 
 
+def _bytes_de(raiz: Path) -> dict[str, bytes]:
+    """Before: ``raiz`` es un repositorio de juguete en reposo.
+    During: lee todos sus ficheros, tambien los de ``.git``.
+    After: devuelve sus bytes por ruta relativa.
+    """
+    return {
+        f.relative_to(raiz).as_posix(): f.read_bytes()
+        for f in raiz.rglob("*")
+        if f.is_file()
+    }
+
+
+@pytest.mark.parametrize("puestas", ["GIT_DIR", "GIT_DIR GIT_WORK_TREE"])
+@pytest.mark.parametrize("modo", ["copia", "rehace"])
+def test_480u_git_apuntando_a_otro_repositorio(
+    entorno, reloj, modo, puestas, monkeypatch
+):
+    """480u: con GIT_DIR, sola o con GIT_WORK_TREE, en otro repositorio, ni se lee ni se toca.
+
+    Before: hay un repositorio ajeno con su commit y, para rehacer, una copia sana.
+    During: hace la copia o la rehace con esas variables puestas y apunta cada orden de Git.
+    After: el ajeno conserva todos sus bytes y lo copiado o rehecho es el repositorio pedido.
+    """
+    ajeno = entorno.tmp / "ajeno"
+    ajeno.mkdir()
+    _git(ajeno, "init", "-q")
+    (ajeno / "suyo.txt").write_text("ajeno", encoding="utf-8")
+    _git(ajeno, "add", ".")
+    _git(ajeno, "commit", "-qm", "ajeno")
+    head = _git(entorno.repo, "rev-parse", "HEAD")
+    destino = entorno.tmp / "rr"
+    if modo == "rehace":
+        assert _copia(entorno)[0]
+    antes = _bytes_de(ajeno)
+    ordenes = []
+    real = subprocess.run
+
+    def apunta(orden, *args, **kwargs):
+        ordenes.append((orden, kwargs.get("env")))
+        return real(orden, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.delenv("GIT_OPTIONAL_LOCKS", raising=False)
+        m.setenv("GIT_DIR", str(ajeno / ".git"))
+        if "GIT_WORK_TREE" in puestas:
+            m.setenv("GIT_WORK_TREE", str(ajeno))
+        m.setattr(nightly_copy.subprocess, "run", apunta)
+        try:
+            if modo == "copia":
+                hecha, salida = _copia(entorno)
+            else:
+                hecha, salida = _rehace(entorno, "motor", destino)
+        except (subprocess.CalledProcessError, p7_common.ArchiveError) as exc:
+            hecha, salida = None, str(exc)
+    assert _bytes_de(ajeno) == antes, f"480u {modo}: el ajeno ha cambiado: {salida}"
+    if modo == "copia":
+        assert hecha, f"480u copia: {salida}"
+        sello = json.loads((hecha / "copia.json").read_text(encoding="utf-8"))
+        assert sello["datos"]["motor"]["head"] == head, f"480u copia: {sello['datos']}"
+    else:
+        assert hecha == 0, f"480u rehace: {salida}"
+        assert _git(destino, "rev-parse", "HEAD") == head
+        assert (destino / "a.txt").read_text(encoding="utf-8") == "dos"
+    de_git = [(o, env) for o, env in ordenes if o[0] == "git"]
+    assert de_git, f"480u {modo}: no se ha visto ninguna orden de Git"
+    for orden, env in de_git:
+        assert env is not None and not {"GIT_DIR", "GIT_WORK_TREE"} & set(env), orden
+        assert orden[1] == "init" or env["GIT_OPTIONAL_LOCKS"] == "0", orden
+
+
 def test_q01_restaura_carpeta(entorno, reloj):
     """Q-01c: restaurar una carpeta no arrastra a sus hermanas.
 

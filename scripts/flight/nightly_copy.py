@@ -31,6 +31,7 @@ if str(MOTOR_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTOR_ROOT))
 from scripts import classify_publication as cp  # noqa: E402
 from scripts.flight import p7_common, retire_worktree  # noqa: E402
+from scripts.prefix_resolver import _git_env_without_repo_identity  # noqa: E402
 
 
 REFS = (
@@ -66,10 +67,11 @@ PROPIO = re.compile(r"\d{8}T\d{6}Z\.tmp")
 
 def git(repo: Path, *args: str, entrada: str | None = None) -> str:
     """Before: ``repo`` es un repositorio y ``args`` una orden de Git.
-    During: ejecuta Git sin locks opcionales y captura su salida.
+    During: ejecuta Git en ``repo``, sin locks opcionales ni variables que lo lleven a otro,
+        y captura su salida.
     After: devuelve stdout o lanza ``ArchiveError`` con el rc y stderr.
     """
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    env = {**_git_env_without_repo_identity(), "GIT_OPTIONAL_LOCKS": "0"}
     r = subprocess.run(  # noqa: S603
         ["git", "-C", str(repo), *args],  # noqa: S607
         input=entrada,
@@ -126,6 +128,7 @@ def copia_repo(repo: Path, destino: Path) -> dict:
         ["git", "init", "-q", "--bare", str(prueba)],  # noqa: S607
         check=True,
         capture_output=True,
+        env=_git_env_without_repo_identity(),
     )
     git(prueba, "-c", "gc.auto=0", "fetch", "-q", "--no-tags", str(destino), *TRAE)
     git(prueba, "fsck", "--connectivity-only", "--no-dangling")
@@ -414,6 +417,7 @@ def recupera(raiz: Path, args: argparse.Namespace) -> int:
         subprocess.run(  # noqa: S603
             ["git", "init", "-q", str(a)],  # noqa: S607
             check=True,
+            env=_git_env_without_repo_identity(),
         )
         git(
             a,
