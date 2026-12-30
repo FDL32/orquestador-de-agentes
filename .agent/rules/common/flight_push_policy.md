@@ -93,13 +93,23 @@ El procedimiento manual vigente contiene estos pasos, en este orden:
 
 1. Medir y anunciar los HEAD y el estado de M y D antes de comenzar; si el estado no
    cumple las precondiciones del cierre, detenerse y dejar la evidencia.
-2. Ejecutar el intento normal de `close_pipeline resume --cierre-vuelo` y conservar su
-   rc y salida. Si K o L2 no son verificables, nombrar esa condicion explicitamente;
-   no escribir un veredicto verde ni mutar el estado para ocultar la condicion
-   declarada.
-3. Ejecutar las comprobaciones restantes que correspondan al cierre (L1, PS, S y PP)
-   por sus vias productivas, conservando el rc real y la salida de cada una. Un fallo
-   sigue siendo fallo.
+2. Antes de la suite completa, ejecutar `close_pipeline --cierre-vuelo run` (la opcion va
+   delante del subcomando), que comprueba K, L1 y PS, y conservar su rc y salida. Se lanza
+   sin ningun pytest vivo, porque PS lo rechaza (`pytest.lock`, `foreign-pytest`). Sin sello
+   de la suite para ese HEAD, S no puede pasar: acabar con rc 1 en `PS_PENDIENTE` es lo
+   esperado si en `state.json` L1 y PS estan verdes y K esta verde, o declarada
+   antes de este `run` como dice el paso 5. Si no lo estan, se corrige antes de lanzar la
+   suite. Si K o L2 no son verificables, nombrar esa condicion explicitamente; no escribir
+   un veredicto verde ni mutar el estado para ocultar la condicion declarada.
+3. Despues, lanzar la suite completa (`--level all`) y, cuando acabe verde, ejecutar
+   `close_pipeline --cierre-vuelo resume`, que conserva PS, lee el sello en S y escribe el
+   recibo en PP. Se detiene en P porque aun no se ha publicado; el `resume` de despues de
+   publicar es otro, el del paso 6. El orden lo exige el recibo: PS tiene que acabar antes
+   de que empiece la suite. Si el HEAD del motor o del destino, o uno de sus remotos, avanza
+   entre `run` y este `resume`, el cierre repite PS despues de la suite y el recibo del repo
+   afectado no cuadra; si avanza el HEAD del motor, el sello de la suite tampoco vale. Las
+   comprobaciones del cierre (L1, PS, S y PP) van por sus vias productivas, conservando el
+   rc real y la salida de cada una. Un fallo sigue siendo fallo.
 4. Declarar en el informe que fases no quedaron verificadas automaticamente y que
    evidencia permite continuar; la declaracion cita literalmente el messageId del
    usuario de la desviacion -- sin ese messageId no hay declaracion valida.
@@ -122,7 +132,7 @@ El procedimiento manual vigente contiene estos pasos, en este orden:
    HEAD cambia tras la verificacion (Gate 2, rechazo non-fast-forward o cualquier otra
    causa) se exige una frase nueva sobre el HEAD nuevo.
    El push lo hace solo el wrapper, sobre las mismas raices que usa el cierre; tras
-   publicar los dos repos sigue `close_pipeline resume --cierre-vuelo`, cuya fase P
+   publicar los dos repos sigue `close_pipeline --cierre-vuelo resume`, cuya fase P
    comprueba lo publicado y nunca empuja; un `git push` directo no deja registro y la
    fase P no da verde. Remite a la fase P del cierre para los veredictos concretos.
 7. El unico refresco del estado es `close_pipeline resume`; las comprobaciones

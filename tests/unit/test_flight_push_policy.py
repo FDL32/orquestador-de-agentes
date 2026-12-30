@@ -267,6 +267,43 @@ def test_u06_new_policy_text_keeps_negative_green_and_placeholder_controls() -> 
     assert "GREEN" not in stripped
 
 
+def test_c01_run_goes_before_the_full_suite_and_resume_after() -> None:
+    """WOT-2026-566: el recibo exige PS terminado antes de que empiece la suite."""
+    from scripts.flight import close_pipeline
+
+    steps = dict(re.findall(r"(?ms)^(\d)\.\s(.*?)(?=^\d\.\s|\Z)", _pp_section()))
+    before, after = _normal(steps["2"]), _normal(steps["3"])
+    run, resume = "--cierre-vuelo run", "--cierre-vuelo resume"
+    assert before.startswith(
+        f"Antes de la suite completa, ejecutar `close_pipeline {run}`"
+    )
+    assert "resume" not in before
+    assert "close_pipeline run" not in after and run not in after
+    assert after.index("`--level all`") < after.index(f"`close_pipeline {resume}`")
+    assert "PS tiene que acabar antes de que empiece la suite" in after
+    for command in (run, resume):
+        close_pipeline._parser().parse_args(
+            ["--project-root", "D", "--pipeline", "x", *command.split()]
+        )
+
+
+def test_c02_step_six_and_every_close_command_pass_the_real_cli() -> None:
+    """WOT-2026-566: el canon no manda ninguna orden de cierre que el CLI rechace."""
+    from scripts.flight import close_pipeline
+
+    _, _, step_six = _pp_section_normal().partition(" 6. ")
+    step_six, _, _ = step_six.partition(" 7. ")
+    assert "`close_pipeline --cierre-vuelo resume`" in step_six
+    commands = re.findall(
+        r"`close_pipeline ([^`]*--cierre-vuelo[^`]*)`", _pp_section_normal()
+    )
+    for command in commands:
+        args = close_pipeline._parser().parse_args(
+            ["--project-root", "D", "--pipeline", "x", *command.split()]
+        )
+        assert args.cierre_vuelo, command
+
+
 _TBETA_SECTION_START = "#### Política operativa de 24 h post-push (WOT-2026-369e)"
 _MEMORY_SECTION_START = "#### Memoria del cierre de pipeline"
 
