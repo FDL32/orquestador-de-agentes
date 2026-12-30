@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import builtins
+import contextlib
+import functools
 import json
 import os
 import re
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -570,6 +573,38 @@ def test_preflight_unions_failures_diff_tests_and_ast_importers(tmp_path: Path) 
     assert report["sources"]["importers"]["status"] == "included"
 
 
+@contextlib.contextmanager
+def _shared_ast_analysis():
+    """Analyze each text once while the block runs (WOT-2026-069q).
+
+    Before: ``sp.ast`` and ``sp._ast_imports`` are the production objects.
+    During: replace only those two names: ``parse`` is cached by its arguments
+        (the whole text and ``filename``) and ``_ast_imports`` by tree identity,
+        returning a ``frozenset``. Of the five ``ast.parse`` calls of the
+        program, the A05 test reaches two: ``_nodeids_for_file`` and
+        ``find_static_importers``. No automatic barrier stops production from
+        mutating a shared tree; today none of them does.
+    After: yield ``parse``; empty both caches and restore both names, also on
+        error.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        shared_ast = types.ModuleType("ast")
+        shared_ast.__dict__.update(ast.__dict__)
+        parse = functools.lru_cache(maxsize=None)(ast.parse)
+        shared_ast.parse = parse
+        real_imports = sp._ast_imports
+        imports = functools.lru_cache(maxsize=None)(
+            lambda tree: frozenset(real_imports(tree))
+        )
+        patch.setattr(sp, "ast", shared_ast)
+        patch.setattr(sp, "_ast_imports", imports)
+        try:
+            yield parse
+        finally:
+            parse.cache_clear()
+            imports.cache_clear()
+
+
 A05_CASES = (
     # Included since WOT-2026-370d's non-py basename source: this diff
     # changes .agent/config/agents.json, and test_guard_paths.py's own
@@ -649,24 +684,25 @@ def test_a05_real_ancestor_cases_are_included_or_explicitly_partial(
 ) -> None:
     """Exercise every causal commit case and document its static reachability."""
     root = Path(__file__).resolve().parents[2]
-    for sha, nodeid, expected in A05_CASES:
-        assert _git(root, "cat-file", "-t", sha) == "commit"
-        report = sp.run_preflight(
-            root,
-            base=sha,
-            history_path=tmp_path / f"{sha}.jsonl",
-            last_run_path=tmp_path / "no-green-last-run.json",
-            output_path=tmp_path / f"{sha}.last-preflight.json",
-            execute=False,
-        )
-        # A case is covered by its own node-id or by its whole file (WOT-2026-428f returns the file when it may hide tests).
-        listed = {nodeid, nodeid.split("::", 1)[0]} & set(report["candidates"])
-        if expected == "included":
-            assert listed, (sha, report)
-        else:
-            assert not listed, (sha, report)
-            assert report["verdict"] == "PARCIAL"
-            assert report["sources"]["previous_failures"]["status"] == "partial"
+    with _shared_ast_analysis():
+        for sha, nodeid, expected in A05_CASES:
+            assert _git(root, "cat-file", "-t", sha) == "commit"
+            report = sp.run_preflight(
+                root,
+                base=sha,
+                history_path=tmp_path / f"{sha}.jsonl",
+                last_run_path=tmp_path / "no-green-last-run.json",
+                output_path=tmp_path / f"{sha}.last-preflight.json",
+                execute=False,
+            )
+            # A case is covered by its own node-id or by its whole file (WOT-2026-428f returns the file when it may hide tests).
+            listed = {nodeid, nodeid.split("::", 1)[0]} & set(report["candidates"])
+            if expected == "included":
+                assert listed, (sha, report)
+            else:
+                assert not listed, (sha, report)
+                assert report["verdict"] == "PARCIAL"
+                assert report["sources"]["previous_failures"]["status"] == "partial"
 
 
 def test_preflight_only_writes_last_preflight_and_preserves_three_seals(
@@ -4156,3 +4192,72 @@ def test_428j_segundo_tramo_en_timeout(
         {"candidate": "tests/b.py", "exit_code": 1} if con_rojo else None
     )
     assert result["unfinished_files"] == ["tests/b.py"]
+
+
+def test_069q_q03_otro_texto_no_reutiliza_lo_guardado(tmp_path: Path) -> None:
+    """Use fresh AST results when one test file changes its text.
+
+    Before: the fixture contains a test importing ``scripts.alpha``.
+    During: measure it, rewrite the same file, and measure the new content.
+    After: node ids and static importers describe the matching version only.
+    """
+    repo = tmp_path / "repo"
+    test_file = repo / "tests" / "test_texto.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        "import scripts.alpha\n\n\ndef test_a():\n    pass\n", encoding="utf-8"
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "add", "tests/test_texto.py")
+
+    with _shared_ast_analysis():
+        assert sp._nodeids_for_file(repo, "tests/test_texto.py") == [
+            "tests/test_texto.py::test_a"
+        ]
+        assert sp.find_static_importers(repo, ["scripts/alpha.py"]) == [
+            "tests/test_texto.py"
+        ]
+        test_file.write_text(
+            "import scripts.beta\n\n\ndef test_b():\n    pass\n", encoding="utf-8"
+        )
+        assert sp._nodeids_for_file(repo, "tests/test_texto.py") == [
+            "tests/test_texto.py::test_b"
+        ]
+        assert sp.find_static_importers(repo, ["scripts/beta.py"]) == [
+            "tests/test_texto.py"
+        ]
+        assert sp.find_static_importers(repo, ["scripts/alpha.py"]) == []
+
+
+@pytest.mark.parametrize("salida", ["normal", "excepcion"])
+def test_069q_q04_los_guardados_actuan_y_se_liberan(salida: str) -> None:
+    """Verify cache hits, immutable imports, cleanup, and restoration.
+
+    Before: retain the production AST module and importer function.
+    During: exercise both cached calls and optionally fail inside the helper.
+    After: both caches are empty and both production objects are restored.
+    """
+    original_ast = sp.ast
+    original_imports = sp._ast_imports
+    expected = (
+        pytest.raises(RuntimeError, match="fallo dentro del ayudante")
+        if salida == "excepcion"
+        else contextlib.nullcontext()
+    )
+    with expected, _shared_ast_analysis() as parse:
+        tree = sp.ast.parse("import os\n", filename="a.py")
+        sp.ast.parse("import os\n", filename="a.py")
+        assert parse.cache_info().hits == 1
+        imports = sp._ast_imports
+        first = imports(tree)
+        imports(tree)
+        assert imports.cache_info().hits == 1
+        assert type(first) is frozenset
+        assert first == {"os"}
+        if salida == "excepcion":
+            raise RuntimeError("fallo dentro del ayudante")
+
+    assert parse.cache_info().currsize == 0
+    assert imports.cache_info().currsize == 0
+    assert sp.ast is original_ast
+    assert sp._ast_imports is original_imports
