@@ -112,7 +112,8 @@ R4. Encargo cerrado. A lentes y V1: prompts/_shared/encargo_corto_template.md (r
 
 ## C. Quien DIRIGE (TR: DeepSeek; IM: segun asignacion vigente)
 1. Lee la ficha y solo extractos de los ficheros declarados.
-2. UN encargo completo a quien escribe: ficheros, requisitos y comandos focales.
+2. UN encargo completo a quien escribe: ficheros, requisitos y comandos focales. Las pruebas de una ficha con mas de 12
+   criterios van aparte, en encargos de 12 como mucho, uno detras de otro.
 3. Comprobaciones sin modelos (prompts/ensemble_loop.md s.3.6) antes de gastar lentes.
 4. Revisiones y pasada de paquete A LA VEZ, mismo commit y mismo nonce; corregir una vez; si hay cambios, ronda nueva
    completa. Tope P38: 3 rondas con CHANGES por ticket.
@@ -120,8 +121,8 @@ R4. Encargo cerrado. A lentes y V1: prompts/_shared/encargo_corto_template.md (r
    DeepSeek) NO hay base: se mide y no se fija objetivo hasta tener datos del piloto D6.
 
 ## D. Quien ESCRIBE (Codex)
-Encargo unico. Devuelve el cambio y un resumen de 300 palabras como maximo. Las correcciones, en su misma sesion. Pruebas
-focales por fichero entero; nunca --level all. Si Codex se agota, el refugio ya configurado (Claude Sonnet).
+Encargo unico, salvo las pruebas que se encargan por partes. Devuelve el cambio y un resumen de 300 palabras como maximo.
+Las correcciones, en su misma sesion. Pruebas focales por fichero entero; nunca --level all. Si Codex se agota, el refugio ya configurado (Claude Sonnet).
 
 ## E. REVISOR - dueno unico de la matriz (P28)
 Matriz requisito por requisito sobre la version final. En el TR: hilo Claude CORTO, objetivo 20 a 30 turnos, leyendo solo
@@ -130,6 +131,8 @@ las lineas citadas; si pasa de 30 lo declara con motivo. En el IM es quien dirig
 ## F. LENTES
 Veredicto en la primera linea; hallazgos con fichero y linea; NO VERIFICABLE cuando no pueda comprobar; no afirmar
 ejecuciones que no hizo. Una base gratuita sin veredicto verificable no cuenta y se lanza su reserva.
+Cada lente escribe solo en su carpeta. PROHIBIDO abrir, listar o buscar en la carpeta o el informe de otra lente; si ves
+uno, dilo en el tuyo.
 
 ## G. Pasada de paquete MiMo en el IM
 Una lectura de un fichero-paquete montado por comando, sin modelos (diff base...HEAD mas la matriz de la ficha, por

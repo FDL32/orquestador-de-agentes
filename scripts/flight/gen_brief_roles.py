@@ -133,6 +133,8 @@ for _name in ("builder", "revisor", "lentes"):
         }
     }
 TIPOS["encargo-builder"]["options"].pop("commit")
+TIPOS["encargo-builder"]["options"]["parte"] = _entry(False)
+TIPOS["encargo-lentes"]["options"]["lente"] = _entry(True)
 TIPOS["arranque"] = {
     "options": {
         "in_code": _entry(True),
@@ -233,6 +235,10 @@ for _name in ("encargo-builder", "encargo-revisor", "encargo-lentes"):
     }
     if _name != "encargo-builder":
         _schema["commit"] = ("nullable", SHA_RE, False)
+    if _name == "encargo-builder":
+        _schema["parte"] = ("optional", re.compile(r"[1-9]\d?"), True)
+    if _name == "encargo-lentes":
+        _schema["lente"] = ("str", re.compile(r"[1-9]"), True)
     VALORES[_name] = _value_schema(**_schema)
 VALORES["arranque"] = _value_schema(
     ID_COORDINADORA=("str", SESSION_RE, True),
@@ -1303,6 +1309,81 @@ ENCARGO_ROLES = {
 }
 
 
+CRITERIOS_POR_ENCARGO = 12
+
+
+def _criterios(text: str) -> list[str]:
+    """List the criteria of a ficha in table order.
+
+    Before: ``text`` is the ficha that the assignment delivers.
+    During: read, outside fences, the whole first cell of every row of each table
+        whose header starts with ``id``; the cell is never cut.
+    After: return them without repetitions; a row without id raises BriefError.
+    """
+    found: dict[str, None] = {}
+    table: bool | None = None
+    for line, fenced in _audit_lines(text):
+        if fenced or not line.startswith("|"):
+            table = None
+            continue
+        cell = re.split(r"(?<!\\)\|", line)[1].strip(" \t`*")
+        if table is None:
+            table = cell.lower() == "id"
+        elif table and re.fullmatch(r":?-+:?", cell) is None:
+            if not cell:
+                raise BriefError([f"criterio sin id en la ficha: {line[:60]}"])
+            found[cell] = None
+    return list(found)
+
+
+def _tests_section(ficha: str, valores: dict[str, Any]) -> list[str]:
+    """Compose the tests block of an IM builder assignment.
+
+    Before: ``valores`` passed the schema and ``ficha`` is the ficha text.
+    During: split the criteria in parts of at most ``CRITERIOS_POR_ENCARGO``.
+    After: return the block for the change or for one part; a part that does not
+        exist raises BriefError.
+    """
+    ids, size = _criterios(ficha), CRITERIOS_POR_ENCARGO
+    parts = [ids[start : start + size] for start in range(0, len(ids), size)]
+    chosen = valores.get("parte")
+    if chosen is not None and (len(parts) < 2 or int(chosen) > len(parts)):
+        raise BriefError(
+            [
+                f"--parte {chosen} no existe: la ficha tiene {len(ids)} criterios "
+                f"y sale en {max(len(parts), 1)} encargo(s) de pruebas"
+            ]
+        )
+    if chosen is not None:
+        scope = (
+            f"- Este encargo es SOLO de pruebas, parte {chosen} de {len(parts)}. "
+            f"Tus criterios: {'; '.join(parts[int(chosen) - 1])}. Los demas no son tuyos."
+        )
+    elif len(parts) > 1:
+        scope = (
+            "- Este encargo es SOLO el cambio: no escribas pruebas nuevas. Las de los "
+            f"{len(ids)} criterios van detras, en {len(parts)} encargos "
+            f"(`--parte 1` a `--parte {len(parts)}`)."
+        )
+    elif ids:
+        scope = f"- Criterios ({len(ids)}): {'; '.join(ids)}."
+    else:
+        scope = (
+            "- La ficha no trae tabla de criterios con cabecera `id`: la IM reparte las "
+            f"pruebas a mano, {size} criterios por encargo como mucho."
+        )
+    return [
+        "## PRUEBAS",
+        "",
+        scope,
+        "- Devuelve, con su motivo, cada linea que quites o cambies en una prueba que ya "
+        "existia: las que empiezan por `-` en "
+        f"`git -C {_quote_arranque(valores['arbol'])} diff --diff-filter=MD "
+        f"{valores['base']} -- tests`. Si no hay ninguna, dilo.",
+        "",
+    ]
+
+
 def _compose_encargo(
     tipo: str,
     rutas: dict[str, Path],
@@ -1333,14 +1414,23 @@ def _compose_encargo(
         "- FLT:",
     ]
     lines.extend(f"  - {item}" for item in valores["flt"])
+    entrega = f"`{valores['entrega']}`"
+    if tipo == "encargo-lentes":
+        entrega = f"`{valores['entrega']}/lente_{valores['lente']}`, carpeta solo tuya"
+    tests: list[str] = []
+    if tipo == "encargo-builder" and celda == "im":
+        tests = _tests_section(_read(rutas["ficha"], "ficha ilegible"), valores)
+    elif valores.get("parte") is not None:
+        raise BriefError(["--parte solo se usa con --celda im"])
     lines += [
         f"- Coordinadora: {valores['ID_COORDINADORA']} ({valores['HILO_COORDINADORA']})",
-        f"- Entrega: `{valores['entrega']}`",
+        f"- Entrega: {entrega}",
         "",
         "## FICHA",
         "",
         f"- `{_slash(rutas['ficha'].resolve())}` sha12 {_sha12(rutas['ficha'])}. Fija el QUE: leela entera; aqui no se copia.",
         "",
+        *tests,
         _manifest_block(manifest, "## B. Comunes"),
         "",
         _manifest_block(manifest, block_title),
@@ -1610,6 +1700,8 @@ def _parser() -> argparse.ArgumentParser:
         "celda",
         "arbol",
         "commit",
+        "parte",
+        "lente",
         "in-code",
         "in-thread",
         "ops-dir",
@@ -1935,6 +2027,10 @@ def _prepare(  # noqa: C901
         )
         if tipo in {"encargo-revisor", "encargo-lentes"}:
             values["commit"] = args.commit
+        if tipo == "encargo-lentes":
+            values["lente"] = args.lente
+        if args.parte is not None:
+            values["parte"] = args.parte
     _check_values(tipo, values)
     routes: dict[str, Path] = {
         "ficha": ficha,

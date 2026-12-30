@@ -88,6 +88,7 @@ EMPTY_OPTIONS = {
         "entrega",
         "celda",
         "arbol",
+        "parte",
     ),
     "encargo-revisor": (
         "ficha",
@@ -116,6 +117,7 @@ EMPTY_OPTIONS = {
         "celda",
         "arbol",
         "commit",
+        "lente",
     ),
 }
 
@@ -258,6 +260,8 @@ def _args(tmp_path: Path, tipo: str) -> list[str]:
         "--arbol",
         str(tmp_path),
     ]
+    if tipo == "encargo-lentes":
+        values += ["--lente", "1"]
     return values if tipo == "encargo-builder" else [*values, "--commit", "b" * 40]
 
 
@@ -515,6 +519,7 @@ OBLIGATORIAS = {
         "entrega",
         "celda",
         "arbol",
+        "lente",
     ),
 }
 
@@ -3367,3 +3372,336 @@ def test_200d_b07_comprobar(tmp_path: Path, monkeypatch) -> None:
     assert check_rc == 0 and check_stdout == "OK\n", (
         f"b-07: comprobar {check_rc}, {check_stdout}"
     )
+
+
+def _232w_table(total: int) -> str:
+    """Build a closed criteria table for the 232w cases."""
+    return "\n".join(
+        [
+            "| id | invariante |",
+            "|---|---|",
+            *(f"| k-{index:02d} | texto |" for index in range(1, total + 1)),
+        ]
+    )
+
+
+def _232w_ficha(args: list[str], table: str | None) -> Path:
+    """Replace the fixture ficha body while preserving its model declarations."""
+    ficha = Path(args[args.index("--ficha") + 1])
+    declarations = "\n".join(ficha.read_text(encoding="utf-8").splitlines()[:2])
+    body = f"{declarations}\n\n# Titulo de prueba\n"
+    if table is not None:
+        body += f"\n{table.rstrip()}\n"
+    ficha.write_text(body, encoding="utf-8", newline="\n")
+    return ficha
+
+
+def _232w_setup(
+    tmp_path: Path,
+    monkeypatch,
+    tipo: str,
+    table: str | None,
+    celda: str = "im",
+) -> list[str]:
+    """Prepare one isolated 232w generation command."""
+    _program_patch(monkeypatch, tmp_path)
+    args = _args(tmp_path, tipo)
+    if "--celda" in args:
+        args[args.index("--celda") + 1] = celda
+    _232w_ficha(args, table)
+    return args
+
+
+def _232w_tests_block(out: Path) -> str:
+    """Return the sole PRUEBAS block and check its placement after FICHA."""
+    blocks = gen._blocks(out.read_text(encoding="utf-8"))
+    prueba_indexes = [
+        index for index, (title, _) in enumerate(blocks) if title == "## PRUEBAS"
+    ]
+    ficha_indexes = [
+        index for index, (title, _) in enumerate(blocks) if title == "## FICHA"
+    ]
+    assert len(prueba_indexes) == 1 and len(ficha_indexes) == 1
+    assert prueba_indexes[0] == ficha_indexes[0] + 1
+    return blocks[prueba_indexes[0]][1]
+
+
+@pytest.mark.parametrize("total", [1, 12])
+def test_232w_w01_hasta_doce_un_encargo(
+    tmp_path: Path, monkeypatch, total: int
+) -> None:
+    """List up to twelve criteria in one builder assignment."""
+    args = _232w_setup(tmp_path, monkeypatch, "encargo-builder", _232w_table(total))
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "encargo-builder", "--out", str(out), *args])
+    assert rc == 0, stdout
+    block = _232w_tests_block(out)
+    expected = "; ".join(f"k-{index:02d}" for index in range(1, total + 1))
+    assert f"- Criterios ({total}): {expected}.\n" in block
+    assert "SOLO" not in block
+
+
+def test_232w_w02_trece_solo_el_cambio(tmp_path: Path, monkeypatch) -> None:
+    """Reserve thirteen criteria for two later test assignments."""
+    args = _232w_setup(tmp_path, monkeypatch, "encargo-builder", _232w_table(13))
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "encargo-builder", "--out", str(out), *args])
+    assert rc == 0, stdout
+    block = _232w_tests_block(out)
+    scope = block.split("## PRUEBAS\n\n", 1)[1].splitlines()[0]
+    assert "SOLO el cambio: no escribas pruebas nuevas" in scope
+    assert "13 criterios van detras, en 2 encargos (`--parte 1` a `--parte 2`)" in scope
+    assert re.search(r"k-\d\d", block) is None
+
+
+@pytest.mark.parametrize(
+    ("total", "sizes"),
+    [(13, [12, 1]), (24, [12, 12]), (30, [12, 12, 6])],
+)
+def test_232w_w03_las_partes_cubren_todo(
+    tmp_path: Path, monkeypatch, total: int, sizes: list[int]
+) -> None:
+    """Generate every ordered test part without losing criteria."""
+    args = _232w_setup(tmp_path, monkeypatch, "encargo-builder", _232w_table(total))
+    expected_ids = [f"k-{index:02d}" for index in range(1, total + 1)]
+    observed: list[str] = []
+    for part, size in enumerate(sizes, 1):
+        out = tmp_path / f"part-{part}.md"
+        rc, stdout, _ = _run(
+            [
+                "--tipo",
+                "encargo-builder",
+                "--out",
+                str(out),
+                *args,
+                "--parte",
+                str(part),
+            ]
+        )
+        assert rc == 0, stdout
+        block = _232w_tests_block(out)
+        assert f"SOLO de pruebas, parte {part} de {len(sizes)}." in block
+        line = next(line for line in block.splitlines() if "Tus criterios:" in line)
+        criteria = line.split("Tus criterios: ", 1)[1].split(". Los demas", 1)[0]
+        current = criteria.split("; ")
+        assert len(current) == size
+        observed.extend(current)
+    assert observed == expected_ids
+
+
+@pytest.mark.parametrize(
+    ("total", "parte", "celda"),
+    [
+        (30, "4", "im"),
+        (12, "1", "im"),
+        (0, "1", "im"),
+        (30, "0", "im"),
+        (30, "1", "tr"),
+    ],
+)
+def test_232w_w04_parte_que_no_existe(
+    tmp_path: Path, monkeypatch, total: int, parte: str, celda: str
+) -> None:
+    """Reject an unavailable part without replacing an existing output."""
+    table = None if total == 0 else _232w_table(total)
+    args = _232w_setup(tmp_path, monkeypatch, "encargo-builder", table, celda)
+    out = tmp_path / "out.md"
+    out.write_bytes(b"sentinel")
+    rc, stdout, _ = _run(
+        ["--tipo", "encargo-builder", "--out", str(out), *args, "--parte", parte]
+    )
+    assert rc == 2
+    assert "--parte" in stdout
+    assert out.read_bytes() == b"sentinel"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        (
+            "```\n| id | invariante |\n|---|---|\n| z-99 | texto |\n```\n",
+            "k-01; k-02",
+        ),
+        (
+            "| id | invariante |\n|---|---|\n| k-02 | texto |\n| k-03 | texto |\n",
+            "k-01; k-02; k-03",
+        ),
+        (
+            "| campo | invariante |\n|---|---|\n| id | texto |\n| z-99 | texto |\n",
+            "k-01; k-02",
+        ),
+        (
+            "| `id` | invariante |\n| :-- | --- |\n| A-11, A-12 | texto |\n",
+            "k-01; k-02; A-11, A-12",
+        ),
+    ],
+)
+def test_232w_w05_solo_los_criterios_de_verdad(
+    tmp_path: Path, monkeypatch, suffix: str, expected: str
+) -> None:
+    """Extract unique first cells only from real id-headed tables."""
+    args = _232w_setup(
+        tmp_path, monkeypatch, "encargo-builder", _232w_table(2) + "\n\n" + suffix
+    )
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "encargo-builder", "--out", str(out), *args])
+    assert rc == 0, stdout
+    block = _232w_tests_block(out)
+    assert f"): {expected}.\n" in block
+
+
+def test_232w_w05_fila_sin_id_se_rechaza(tmp_path: Path, monkeypatch) -> None:
+    """Reject a criteria row whose first cell is empty."""
+    table = _232w_table(1) + "\n|  | falta |\n"
+    args = _232w_setup(tmp_path, monkeypatch, "encargo-builder", table)
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "encargo-builder", "--out", str(out), *args])
+    assert rc == 2
+    assert "criterio sin id" in stdout
+    assert not out.exists()
+
+
+def test_232w_w06_sin_tabla_lo_dice(tmp_path: Path, monkeypatch) -> None:
+    """Explain manual distribution when the ficha has no criteria table."""
+    args = _232w_setup(tmp_path, monkeypatch, "encargo-builder", None)
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "encargo-builder", "--out", str(out), *args])
+    assert rc == 0, stdout
+    block = _232w_tests_block(out)
+    assert "no trae tabla de criterios" in block
+    assert "12 criterios por encargo como mucho" in block
+
+
+@pytest.mark.parametrize("name", ["arbol", "arbol con espacio"])
+def test_232w_w07_pide_el_diff(tmp_path: Path, monkeypatch, name: str) -> None:
+    """Include the exact existing-tests diff command and base."""
+    args = _232w_setup(tmp_path, monkeypatch, "encargo-builder", _232w_table(1))
+    tree = tmp_path / name
+    tree.mkdir()
+    args[args.index("--arbol") + 1] = str(tree)
+    base = "c" * 40
+    args[args.index("--base") + 1] = base
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "encargo-builder", "--out", str(out), *args])
+    assert rc == 0, stdout
+    block = _232w_tests_block(out)
+    route = tree.resolve().as_posix()
+    quoted_route = f'"{route}"' if " " in route else route
+    assert f"`git -C {quoted_route} diff --diff-filter=MD {base} -- tests`" in block
+
+
+def test_232w_w08_tr_no_lleva_bloque(tmp_path: Path, monkeypatch) -> None:
+    """Keep the TR builder assignment free of a PRUEBAS block."""
+    args = _232w_setup(
+        tmp_path, monkeypatch, "encargo-builder", _232w_table(30), celda="tr"
+    )
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "encargo-builder", "--out", str(out), *args])
+    assert rc == 0, stdout
+    text = out.read_text(encoding="utf-8")
+    assert "## FICHA" in text
+    assert "## PRUEBAS" not in text
+
+
+def test_232w_w09_cada_lente_su_carpeta(tmp_path: Path, monkeypatch) -> None:
+    """Give each lens a private delivery folder and warning."""
+    _program_patch(monkeypatch, tmp_path)
+    generated: dict[int, str] = {}
+    for lens in (1, 2):
+        args = _args(tmp_path, "encargo-lentes")
+        args[args.index("--lente") + 1] = str(lens)
+        _232w_ficha(args, None)
+        out = tmp_path / f"lente-{lens}.md"
+        rc, stdout, _ = _run(["--tipo", "encargo-lentes", "--out", str(out), *args])
+        assert rc == 0, stdout
+        generated[lens] = out.read_text(encoding="utf-8")
+        delivery = Path(args[args.index("--entrega") + 1]).as_posix()
+        assert (
+            f"- Entrega: `{delivery}/lente_{lens}`, carpeta solo tuya\n"
+            in generated[lens]
+        )
+        other = 3 - lens
+        assert f"lente_{other}" not in generated[lens]
+        assert (
+            "PROHIBIDO abrir, listar o buscar en la carpeta o el informe de otra lente"
+            in generated[lens]
+        )
+
+
+@pytest.mark.parametrize(
+    ("tipo", "lente", "causa"),
+    [
+        ("encargo-lentes", None, "falta --lente"),
+        ("encargo-lentes", "0", "--lente tiene una forma invalida"),
+        ("encargo-lentes", "10", "--lente tiene una forma invalida"),
+        ("encargo-builder", "1", "--lente no se usa en encargo-builder"),
+        ("encargo-revisor", "1", "--lente no se usa en encargo-revisor"),
+    ],
+)
+def test_232w_w10_lente_obligatoria_y_solo_suya(
+    tmp_path: Path, monkeypatch, tipo: str, lente: str | None, causa: str
+) -> None:
+    """Require a valid lens only for lens assignments."""
+    args = _232w_setup(tmp_path, monkeypatch, tipo, None)
+    if lente is None:
+        index = args.index("--lente")
+        del args[index : index + 2]
+    elif "--lente" in args:
+        args[args.index("--lente") + 1] = lente
+    else:
+        args += ["--lente", lente]
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", tipo, "--out", str(out), *args])
+    assert rc == 2 and causa in stdout
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("tipo", "opcion", "seccion", "marca"),
+    [
+        ("encargo-builder", "parte", "## PRUEBAS", "parte 2 de 3"),
+        ("encargo-lentes", "lente", "## DATOS", "/lente_2`"),
+    ],
+)
+def test_232w_w11_comprobar_los_reconoce(
+    tmp_path: Path,
+    monkeypatch,
+    tipo: str,
+    opcion: str,
+    seccion: str,
+    marca: str,
+) -> None:
+    """Persist selectors and detect a retouched generated block."""
+    args = _232w_setup(tmp_path, monkeypatch, tipo, _232w_table(30))
+    if opcion == "parte":
+        args += ["--parte", "2"]
+    else:
+        args[args.index("--lente") + 1] = "2"
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", tipo, "--out", str(out), *args])
+    assert rc == 0, stdout
+    data = _header_data(out)
+    assert data["valores"].get(opcion) == "2"
+    check_rc, check_stdout, _ = _run(["--comprobar", str(out)])
+    assert (check_rc, check_stdout) == (0, "OK\n")
+    text = out.read_text(encoding="utf-8")
+    assert text.count(marca) == 1
+    text = text.replace(marca, marca.replace("2", "1", 1), 1)
+    out.write_text(text, encoding="utf-8", newline="\n")
+    check_rc, check_stdout, _ = _run(["--comprobar", str(out)])
+    assert check_rc == 1 and seccion in check_stdout
+
+
+def test_232w_w12_el_brief_manda_leer_el_diff(tmp_path: Path, monkeypatch) -> None:
+    """Tell the IM to inspect the existing-tests diff and selectors."""
+    _program_patch(monkeypatch, tmp_path)
+    args = _args(tmp_path, "brief-im")
+    base = "c" * 40
+    args[args.index("--base") + 1] = base
+    out = tmp_path / "out.md"
+    rc, stdout, _ = _run(["--tipo", "brief-im", "--out", str(out), *args])
+    assert rc == 0, stdout
+    text = out.read_text(encoding="utf-8")
+    assert f"`git -C <tu arbol> diff --diff-filter=MD {base} -- tests`" in text
+    assert "`--parte 1`" in text
+    assert "`--lente 1`" in text

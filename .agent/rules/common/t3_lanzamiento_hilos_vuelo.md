@@ -72,9 +72,9 @@ Estos documentos los escribe `scripts/flight/gen_brief_roles.py`, no una persona
 |---|---|---|
 | `brief-im` | el IM implanta un ticket | IM |
 | `brief-tr` | el TR tria o audita y entrega ficha | TR |
-| `encargo-builder` | quien escribe hace el cambio de un IM o la ficha de un TR | Builder (IM) o escritor (TR) |
+| `encargo-builder` | quien escribe hace el cambio de un IM o la ficha de un TR; con mas de 12 criterios, las pruebas van en encargos aparte (`--parte`) | Builder (IM) o escritor (TR) |
 | `encargo-revisor` | quien revisa mira la entrega de quien escribe | Revisor de la celda, IM o TR |
-| `encargo-lentes` | las lentes leen el commit o la ficha y dan veredicto | Lentes |
+| `encargo-lentes` | una lente lee el commit o la ficha y da veredicto en su carpeta; uno por lente (`--lente`) | Lentes |
 | `arranque` | la coordinadora entrante toma el mando | Coordinadora |
 
 Antes de lanzar se pasa `--comprobar` sobre el documento (rc 0); el ARRANQUE lo valida ademas el rotador.

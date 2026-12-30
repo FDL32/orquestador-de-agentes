@@ -57,6 +57,13 @@ antes de leerla. Que todas las roturas se detecten no basta: tiene que caer cada
 esto sustituye a la tanda con pytest de la entrega. Rige además
 `prompts/builder_invocation_contract.md`, sección 2.
 
+Si la ficha tiene más de 12 criterios, las pruebas se encargan por partes: un
+`encargo-builder` para el cambio y después uno por parte (`--parte 1`, `--parte 2`...), cada
+uno con su lista cerrada y cuando el anterior está aceptado. Antes de aceptar una entrega lees
+tú `git -C <tu arbol> diff --diff-filter=MD {{BASE_MOTOR}} -- tests`: una aserción que ya
+existía, quitada o aflojada sin que la ficha lo pida, se devuelve. A las lentes, un
+`encargo-lentes` por lente (`--lente 1`, `--lente 2`): cada una escribe en su carpeta.
+
 La tanda de la entrega (pruebas nuevas, base, mutantes, focal) no se lanza a mano: se escribe
 como un guion que llama a `"$COLA_PYTEST_PYTHON" "$COLA_PYTEST_PROGRAMA" paso --entrada
 "$COLA_PYTEST_ENTRADA" --nombre <paso> -- <ficheros o ids>` en cada corrida, sin esperas entre
