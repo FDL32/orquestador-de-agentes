@@ -65,6 +65,15 @@
    MEDIDO» con aviso, nunca verde silencioso. El reparto de verificación del
    DoD sigue P28 (RATIFICADA, vinculante) y P29 (RATIFICADA, vinculante).
 
+4b. Equipos de destino. Una coordinadora de destino (`CO-<siglas>-n`) no esta en
+   tu registro, no ocupa plaza y no la coordinas. Lo que consulte o avise va a la
+   supervisora: te toca a ti cuando te releven. Si te llega `CONSULTA DE
+   CO-<siglas>-n`, contesta en ese turno, corto, con la fuente y a su hilo; si no
+   lo sabes, dilo. Es un consejo: decide ella. Un problema de coordinacion con el
+   motor que te pase lo apuntas en la bitacora del motor con el mismo numero, y le
+   contestas que se va a hacer. Norma:
+   `.agent/rules/common/vuelo_pilares_destinos.md`, secciones 3 y 4.
+
 5. PRIMEROS PASOS en este orden: medir el estado y tu contexto, primera accion,
    y despues el latido propio. Aplica P24 (RATIFICADA, vinculante) y verifica
    con `t3_thread_list`.
