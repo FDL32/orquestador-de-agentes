@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -25,6 +26,7 @@ import textwrap
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from scripts.flight import (
@@ -153,6 +155,9 @@ def _green_runner(phase, context, state):
 
 
 _TEMPLATES = RepoTemplates("w601c-")
+_TEMPLATES_239C = RepoTemplates("w239c-")
+_LS_REMOTE_239C_CACHE: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {}
+_INITIAL_RUN_WORK_ROOT_239C: Path | None = None
 
 
 def _build_context(tmp_path: Path) -> tuple[Path, Path]:
@@ -4079,6 +4084,3431 @@ def test_wot582a_m11_intento_unchanged_is_pending_and_ledger_stays_identical(
     assert calls == ["P"]
     assert resumed.state["phases"]["P"]["motor"]["reason"] == "push-pendiente"
     assert ledger.path.read_bytes() == before
+
+
+def _copy_completed_process_239c(
+    result: subprocess.CompletedProcess[str],
+) -> subprocess.CompletedProcess[str]:
+    """Before: ``result`` is the cached bounded-process response.
+    During: construct a new response with the same observable fields.
+    After: return an independent CompletedProcess object.
+    """
+
+    return subprocess.CompletedProcess(
+        result.args, result.returncode, result.stdout, result.stderr
+    )
+
+
+def _has_remote_239c(root: Path) -> bool:
+    """Before: ``root`` may have a Git repository with or without remotes.
+    During: inspect its config for a ``[remote ...]`` section.
+    After: return true for configured or unreadable remote state.
+    """
+
+    config = root / ".git" / "config"
+    if not config.is_file():
+        return False
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return re.search(r"(?im)^\s*\[remote(?:\s|])", text) is not None
+
+
+def _head_from_files_239c(root: Path) -> str | None:
+    """Before: ``root`` is a Git checkout whose HEAD may be symbolic.
+    During: read ``.git/HEAD`` and the referenced ref without invoking Git.
+    After: return the recorded SHA or ``None`` when the files are unreadable.
+    """
+
+    git = root / ".git"
+    head_path = git / "HEAD"
+    try:
+        value = head_path.read_text(encoding="ascii").strip()
+        if value.startswith("ref: "):
+            value = (git / value[5:]).read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+def _cached_run_bounded_239c(real_run, argv, **kwargs):
+    """Before: a scene is about to execute a bounded subprocess.
+    During: cache only no-remote ``git ls-remote`` responses by full argv.
+    After: return a fresh cached response or the real subprocess result.
+    """
+
+    if (
+        len(argv) < 2
+        or argv[0] != "git"
+        or argv[1] != "ls-remote"
+        or not Path(kwargs["cwd"]).joinpath(".git").is_dir()
+        or _has_remote_239c(Path(kwargs["cwd"]))
+    ):
+        return real_run(argv, **kwargs)
+    key = tuple(str(item) for item in argv)
+    if key not in _LS_REMOTE_239C_CACHE:
+        _LS_REMOTE_239C_CACHE[key] = _copy_completed_process_239c(
+            real_run(argv, **kwargs)
+        )
+    return _copy_completed_process_239c(_LS_REMOTE_239C_CACHE[key])
+
+
+def _rewrite_paths_239c(root: Path, template_root: Path, case_root: Path) -> None:
+    """Before: copied files may contain absolute template-root paths.
+    During: replace raw, slash, and JSON-escaped path spellings in every file.
+    After: no copied file contains any spelling of the template root.
+    """
+
+    template = str(template_root.resolve())
+    case = str(case_root.resolve())
+    replacements = {
+        template.encode(): case.encode(),
+        template.replace("\\", "/").encode(): case.replace("\\", "/").encode(),
+        json.dumps(template, ensure_ascii=True)[1:-1].encode(): json.dumps(
+            case, ensure_ascii=True
+        )[1:-1].encode(),
+    }
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise AssertionError(f"c-01 no se pudo leer {path}: {exc}") from exc
+        updated = data
+        for old, new in replacements.items():
+            updated = updated.replace(old, new)
+        if updated != data:
+            try:
+                path.write_bytes(updated)
+            except OSError as exc:
+                raise AssertionError(f"c-01 no se pudo escribir {path}: {exc}") from exc
+        for old in replacements:
+            assert old not in updated, f"c-01 ruta de plantilla restante en {path}"
+
+
+def _build_remote_scene_239c(root: Path) -> None:
+    """Before: ``root`` is an empty remote-scene template directory.
+    During: create both repositories and their final-named bare origins.
+    After: leave motor, destino, and both remotes ready to copy.
+    """
+
+    motor, destino = _context(root)
+    for repository in (motor, destino):
+        remote = root / f"{repository.name}-239c.bare"
+        _git(root, "init", "--bare", "--initial-branch=main", str(remote))
+        _git(repository, "remote", "add", "origin", str(remote))
+        _git(repository, "push", "-u", "origin", "main")
+
+
+def _scene_239c(tmp_path: Path) -> tuple[Path, Path, Path, str]:
+    """Before: a temporary sandbox is available for a detached motor.
+    During: copy one conforming motor template and add the inert suite runner.
+    After: return sandbox, checkout, project root, and the tested SHA.
+    """
+
+    short_base = Path(Path.cwd().anchor) / "w"
+    try:
+        short_base.mkdir(parents=True, exist_ok=True)
+        sandbox = Path(tempfile.mkdtemp(prefix="p422b-", dir=short_base))
+    except OSError as exc:
+        pytest.skip(f"no se pudo crear base corta para 422b: {exc}")
+    _TEMPLATES_239C.copy("scene-422b", _build_scene_422b_239c, sandbox)
+    motor = sandbox / "m"
+    project = tmp_path / "destino-239c"
+    state_dir = project / ".agent" / "runtime" / "pipeline_close" / "p-239c"
+    state_dir.mkdir(parents=True)
+    sha = _head_from_files_239c(motor)
+    assert sha is not None, f"c-02 SHA del motor no legible: {motor}"
+    (state_dir / "state.json").write_text(
+        json.dumps({"delivery_tree": {"motor": str(motor)}}, ensure_ascii=True),
+        encoding="ascii",
+    )
+    (state_dir / "presuite" / "motor").mkdir(parents=True)
+    (state_dir / "presuite" / "motor" / "PS0b.log").write_text(
+        "fixture\n", encoding="ascii"
+    )
+    return sandbox, motor, project, sha
+
+
+def _build_scene_422b_239c(root: Path) -> None:
+    """Before: ``root`` is an empty reusable 422b template directory.
+    During: build the conforming motor once and remove its construction box.
+    After: leave the committed motor under ``root/motor``.
+    """
+
+    construction, motor = _make_422b_conforming_motor(root / "m")
+    try:
+        ignore = motor / ".gitignore"
+        ignore.write_text(".agent/\n__pycache__/\n", encoding="ascii")
+        runner = motor / "scripts" / "run_pytest_safe.py"
+        runner.write_text(
+            textwrap.dedent(
+                """
+                import json
+                import os
+                import sys
+                from pathlib import Path
+
+                def is_pid_running(pid):
+                    return pid == 4242
+
+                def _probe_foreign_pytest():
+                    path = Path(__file__).parent.parent.parent / "ajeno.json"
+                    if not path.exists():
+                        return {"sessions": 0}, []
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    if value is None:
+                        return None, ["no medido"]
+                    return value, []
+
+                if __name__ == "__main__":
+                    record = Path(__file__).parent.parent.parent / "corridas.jsonl"
+                    record.write_text(
+                        (record.read_text(encoding="utf-8") if record.exists() else "")
+                        + json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "project": "AGENT_PROJECT_ROOT" in os.environ})
+                        + "\\n",
+                        encoding="utf-8",
+                    )
+                    print("salida \\u00f1", flush=True)
+                    code = Path(__file__).parent.parent.parent / "codigo.txt"
+                    raise SystemExit(int(code.read_text()) if code.exists() else 0)
+                """
+            ).strip()
+            + "\n",
+            encoding="ascii",
+        )
+        subprocess.run(
+            ["git", "add", ".gitignore", "scripts/run_pytest_safe.py"],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "239c runner",
+            ],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        _cleanup_422b(construction)
+
+
+def _prepare_239c_presuite(monkeypatch, *, ps0b=None):
+    """Before: the real presuite module can be loaded by path.
+    During: disable only the physical disk threshold for this test family.
+    After: return the module used by ``s-entrada``.
+    """
+
+    module = cp._load_sibling_presuite()
+    module.MIN_FREE_DISK_BYTES = 0
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    if ps0b is not None:
+        monkeypatch.setattr(module, "_ps0b_observations", ps0b)
+    monkeypatch.setattr(cp, "_load_sibling_presuite", lambda: module)
+    return module
+
+
+def _run_239c_entry(project, motor, sha, *, monkeypatch, env_project=True):
+    """Before: the scene has a valid state and checked motor.
+    During: invoke the production ``s-entrada`` command and capture streams.
+    After: return its code, output, and runner records.
+    """
+
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    if env_project:
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(project))
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        code = cp.main(
+            [
+                "--project-root",
+                str(project),
+                "--motor-root",
+                str(motor),
+                "--pipeline",
+                "p-239c",
+                "s-entrada",
+                "--sha",
+                sha,
+                "--intento",
+                "1",
+            ]
+        )
+    records = motor.parent / "corridas.jsonl"
+    return (
+        code,
+        output.getvalue(),
+        records.read_text(encoding="utf-8") if records.exists() else "",
+    )
+
+
+@pytest.mark.parametrize("code_239c", [0, 1], ids=["0", "1"])
+def test_239c_c02_codigo_del_runner(
+    tmp_path: Path, monkeypatch, code_239c: int
+) -> None:
+    """Before: the inert runner is configured with one exact result.
+    During: pass through ``s-entrada`` after both presuite observations.
+    After: preserve the runner code, arguments, cwd, and stripped environment.
+    """
+
+    sandbox, motor, project, sha = _scene_239c(tmp_path)
+    try:
+        (motor.parent / "codigo.txt").write_text(str(code_239c), encoding="ascii")
+        _prepare_239c_presuite(monkeypatch)
+        rc, output, records = _run_239c_entry(
+            project, motor, sha, monkeypatch=monkeypatch
+        )
+        assert records.strip(), f"c-02 runner output={output!r} rc={rc}"
+        row = json.loads(records.strip())
+        assert rc == code_239c, f"c-02 runner rc visto={rc}"
+        assert row["args"] == ["--level", "all"], f"c-02 args vistos={row['args']}"
+        assert row["cwd"] == str(motor), f"c-02 cwd visto={row['cwd']}"
+        assert row["project"] is False, f"c-02 entorno visto={row['project']}"
+        assert "salida" in output, f"c-02 salida vista={output!r}"
+    finally:
+        _cleanup_422b(sandbox)
+
+
+def test_239c_c02_candado_muerto_corre(tmp_path: Path, monkeypatch) -> None:
+    """Before: PS0b has only a stale positive pytest lock.
+    During: enter the suite with the explicit dead-lock exception.
+    After: the runner runs once and the lock bytes remain unchanged.
+    """
+
+    sandbox, motor, project, sha = _scene_239c(tmp_path)
+    try:
+        lock = motor / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text('{"pid": 5151}', encoding="ascii")
+        before = lock.read_bytes()
+        _prepare_239c_presuite(monkeypatch)
+        rc, _output, records = _run_239c_entry(
+            project, motor, sha, monkeypatch=monkeypatch
+        )
+        assert rc == 0, f"c-02 rc visto={rc}"
+        assert len(records.splitlines()) == 1, f"c-02 corridas vistas={records!r}"
+        assert lock.read_bytes() == before, f"c-02 candado visto={lock.read_bytes()!r}"
+    finally:
+        _cleanup_422b(sandbox)
+
+
+def _reject_239c_case(
+    tmp_path, monkeypatch, *, mutate=None, ps0b=None, message="", encoding_bad=False
+):
+    """Before: a valid 239c scene exists.
+    During: apply one named pre-suite failure and invoke the real entry route.
+    After: return the rejection code, output, and immutable evidence bytes.
+    """
+
+    sandbox, motor, project, sha = _scene_239c(tmp_path)
+    try:
+        if mutate is not None:
+            mutate(motor, sha)
+        _prepare_239c_presuite(monkeypatch, ps0b=ps0b)
+        if encoding_bad:
+            monkeypatch.setenv("PYTHONUTF8", "1")
+        state_dir = project / ".agent" / "runtime" / "pipeline_close" / "p-239c"
+        before = {
+            path.relative_to(state_dir): path.read_bytes()
+            for path in state_dir.rglob("*")
+            if path.is_file()
+        }
+        rc, output, records = _run_239c_entry(
+            project, motor, sha, monkeypatch=monkeypatch
+        )
+        after = {
+            path.relative_to(state_dir): path.read_bytes()
+            for path in state_dir.rglob("*")
+            if path.is_file()
+        }
+        assert rc == 80, f"c-02 rc visto={rc}"
+        assert "REPETIR LA COMPROBACION PREVIA (PS)" in output, (
+            f"c-02 salida vista={output!r}"
+        )
+        assert records == "", f"c-02 corridas vistas={records!r}"
+        assert after == before, f"c-02 evidencia vista={after}"
+        if message:
+            assert message in output, f"c-02 causa vista={output!r}"
+        return rc, output, records
+    finally:
+        _cleanup_422b(sandbox)
+
+
+def test_239c_c02_head_distinto(tmp_path, monkeypatch):
+    """Before: the requested SHA is not the motor HEAD.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+
+    def mutate_239c(motor, sha):
+        """Before: the motor is at the tested SHA. During: create a later commit. After: HEAD differs from the requested SHA."""
+        marker = motor / "later-239c.txt"
+        marker.write_text("later", encoding="ascii")
+        subprocess.run(
+            ["git", "add", "later-239c.txt"],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "later 239c",
+            ],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    result_239c = _reject_239c_case(
+        tmp_path, monkeypatch, mutate=mutate_239c, message="PS0a"
+    )
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def test_239c_c02_arbol_sucio(tmp_path, monkeypatch):
+    """Before: the motor has an uncommitted file.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+    result_239c = _reject_239c_case(
+        tmp_path,
+        monkeypatch,
+        mutate=lambda motor, sha: (motor / "dirty.txt").write_text(
+            "dirty", encoding="ascii"
+        ),
+        message="PS0a",
+    )
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def test_239c_c02_pythonutf8(tmp_path, monkeypatch):
+    """Before: an encoding variable is inherited.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+    result_239c = _reject_239c_case(tmp_path, monkeypatch, encoding_bad=True)
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def _case_239c_lock_rejected(tmp_path, monkeypatch, pid_239c):
+    """Before: the pytest lock is active or malformed.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+
+    def mutate(motor, sha):
+        """Before: the motor is clean. During: install one selected lock pid. After: PS0b reads that lock."""
+        lock = motor / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_text(json.dumps({"pid": pid_239c}), encoding="ascii")
+
+    return _reject_239c_case(tmp_path, monkeypatch, mutate=mutate)
+
+
+def test_239c_c02_candado_vivo(tmp_path, monkeypatch):
+    """Before: the pytest lock belongs to a live pid.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+    result_239c = _case_239c_lock_rejected(tmp_path, monkeypatch, 4242)
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def test_239c_c02_candado_malformado(tmp_path, monkeypatch):
+    """Before: the pytest lock has pid zero.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+    result_239c = _case_239c_lock_rejected(tmp_path, monkeypatch, 0)
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def test_239c_c02_muerto_y_otro_rojo(tmp_path, monkeypatch):
+    """Before: stale lock coexists with an encoding failure.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+    result_239c = _reject_239c_case(
+        tmp_path,
+        monkeypatch,
+        mutate=lambda motor, sha: _write_239c_lock(motor, 5151),
+        encoding_bad=True,
+    )
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def test_239c_c02_muerto_y_otro_no_medido(tmp_path, monkeypatch):
+    """Before: stale lock coexists with an unmeasured foreign census.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+
+    def mutate(motor, sha):
+        """Before: the scene is valid. During: add stale lock and no-measurement marker. After: PS0b sees both."""
+        _write_239c_lock(motor, 5151)
+        (motor.parent / "ajeno.json").write_text("null", encoding="ascii")
+
+    result_239c = _reject_239c_case(tmp_path, monkeypatch, mutate=mutate)
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def _write_239c_lock(motor: Path, pid: int) -> None:
+    """Before: a conforming motor is available.
+    During: write one lock record at the runner's canonical path.
+    After: the lock is present for PS0b.
+    """
+    lock = motor / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text(json.dumps({"pid": pid}), encoding="ascii")
+
+
+def test_239c_c02_excepcion(tmp_path, monkeypatch):
+    """Before: PS0b raises a runtime error.
+    During: enter S through the production entry route.
+    After: reject with the probe cause.
+    """
+
+    def broken_239c(*args, **kwargs):
+        """Before: PS0b is called. During: raise the probe failure. After: expose its cause."""
+        raise RuntimeError("sonda rota")
+
+    result_239c = _reject_239c_case(
+        tmp_path, monkeypatch, ps0b=broken_239c, message="sonda rota"
+    )
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+def test_239c_c02_estado_ilegible(tmp_path, monkeypatch):
+    """Before: state.json is malformed.
+    During: enter S through the production entry route.
+    After: reject without running the child.
+    """
+    sandbox, motor, project, _sha = _scene_239c(tmp_path)
+    try:
+        state = (
+            project / ".agent" / "runtime" / "pipeline_close" / "p-239c" / "state.json"
+        )
+        state.write_text("{", encoding="ascii")
+        _prepare_239c_presuite(monkeypatch)
+        state_before_239c = state.read_bytes()
+        presuite_root_239c = state.parent / "presuite"
+        presuite_before_239c = {
+            path.relative_to(state.parent): path.read_bytes()
+            for path in presuite_root_239c.rglob("*")
+            if path.is_file()
+        }
+        rc, output, records = _run_239c_entry(
+            project, motor, "a" * 40, monkeypatch=monkeypatch
+        )
+        assert rc == 80, f"c-02 rc visto={rc}"
+        assert "REPETIR LA COMPROBACION PREVIA (PS)" in output, (
+            f"c-02 salida vista={output!r}"
+        )
+        assert records == "", f"c-02 corridas vistas={records!r}"
+        assert state.read_bytes() == state_before_239c, "c-02 state.json cambio"
+        presuite_after_239c = {
+            path.relative_to(state.parent): path.read_bytes()
+            for path in presuite_root_239c.rglob("*")
+            if path.is_file()
+        }
+        assert presuite_after_239c == presuite_before_239c, "c-02 presuite cambio"
+    finally:
+        _cleanup_422b(sandbox)
+
+
+def test_239c_c02_rc_desconocido(tmp_path, monkeypatch):
+    """Before: PS0b returns an unknown nonzero result.
+    During: enter S through the production entry route.
+    After: reject before invoking the runner.
+    """
+    result_239c = _reject_239c_case(
+        tmp_path, monkeypatch, ps0b=lambda *args: (7, "raro")
+    )
+    assert result_239c[0] == 80, f"c-02 rc visto={result_239c[0]}"
+
+
+@pytest.mark.parametrize(
+    "runtime_239c, expected_239c, ids_239c",
+    [
+        (None, 14400.0, "sin_variable"),
+        ("20000", 20000.0, "veinte_mil"),
+        ("mucho", 14400.0, "ilegible"),
+    ],
+    ids=["sin_variable", "veinte_mil", "ilegible"],
+)
+def test_239c_c12_tope(tmp_path, monkeypatch, runtime_239c, expected_239c, ids_239c):
+    """Before: runner timeout input is absent, numeric, or malformed.
+    During: capture the timeout passed to the bounded runner.
+    After: include the presuite margin.
+    """
+    del ids_239c
+    sandbox, motor, project, sha = _scene_239c(tmp_path)
+    try:
+        if runtime_239c is None:
+            monkeypatch.delenv("MAX_RUNTIME_SECONDS", raising=False)
+        else:
+            monkeypatch.setenv("MAX_RUNTIME_SECONDS", runtime_239c)
+        _prepare_239c_presuite(monkeypatch)
+        if runtime_239c is None:
+            monkeypatch.delenv("MAX_RUNTIME_SECONDS", raising=False)
+        else:
+            monkeypatch.setenv("MAX_RUNTIME_SECONDS", runtime_239c)
+        observed_239c = {}
+
+        def bounded_239c(argv, *, cwd, timeout_s, encoding, errors, env):
+            """Before: s-entrada is about to invoke the runner. During: record timeout. After: return green child result."""
+            observed_239c["timeout_s"] = timeout_s
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(cp, "run_bounded", bounded_239c)
+        _run_239c_entry(project, motor, sha, monkeypatch=monkeypatch)
+        assert observed_239c["timeout_s"] > expected_239c, (
+            f"c-12 timeout visto={observed_239c}"
+        )
+    finally:
+        _cleanup_422b(sandbox)
+
+
+_WIN_239C = pytest.mark.skipif(os.name != "nt", reason="requiere el candado Win32")
+
+
+def _escena_239c(tmp_path, monkeypatch, *, remotos=False):
+    """Before: a temporary motor and destination can run the close pipeline.
+    During: copy a reusable scene and install the per-case launcher seam.
+    After: return the fixed 239c scene paths and monkeypatched production seams.
+    """
+
+    if remotos:
+        template_root_239c = _TEMPLATES_239C.copy(
+            "scene-remotes", _build_remote_scene_239c, tmp_path
+        )
+        motor = tmp_path / "motor"
+        destino = tmp_path / "destino"
+        remotes_239c = {
+            root.name: tmp_path / f"{root.name}-239c.bare" for root in (motor, destino)
+        }
+        for root in (motor, destino):
+            _git(root, "remote", "set-url", "origin", str(remotes_239c[root.name]))
+            config_239c = (root / ".git" / "config").read_text(encoding="utf-8")
+            assert str(template_root_239c) not in config_239c, (
+                f"c-08 config nombra plantilla: {config_239c}"
+            )
+            assert template_root_239c.as_posix() not in config_239c, (
+                f"c-08 config nombra plantilla: {config_239c}"
+            )
+    else:
+        motor, destino = _context(tmp_path)
+    marcador = tmp_path / "fallar-ps-239c.marker"
+    _install_production_fixtures(motor)
+    _write_recording_presuite(motor, marker=marcador)
+    ops = tmp_path / "ops-239c"
+    ops.mkdir()
+    estado = _state(destino, "p1")
+    base = estado.parent / "suite" / "s"
+    lanzador = motor.parent / "lanzador.json"
+    lanzador.write_text(json.dumps({"check": 20, "launch": 0}), encoding="ascii")
+    (motor.parent / "lanzador.jsonl").write_text("", encoding="ascii")
+    launcher_path = motor / "scripts" / "flight" / "launch_suite_detached.py"
+    launcher_path.parent.mkdir(parents=True, exist_ok=True)
+    launcher_path.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import os
+            import sys
+            from datetime import datetime, timezone
+            from pathlib import Path
+
+            if os.name == 'nt':
+                import msvcrt
+
+            root = Path(__file__).resolve().parents[2]
+            parent = root.parent
+            args = sys.argv[1:]
+            log = parent / 'lanzador.jsonl'
+            with log.open('a', encoding='utf-8') as handle:
+                handle.write(json.dumps({'argv': args}) + '\\n')
+            config = json.loads((parent / 'lanzador.json').read_text(encoding='ascii'))
+            command = args[0] if args else ''
+            rc = int(config.get(command, 1))
+            if command == 'launch' and rc in (0, 1):
+                out_base = Path(args[args.index('--out-base') + 1])
+                payload = {
+                    'run_id': 'run-239c',
+                    'cmd': args[args.index('--') + 1:],
+                    'launched_at': datetime.now(timezone.utc).isoformat(),
+                }
+                out_base.parent.mkdir(parents=True, exist_ok=True)
+                Path(str(out_base) + '.launch.json').write_text(
+                    json.dumps(payload), encoding='ascii'
+                )
+                state_path = Path(str(out_base) + '.state.json')
+                if state_path.exists():
+                    state_path.unlink()
+                lock_path = out_base.parent / 'cierre.lock'
+                lock_taken = False
+                if os.name == 'nt' and lock_path.exists():
+                    with lock_path.open('r+b') as handle:
+                        handle.seek(0)
+                        try:
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        except OSError:
+                            lock_taken = True
+                        else:
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                with log.open('a', encoding='utf-8') as handle:
+                    handle.write(json.dumps({'lock_taken': lock_taken}) + '\\n')
+            print(f'LANZADOR 239C {command} rc={rc}')
+            raise SystemExit(rc)
+            """
+        ).strip()
+        + "\n",
+        encoding="ascii",
+    )
+
+    def preflight_239c(_motor):
+        """Keep the scene focused on the close route after fixture installation."""
+
+    def indexer_239c():
+        """Return the production indexer label required by K."""
+
+        return {"label": "OK"}
+
+    monkeypatch.setattr(cp, "_preflight_run", preflight_239c)
+    monkeypatch.setattr(cp, "read_indexer_registry", indexer_239c)
+    real_run_bounded_239c = cp.run_bounded
+
+    def run_bounded_239c(argv, **kwargs):
+        """Forward bounded calls through the no-remote cache."""
+
+        return _cached_run_bounded_239c(real_run_bounded_239c, argv, **kwargs)
+
+    monkeypatch.setattr(cp, "run_bounded", run_bounded_239c)
+    return SimpleNamespace(
+        motor=motor,
+        destino=destino,
+        ops=ops,
+        estado=estado,
+        base=base,
+        marcador=marcador,
+        lanzador=lanzador,
+        remotos=remotos,
+    )
+
+
+def _orden_239c(escena, orden, *, bandera=False, motor=None):
+    """Before: a 239c scene and close command are ready.
+    During: call the production CLI while capturing both public streams.
+    After: return rc, stdout, and stderr without invoking a test runner.
+    """
+
+    argv = [
+        "--project-root",
+        str(escena.destino),
+        "--motor-root",
+        str(motor or escena.motor),
+        "--pipeline",
+        "p1",
+    ]
+    if bandera:
+        argv.extend(("--lanzar-suite", str(escena.ops)))
+    argv.append(orden)
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cp.main(argv)
+    return SimpleNamespace(rc=rc, out=out.getvalue(), err=err.getvalue())
+
+
+def _inicio_real_239c(escena):
+    """Before: the scene has no pipeline state.
+    During: run once through the real CLI without suite-launch permission.
+    After: return the persisted state and clear observational recordings.
+    """
+
+    _orden_239c(escena, "run")
+    escena.lanzador.write_text(json.dumps({"check": 20, "launch": 0}), encoding="ascii")
+    (escena.lanzador.parent / "lanzador.jsonl").write_text("", encoding="ascii")
+    calls = escena.estado.parent / "presuite-calls.jsonl"
+    calls.write_text("", encoding="ascii")
+    return json.loads(escena.estado.read_text(encoding="utf-8"))
+
+
+def _build_inicio_239c(root: Path) -> None:
+    """Before: ``root`` is an empty reusable initial-state template.
+    During: run one fresh scene in a separate work directory and retain p1.
+    After: leave only the pipeline state folder in the template.
+    """
+
+    global _INITIAL_RUN_WORK_ROOT_239C
+    work_root_239c = Path(tempfile.mkdtemp(prefix="i239c-work-", dir=root.parent))
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch_239c:
+            escena_239c = _escena_239c(work_root_239c, monkeypatch_239c)
+            _inicio_real_239c(escena_239c)
+        _INITIAL_RUN_WORK_ROOT_239C = work_root_239c
+        shutil.copytree(escena_239c.estado.parent, root / "p1")
+    finally:
+        _cleanup_422b(work_root_239c)
+
+
+def _inicio_239c(escena):
+    """Before: the scene may be a clean local first-run case.
+    During: copy the one-process initial-state template when it is reusable.
+    After: return the persisted state and reset launcher observations as today.
+    """
+
+    reusable_239c = (
+        not escena.remotos
+        and not _has_remote_239c(escena.motor)
+        and not _has_remote_239c(escena.destino)
+        and not escena.marcador.exists()
+        and not escena.estado.parent.exists()
+    )
+    if not reusable_239c:
+        return _inicio_real_239c(escena)
+
+    if "initial-run" in _TEMPLATES_239C.built:
+        template_root_239c = _TEMPLATES_239C.built["initial-run"][0]
+        try:
+            template_state_239c = json.loads(
+                (template_root_239c / "p1" / "state.json").read_text(encoding="utf-8")
+            )
+            expected_239c = template_state_239c["sha_by_repo"]
+        except (KeyError, OSError, TypeError, json.JSONDecodeError):
+            return _inicio_real_239c(escena)
+        if any(
+            _head_from_files_239c(root) != expected_239c.get(name)
+            for name, root in (("motor", escena.motor), ("destino", escena.destino))
+        ):
+            return _inicio_real_239c(escena)
+
+    destino_239c = escena.estado.parent.parent
+    destino_239c.mkdir(parents=True, exist_ok=True)
+    _TEMPLATES_239C.copy("initial-run", _build_inicio_239c, destino_239c)
+    assert _INITIAL_RUN_WORK_ROOT_239C is not None, "c-01 falta raiz de trabajo"
+    _rewrite_paths_239c(
+        escena.estado.parent,
+        _INITIAL_RUN_WORK_ROOT_239C,
+        escena.motor.parent,
+    )
+    escena.lanzador.write_text(json.dumps({"check": 20, "launch": 0}), encoding="ascii")
+    (escena.lanzador.parent / "lanzador.jsonl").write_text("", encoding="ascii")
+    calls_239c = escena.estado.parent / "presuite-calls.jsonl"
+    calls_239c.write_text("", encoding="ascii")
+    return json.loads(escena.estado.read_text(encoding="utf-8"))
+
+
+def _corrida_239c(escena, sha, intento, *, check, exit_code=None, finished_at=None):
+    """Before: the detached launcher artifacts are absent or stale.
+    During: write launch and state evidence exactly as the launcher does.
+    After: configure the fake check result for the next production resume.
+    """
+
+    escena.base.parent.mkdir(parents=True, exist_ok=True)
+    command = ["fake-python", "s-entrada", "--sha", sha, "--intento", str(intento)]
+    Path(str(escena.base) + ".launch.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run-239c",
+                "cmd": command,
+                "launched_at": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="ascii",
+    )
+    state = {"run_id": "run-239c"}
+    if exit_code is not None:
+        state["exit_code"] = exit_code
+    if finished_at is not None:
+        state["finished_at"] = finished_at
+    Path(str(escena.base) + ".state.json").write_text(
+        json.dumps(state), encoding="ascii"
+    )
+    escena.lanzador.write_text(
+        json.dumps({"check": check, "launch": 0}), encoding="ascii"
+    )
+
+
+def _llamadas_239c(escena):
+    """Before: the fake launcher may have recorded subprocess arguments.
+    During: decode every launcher observation in order.
+    After: return the complete public call list, including checks and launches.
+    """
+
+    path = escena.lanzador.parent / "lanzador.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _lanzamientos_239c(escena):
+    """Before: launcher observations include checks and launch attempts.
+    During: retain only calls whose first argument is ``launch``.
+    After: return the ordered launch argv records.
+    """
+
+    return [
+        item["argv"]
+        for item in _llamadas_239c(escena)
+        if item.get("argv", [None])[0] == "launch"
+    ]
+
+
+def _ps_239c(escena):
+    """Before: the recording presuite wrote one JSON row per invocation.
+    During: decode those rows from the pipeline-owned recording file.
+    After: return only rows for the ``ps`` phase.
+    """
+
+    path = escena.estado.parent / "presuite-calls.jsonl"
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("phase") == "ps"
+    ]
+
+
+def _bloqueada_239c(escena, salida, antes, ident):
+    """Before: a close command stopped at S with an expected pending list.
+    During: verify the public rc and the durable blocked state.
+    After: confirm S remains blocked without changing pending failures.
+    """
+
+    state = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert salida.rc == 1, f"{ident} rc visto={salida.rc}"
+    assert state["status"] == "BLOCKED", f"{ident} status visto={state['status']}"
+    assert state["current_phase"] == "S", f"{ident} fase vista={state['current_phase']}"
+    assert state["pending_k_failures"] == antes, (
+        f"{ident} pendientes vistos={state['pending_k_failures']}"
+    )
+
+
+def _sha_map_239c(state):
+    """Before: state contains the current and historical repository identities.
+    During: map only the current motor, destination, and one prior motor SHA.
+    After: return explicit markers so an unexpected SHA remains visible.
+    """
+
+    found = set(re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", json.dumps(state)))
+    motor = state["sha_by_repo"].get("motor")
+    destino = state["sha_by_repo"].get("destino")
+    previous = sorted(found - {motor, destino})
+    result = {}
+    if isinstance(motor, str):
+        result[motor] = "<SHA_M>"
+    if isinstance(destino, str):
+        result[destino] = "<SHA_D>"
+    if previous:
+        result[previous[0]] = "<SHA_M_VIEJO>"
+    return result
+
+
+def _marca_escalar_239c(value, key, replacements, sha_map):
+    """Before: one leaf value may contain dynamic pipeline data.
+    During: replace declared time, size, path, and SHA values at the leaf.
+    After: return one normalized scalar while preserving unknown values.
+    """
+
+    if key.endswith("_at") or key == "finished_at":
+        return "<TIME>"
+    if key == "duration_s":
+        return "<DURATION>"
+    if key == "bytes":
+        return "<BYTES>"
+    if key == "write_budget_used":
+        return "<WRITE_BUDGET>"
+    if key == "sha256":
+        return "<SHA256>"
+    if isinstance(value, str):
+        result = value
+        for old, new in replacements:
+            result = result.replace(old, new)
+        for old, new in sha_map.items():
+            result = result.replace(old, new)
+        return result.replace("\\", "/")
+    return value
+
+
+def _marca_valor_239c(value, key, replacements, sha_map):
+    """Before: one state value may contain an approved dynamic marker.
+    During: recurse through containers and normalize paths and declared values.
+    After: return a deterministic value while leaving unknown SHAs unchanged.
+    """
+
+    if isinstance(value, dict):
+        return {
+            _marca_valor_239c(name, "", replacements, sha_map): _marca_valor_239c(
+                item, name, replacements, sha_map
+            )
+            for name, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_marca_valor_239c(item, key, replacements, sha_map) for item in value]
+    return _marca_escalar_239c(value, key, replacements, sha_map)
+
+
+def _normaliza_estado_239c(escena, state):
+    """Before: state is the canonical JSON produced by close_pipeline.
+    During: apply explicit path, time, size, evidence, and SHA markers.
+    After: return the complete normalized state for datum-by-datum comparison.
+    """
+
+    replacements = (
+        (str(escena.motor), "<MOTOR>"),
+        (str(escena.destino), "<DESTINO>"),
+        (str(Path(sys.executable)), "<PYTHON>"),
+    )
+    return _marca_valor_239c(state, "", replacements, _sha_map_239c(state))
+
+
+_MUESTRA_239C = json.loads(
+    r"""{
+  "run_sin_sello": {
+    "rc": 1,
+    "stdout": "",
+    "stderr": "AVISO hoja-memoria: memory-sheet-missing (<DESTINO>/.agent/runtime/pipeline_close/p1/HOJA_MEMORIA.md)\nRUN BLOCKED PS_PENDIENTE\n",
+    "files": {
+      "k_1.log": "VERDICT: GREEN\n",
+      "l1_2.log": "VERDICT: GREEN\n",
+      "presuite-calls.jsonl": "{\"phase\": \"ps\", \"repo\": \"motor\", \"sha\": \"<SHA_M>\", \"head\": \"<SHA_M>\"}\n{\"phase\": \"ps\", \"repo\": \"destino\", \"sha\": \"<SHA_D>\", \"head\": \"<SHA_D>\"}\n",
+      "ps_3.log": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+      "s_4.log": "suite seal rejected"
+    },
+    "state": {
+      "branch": "main",
+      "cierre_vuelo": false,
+      "created_at": "<TIME>",
+      "current_phase": "PS_PENDIENTE",
+      "delivery_tree": {
+        "destino": "<DESTINO>",
+        "motor": "<MOTOR>"
+      },
+      "diagnostico": {
+        "indexador": "OK"
+      },
+      "evidence": {
+        "K": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/k_1.log",
+          "sha256": "<SHA256>"
+        },
+        "L1": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/l1_2.log",
+          "sha256": "<SHA256>"
+        },
+        "PS": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/ps_3.log",
+          "sha256": "<SHA256>"
+        },
+        "S": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/s_4.log",
+          "sha256": "<SHA256>"
+        }
+      },
+      "head_at_retro": {
+        "destino": null,
+        "motor": null
+      },
+      "inherited_pending_residues": [],
+      "k_cut": {
+        "destino": null,
+        "motor": null
+      },
+      "l2_approval": null,
+      "motor_root": "<MOTOR>",
+      "p": {
+        "destino": {},
+        "motor": {}
+      },
+      "pending_k_failures": [
+        {
+          "class": "suite",
+          "cost": "repeat affected phases",
+          "created_at": "<TIME>",
+          "fact": "suite-failed",
+          "id": "k-delta-1",
+          "phase": "S",
+          "repo": "motor",
+          "sha": "<SHA_M>"
+        }
+      ],
+      "phases": {
+        "K": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "L1": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "PS": {
+          "destino": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_D>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "motor": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_M>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "output": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "S": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "suite seal rejected",
+          "rc": 1,
+          "started_at": "<TIME>",
+          "steps": [],
+          "tested_sha": "<SHA_M>",
+          "verdict": "FAIL"
+        }
+      },
+      "pipeline_id": "p1",
+      "project_root": "<DESTINO>",
+      "ps.destino.<SHA_D>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_D>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps.motor.<SHA_M>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_M>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps6b_sources": [],
+      "reexecuted_repos": {
+        "PS": [
+          "motor",
+          "destino"
+        ]
+      },
+      "remote": "origin",
+      "remote_sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M>"
+      },
+      "rollback_count": 0,
+      "s_pid": null,
+      "schema": "pipeline-close-v3",
+      "sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M>"
+      },
+      "state_path": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+      "status": "BLOCKED",
+      "updated_at": "<TIME>",
+      "write_budget_bytes": 1200000,
+      "write_budget_used": "<WRITE_BUDGET>"
+    }
+  },
+  "resume_sin_sello": {
+    "rc": 1,
+    "stdout": "",
+    "stderr": "AVISO hoja-memoria: memory-sheet-missing (<DESTINO>/.agent/runtime/pipeline_close/p1/HOJA_MEMORIA.md)\nRESUME BLOCKED PS_PENDIENTE\n",
+    "files": {
+      "k_1.log": "VERDICT: GREEN\n",
+      "l1_2.log": "VERDICT: GREEN\n",
+      "presuite-calls.jsonl": "",
+      "ps_3.log": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+      "ps_5.log": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+      "s_4.log": "suite seal rejected",
+      "s_5.log": "suite seal rejected"
+    },
+    "state": {
+      "branch": "main",
+      "cierre_vuelo": false,
+      "created_at": "<TIME>",
+      "current_phase": "PS_PENDIENTE",
+      "delivery_tree": {
+        "destino": "<DESTINO>",
+        "motor": "<MOTOR>"
+      },
+      "diagnostico": {
+        "indexador": "OK"
+      },
+      "evidence": {
+        "K": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/k_1.log",
+          "sha256": "<SHA256>"
+        },
+        "L1": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/l1_2.log",
+          "sha256": "<SHA256>"
+        },
+        "PS": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/ps_5.log",
+          "sha256": "<SHA256>"
+        },
+        "S": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/s_5.log",
+          "sha256": "<SHA256>"
+        }
+      },
+      "head_at_retro": {
+        "destino": null,
+        "motor": null
+      },
+      "inherited_pending_residues": [],
+      "invalidated_repos": [],
+      "k_cut": {
+        "destino": null,
+        "motor": null
+      },
+      "l2_approval": null,
+      "motor_root": "<MOTOR>",
+      "p": {
+        "destino": {},
+        "motor": {}
+      },
+      "pending_k_failures": [
+        {
+          "class": "suite",
+          "cost": "repeat affected phases",
+          "created_at": "<TIME>",
+          "fact": "suite-failed",
+          "id": "k-delta-1",
+          "phase": "S",
+          "repo": "motor",
+          "sha": "<SHA_M>"
+        },
+        {
+          "class": "suite",
+          "cost": "repeat affected phases",
+          "created_at": "<TIME>",
+          "fact": "suite-failed",
+          "id": "k-delta-2",
+          "phase": "S",
+          "repo": "motor",
+          "sha": "<SHA_M>"
+        }
+      ],
+      "phases": {
+        "K": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "L1": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "PS": {
+          "destino": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_D>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "motor": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_M>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "output": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "S": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "suite seal rejected",
+          "rc": 1,
+          "started_at": "<TIME>",
+          "steps": [],
+          "tested_sha": "<SHA_M>",
+          "verdict": "FAIL"
+        }
+      },
+      "pipeline_id": "p1",
+      "project_root": "<DESTINO>",
+      "ps.destino.<SHA_D>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_D>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps.motor.<SHA_M>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_M>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps6b_sources": [],
+      "reexecuted_repos": {},
+      "remote": "origin",
+      "remote_sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M>"
+      },
+      "resume_plan": [
+        "PS",
+        "S",
+        "PP",
+        "P",
+        "OB",
+        "L2"
+      ],
+      "rollback_count": 0,
+      "s_pid": null,
+      "schema": "pipeline-close-v3",
+      "sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M>"
+      },
+      "state_path": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+      "status": "BLOCKED",
+      "updated_at": "<TIME>",
+      "write_budget_bytes": 1200000,
+      "write_budget_used": "<WRITE_BUDGET>"
+    }
+  },
+  "resume_head_nuevo": {
+    "rc": 1,
+    "stdout": "",
+    "stderr": "AVISO hoja-memoria: memory-sheet-missing (<DESTINO>/.agent/runtime/pipeline_close/p1/HOJA_MEMORIA.md)\nRESUME BLOCKED PS_PENDIENTE\n",
+    "files": {
+      "k_1.log": "VERDICT: GREEN\n",
+      "l1_2.log": "VERDICT: GREEN\n",
+      "presuite-calls.jsonl": "{\"phase\": \"ps\", \"repo\": \"motor\", \"sha\": \"<SHA_M>\", \"head\": \"<SHA_M>\"}\n{\"phase\": \"ps\", \"repo\": \"destino\", \"sha\": \"<SHA_D>\", \"head\": \"<SHA_D>\"}\n",
+      "ps_3.log": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+      "ps_5.log": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+      "s_4.log": "suite seal rejected",
+      "s_5.log": "suite seal rejected"
+    },
+    "state": {
+      "branch": "main",
+      "cierre_vuelo": false,
+      "created_at": "<TIME>",
+      "current_phase": "PS_PENDIENTE",
+      "delivery_tree": {
+        "destino": "<DESTINO>",
+        "motor": "<MOTOR>"
+      },
+      "diagnostico": {
+        "indexador": "OK"
+      },
+      "evidence": {
+        "K": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/k_1.log",
+          "sha256": "<SHA256>"
+        },
+        "L1": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/l1_2.log",
+          "sha256": "<SHA256>"
+        },
+        "PS": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/ps_5.log",
+          "sha256": "<SHA256>"
+        },
+        "S": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/s_5.log",
+          "sha256": "<SHA256>"
+        }
+      },
+      "head_at_retro": {
+        "destino": null,
+        "motor": null
+      },
+      "inherited_pending_residues": [],
+      "invalidated_repos": [
+        "destino",
+        "motor"
+      ],
+      "k_cut": {
+        "destino": null,
+        "motor": null
+      },
+      "l2_approval": null,
+      "motor_root": "<MOTOR>",
+      "p": {
+        "destino": {},
+        "motor": {}
+      },
+      "pending_k_failures": [
+        {
+          "class": "suite",
+          "cost": "repeat affected phases",
+          "created_at": "<TIME>",
+          "fact": "suite-failed",
+          "id": "k-delta-1",
+          "phase": "S",
+          "repo": "motor",
+          "sha": "<SHA_M_VIEJO>"
+        },
+        {
+          "class": "suite",
+          "cost": "repeat affected phases",
+          "created_at": "<TIME>",
+          "fact": "suite-failed",
+          "id": "k-delta-2",
+          "phase": "S",
+          "repo": "motor",
+          "sha": "<SHA_M>"
+        }
+      ],
+      "phases": {
+        "K": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "L1": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "PS": {
+          "destino": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_D>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "motor": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_M>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "output": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "S": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "suite seal rejected",
+          "rc": 1,
+          "started_at": "<TIME>",
+          "steps": [],
+          "tested_sha": "<SHA_M>",
+          "verdict": "FAIL"
+        }
+      },
+      "pipeline_id": "p1",
+      "project_root": "<DESTINO>",
+      "ps.destino.<SHA_D>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_D>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps.motor.<SHA_M_VIEJO>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_M_VIEJO>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps.motor.<SHA_M>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_M>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps6b_sources": [],
+      "reexecuted_repos": {
+        "PS": [
+          "motor",
+          "destino"
+        ]
+      },
+      "remote": "origin",
+      "remote_sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M_VIEJO>"
+      },
+      "resume_plan": [
+        "PS",
+        "S",
+        "PP",
+        "P",
+        "OB",
+        "L2"
+      ],
+      "rollback_count": 1,
+      "s_pid": null,
+      "schema": "pipeline-close-v3",
+      "sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M>"
+      },
+      "state_path": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+      "status": "BLOCKED",
+      "updated_at": "<TIME>",
+      "write_budget_bytes": 1200000,
+      "write_budget_used": "<WRITE_BUDGET>"
+    }
+  },
+  "run_con_sello": {
+    "rc": 1,
+    "stdout": "",
+    "stderr": "AVISO hoja-memoria: memory-sheet-missing (<DESTINO>/.agent/runtime/pipeline_close/p1/HOJA_MEMORIA.md)\nRUN BLOCKED P\nmotor NO_VERIFICABLE push-sin-registro\ndestino NO_VERIFICABLE push-sin-registro\nresume: \"<PYTHON>\" \"<MOTOR>/scripts/flight/close_pipeline.py\" --project-root \"<DESTINO>\" --motor-root \"<MOTOR>\" --pipeline \"p1\" --cierre-vuelo resume\n",
+    "files": {
+      "k_1.log": "VERDICT: GREEN\n",
+      "l1_2.log": "VERDICT: GREEN\n",
+      "p_6.log": "motor NO_VERIFICABLE push-sin-registro\ndestino NO_VERIFICABLE push-sin-registro\nresume: \"<PYTHON>\" \"<MOTOR>/scripts/flight/close_pipeline.py\" --project-root \"<DESTINO>\" --motor-root \"<MOTOR>\" --pipeline \"p1\" --cierre-vuelo resume",
+      "pp_5.log": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+      "presuite-calls.jsonl": "{\"phase\": \"ps\", \"repo\": \"motor\", \"sha\": \"<SHA_M>\", \"head\": \"<SHA_M>\"}\n{\"phase\": \"ps\", \"repo\": \"destino\", \"sha\": \"<SHA_D>\", \"head\": \"<SHA_D>\"}\n{\"phase\": \"pp\", \"repo\": \"motor\", \"sha\": \"<SHA_M>\", \"head\": \"<SHA_M>\"}\n{\"phase\": \"pp\", \"repo\": \"destino\", \"sha\": \"<SHA_D>\", \"head\": \"<SHA_D>\"}\n",
+      "ps_3.log": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+      "s_4.log": "suite seal verified"
+    },
+    "state": {
+      "branch": "main",
+      "cierre_vuelo": false,
+      "created_at": "<TIME>",
+      "current_phase": "P",
+      "delivery_tree": {
+        "destino": "<DESTINO>",
+        "motor": "<MOTOR>"
+      },
+      "diagnostico": {
+        "indexador": "OK"
+      },
+      "evidence": {
+        "K": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/k_1.log",
+          "sha256": "<SHA256>"
+        },
+        "L1": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/l1_2.log",
+          "sha256": "<SHA256>"
+        },
+        "P": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/p_6.log",
+          "sha256": "<SHA256>"
+        },
+        "PP": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/pp_5.log",
+          "sha256": "<SHA256>"
+        },
+        "PS": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/ps_3.log",
+          "sha256": "<SHA256>"
+        },
+        "S": {
+          "bytes": "<BYTES>",
+          "path": "<DESTINO>/.agent/runtime/pipeline_close/p1/s_4.log",
+          "sha256": "<SHA256>"
+        }
+      },
+      "head_at_retro": {
+        "destino": null,
+        "motor": null
+      },
+      "inherited_pending_residues": [],
+      "k_cut": {
+        "destino": null,
+        "motor": null
+      },
+      "l2_approval": null,
+      "motor_root": "<MOTOR>",
+      "p": {
+        "destino": {},
+        "motor": {}
+      },
+      "p.destino.<SHA_D>": {
+        "duration_s": "<DURATION>",
+        "output": "destino NO_VERIFICABLE push-sin-registro",
+        "rc": 1,
+        "reason": "push-sin-registro",
+        "remote_sha": "<SHA_D>",
+        "sha": "<SHA_D>",
+        "steps": [],
+        "verdict": "NO_VERIFICABLE"
+      },
+      "p.motor.<SHA_M>": {
+        "duration_s": "<DURATION>",
+        "output": "motor NO_VERIFICABLE push-sin-registro",
+        "rc": 1,
+        "reason": "push-sin-registro",
+        "remote_sha": "<SHA_M>",
+        "sha": "<SHA_M>",
+        "steps": [],
+        "verdict": "NO_VERIFICABLE"
+      },
+      "pending_k_failures": [],
+      "phases": {
+        "K": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "L1": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "VERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "P": {
+          "destino": {
+            "duration_s": "<DURATION>",
+            "output": "destino NO_VERIFICABLE push-sin-registro",
+            "rc": 1,
+            "reason": "push-sin-registro",
+            "remote_sha": "<SHA_D>",
+            "sha": "<SHA_D>",
+            "steps": [],
+            "verdict": "NO_VERIFICABLE"
+          },
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "motor": {
+            "duration_s": "<DURATION>",
+            "output": "motor NO_VERIFICABLE push-sin-registro",
+            "rc": 1,
+            "reason": "push-sin-registro",
+            "remote_sha": "<SHA_M>",
+            "sha": "<SHA_M>",
+            "steps": [],
+            "verdict": "NO_VERIFICABLE"
+          },
+          "output": "motor NO_VERIFICABLE push-sin-registro\ndestino NO_VERIFICABLE push-sin-registro\nresume: \"<PYTHON>\" \"<MOTOR>/scripts/flight/close_pipeline.py\" --project-root \"<DESTINO>\" --motor-root \"<MOTOR>\" --pipeline \"p1\" --cierre-vuelo resume",
+          "rc": 1,
+          "reason": "push-sin-registro",
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "NO_VERIFICABLE"
+        },
+        "PP": {
+          "destino": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_D>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "motor": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_M>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "output": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "PS": {
+          "destino": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_D>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "motor": {
+            "duration_s": "<DURATION>",
+            "finished_at": "<TIME>",
+            "output": "VERDICT: GREEN\n",
+            "rc": 0,
+            "sha": "<SHA_M>",
+            "started_at": "<TIME>",
+            "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+            "steps": [],
+            "verdict": "GREEN"
+          },
+          "output": "VERDICT: GREEN\n\nVERDICT: GREEN\n",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "verdict": "GREEN"
+        },
+        "S": {
+          "duration_s": "<DURATION>",
+          "finished_at": "<TIME>",
+          "output": "suite seal verified",
+          "rc": 0,
+          "started_at": "<TIME>",
+          "steps": [],
+          "tested_sha": "<SHA_M>",
+          "verdict": "GREEN"
+        }
+      },
+      "pipeline_id": "p1",
+      "pp.destino.<SHA_D>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_D>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "pp.motor.<SHA_M>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_M>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "project_root": "<DESTINO>",
+      "ps.destino.<SHA_D>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_D>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps.motor.<SHA_M>": {
+        "duration_s": "<DURATION>",
+        "finished_at": "<TIME>",
+        "output": "VERDICT: GREEN\n",
+        "rc": 0,
+        "sha": "<SHA_M>",
+        "started_at": "<TIME>",
+        "state_json": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+        "steps": [],
+        "verdict": "GREEN"
+      },
+      "ps6b_sources": [],
+      "reexecuted_repos": {
+        "PP": [
+          "motor",
+          "destino"
+        ],
+        "PS": [
+          "motor",
+          "destino"
+        ]
+      },
+      "remote": "origin",
+      "remote_sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M>"
+      },
+      "rollback_count": 0,
+      "s_pid": null,
+      "schema": "pipeline-close-v3",
+      "sha_by_repo": {
+        "destino": "<SHA_D>",
+        "motor": "<SHA_M>"
+      },
+      "state_path": "<DESTINO>/.agent/runtime/pipeline_close/p1/state.json",
+      "status": "BLOCKED",
+      "updated_at": "<TIME>",
+      "write_budget_bytes": 1200000,
+      "write_budget_used": "<WRITE_BUDGET>"
+    }
+  }
+}"""
+)
+
+
+def _normaliza_texto_239c(escena, text, state):
+    """Before: public output or a pipeline log contains temporary identities.
+    During: replace only declared paths, slashes, and repository SHA markers.
+    After: return text suitable for exact line-by-line comparison.
+    """
+
+    replacements = (
+        (str(escena.motor), "<MOTOR>"),
+        (str(escena.destino), "<DESTINO>"),
+        (str(Path(sys.executable)), "<PYTHON>"),
+    )
+    result = text
+    for old, new in replacements:
+        result = result.replace(old, new)
+    for old, new in _sha_map_239c(state).items():
+        result = result.replace(old, new)
+    return result.replace("\\", "/")
+
+
+def _comparar_lineas_239c(ident, route, seen, expected):
+    """Before: two text artifacts represent one production route.
+    During: locate the first differing line with its observed and expected value.
+    After: raise one actionable assertion or return for identical text.
+    """
+
+    seen_lines = seen.splitlines(keepends=True)
+    expected_lines = expected.splitlines(keepends=True)
+    for index in range(max(len(seen_lines), len(expected_lines))):
+        observed = seen_lines[index] if index < len(seen_lines) else "<FALTA>"
+        wanted = (
+            expected_lines[index] if index < len(expected_lines) else "<FIN ESPERADO>"
+        )
+        if observed != wanted:
+            assert observed == wanted, (
+                f"{ident} {route} linea={index + 1} visto={observed!r} esperado={wanted!r}"
+            )
+
+
+def _comparar_valor_239c(ident, route, seen, expected):
+    """Before: normalized state or file data is available as structured values.
+    During: walk keys, list positions, and scalar values in deterministic order.
+    After: report the first datum that differs, including seen and expected values.
+    """
+
+    if isinstance(expected, dict):
+        assert isinstance(seen, dict), (
+            f"{ident} {route} visto={seen!r} esperado={expected!r}"
+        )
+        assert set(seen) == set(expected), (
+            f"{ident} {route}.keys visto={set(seen)!r} esperado={set(expected)!r}"
+        )
+        for key in expected:
+            _comparar_valor_239c(ident, f"{route}.{key}", seen[key], expected[key])
+        return
+    if isinstance(expected, list):
+        assert isinstance(seen, list) and len(seen) == len(expected), (
+            f"{ident} {route} visto={seen!r} esperado={expected!r}"
+        )
+        for index, (observed, wanted) in enumerate(zip(seen, expected, strict=True)):
+            _comparar_valor_239c(ident, f"{route}[{index}]", observed, wanted)
+        return
+    assert seen == expected, f"{ident} {route} visto={seen!r} esperado={expected!r}"
+
+
+def _muestra_239c(escena, salida, caso, ident):
+    """Before: a c-08 command has completed against the production route.
+    During: compare output, every non-state file, and every normalized state datum.
+    After: prove the route matches the static base sample without a digest wildcard.
+    """
+
+    expected = _MUESTRA_239C[caso]
+    state_path = escena.estado
+    pipeline_root = state_path.parent
+    state_text = state_path.read_text(encoding="utf-8")
+    state = json.loads(state_text)
+    assert (
+        state_text
+        == json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    ), f"{ident} state no canonico"
+
+    _comparar_lineas_239c(
+        ident,
+        "stdout",
+        _normaliza_texto_239c(escena, salida.out, state),
+        expected["stdout"],
+    )
+    _comparar_lineas_239c(
+        ident,
+        "stderr",
+        _normaliza_texto_239c(escena, salida.err, state),
+        expected["stderr"],
+    )
+    assert salida.rc == expected["rc"], (
+        f"{ident} rc visto={salida.rc} esperado={expected['rc']}"
+    )
+
+    actual_files = {}
+    actual_paths = {}
+    for path in sorted(pipeline_root.rglob("*")):
+        if path.is_file() and path != state_path:
+            relative = path.relative_to(pipeline_root).as_posix()
+            actual_files[relative] = _normaliza_texto_239c(
+                escena, path.read_text(encoding="utf-8"), state
+            )
+            actual_paths[relative] = path
+    assert sorted(actual_files) == sorted(expected["files"]), (
+        f"{ident} ficheros vistos={sorted(actual_files)} "
+        f"esperado={sorted(expected['files'])}"
+    )
+
+    for phase, evidence in state["evidence"].items():
+        evidence_path = Path(evidence["path"])
+        evidence_bytes = evidence_path.read_bytes()
+        assert evidence["bytes"] == len(evidence_bytes), (
+            f"{ident} bytes vistos={evidence['bytes']} fichero={len(evidence_bytes)}"
+        )
+        assert evidence["sha256"] == hashlib.sha256(evidence_bytes).hexdigest(), (
+            f"{ident} sha256 visto={evidence['sha256']} fase={phase}"
+        )
+    log_bytes = sum(
+        path.stat().st_size for path in actual_paths.values() if path.suffix == ".log"
+    )
+    assert state["write_budget_used"] == log_bytes, (
+        f"{ident} write_budget visto={state['write_budget_used']} logs={log_bytes}"
+    )
+
+    _comparar_valor_239c(
+        ident, "state", _normaliza_estado_239c(escena, state), expected["state"]
+    )
+    for relative, expected_text in expected["files"].items():
+        _comparar_lineas_239c(
+            ident, f"file:{relative}", actual_files[relative], expected_text
+        )
+
+
+@pytest.mark.parametrize(
+    "caso_239c",
+    ["run_sin_sello", "resume_sin_sello", "resume_head_nuevo", "run_con_sello"],
+    ids=["run_sin_sello", "resume_sin_sello", "resume_head_nuevo", "run_con_sello"],
+)
+def test_239c_c08_sin_bandera_igual(tmp_path, monkeypatch, caso_239c):
+    """Before: the c-08 base sample runs with production fixtures and remotes.
+    During: exercise run or resume through cp.main without suite-launch permission.
+    After: compare the complete normalized output and state sample byte-for-byte.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch, remotos=True)
+    if caso_239c == "run_con_sello":
+
+        def verify_239c(*args):
+            """Return the controlled valid seal for the c-08 positive branch."""
+
+            del args
+            return True
+
+        monkeypatch.setattr(cp, "verify_suite", verify_239c)
+    if caso_239c in {"resume_sin_sello", "resume_head_nuevo"}:
+        _inicio_239c(escena)
+    if caso_239c == "run_sin_sello":
+        salida_239c = _orden_239c(escena, "run")
+    elif caso_239c == "resume_sin_sello":
+        salida_239c = _orden_239c(escena, "resume")
+    elif caso_239c == "resume_head_nuevo":
+        _commit(escena.motor, "new head 239c")
+        salida_239c = _orden_239c(escena, "resume")
+    else:
+        salida_239c = _orden_239c(escena, "run")
+    _muestra_239c(escena, salida_239c, caso_239c, "c-08")
+    assert _llamadas_239c(escena) == [], "c-08 llamadas no esperadas"
+
+
+def test_239c_c08_muerta_sin_bandera(tmp_path, monkeypatch):
+    """Before: a prior suite run is dead and no launch flag is supplied.
+    During: resume through cp.main and inspect the durable S block.
+    After: preserve pending failures and expose the retry command only as text.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch, remotos=True)
+    antes = _inicio_239c(escena)["pending_k_failures"]
+    sha = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"]["motor"]
+    _corrida_239c(
+        escena,
+        sha,
+        1,
+        check=20,
+        finished_at="2026-01-01T00:01:00+00:00",
+    )
+    salida_239c = _orden_239c(escena, "resume")
+    _bloqueada_239c(escena, salida_239c, antes, "c-08")
+    assert "REANUDAR:" in salida_239c.err, f"c-08 stderr visto={salida_239c.err!r}"
+    assert '--lanzar-suite "<dir_vuelo>"' in salida_239c.err, (
+        f"c-08 orden vista={salida_239c.err!r}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-08 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+def test_239c_c08_terminada_con_sello_rechazado(tmp_path, monkeypatch):
+    """Before: a completed suite has a rejected seal and no launch flag.
+    During: resume through cp.main after the real S route observes the run.
+    After: record a suite FAIL and leave the pipeline at PS_PENDIENTE.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch, remotos=True)
+    antes = _inicio_239c(escena)["pending_k_failures"]
+    sha = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"]["motor"]
+    _corrida_239c(
+        escena,
+        sha,
+        1,
+        check=10,
+        exit_code=0,
+        finished_at="2026-01-01T00:01:00+00:00",
+    )
+    salida_239c = _orden_239c(escena, "resume")
+    state = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert salida_239c.rc == 1, f"c-08 rc visto={salida_239c.rc}"
+    assert state["phases"]["S"]["verdict"] == "FAIL", (
+        f"c-08 S vista={state['phases']['S']}"
+    )
+    assert len(state["pending_k_failures"]) == len(antes) + 1, (
+        f"c-08 pendientes vistos={state['pending_k_failures']}"
+    )
+    assert state["current_phase"] == "PS_PENDIENTE", (
+        f"c-08 fase vista={state['current_phase']}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-08 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c01_con_bandera(tmp_path, monkeypatch):
+    """Before: a fresh production scene has no detached suite artifacts.
+    During: run with the explicit launch flag and inspect launcher argv.
+    After: one launch is accepted with the delivery-tree interpreter and rc 3.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    salida_239c = _orden_239c(escena, "run", bandera=True)
+    lanzamientos = _lanzamientos_239c(escena)
+    assert len(lanzamientos) == 1, f"c-01 lanzamientos vistos={lanzamientos}"
+    argv = lanzamientos[0]
+    assert argv[:8] == [
+        "launch",
+        "--clone",
+        str(escena.motor),
+        "--out-base",
+        str(escena.base),
+        "--ops-dir",
+        str(escena.ops),
+        "--",
+    ], f"c-01 argv visto={argv}"
+    assert argv[8:] == [
+        str(escena.motor / ".venv" / "Scripts" / "python.exe"),
+        str(escena.motor / "scripts" / "flight" / "close_pipeline.py"),
+        "--project-root",
+        str(escena.destino),
+        "--motor-root",
+        str(escena.motor),
+        "--pipeline",
+        "p1",
+        "s-entrada",
+        "--sha",
+        json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"]["motor"],
+        "--intento",
+        "1",
+    ], f"c-01 cmd visto={argv[8:]}"
+    assert salida_239c.rc == 3, f"c-01 rc visto={salida_239c.rc}"
+
+
+@_WIN_239C
+def test_239c_c01_launch_real(tmp_path, monkeypatch):
+    """Before: the real launcher can be reached with a missing suite directory.
+    During: pass launcher subprocesses through its real main and replace only creation.
+    After: one detached creation is attempted and S is blocked fail-closed.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    antes = json.loads(escena.estado.read_text(encoding="utf-8"))["pending_k_failures"]
+    launcher = cp._load_suite_launcher()
+    calls_239c = []
+    original_239c = cp.run_bounded
+
+    def bounded_239c(argv, **kwargs):
+        """Before: close_pipeline is invoking its sibling launcher.
+        During: dispatch launcher argv through its real parser and main function.
+        After: return the real launcher result to the production caller.
+        """
+
+        if len(argv) > 1 and Path(argv[1]).name == "launch_suite_detached.py":
+            calls_239c.append(list(argv))
+            return subprocess.CompletedProcess(argv, launcher.main(argv[2:]), "", "")
+        return original_239c(argv, **kwargs)
+
+    def create_239c(*args, **kwargs):
+        """Before: the launcher reached detached creation.
+        During: record the creation attempt and fail at the OS boundary.
+        After: return the launcher-specific detached error to its caller.
+        """
+
+        del args, kwargs
+        calls_239c.append(["_create_detached"])
+        raise launcher.DetachedError("fake detached error")
+
+    monkeypatch.setattr(cp, "run_bounded", bounded_239c)
+    monkeypatch.setattr(launcher, "_create_detached", create_239c)
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    _bloqueada_239c(escena, salida_239c, antes, "c-01")
+    assert len(calls_239c) == 2, "c-01 llamadas incompletas"
+    assert calls_239c[-1] == ["_create_detached"], "c-01 no intento de creacion"
+
+
+def test_239c_c01_sin_bandera_run(tmp_path, monkeypatch):
+    """Before: a production scene starts without suite-launch permission.
+    During: execute run through cp.main and inspect the fake launcher log.
+    After: S blocks without creating suite artifacts or invoking launch.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    salida_239c = _orden_239c(escena, "run")
+    assert salida_239c.rc == 1, f"c-01 rc visto={salida_239c.rc}"
+    assert _llamadas_239c(escena) == [], (
+        f"c-01 llamadas vistas={_llamadas_239c(escena)}"
+    )
+    assert not escena.base.parent.exists(), f"c-01 suite vista={escena.base.parent}"
+
+
+def test_239c_c01_sin_bandera_resume(tmp_path, monkeypatch):
+    """Before: a no-flag run has left a blocked pipeline state.
+    During: resume through cp.main without launch permission.
+    After: the launcher remains unused and suite output is absent.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    salida_239c = _orden_239c(escena, "resume")
+    assert salida_239c.rc == 1, f"c-01 rc visto={salida_239c.rc}"
+    assert _llamadas_239c(escena) == [], (
+        f"c-01 llamadas vistas={_llamadas_239c(escena)}"
+    )
+    assert not escena.base.parent.exists(), f"c-01 suite vista={escena.base.parent}"
+
+
+@_WIN_239C
+def test_239c_c03_lanzado(tmp_path, monkeypatch):
+    """Before: the launcher accepts a detached suite attempt.
+    During: run through cp.main with the explicit launch flag.
+    After: state is S_RUNNING with five s_run fields and operator commands.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    antes = _inicio_239c(escena)["pending_k_failures"]
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    state = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert salida_239c.rc == 3, f"c-03 rc visto={salida_239c.rc}"
+    assert state["status"] == "S_RUNNING", f"c-03 status visto={state['status']}"
+    assert state["current_phase"] == "S", f"c-03 fase vista={state['current_phase']}"
+    lanzamiento = json.loads(
+        Path(str(escena.base) + ".launch.json").read_text(encoding="utf-8")
+    )
+    assert state["s_run"] == {
+        "run_id": "run-239c",
+        "sha": _git(escena.motor, "rev-parse", "HEAD"),
+        "intento": 1,
+        "out_base": str(escena.base),
+        "inicio": lanzamiento["launched_at"],
+    }, f"c-03 s_run visto={state['s_run']}"
+    assert state["pending_k_failures"] == antes, (
+        f"c-03 pendientes vistos={state['pending_k_failures']}"
+    )
+    assert "BLOCKED" not in salida_239c.err, f"c-03 stderr visto={salida_239c.err!r}"
+    assert "VIGILAR:" in salida_239c.err, f"c-03 stderr visto={salida_239c.err!r}"
+    assert "REANUDAR:" in salida_239c.err, f"c-03 stderr visto={salida_239c.err!r}"
+
+
+@pytest.mark.parametrize("launch_rc_239c", [1, 2], ids=["1", "2"])
+@_WIN_239C
+def test_239c_c03_launch_falla(tmp_path, monkeypatch, launch_rc_239c):
+    """Before: the fake launcher rejects a requested detached attempt.
+    During: run with the launch flag and the selected launcher return code.
+    After: S is BLOCKED and never records S_RUNNING or a suite failure.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    antes = _inicio_239c(escena)["pending_k_failures"]
+    escena.lanzador.write_text(
+        json.dumps({"check": 20, "launch": launch_rc_239c}), encoding="ascii"
+    )
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    _bloqueada_239c(escena, salida_239c, antes, "c-03")
+    assert "lanzador rechazo" in salida_239c.err, (
+        f"c-03 stderr visto={salida_239c.err!r}"
+    )
+    assert f"LANZADOR 239C launch rc={launch_rc_239c}" in salida_239c.err, (
+        f"c-03 stderr visto={salida_239c.err!r}"
+    )
+
+
+def _archivos_239c(root: Path) -> dict[Path, bytes]:
+    """Before: a pipeline directory contains the durable close artifacts.
+    During: read every regular file below that exact directory as bytes.
+    After: return a path-relative snapshot suitable for an immutability check.
+    """
+
+    return {
+        path.relative_to(root): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def _envejecer_ps_239c(escena) -> None:
+    """Before: the initial PS evidence predates a detached suite finish.
+    During: move both recorded PS start and finish timestamps to a fixed past.
+    After: a resume must rerun PS before considering the suite attempt.
+    """
+
+    state = json.loads(escena.estado.read_text(encoding="utf-8"))
+    for repo_239c in ("motor", "destino"):
+        state["phases"]["PS"][repo_239c]["started_at"] = "2026-01-01T00:00:00+00:00"
+        state["phases"]["PS"][repo_239c]["finished_at"] = "2026-01-01T00:00:01+00:00"
+    escena.estado.write_text(json.dumps(state), encoding="ascii")
+
+
+@pytest.mark.parametrize(
+    "caso_239c",
+    ["head_igual", "head_motor", "head_destino"],
+    ids=["head_igual", "head_motor", "head_destino"],
+)
+def test_239c_c04_viva(tmp_path, monkeypatch, caso_239c):
+    """Before: a fabricated detached suite is live for the current pipeline.
+    During: resume through cp.main with each allowed HEAD variation.
+    After: only live-state fields change and no phase or launch is repeated.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    estado_inicial_239c = _inicio_239c(escena)
+    sha_239c = estado_inicial_239c["sha_by_repo"]["motor"]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=0,
+        finished_at="2026-01-01T00:01:00+00:00",
+    )
+    estado_preparado_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    estado_preparado_239c["blocked_reason"] = "bloqueo previo 239c"
+    estado_preparado_239c["phases"]["P"] = {"marca": "P-239c"}
+    estado_preparado_239c["phases"]["OB"] = {"marca": "OB-239c"}
+    estado_preparado_239c["cierre_vuelo"] = True
+    estado_preparado_239c["s_run"] = {
+        "run_id": "run-239c",
+        "sha": sha_239c,
+        "intento": 1,
+        "out_base": str(escena.base),
+        "inicio": "2026-01-01T00:00:00+00:00",
+    }
+    escena.estado.write_text(json.dumps(estado_preparado_239c), encoding="ascii")
+    if caso_239c == "head_motor":
+        _commit(escena.motor, "head motor 239c")
+    elif caso_239c == "head_destino":
+        _commit(escena.destino, "head destino 239c")
+    estado_antes_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    archivos_antes_239c = set(_archivos_239c(escena.estado.parent))
+    contenido_antes_239c = {
+        ruta: contenido
+        for ruta, contenido in _archivos_239c(escena.estado.parent).items()
+        if ruta != Path("state.json")
+    }
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    estado_despues_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    archivos_despues_239c = set(_archivos_239c(escena.estado.parent))
+    contenido_despues_239c = {
+        ruta: contenido
+        for ruta, contenido in _archivos_239c(escena.estado.parent).items()
+        if ruta != Path("state.json")
+    }
+    esperado_239c = dict(estado_antes_239c)
+    esperado_239c.update(
+        {
+            "status": "S_RUNNING",
+            "current_phase": "S",
+            "s_run": estado_antes_239c["s_run"],
+        }
+    )
+    actual_239c = dict(estado_despues_239c)
+    esperado_239c.pop("updated_at", None)
+    actual_239c.pop("updated_at", None)
+    assert salida_239c.rc == 3, f"c-04 rc visto={salida_239c.rc}"
+    assert actual_239c == esperado_239c, f"c-04 estado visto={estado_despues_239c}"
+    assert archivos_despues_239c == archivos_antes_239c, (
+        f"c-04 ficheros vistos={archivos_despues_239c}"
+    )
+    assert contenido_despues_239c == contenido_antes_239c, (
+        f"c-04 contenido visto={contenido_despues_239c}"
+    )
+    assert _ps_239c(escena) == [], f"c-04 PS vistas={_ps_239c(escena)}"
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-04 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+    if caso_239c == "head_motor":
+        head_239c = _git(escena.motor, "rev-parse", "HEAD")
+        assert (
+            f"AVISO: la suite en curso es de {sha_239c}, no del HEAD actual {head_239c}"
+            in salida_239c.err
+        ), f"c-04 aviso visto={salida_239c.err!r}"
+    else:
+        assert "AVISO: la suite en curso es de" not in salida_239c.err, (
+            f"c-04 aviso inesperado={salida_239c.err!r}"
+        )
+
+
+def test_239c_c04_viva_sin_s_run(tmp_path, monkeypatch):
+    """Before: live launcher artifacts exist but pipeline state lost s_run.
+    During: resume through cp.main while the launcher reports rc zero.
+    After: reconstruct s_run and leave every other durable field untouched.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    estado_inicial_239c = _inicio_239c(escena)
+    sha_239c = estado_inicial_239c["sha_by_repo"]["motor"]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=0,
+        finished_at="2026-01-01T00:01:00+00:00",
+    )
+    estado_sin_run_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    estado_sin_run_239c.pop("s_run", None)
+    estado_sin_run_239c["blocked_reason"] = "bloqueo previo 239c"
+    estado_sin_run_239c["phases"]["P"] = {"marca": "P-239c"}
+    estado_sin_run_239c["phases"]["OB"] = {"marca": "OB-239c"}
+    estado_sin_run_239c["cierre_vuelo"] = True
+    escena.estado.write_text(json.dumps(estado_sin_run_239c), encoding="ascii")
+    estado_antes_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    archivos_antes_239c = set(_archivos_239c(escena.estado.parent))
+    contenido_antes_239c = {
+        ruta: contenido
+        for ruta, contenido in _archivos_239c(escena.estado.parent).items()
+        if ruta != Path("state.json")
+    }
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    estado_despues_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    archivos_despues_239c = set(_archivos_239c(escena.estado.parent))
+    contenido_despues_239c = {
+        ruta: contenido
+        for ruta, contenido in _archivos_239c(escena.estado.parent).items()
+        if ruta != Path("state.json")
+    }
+    esperado_239c = dict(estado_antes_239c)
+    esperado_239c.update(
+        {
+            "status": "S_RUNNING",
+            "current_phase": "S",
+            "s_run": {
+                "run_id": "run-239c",
+                "sha": sha_239c,
+                "intento": 1,
+                "out_base": str(escena.base),
+                "inicio": "2026-01-01T00:00:00+00:00",
+            },
+        }
+    )
+    actual_239c = dict(estado_despues_239c)
+    esperado_239c.pop("updated_at", None)
+    actual_239c.pop("updated_at", None)
+    assert salida_239c.rc == 3, f"c-04 rc visto={salida_239c.rc}"
+    assert actual_239c == esperado_239c, f"c-04 estado visto={estado_despues_239c}"
+    assert archivos_despues_239c == archivos_antes_239c, (
+        f"c-04 ficheros vistos={archivos_despues_239c}"
+    )
+    assert contenido_despues_239c == contenido_antes_239c, (
+        f"c-04 contenido visto={contenido_despues_239c}"
+    )
+    assert _ps_239c(escena) == [], f"c-04 PS vistas={_ps_239c(escena)}"
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-04 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+def test_239c_c04_muerta_sigue_el_plan(tmp_path, monkeypatch):
+    """Before: a prior detached suite is dead and no launch flag is supplied.
+    During: resume through cp.main and let the existing S plan execute.
+    After: S records its blocked evidence without invoking a new launch.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena)["pending_k_failures"]
+    sha_239c = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"][
+        "motor"
+    ]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=20,
+        finished_at="2026-01-01T00:01:00+00:00",
+    )
+    estado_con_run_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    estado_con_run_239c["s_run"] = {
+        "run_id": "run-239c",
+        "sha": sha_239c,
+        "intento": 1,
+        "out_base": str(escena.base),
+        "inicio": "2026-01-01T00:00:00+00:00",
+    }
+    escena.estado.write_text(json.dumps(estado_con_run_239c), encoding="ascii")
+    logs_antes_239c = {path.name for path in escena.estado.parent.glob("s_*.log")}
+    salida_239c = _orden_239c(escena, "resume")
+    logs_despues_239c = {path.name for path in escena.estado.parent.glob("s_*.log")}
+    _bloqueada_239c(escena, salida_239c, antes_239c, "c-04")
+    assert logs_despues_239c - logs_antes_239c, f"c-04 logs vistos={logs_despues_239c}"
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-04 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+@pytest.mark.parametrize("exit_code_239c", [78, 80], ids=["78", "80"])
+@_WIN_239C
+def test_239c_c05_repite_ps_y_lanza(tmp_path, monkeypatch, exit_code_239c):
+    """Before: a suite stopped with a code that requires fresh PS evidence.
+    During: resume with launch permission after aging the previous PS record.
+    After: both PS repos run before one launch keeps the same attempt number.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    _envejecer_ps_239c(escena)
+    sha_239c = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"][
+        "motor"
+    ]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=11,
+        exit_code=exit_code_239c,
+        finished_at="2026-02-01T00:01:00+00:00",
+    )
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    ps_239c = _ps_239c(escena)
+    lanzamientos_239c = _lanzamientos_239c(escena)
+    assert salida_239c.rc == 3, f"c-05 rc visto={salida_239c.rc}"
+    assert [row["repo"] for row in ps_239c] == ["motor", "destino"], (
+        f"c-05 PS vistas={ps_239c}"
+    )
+    assert len(lanzamientos_239c) == 1, f"c-05 lanzamientos vistos={lanzamientos_239c}"
+    assert lanzamientos_239c[0][lanzamientos_239c[0].index("--intento") + 1] == "1", (
+        f"c-05 intento visto={lanzamientos_239c[0]}"
+    )
+    assert (escena.estado.parent / "presuite-calls.jsonl").stat().st_mtime_ns < (
+        escena.lanzador.parent / "lanzador.jsonl"
+    ).stat().st_mtime_ns, f"c-05 orden temporal visto={ps_239c} {lanzamientos_239c}"
+
+
+def test_239c_c05_ps_vuelve_a_fallar(tmp_path, monkeypatch):
+    """Before: a repeat-PS suite attempt is followed by a failing PS marker.
+    During: resume with the launch flag through the real PS phase.
+    After: both PS calls are observed, no launch occurs, and phase PS blocks.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    _envejecer_ps_239c(escena)
+    escena.marcador.touch()
+    sha_239c = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"][
+        "motor"
+    ]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=11,
+        exit_code=80,
+        finished_at="2026-02-01T00:01:00+00:00",
+    )
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    state_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert salida_239c.rc == 1, f"c-05 rc visto={salida_239c.rc}"
+    assert state_239c["status"] == "BLOCKED", (
+        f"c-05 status visto={state_239c['status']}"
+    )
+    assert state_239c["current_phase"] == "PS", (
+        f"c-05 fase vista={state_239c['current_phase']}"
+    )
+    assert [row["repo"] for row in _ps_239c(escena)] == ["motor", "destino"], (
+        f"c-05 PS vistas={_ps_239c(escena)}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-05 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+def test_239c_c05_ps_falla_por_candado_muerto(tmp_path, monkeypatch):
+    """Before: PS0b records all five steps with one stale positive lock.
+    During: run a flagged resume, then repeat it without launch permission.
+    After: only the flagged failure prints the bounded lock-recovery command.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    _envejecer_ps_239c(escena)
+    escena.marcador.touch()
+    log_239c = escena.estado.parent / "presuite" / "motor" / "PS0b.log"
+    log_239c.parent.mkdir(parents=True, exist_ok=True)
+    log_239c.write_text(
+        "\n".join(
+            [
+                "hermetic-environment: rc=0 OK",
+                "role-gate: rc=0 OK",
+                "pytest-lock: rc=1 pytest-lock: stale or malformed pid=5151",
+                "foreign-pytest: rc=0 OK",
+                "disk-free: rc=0 OK",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    sha_239c = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"][
+        "motor"
+    ]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=11,
+        exit_code=80,
+        finished_at="2026-02-01T00:01:00+00:00",
+    )
+    assert len(log_239c.read_text(encoding="ascii").splitlines()) == 5, (
+        f"c-05 PS0b visto={log_239c.read_text(encoding='ascii')!r}"
+    )
+    salida_con_239c = _orden_239c(escena, "resume", bandera=True)
+    state_con_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert salida_con_239c.rc == 1, f"c-05 rc con bandera visto={salida_con_239c.rc}"
+    assert state_con_239c["current_phase"] == "PS", (
+        f"c-05 fase con bandera vista={state_con_239c['current_phase']}"
+    )
+    assert "--level unit -- <un fichero de test>" in salida_con_239c.err, (
+        f"c-05 salida con bandera vista={salida_con_239c.err!r}"
+    )
+    assert "SOLTAR EL CANDADO:" in salida_con_239c.err, (
+        f"c-05 soltar visto={salida_con_239c.err!r}"
+    )
+    assert (
+        str(escena.motor / ".venv" / "Scripts" / "python.exe") in salida_con_239c.err
+    ), f"c-05 runner visto={salida_con_239c.err!r}"
+    salida_sin_239c = _orden_239c(escena, "resume")
+    state_sin_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert salida_sin_239c.rc == 1, f"c-05 rc sin bandera visto={salida_sin_239c.rc}"
+    assert state_sin_239c["current_phase"] == "PS", (
+        f"c-05 fase sin bandera vista={state_sin_239c['current_phase']}"
+    )
+    assert "--level unit -- <un fichero de test>" not in salida_sin_239c.err, (
+        f"c-05 salida sin bandera vista={salida_sin_239c.err!r}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-05 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+def test_239c_c05_sin_bandera(tmp_path, monkeypatch):
+    """Before: a repeat-PS suite run needs fresh evidence but no flag is given.
+    During: resume through cp.main without suite-launch permission.
+    After: PS repeats, S blocks, and the launcher records no launch.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena)["pending_k_failures"]
+    _envejecer_ps_239c(escena)
+    sha_239c = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"][
+        "motor"
+    ]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=11,
+        exit_code=78,
+        finished_at="2026-02-01T00:01:00+00:00",
+    )
+    salida_239c = _orden_239c(escena, "resume")
+    _bloqueada_239c(escena, salida_239c, antes_239c, "c-05")
+    assert [row["repo"] for row in _ps_239c(escena)] == ["motor", "destino"], (
+        f"c-05 PS vistas={_ps_239c(escena)}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-05 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c05_segundo_resume_no_repite(tmp_path, monkeypatch):
+    """Before: a code-78 suite attempt is waiting for a fresh PS check.
+    During: resume once without the flag, then resume with it without refabrication.
+    After: the second resume launches attempt one without invoking PS again.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    _envejecer_ps_239c(escena)
+    sha_239c = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"][
+        "motor"
+    ]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=11,
+        exit_code=78,
+        finished_at="2026-02-01T00:01:00+00:00",
+    )
+    primera_239c = _orden_239c(escena, "resume")
+    state_primera_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert primera_239c.rc == 1, f"c-05 primer rc visto={primera_239c.rc}"
+    assert state_primera_239c["current_phase"] == "S", (
+        f"c-05 primera fase vista={state_primera_239c['current_phase']}"
+    )
+    assert [row["repo"] for row in _ps_239c(escena)] == ["motor", "destino"], (
+        f"c-05 primera PS vista={_ps_239c(escena)}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-05 primeros lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+    (escena.lanzador.parent / "lanzador.jsonl").write_text("", encoding="ascii")
+    (escena.estado.parent / "presuite-calls.jsonl").write_text("", encoding="ascii")
+    segunda_239c = _orden_239c(escena, "resume", bandera=True)
+    lanzamientos_239c = _lanzamientos_239c(escena)
+    assert segunda_239c.rc == 3, f"c-05 segundo rc visto={segunda_239c.rc}"
+    assert _ps_239c(escena) == [], f"c-05 PS repetidas={_ps_239c(escena)}"
+    assert len(lanzamientos_239c) == 1, f"c-05 lanzamientos vistos={lanzamientos_239c}"
+    assert lanzamientos_239c[0][lanzamientos_239c[0].index("--intento") + 1] == "1", (
+        f"c-05 intento visto={lanzamientos_239c[0]}"
+    )
+
+
+@_WIN_239C
+def test_239c_c05_sin_hora_de_fin(tmp_path, monkeypatch):
+    """Before: a code-78 suite attempt has no finished timestamp.
+    During: resume with launch permission through the real close route.
+    After: rerun PS, block in S, and expose the retry command without launching.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    sha_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))[
+        "sha_by_repo"
+    ]["motor"]
+    _corrida_239c(escena_239c, sha_239c, 1, check=11, exit_code=78)
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    _bloqueada_239c(escena_239c, salida_239c, antes_239c, "c-05")
+    assert [row["repo"] for row in _ps_239c(escena_239c)] == ["motor", "destino"], (
+        f"c-05 PS vistas={_ps_239c(escena_239c)}"
+    )
+    assert _lanzamientos_239c(escena_239c) == [], (
+        f"c-05 lanzamientos vistos={_lanzamientos_239c(escena_239c)}"
+    )
+    assert "falta repetir PS" in salida_239c.err, (
+        f"c-05 causa vista={salida_239c.err!r}"
+    )
+    assert "REANUDAR:" in salida_239c.err, f"c-05 reanudar ausente={salida_239c.err!r}"
+
+
+@_WIN_239C
+def test_239c_c06_roja_no_se_relanza(tmp_path, monkeypatch):
+    """Before: the same SHA has a completed suite with a red runner result.
+    During: resume with launch permission through the real S state machine.
+    After: S records FAIL and one pending failure without relaunching.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena)["pending_k_failures"]
+    sha_239c = json.loads(escena.estado.read_text(encoding="utf-8"))["sha_by_repo"][
+        "motor"
+    ]
+    _corrida_239c(
+        escena,
+        sha_239c,
+        1,
+        check=11,
+        exit_code=1,
+        finished_at="2026-01-01T00:01:00+00:00",
+    )
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    state_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    assert salida_239c.rc == 1, f"c-06 rc visto={salida_239c.rc}"
+    assert state_239c["status"] == "BLOCKED", (
+        f"c-06 status visto={state_239c['status']}"
+    )
+    assert state_239c["phases"]["S"]["verdict"] == "FAIL", (
+        f"c-06 S vista={state_239c['phases']['S']}"
+    )
+    assert state_239c["current_phase"] == "PS_PENDIENTE", (
+        f"c-06 fase vista={state_239c['current_phase']}"
+    )
+    assert len(state_239c["pending_k_failures"]) == len(antes_239c) + 1, (
+        f"c-06 pendientes vistos={state_239c['pending_k_failures']}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-06 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c06_commit_nuevo_lanza(tmp_path, monkeypatch):
+    """Before: a red suite belongs to an older motor SHA.
+    During: commit a new motor HEAD and resume with launch permission.
+    After: PS reruns and one launch targets the new SHA at attempt one.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    sha_viejo_239c = json.loads(escena.estado.read_text(encoding="utf-8"))[
+        "sha_by_repo"
+    ]["motor"]
+    _corrida_239c(
+        escena,
+        sha_viejo_239c,
+        1,
+        check=11,
+        exit_code=1,
+        finished_at="2026-01-01T00:01:00+00:00",
+    )
+    sha_nuevo_239c = _commit(escena.motor, "new motor head 239c")
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    lanzamientos_239c = _lanzamientos_239c(escena)
+    assert sha_nuevo_239c != sha_viejo_239c, (
+        f"c-06 SHAs vistos={sha_viejo_239c} {sha_nuevo_239c}"
+    )
+    assert salida_239c.rc == 3, f"c-06 rc visto={salida_239c.rc}"
+    assert [row["repo"] for row in _ps_239c(escena)] == ["motor", "destino"], (
+        f"c-06 PS vistas={_ps_239c(escena)}"
+    )
+    assert len(lanzamientos_239c) == 1, f"c-06 lanzamientos vistos={lanzamientos_239c}"
+    assert (
+        lanzamientos_239c[0][lanzamientos_239c[0].index("--sha") + 1] == sha_nuevo_239c
+    ), f"c-06 SHA de lanzamiento visto={lanzamientos_239c[0]}"
+    assert lanzamientos_239c[0][lanzamientos_239c[0].index("--intento") + 1] == "1", (
+        f"c-06 intento visto={lanzamientos_239c[0]}"
+    )
+
+
+@_WIN_239C
+def test_239c_c07_otro_arbol(tmp_path, monkeypatch):
+    """Before: a real clone has the same HEAD but did not pass delivery PS.
+    During: resume with the clone as motor-root and launch permission.
+    After: S blocks before launch because delivery-tree identity differs.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena)["pending_k_failures"]
+    clon_239c = tmp_path / "motor-clone-239c"
+    _git(tmp_path, "clone", str(escena.motor), str(clon_239c))
+    _install_production_fixtures(clon_239c)
+    for relativo_239c in (
+        "scripts/flight/check_presuite.py",
+        "scripts/flight/launch_suite_detached.py",
+    ):
+        destino_239c = clon_239c / relativo_239c
+        destino_239c.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(escena.motor / relativo_239c, destino_239c)
+    shutil.copy2(
+        ROOT / "scripts" / "flight" / "close_pipeline.py",
+        clon_239c / "scripts" / "flight" / "close_pipeline.py",
+    )
+    salida_239c = _orden_239c(escena, "resume", bandera=True, motor=clon_239c)
+    _bloqueada_239c(escena, salida_239c, antes_239c, "c-07")
+    assert "motor-root no es el arbol de entrega registrado" in salida_239c.err, (
+        f"c-07 causa vista={salida_239c.err!r}"
+    )
+    assert _lanzamientos_239c(escena) == [], (
+        f"c-07 lanzamientos vistos={_lanzamientos_239c(escena)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c07_arbol_registrado(tmp_path, monkeypatch):
+    """Before: the registered delivery motor has passed the initial run.
+    During: resume with that same motor and explicit launch permission.
+    After: exactly one detached launch uses the registered clone path.
+    """
+
+    escena = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena)
+    salida_239c = _orden_239c(escena, "resume", bandera=True)
+    lanzamientos_239c = _lanzamientos_239c(escena)
+    assert salida_239c.rc == 3, f"c-07 rc visto={salida_239c.rc}"
+    assert len(lanzamientos_239c) == 1, f"c-07 lanzamientos vistos={lanzamientos_239c}"
+    assert lanzamientos_239c[0][lanzamientos_239c[0].index("--clone") + 1] == str(
+        escena.motor
+    ), f"c-07 arbol visto={lanzamientos_239c[0]}"
+
+
+def _estado_con_corrida_239c(escena, sha_239c, intento_239c):
+    """Before: launcher artifacts describe one detached suite attempt.
+    During: persist the same five run fields in the pipeline state.
+    After: leave state.json coherent with s.launch.json for resume.
+    """
+
+    state_239c = json.loads(escena.estado.read_text(encoding="utf-8"))
+    state_239c["s_run"] = {
+        "run_id": "run-239c",
+        "sha": sha_239c,
+        "intento": intento_239c,
+        "out_base": str(escena.base),
+        "inicio": "2026-01-01T00:00:00+00:00",
+    }
+    escena.estado.write_text(json.dumps(state_239c), encoding="ascii")
+
+
+def _preparar_muerte_239c(escena, sha_239c, intento_239c, codigo_239c):
+    """Before: a 239c scene has completed its initial close phases.
+    During: fabricate one launcher outcome and matching pipeline run state.
+    After: configure a dead or unmeasured suite attempt for resume.
+    """
+
+    if codigo_239c == "20":
+        check_239c = 20
+        exit_code_239c = None
+        sin_estado_239c = False
+    elif codigo_239c == "40":
+        check_239c = 40
+        exit_code_239c = None
+        sin_estado_239c = True
+    else:
+        check_239c = 11
+        exit_code_239c = int(codigo_239c)
+        sin_estado_239c = False
+    _corrida_239c(
+        escena,
+        sha_239c,
+        intento_239c,
+        check=check_239c,
+        exit_code=exit_code_239c,
+    )
+    _estado_con_corrida_239c(escena, sha_239c, intento_239c)
+    if sin_estado_239c:
+        Path(str(escena.base) + ".state.json").unlink()
+
+
+@_WIN_239C
+def test_239c_c09_orden_aceptada(tmp_path, monkeypatch):
+    """Before: the real close route can produce a detached launch command.
+    During: parse the recorded launcher argv and the separated suite command.
+    After: both real parsers accept the complete production ordering.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena_239c)
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    argv_239c = _llamadas_239c(escena_239c)[0]["argv"]
+    launcher_239c = cp._load_suite_launcher()
+    command_239c, launch_args_239c = launcher_239c._parse_main(argv_239c)
+    cmd_239c = launch_args_239c.command
+    parsed_239c = cp._parser().parse_args(cmd_239c[2:])
+    assert salida_239c.rc == 3, f"c-09 rc visto={salida_239c.rc}"
+    assert command_239c == "launch", f"c-09 subcomando visto={command_239c}"
+    assert cmd_239c[:2] == [
+        str(escena_239c.motor / ".venv" / "Scripts" / "python.exe"),
+        str(escena_239c.motor / "scripts" / "flight" / "close_pipeline.py"),
+    ], f"c-09 cmd visto={cmd_239c}"
+    assert parsed_239c.command == "s-entrada", (
+        f"c-09 comando separado visto={parsed_239c.command}"
+    )
+    assert parsed_239c.sha == cmd_239c[cmd_239c.index("--sha") + 1], (
+        f"c-09 sha visto={parsed_239c.sha} cmd={cmd_239c}"
+    )
+    assert parsed_239c.intento == 1, f"c-09 intento visto={parsed_239c.intento}"
+
+
+@_WIN_239C
+def test_239c_c09_check_real(tmp_path, monkeypatch):
+    """Before: real launcher artifacts are fabricated for five check outcomes.
+    During: compare production _read_suite_run with the launcher's real check.
+    After: S reads the same rc and text that the launcher emits.
+    """
+
+    del monkeypatch
+    launcher_239c = cp._load_suite_launcher()
+    cases_239c = (("0", None), ("20", None), ("10", 0), ("11", 1), ("40", None))
+    for codigo_239c, exit_code_239c in cases_239c:
+        project_239c = tmp_path / f"destino-{codigo_239c}-239c"
+        state_dir_239c = (
+            project_239c / ".agent" / "runtime" / "pipeline_close" / "p-239c"
+        )
+        state_dir_239c.mkdir(parents=True)
+        state_path_239c = state_dir_239c / "state.json"
+        context_239c = cp._make_context(project_239c, ROOT, "p-239c", state_path_239c)
+        base_239c = state_dir_239c / "suite" / "s"
+        base_239c.parent.mkdir(parents=True)
+        sha_239c = "a" * 40
+        launch_239c = {
+            "run_id": f"run-{codigo_239c}-239c",
+            "cmd": ["python", "close_pipeline.py", "--sha", sha_239c, "--intento", "1"],
+            "launched_at": "2026-01-01T00:00:00+00:00",
+        }
+        Path(f"{base_239c}.launch.json").write_text(
+            json.dumps(launch_239c), encoding="ascii"
+        )
+        state_239c = {"run_id": launch_239c["run_id"]}
+        if codigo_239c in {"0", "20"}:
+            creation_239c = launcher_239c._creation_filetime(os.getpid())
+            assert isinstance(creation_239c, int), (
+                f"c-09 creation visto={creation_239c} codigo={codigo_239c}"
+            )
+            state_239c.update(
+                pid=os.getpid(),
+                creation_filetime=creation_239c + (1 if codigo_239c == "20" else 0),
+            )
+        elif exit_code_239c is not None:
+            state_239c["exit_code"] = exit_code_239c
+        if codigo_239c != "40":
+            Path(f"{base_239c}.state.json").write_text(
+                json.dumps(state_239c), encoding="ascii"
+            )
+        observed_239c = cp._read_suite_run(context_239c)
+        output_239c = io.StringIO()
+        with contextlib.redirect_stdout(output_239c):
+            real_rc_239c = launcher_239c.main(["check", "--out-base", str(base_239c)])
+        assert observed_239c.rc == real_rc_239c, (
+            f"c-09 rc codigo={codigo_239c} visto={observed_239c.rc} real={real_rc_239c}"
+        )
+        assert observed_239c.detail == output_239c.getvalue().strip(), (
+            f"c-09 texto codigo={codigo_239c} visto={observed_239c.detail!r} "
+            f"real={output_239c.getvalue()!r}"
+        )
+        if codigo_239c == "11":
+            assert observed_239c.exit_code == 1, (
+                f"c-09 exit_code visto={observed_239c.exit_code}"
+            )
+
+
+def _constantes_runner_239c():
+    """Before: the production runner defines named sysexit constants.
+    During: parse those assignments without importing or executing the runner.
+    After: return the literal values used by the close contract tests.
+    """
+
+    tree_239c = ast.parse(
+        (ROOT / "scripts" / "run_pytest_safe.py").read_text(encoding="utf-8")
+    )
+    result_239c = {}
+    wanted_239c = {
+        "EX_TEMPFAIL",
+        "EX_RELEVO_IN_PROGRESS",
+        "EX_ROLE_NOT_PERMITTED",
+        "EX_PRE_SUITE_BLOCKED",
+    }
+    for node_239c in tree_239c.body:
+        if isinstance(node_239c, ast.Assign):
+            for target_239c in node_239c.targets:
+                if isinstance(target_239c, ast.Name) and target_239c.id in wanted_239c:
+                    result_239c[target_239c.id] = ast.literal_eval(node_239c.value)
+    return result_239c
+
+
+def test_239c_c09_codigos_que_gastan_intento(tmp_path, monkeypatch):
+    """Before: runner constants are available in the production source.
+    During: read their AST values and compare them to the close classification.
+    After: every releasable runner failure spends a suite attempt.
+    """
+
+    del tmp_path, monkeypatch
+    constants_239c = _constantes_runner_239c()
+    for name_239c in (
+        "EX_TEMPFAIL",
+        "EX_RELEVO_IN_PROGRESS",
+        "EX_ROLE_NOT_PERMITTED",
+    ):
+        value_239c = constants_239c[name_239c]
+        assert value_239c in cp.SUITE_SPENT_CODES, (
+            f"c-09 codigo gastado {name_239c} visto={value_239c} "
+            f"conjunto={cp.SUITE_SPENT_CODES}"
+        )
+
+
+def test_239c_c09_codigo_que_repite_ps(tmp_path, monkeypatch):
+    """Before: the runner and close entry expose their pre-suite codes.
+    During: compare AST constants with the two close repeat-PS values.
+    After: both entry rejection codes require another presuite pass.
+    """
+
+    del tmp_path, monkeypatch
+    constants_239c = _constantes_runner_239c()
+    entry_239c = constants_239c["EX_PRE_SUITE_BLOCKED"]
+    assert entry_239c in cp.SUITE_REPEAT_PS_CODES, (
+        f"c-09 codigo PS visto={entry_239c} conjunto={cp.SUITE_REPEAT_PS_CODES}"
+    )
+    assert cp.SUITE_ENTRY_REJECTED_RC in cp.SUITE_REPEAT_PS_CODES, (
+        f"c-09 rechazo entrada visto={cp.SUITE_ENTRY_REJECTED_RC} "
+        f"conjunto={cp.SUITE_REPEAT_PS_CODES}"
+    )
+
+
+@_WIN_239C
+@pytest.mark.parametrize(
+    "codigo_239c",
+    ["20", "75", "76", "77", "124", "127", "40"],
+    ids=["20", "75", "76", "77", "124", "127", "40"],
+)
+def test_239c_c10_primera_muerte(tmp_path, monkeypatch, codigo_239c):
+    """Before: attempt one is dead or unmeasured and matches pipeline state.
+    During: resume the real close route with suite launching enabled.
+    After: launch exactly attempt two without invoking presuite again.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 1, codigo_239c)
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    state_after_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    assert salida_239c.rc == 3, f"c-10 rc visto={salida_239c.rc}"
+    assert state_after_239c["pending_k_failures"] == antes_239c, (
+        f"c-10 pendientes vistos={state_after_239c['pending_k_failures']}"
+    )
+    assert state_after_239c["current_phase"] == "S", (
+        f"c-10 fase vista={state_after_239c['current_phase']}"
+    )
+    assert state_after_239c["status"] == "S_RUNNING", (
+        f"c-10 status visto={state_after_239c['status']}"
+    )
+    assert _ps_239c(escena_239c) == [], f"c-10 PS vistas={_ps_239c(escena_239c)}"
+    lanzamientos_239c = _lanzamientos_239c(escena_239c)
+    assert len(lanzamientos_239c) == 1, f"c-10 lanzamientos vistos={lanzamientos_239c}"
+    assert lanzamientos_239c[0][lanzamientos_239c[0].index("--intento") + 1] == "2", (
+        f"c-10 intento visto={lanzamientos_239c[0]}"
+    )
+
+
+@_WIN_239C
+@pytest.mark.parametrize(
+    "codigo_239c",
+    ["20", "75", "76", "77", "124", "127"],
+    ids=["20", "75", "76", "77", "124", "127"],
+)
+def test_239c_c10_segunda_muerte(tmp_path, monkeypatch, codigo_239c):
+    """Before: attempt two is already dead and matches pipeline state.
+    During: resume the real close route with suite launching enabled.
+    After: stop in S without a third launch or a resume instruction.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 2, codigo_239c)
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    _bloqueada_239c(escena_239c, salida_239c, antes_239c, "c-10")
+    assert "intentos agotados" in salida_239c.err, (
+        f"c-10 causa vista={salida_239c.err!r}"
+    )
+    assert "REANUDAR:" not in salida_239c.err, (
+        f"c-10 reanudar inesperado={salida_239c.err!r}"
+    )
+    assert _lanzamientos_239c(escena_239c) == [], (
+        f"c-10 lanzamientos vistos={_lanzamientos_239c(escena_239c)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c10_segunda_sin_s_run(tmp_path, monkeypatch):
+    """Before: attempt two is dead but pipeline state lacks s_run.
+    During: resume through the real close command with launch permission.
+    After: classify the durable launcher attempt and block without launching.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 2, "20")
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    state_239c.pop("s_run", None)
+    escena_239c.estado.write_text(json.dumps(state_239c), encoding="utf-8")
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    _bloqueada_239c(escena_239c, salida_239c, antes_239c, "c-10")
+    assert "intentos agotados" in salida_239c.err, (
+        f"c-10 causa vista={salida_239c.err!r}"
+    )
+    assert _lanzamientos_239c(escena_239c) == [], (
+        f"c-10 lanzamientos vistos={_lanzamientos_239c(escena_239c)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c10_lanzador_rechaza(tmp_path, monkeypatch):
+    """Before: attempt one is dead and the launcher will reject attempt two.
+    During: resume twice while changing only the fake launch return code.
+    After: the first launch is immutable and the second uses the same attempt.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 1, "20")
+    launch_path_239c = Path(str(escena_239c.base) + ".launch.json")
+    launch_before_239c = launch_path_239c.read_bytes()
+    escena_239c.lanzador.write_text(
+        json.dumps({"check": 20, "launch": 2}), encoding="ascii"
+    )
+    primera_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    _bloqueada_239c(escena_239c, primera_239c, antes_239c, "c-10")
+    assert launch_path_239c.read_bytes() == launch_before_239c, (
+        f"c-10 launch cambiado={launch_path_239c.read_bytes()!r}"
+    )
+    escena_239c.lanzador.write_text(
+        json.dumps({"check": 20, "launch": 0}), encoding="ascii"
+    )
+    segunda_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    lanzamientos_239c = _lanzamientos_239c(escena_239c)
+    assert segunda_239c.rc == 3, f"c-10 segundo rc visto={segunda_239c.rc}"
+    assert len(lanzamientos_239c) == 2, f"c-10 lanzamientos vistos={lanzamientos_239c}"
+    assert [row[row.index("--intento") + 1] for row in lanzamientos_239c] == [
+        "2",
+        "2",
+    ], f"c-10 intentos vistos={lanzamientos_239c}"
+
+
+@_WIN_239C
+@pytest.mark.parametrize(
+    "caso_239c",
+    ["ilegible", "sin_sha", "sin_intento"],
+    ids=["ilegible", "sin_sha", "sin_intento"],
+)
+def test_239c_c10_corrida_incompleta(tmp_path, monkeypatch, caso_239c):
+    """Before: launcher metadata is malformed or lacks one identity field.
+    During: resume through the real close route with launch permission.
+    After: preserve the launch artifact and block without a new launch.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _corrida_239c(escena_239c, sha_239c, 1, check=20)
+    launch_path_239c = Path(str(escena_239c.base) + ".launch.json")
+    if caso_239c == "ilegible":
+        launch_path_239c.write_text("{", encoding="ascii")
+    else:
+        launch_239c = json.loads(launch_path_239c.read_text(encoding="ascii"))
+        command_239c = launch_239c["cmd"]
+        if caso_239c == "sin_sha":
+            command_239c = [
+                item_239c
+                for item_239c in command_239c
+                if item_239c not in {"--sha", sha_239c}
+            ]
+        else:
+            command_239c = [
+                item_239c
+                for item_239c in command_239c
+                if item_239c not in {"--intento", "1"}
+            ]
+        launch_239c["cmd"] = command_239c
+        launch_path_239c.write_text(json.dumps(launch_239c), encoding="ascii")
+    _estado_con_corrida_239c(escena_239c, sha_239c, 1)
+    launch_before_239c = launch_path_239c.read_bytes()
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    _bloqueada_239c(escena_239c, salida_239c, antes_239c, "c-10")
+    assert "s.launch.json" in salida_239c.err, (
+        f"c-10 artefacto citado={salida_239c.err!r}"
+    )
+    assert launch_path_239c.read_bytes() == launch_before_239c, (
+        f"c-10 launch cambiado={launch_path_239c.read_bytes()!r}"
+    )
+    assert _lanzamientos_239c(escena_239c) == [], (
+        f"c-10 lanzamientos vistos={_lanzamientos_239c(escena_239c)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c10_sha_nuevo(tmp_path, monkeypatch):
+    """Before: a dead attempt belongs to an older motor SHA.
+    During: create a new motor commit and resume through the real route.
+    After: presuite reruns and the new SHA starts at attempt one.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    _inicio_239c(escena_239c)
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    old_sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, old_sha_239c, 1, "20")
+    new_sha_239c = _commit(escena_239c.motor, "new motor head 239c")
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    lanzamientos_239c = _lanzamientos_239c(escena_239c)
+    assert new_sha_239c != old_sha_239c, (
+        f"c-10 SHAs vistos={old_sha_239c} {new_sha_239c}"
+    )
+    assert salida_239c.rc == 3, f"c-10 rc visto={salida_239c.rc}"
+    assert [row["repo"] for row in _ps_239c(escena_239c)] == ["motor", "destino"], (
+        f"c-10 PS vistas={_ps_239c(escena_239c)}"
+    )
+    assert len(lanzamientos_239c) == 1, f"c-10 lanzamientos vistos={lanzamientos_239c}"
+    assert (
+        lanzamientos_239c[0][lanzamientos_239c[0].index("--sha") + 1] == new_sha_239c
+    ), f"c-10 SHA de lanzamiento visto={lanzamientos_239c[0]}"
+    assert lanzamientos_239c[0][lanzamientos_239c[0].index("--intento") + 1] == "1", (
+        f"c-10 intento visto={lanzamientos_239c[0]}"
+    )
+
+
+@_WIN_239C
+def test_239c_c10_sin_bandera(tmp_path, monkeypatch):
+    """Before: a dead attempt is present and the launch flag is absent.
+    During: resume through the real close command without launch permission.
+    After: remain blocked in S without invoking the launcher.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 1, "20")
+    salida_239c = _orden_239c(escena_239c, "resume")
+    _bloqueada_239c(escena_239c, salida_239c, antes_239c, "c-10")
+    assert _lanzamientos_239c(escena_239c) == [], (
+        f"c-10 lanzamientos vistos={_lanzamientos_239c(escena_239c)}"
+    )
+
+
+@_WIN_239C
+def test_239c_c11_candado_tomado(tmp_path, monkeypatch):
+    """Before: the suite close lock is held by another closer.
+    During: resume through the real launch-enabled close route.
+    After: S blocks without spending an attempt or launching.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 1, "20")
+    launcher_239c = cp._load_suite_launcher()
+    lock_path_239c = escena_239c.base.parent / "cierre.lock"
+    lock_239c = launcher_239c._open_lock(lock_path_239c)
+    try:
+        salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+        _bloqueada_239c(escena_239c, salida_239c, antes_239c, "c-11")
+        assert lock_239c.fileno() >= 0, f"c-11 candado visto={lock_239c}"
+        assert _lanzamientos_239c(escena_239c) == [], (
+            f"c-11 lanzamientos vistos={_lanzamientos_239c(escena_239c)}"
+        )
+    finally:
+        launcher_239c._close_lock(lock_239c)
+
+
+@_WIN_239C
+def test_239c_c11_candado_puesto_al_lanzar(tmp_path, monkeypatch):
+    """Before: a first resume is blocked by the real close lock.
+    During: release it and resume again through the real launcher path.
+    After: one launch observes the lock held and the lock is free afterward.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 1, "20")
+    launcher_239c = cp._load_suite_launcher()
+    lock_path_239c = escena_239c.base.parent / "cierre.lock"
+    lock_239c = launcher_239c._open_lock(lock_path_239c)
+    try:
+        primera_239c = _orden_239c(escena_239c, "resume", bandera=True)
+        _bloqueada_239c(escena_239c, primera_239c, antes_239c, "c-11")
+        assert _lanzamientos_239c(escena_239c) == [], (
+            f"c-11 primeros lanzamientos={_lanzamientos_239c(escena_239c)}"
+        )
+    finally:
+        launcher_239c._close_lock(lock_239c)
+    segunda_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    lanzamientos_239c = _lanzamientos_239c(escena_239c)
+    lock_records_239c = [
+        item["lock_taken"]
+        for item in _llamadas_239c(escena_239c)
+        if "lock_taken" in item
+    ]
+    assert segunda_239c.rc == 3, f"c-11 segundo rc visto={segunda_239c.rc}"
+    assert len(lanzamientos_239c) == 1, f"c-11 lanzamientos vistos={lanzamientos_239c}"
+    assert lock_records_239c == [True], (
+        f"c-11 candado del lanzador visto={lock_records_239c}"
+    )
+    lock_after_239c = launcher_239c._open_lock(lock_path_239c)
+    try:
+        assert lock_after_239c.fileno() >= 0, (
+            f"c-11 candado final visto={lock_after_239c}"
+        )
+    finally:
+        launcher_239c._close_lock(lock_after_239c)
+
+
+@_WIN_239C
+def test_239c_c11_corrida_leida_dentro(tmp_path, monkeypatch):
+    """Before: attempt one is dead and the close lock is available.
+    During: replace lock acquisition so it writes attempt two after locking.
+    After: the locked read sees attempt two and performs no launch.
+    """
+
+    escena_239c = _escena_239c(tmp_path, monkeypatch)
+    antes_239c = _inicio_239c(escena_239c)["pending_k_failures"]
+    state_239c = json.loads(escena_239c.estado.read_text(encoding="utf-8"))
+    sha_239c = state_239c["sha_by_repo"]["motor"]
+    _preparar_muerte_239c(escena_239c, sha_239c, 1, "20")
+    launcher_239c = cp._load_suite_launcher()
+    original_239c = launcher_239c._open_lock
+
+    def open_lock_239c(path_239c):
+        """Before: the close lock is requested. During: replace artifacts after locking. After: return the held lock."""
+
+        handle_239c = original_239c(path_239c)
+        if handle_239c:
+            _preparar_muerte_239c(escena_239c, sha_239c, 2, "20")
+        return handle_239c
+
+    monkeypatch.setattr(launcher_239c, "_open_lock", open_lock_239c)
+    salida_239c = _orden_239c(escena_239c, "resume", bandera=True)
+    _bloqueada_239c(escena_239c, salida_239c, antes_239c, "c-11")
+    assert "intentos agotados" in salida_239c.err, (
+        f"c-11 causa vista={salida_239c.err!r}"
+    )
+    assert _lanzamientos_239c(escena_239c) == [], (
+        f"c-11 lanzamientos vistos={_lanzamientos_239c(escena_239c)}"
+    )
 
 
 def _cleanup_422b(path: Path) -> None:

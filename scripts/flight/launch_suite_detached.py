@@ -1040,11 +1040,47 @@ def _record_alert(base: Path, result: dict, ops_dir: Path) -> None:
         )
 
 
+UNWATCHED_NOTICE = (
+    "NO_MEDIDO: dejo de vigilar la suite desacoplada; no hay ops-dir para avisar"
+)
+
+
+def _unwatched_argv(run_id: str | None, ops_dir: Path) -> list[str]:
+    """Build the comms_alert invocation for an unwatched suite.
+
+    Before: ``run_id`` may identify the last observed run and ``ops_dir`` is canonical.
+    During: starts from the standard alert arguments and replaces event and message.
+    After: returns one urgent, path-free invocation for the unwatched condition.
+    """
+    argv = _alert_argv("", ops_dir, {})
+    key = run_id[:8] if run_id else f"pid{os.getpid()}"
+    argv[argv.index("--event") + 1] = f"parada-suite-sin-vigilar-{key}"
+    argv[argv.index("--what") + 1] = (
+        "No puedo medir la suite desacoplada: dejo de vigilarla"
+    )
+    return argv
+
+
+def _warn_unwatched(run_id: str | None, ops_dir: Path | None) -> None:
+    """Warn once when the watcher cannot measure the detached suite.
+
+    Before: the watcher has reached three consecutive unknown readings.
+    During: reports locally without an ops directory or invokes the alert helper once.
+    After: the warning is emitted and no alert record is created.
+    """
+    if ops_dir is None:
+        _say(UNWATCHED_NOTICE, True)
+        return
+    code, _stdout, _stderr = _invoke_alert(_unwatched_argv(run_id, ops_dir))
+    if code != 0:
+        _say(f"AVISO no se pudo enviar alerta sin vigilar: rc {code}", True)
+
+
 def _watch(args: argparse.Namespace) -> int:
     """Poll evaluate until a terminal verdict or three unknown readings.
 
     Before: argparse supplied a positive interval and output base.
-    During: polls terminal states, suppresses repeated unknowns, and alerts once on death.
+    During: polls terminal states, suppresses repeated unknowns, and alerts on death or no measurement.
     After: returns 10, 11, 20, or 40 according to the observed state.
     """
     if not math.isfinite(args.interval) or args.interval <= 0:
@@ -1056,9 +1092,12 @@ def _watch(args: argparse.Namespace) -> int:
         _say(f"ops-dir invalido: {exc}", True)
         return 2
     unknown = 0
+    last_run_id: str | None = None
     while True:
         result = evaluate(Path(args.out_base))
         rc = result["rc"]
+        if isinstance(result.get("run_id"), str) and result["run_id"]:
+            last_run_id = result["run_id"]
         if rc in (10, 11, 20):
             if rc == 20 and ops_dir is not None:
                 _record_alert(Path(args.out_base), result, ops_dir)
@@ -1066,6 +1105,7 @@ def _watch(args: argparse.Namespace) -> int:
         if rc == 40:
             unknown += 1
             if unknown >= 3:
+                _warn_unwatched(last_run_id, ops_dir)
                 return 40
         else:
             unknown = 0

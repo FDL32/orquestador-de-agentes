@@ -991,7 +991,7 @@ def test_s11_watch_alerts_once_and_resets_unknown(monkeypatch, tmp_path, capsys)
     first = launcher._alert_argv("aaaaaaaa1111", tmp_path, result)
     second = launcher._alert_argv("bbbbbbbb2222", tmp_path, result)
     assert first[first.index("--event") + 1] != second[second.index("--event") + 1]
-    assert capsys.readouterr().err == ""
+    assert capsys.readouterr().err == launcher.UNWATCHED_NOTICE + "\n"
 
 
 @win
@@ -1111,6 +1111,197 @@ def test_s11_launch_creates_watcher_after_state(
     output = capsys.readouterr()
     assert "VIGILANTE NO CREADO" in output.err
     assert "VIGILANTE no" in output.out
+
+
+def _watch_239c(monkeypatch, tmp_path, readings, ops_dir, alert_rc=0):
+    """Run _watch with deterministic c-13/c-14 collaborators.
+
+    Before: ``readings`` contains the exact rc and run_id sequence to consume.
+    During: replaces evaluation, sleeping, and alert invocation, then calls _watch.
+    After: returns the watcher rc and every alert argv that was attempted.
+    """
+    calls = []
+    sequence = iter(readings)
+    monkeypatch.setattr(
+        launcher,
+        "evaluate",
+        lambda _base: {
+            "rc": (item := next(sequence))[0],
+            "run_id": item[1],
+            "detalle": "",
+        },
+    )
+    monkeypatch.setattr(launcher.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        launcher,
+        "_invoke_alert",
+        lambda argv: calls.append(argv) or (alert_rc, "", ""),
+    )
+    args = type(
+        "Args",
+        (),
+        {
+            "interval": 0.01,
+            "ops_dir": str(ops_dir) if ops_dir is not None else None,
+            "out_base": str(tmp_path / "suite-239c"),
+        },
+    )()
+    return launcher._watch(args), calls, Path(args.out_base)
+
+
+def test_239c_c13_avisa_una_vez(monkeypatch, tmp_path, capsys):
+    """c-13 emits one urgent unwatched alert and keeps the alert record absent.
+
+    Before: three unknown readings include one valid run identifier.
+    During: the watcher records the unwatched alert invocation.
+    After: the exact event, level, phrase, absence of .alert, and rc are verified.
+    """
+    rc, calls, base = _watch_239c(
+        monkeypatch,
+        tmp_path,
+        [(40, "abcdef123456"), (40, "abcdef123456"), (40, None)],
+        tmp_path,
+    )
+    assert len(calls) == 1, f"c-13 cuantos avisos: {calls!r}"
+    assert calls[0][calls[0].index("--event") + 1] == (
+        "parada-suite-sin-vigilar-abcdef12"
+    ), f"c-13 evento: {calls[0]!r}"
+    assert calls[0][calls[0].index("--level") + 1] == "URGENTE", (
+        f"c-13 nivel: {calls[0]!r}"
+    )
+    phrase = calls[0][calls[0].index("--what") + 1]
+    assert phrase == "No puedo medir la suite desacoplada: dejo de vigilarla", (
+        f"c-13 frase: {phrase!r}"
+    )
+    assert phrase.isascii() and "/" not in phrase and "\\" not in phrase, (
+        f"c-13 frase ASCII sin rutas: {phrase!r}"
+    )
+    assert not launcher._json_path(base, ".alert").exists(), f"c-13 .alert: {base!r}"
+    assert rc == 40, f"c-13 rc: {rc!r}"
+    assert capsys.readouterr().err == "", "c-13 stderr: unexpected output"
+
+
+def test_239c_c13_comms_alert_real(monkeypatch, tmp_path):
+    """c-13 builds an unwatched alert accepted by real comms_alert.
+
+    Before: three unknown readings produce one captured unwatched argv.
+    During: executes that argv through the real helper in dry-run mode.
+    After: the helper returns zero and exactly one alert was attempted.
+    """
+    rc, calls, _base = _watch_239c(
+        monkeypatch,
+        tmp_path,
+        [(40, "abcdef123456"), (40, "abcdef123456"), (40, None)],
+        tmp_path,
+    )
+    assert len(calls) == 1, f"c-13 aviso real: {calls!r}"
+    completed = subprocess.run(
+        [sys.executable, *calls[0][1:], "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, f"c-13 comms_alert rc: {completed.returncode!r}"
+    assert rc == 40, f"c-13 rc: {rc!r}"
+
+
+def test_239c_c13_sin_run_id(monkeypatch, tmp_path):
+    """c-13 uses the watcher pid when no non-empty run id was observed.
+
+    Before: unknown readings carry None, an empty string, and a non-string value.
+    During: the watcher reaches its third unknown reading.
+    After: the event uses the current process pid as its stable key.
+    """
+    rc, calls, _base = _watch_239c(
+        monkeypatch,
+        tmp_path,
+        [(40, None), (40, ""), (40, 7)],
+        tmp_path,
+    )
+    event = calls[0][calls[0].index("--event") + 1]
+    assert event == f"parada-suite-sin-vigilar-pid{os.getpid()}", (
+        f"c-13 evento sin run_id: {event!r}"
+    )
+    assert rc == 40, f"c-13 rc sin run_id: {rc!r}"
+
+
+def test_239c_c13_lecturas_intercaladas(monkeypatch, tmp_path):
+    """c-13 resets unknown readings after a measurable result.
+
+    Before: the sequence has two unknown readings, a live-suite result, then two unknowns.
+    During: _watch consumes the sequence without reaching three consecutive unknowns.
+    After: no unwatched alert is emitted and the terminal rc is returned.
+    """
+    rc, calls, _base = _watch_239c(
+        monkeypatch,
+        tmp_path,
+        [(40, "x"), (40, "x"), (0, "x"), (40, "x"), (40, "x"), (10, "x")],
+        tmp_path,
+    )
+    assert len(calls) == 0, f"c-13 avisos intercalados: {calls!r}"
+    assert rc == 10, f"c-13 rc intercalado: {rc!r}"
+
+
+def test_239c_c13_muerta_solo_su_aviso(monkeypatch, tmp_path):
+    """c-13 keeps the dead-suite alert distinct from the unwatched alert.
+
+    Before: two unknown readings are followed by a dead-suite terminal result.
+    During: _watch invokes the existing dead-run alert path once.
+    After: only the dead-suite event appears and its terminal rc is preserved.
+    """
+    rc, calls, _base = _watch_239c(
+        monkeypatch,
+        tmp_path,
+        [(40, "abcdef123456"), (40, "abcdef123456"), (20, "abcdef123456")],
+        tmp_path,
+    )
+    assert len(calls) == 1, f"c-13 aviso de muerta: {calls!r}"
+    event = calls[0][calls[0].index("--event") + 1]
+    assert event == "parada-suite-muerta-abcdef12", f"c-13 evento muerta: {event!r}"
+    assert rc == 20, f"c-13 rc muerta: {rc!r}"
+
+
+@pytest.mark.parametrize("alert_rc", (2, 127), ids=("2", "127"))
+def test_239c_c14_rc_del_aviso(monkeypatch, tmp_path, alert_rc):
+    """c-14 preserves rc 40 when alert delivery fails.
+
+    Before: each case returns a non-zero alert rc from the invocation stub.
+    During: _watch reaches three unknown readings and reports the delivery failure.
+    After: both alert failures leave the watcher result at rc 40.
+    """
+    rc, calls, _base = _watch_239c(
+        monkeypatch,
+        tmp_path,
+        [(40, "abcdef123456"), (40, "abcdef123456"), (40, None)],
+        tmp_path,
+        alert_rc,
+    )
+    assert len(calls) == 1, f"c-14 avisos rc {alert_rc}: {calls!r}"
+    assert rc == 40, f"c-14 rc watcher con aviso {alert_rc}: {rc!r}"
+
+
+def test_239c_c14_sin_ops_dir(monkeypatch, tmp_path, capsys):
+    """c-14 reports one local notice when no ops directory exists.
+
+    Before: three unknown readings are watched without an ops directory.
+    During: _watch uses the local no-measurement notice path.
+    After: no alert is invoked, stderr is exactly one notice line, and rc is 40.
+    """
+    rc, calls, _base = _watch_239c(
+        monkeypatch,
+        tmp_path,
+        [(40, "abcdef123456"), (40, "abcdef123456"), (40, None)],
+        None,
+    )
+    assert len(calls) == 0, f"c-14 avisos sin ops-dir: {calls!r}"
+    stderr_239c = capsys.readouterr().err
+    assert stderr_239c == launcher.UNWATCHED_NOTICE + "\n", (
+        "c-14 stderr sin ops-dir esperado: "
+        + repr(launcher.UNWATCHED_NOTICE + "\n")
+        + " visto: "
+        + repr(stderr_239c)
+    )
+    assert rc == 40, f"c-14 rc sin ops-dir: {rc!r}"
 
 
 def test_s12_alert_argv_real_dry_run(tmp_path):

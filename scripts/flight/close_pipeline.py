@@ -26,8 +26,8 @@ recorded in ``reexecuted_repos``.  ``CERRADO`` requires every phase in
 ``remote_sha_by_repo`` are refreshed in place before resume planning, while
 historical per-SHA sections remain preserved; the aggregate still evaluates
 every executed and preserved repository.
-S consumes the deferred suite-seal helper; P verifies, never executes the authorized
-push (remote, ledger and user message). No external package is imported at load.
+S consumes the suite seal; only --lanzar-suite makes it launch the suite. P verifies,
+never executes the push (remote, ledger and user message). No external import at load.
 
 After: every state write is sibling-temporary + flush + fsync + os.replace;
 partial or unverifiable phases remain non-green.  ``status`` prints a named
@@ -954,15 +954,691 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
         sha = state["sha_by_repo"].get("motor")
         if not sha:
             return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "motor sha absent"}
-        ok = verify_suite(context.motor_root, sha, None)
-        return {
-            "verdict": "GREEN" if ok else "FAIL",
-            "rc": 0 if ok else 1,
-            "output": "suite seal verified" if ok else "suite seal rejected",
-        }
+        return _suite_phase(context, state, sha)
     if phase == "P":
         return _run_push_verification(context, state)
     return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "unknown phase"}
+
+
+SUITE_ENTRY_REJECTED_RC = 80
+SUITE_MAX_RUNTIME_S = 14400.0
+PS0B_STEP_NAMES = (
+    "hermetic-environment",
+    "role-gate",
+    "pytest-lock",
+    "foreign-pytest",
+    "disk-free",
+)
+
+
+def _load_sibling_presuite() -> Any:
+    """Before: the sibling presuite module is available beside this script.
+    During: load it by path under a private module name.
+    After: return the loaded presuite module or raise ``ImportError``.
+    """
+
+    path = Path(__file__).with_name("check_" + "presuite.py")
+    spec = importlib.util.spec_from_file_location("close_pipeline_suite_presuite", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no se pudo cargar {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _only_dead_lock(text: str) -> bool:
+    """Before: PS0b observations contain one formatted line per step.
+    During: validate the complete step set and isolate a stale positive lock.
+    After: return true only for the permitted dead-lock exception.
+    """
+
+    steps: dict[str, tuple[int, str]] = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([a-z0-9-]+): rc=(-?\d+) (.*)", line)
+        if match is None or match.group(1) not in PS0B_STEP_NAMES:
+            continue
+        name = match.group(1)
+        if name in steps:
+            return False
+        steps[name] = (int(match.group(2)), match.group(3))
+    if set(steps) != set(PS0B_STEP_NAMES):
+        return False
+    lock_rc, lock_text = steps.pop("pytest-lock")
+    dead = re.fullmatch(r"pytest-lock: stale or malformed pid=[1-9]\d*", lock_text)
+    others_green = all(rc == 0 for rc, _text in steps.values())
+    return lock_rc == 1 and dead is not None and others_green
+
+
+def _suite_timeout_s() -> float:
+    """Before: the runner timeout may be absent or malformed in the environment.
+    During: parse its configured limit with the runner's default fallback.
+    After: return the runner limit plus the presuite margin.
+    """
+
+    try:
+        limit = float(os.environ.get("MAX_RUNTIME_SECONDS", "14400"))
+    except (TypeError, ValueError):
+        limit = SUITE_MAX_RUNTIME_S
+    return limit + PRESUITE_TIMEOUT_S
+
+
+def _run_suite_entry(args) -> tuple[int, str, str]:
+    """Before: ``args`` identifies a checked pipeline and delivery motor.
+    During: rerun PS0a/PS0b and invoke the bounded suite runner fail-closed.
+    After: return the runner's exact code and captured streams.
+    """
+
+    state_path = (
+        _state_dir(Path(args.project_root).resolve(), args.pipeline_id) / "state.json"
+    )
+    state = _read_json(state_path)
+    sha = args.sha
+    tree = Path(state["delivery_tree"]["motor"])
+    presuite = _load_sibling_presuite()
+    ps0a_rc, reason, _duration = presuite._ps0a_observation("motor", tree, sha, state)
+    if ps0a_rc != 0:
+        raise ClosePipelineError(f"PS0a: {reason}")
+    ps0b_rc, text = presuite._ps0b_observations(tree, tree)
+    if ps0b_rc != 0 and not (ps0b_rc == 1 and _only_dead_lock(text)):
+        raise ClosePipelineError(f"PS0b: {text}")
+    env = os.environ.copy()
+    env.pop("AGENT_PROJECT_ROOT", None)
+    result = run_bounded(
+        [
+            sys.executable,
+            str(tree / "scripts" / "run_pytest_safe.py"),
+            "--level",
+            "all",
+        ],
+        cwd=tree,
+        timeout_s=_suite_timeout_s(),
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+def _emit_suite_output(text: str, stream: Any) -> None:
+    """Before: suite output may contain characters unsupported by a stream.
+    During: write bytes or escaped text while suppressing stream failures.
+    After: output emission never changes the suite result or raises.
+    """
+
+    if not text or stream is None:
+        return
+    with suppress(Exception):
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            buffer.write(text.encode("utf-8", errors="replace"))
+            buffer.flush()
+        else:
+            stream.write(
+                text.encode("ascii", errors="backslashreplace").decode("ascii")
+            )
+            stream.flush()
+
+
+def _suite_entry(args) -> int:
+    """Before: the detached suite process has parsed its entry arguments.
+    During: run the guarded suite and emit both child streams safely.
+    After: return the child code or 80 when entry validation failed.
+    """
+
+    try:
+        rc, stdout, stderr = _run_suite_entry(args)
+    except Exception as exc:
+        _emit_suite_output(
+            f"REPETIR LA COMPROBACION PREVIA (PS): {type(exc).__name__}: {exc}\n",
+            sys.stdout,
+        )
+        return SUITE_ENTRY_REJECTED_RC
+    _emit_suite_output(stdout, sys.stdout)
+    _emit_suite_output(stderr, sys.stderr)
+    return rc
+
+
+SUITE_RUNNING_RC = 3
+SUITE_MAX_ATTEMPTS = 2
+SUITE_SPENT_CODES = (75, 76, 77, 124, 127)
+SUITE_REPEAT_PS_CODES = (78, 80)
+SUITE_HELD_REASONS = ("suite-en-curso", "suite-bloqueada")
+SUITE_REJECTED = {"verdict": "FAIL", "rc": 1, "output": "suite seal rejected"}
+_SUITE_LAUNCHER = None
+
+
+@dataclass(frozen=True)
+class _LaunchContext(PhaseContext):
+    """Before: a close context may carry the optional suite operations directory.
+    During: preserve the normal context and expose the resolved launch directory.
+    After: suite phases can distinguish launch-enabled and legacy execution.
+    """
+
+    ops_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class _SuiteRun:
+    """Before: launcher artifacts describe one detached suite attempt.
+    During: retain its check result and matching launch metadata.
+    After: callers can classify the attempt without rereading artifacts.
+    """
+
+    rc: int
+    detail: str
+    run_id: str | None
+    sha: str | None
+    intento: int | None
+    inicio: str | None
+    exit_code: int | None
+    finished_at: str | None
+
+
+def _with_ops_dir(context: PhaseContext, lanzar_suite: str | Path | None):
+    """Before: ``context`` is the immutable close context.
+    During: add a resolved operations directory only when the flag was supplied.
+    After: return the original context or a launch-capable context.
+    """
+
+    if lanzar_suite is None:
+        return context
+    return _LaunchContext(**context.__dict__, ops_dir=Path(lanzar_suite).resolve())
+
+
+def _suite_base(context: PhaseContext) -> Path:
+    """Before: the pipeline state path identifies the owning pipeline.
+    During: derive the fixed detached-suite output base below that pipeline.
+    After: return the base whose suffix files hold the suite run artifacts.
+    """
+
+    return context.state_path.parent / "suite" / "s"
+
+
+def _load_suite_launcher():
+    """Before: the sibling launcher is the only lock and launch implementation.
+    During: load it once by filesystem path without importing it globally.
+    After: return the cached launcher module.
+    """
+
+    global _SUITE_LAUNCHER
+    if _SUITE_LAUNCHER is None:
+        path = Path(__file__).with_name("launch_suite_detached.py")
+        spec = importlib.util.spec_from_file_location(
+            "close_pipeline_suite_launcher", path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"no se pudo cargar {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _SUITE_LAUNCHER = module
+    return _SUITE_LAUNCHER
+
+
+def _run_launcher(context: PhaseContext, *args) -> tuple[int, str]:
+    """Before: launcher arguments and the delivery motor are available.
+    During: invoke the sibling launcher through the bounded subprocess seam.
+    After: return its code and trimmed combined output, or 127 on OS failure.
+    """
+
+    try:
+        completed = run_bounded(
+            [
+                sys.executable,
+                str(_guard_path(context.motor_root, "launch_suite_detached.py")),
+                *args,
+            ],
+            cwd=context.motor_root,
+            timeout_s=GUARD_TIMEOUT_S,
+            encoding=locale.getpreferredencoding(False),
+            errors="replace",
+        )
+        return completed.returncode, (completed.stdout + completed.stderr).strip()
+    except OSError as exc:
+        return 127, str(exc)
+
+
+def _suite_file(path: Path) -> dict[str, Any]:
+    """Before: ``path`` names a launcher JSON artifact.
+    During: reuse the canonical JSON reader and convert unreadable artifacts to empty data.
+    After: return an object or an empty object for malformed evidence.
+    """
+
+    try:
+        return _read_json(path)
+    except ClosePipelineError:
+        return {}
+
+
+def _suite_run_fields(context: PhaseContext) -> dict[str, Any]:
+    """Before: a launch artifact may contain a command and timing metadata.
+    During: extract the five durable fields needed by pipeline state.
+    After: invalid or missing values are represented by ``None``.
+    """
+
+    launch = _suite_file(Path(f"{_suite_base(context)}.launch.json"))
+    command = launch.get("cmd")
+    sha = None
+    intento = None
+    if isinstance(command, list):
+        for index, value in enumerate(command[:-1]):
+            if value == "--sha" and re.fullmatch(
+                r"[0-9a-f]{40}", str(command[index + 1])
+            ):
+                sha = str(command[index + 1])
+            if value == "--intento":
+                try:
+                    candidate = int(command[index + 1])
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if candidate > 0:
+                    intento = candidate
+    return {
+        "run_id": launch.get("run_id")
+        if isinstance(launch.get("run_id"), str)
+        else None,
+        "sha": sha,
+        "intento": intento,
+        "out_base": str(_suite_base(context)),
+        "inicio": launch.get("launched_at")
+        if isinstance(launch.get("launched_at"), str)
+        else None,
+    }
+
+
+def _read_suite_run(context: PhaseContext) -> _SuiteRun | None:
+    """Before: the suite base may or may not have a launch artifact.
+    During: check only an existing launch and join matching state metadata.
+    After: return one classified artifact record or ``None`` when unlaunched.
+    """
+
+    launch_path = Path(f"{_suite_base(context)}.launch.json")
+    if not launch_path.exists():
+        return None
+    fields = _suite_run_fields(context)
+    rc, detail = _run_launcher(
+        context, "check", "--out-base", str(_suite_base(context))
+    )
+    state = _suite_file(Path(f"{_suite_base(context)}.state.json"))
+    matching = state.get("run_id") == fields.get("run_id")
+    exit_code = state.get("exit_code") if matching else None
+    finished_at = state.get("finished_at") if matching else None
+    return _SuiteRun(
+        rc=rc,
+        detail=detail,
+        run_id=fields.get("run_id"),
+        sha=fields.get("sha"),
+        intento=fields.get("intento"),
+        inicio=fields.get("inicio"),
+        exit_code=exit_code if isinstance(exit_code, int) else None,
+        finished_at=finished_at if isinstance(finished_at, str) else None,
+    )
+
+
+def _suite_kind(run: _SuiteRun | None, sha: str) -> str:
+    """Before: a suite record and current motor SHA may be absent or valid.
+    During: classify live, settled, repeated-PS, dead, and red attempts in order.
+    After: return the stable suite state-machine kind.
+    """
+
+    if run is None:
+        return "ninguna"
+    if run.rc == 0:
+        return "viva"
+    if run.sha is None or run.intento is None:
+        return "ilegible"
+    if run.sha != sha:
+        return "ninguna"
+    if run.rc == 10:
+        return "bien"
+    if run.rc != 11 or run.exit_code in SUITE_SPENT_CODES:
+        return "muerta"
+    if run.exit_code in SUITE_REPEAT_PS_CODES:
+        return "repetir"
+    return "roja"
+
+
+def _presuite_after(state: dict[str, Any], finished_at: str | None) -> bool:
+    """Before: a suite finish timestamp and persisted PS phase may be present.
+    During: parse timezone-aware timestamps and compare both repository starts.
+    After: return true only when both PS observations began after the suite.
+    """
+
+    if not isinstance(finished_at, str):
+        return False
+    try:
+        finished = datetime.fromisoformat(finished_at)
+        if finished.tzinfo is None:
+            return False
+    except (TypeError, ValueError):
+        return False
+    phases = state.get("phases", {})
+    ps = phases.get("PS", {}) if isinstance(phases, dict) else {}
+    return all(
+        isinstance(ps.get(repo), dict)
+        and isinstance(ps[repo].get("started_at"), str)
+        and _after_timestamp(ps[repo]["started_at"], finished)
+        for repo in REPOS
+    )
+
+
+def _after_timestamp(value: str, finished: datetime) -> bool:
+    """Before: ``value`` is an ISO timestamp from a PS phase.
+    During: parse it and compare it with the suite finish instant.
+    After: return false for malformed or naive timestamps and true otherwise.
+    """
+
+    try:
+        current = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    return current.tzinfo is not None and current > finished
+
+
+def _suite_resume_command(
+    context: PhaseContext, state: dict[str, Any], *, launch: bool
+) -> str:
+    """Before: state and context identify a resumable close operation.
+    During: append the flight and optional suite-launch arguments in CLI order.
+    After: return a quoted command suitable for an operator message.
+    """
+
+    script = context.motor_root / "scripts" / "flight" / "close_pipeline.py"
+    command = f'"{sys.executable}" "{script}" --project-root "{context.project_root}" --motor-root "{context.motor_root}" --pipeline "{context.pipeline_id}"'
+    if state.get("cierre_vuelo"):
+        command += " --cierre-vuelo"
+    if launch:
+        ops = getattr(context, "ops_dir", None)
+        command += f' --lanzar-suite "{ops if ops is not None else "<dir_vuelo>"}"'
+    return command + " resume"
+
+
+def _suite_blocked(
+    context: PhaseContext, state: dict[str, Any], cause: str, *, retry: bool = False
+) -> dict[str, Any]:
+    """Before: suite progress cannot be accepted as green.
+    During: form a non-green S result and optionally expose its retry command.
+    After: the caller can block S without recording a suite failure residue.
+    """
+
+    output = f"S BLOQUEADA: {cause}"
+    if retry:
+        output += f"\nREANUDAR: {_suite_resume_command(context, state, launch=True)}"
+    return {
+        "verdict": "NO_VERIFICABLE",
+        "rc": 1,
+        "reason": "suite-bloqueada",
+        "output": output,
+    }
+
+
+def _suite_in_progress(state: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    """Before: a launcher accepted a detached suite attempt.
+    During: persist its five identifying fields and expose the live state.
+    After: S is non-green but explicitly marked as running with rc 3.
+    """
+
+    state["s_run"] = fields
+    return {
+        "verdict": "NO_VERIFICABLE",
+        "rc": SUITE_RUNNING_RC,
+        "reason": "suite-en-curso",
+        "output": f"suite en curso run_id={fields.get('run_id')} intento={fields.get('intento')} sha={fields.get('sha')}",
+    }
+
+
+def _settled_suite_result(
+    context: PhaseContext, state: dict[str, Any], run: _SuiteRun | None, sha: str
+) -> dict[str, Any] | None:
+    """Before: a checked suite attempt may have settled between observations.
+    During: classify live, red, and sealed outcomes without launching again.
+    After: return a terminal result or ``None`` when a launch is permitted.
+    """
+
+    kind = _suite_kind(run, sha)
+    if kind == "viva" and run is not None:
+        return _suite_in_progress(state, _suite_run_fields(context))
+    if kind == "roja":
+        return dict(SUITE_REJECTED)
+    if kind == "bien":
+        sealed = verify_suite(context.motor_root, sha, None)
+        return (
+            {"verdict": "GREEN", "rc": 0, "output": "suite seal verified"}
+            if sealed
+            else dict(SUITE_REJECTED)
+        )
+    return None
+
+
+def _suite_unlaunched_cause(run: _SuiteRun | None, sha: str) -> str:
+    """Before: a prior attempt is not eligible for automatic launch.
+    During: describe malformed, repeated-PS, or dead evidence with its detail.
+    After: return a fail-closed operator-facing cause string.
+    """
+
+    kind = _suite_kind(run, sha)
+    if kind == "ilegible":
+        return "s.launch.json ilegible o incompleto; compruebe que no hay suite viva y borre suite/s.*"
+    if kind == "repetir":
+        return "la suite no llego a correr; falta repetir PS"
+    if kind == "muerta":
+        if run is not None and run.intento < SUITE_MAX_ATTEMPTS:
+            return f"la suite murio o no llego a acabar (rc={run.rc}, exit_code={run.exit_code}, {run.detail or 'sin detalle'}); queda un intento"
+        return "la suite murio o no llego a acabar; intentos agotados: queda lanzar la suite a mano o un commit nuevo, soltando antes el candado"
+    if run is None:
+        return "suite sin lanzamiento"
+    return f"corrida {run.run_id or '<sin-run-id>'} no relanzable (rc={run.rc}, exit_code={run.exit_code}, {run.detail or 'sin detalle'})"
+
+
+def _next_suite_attempt(
+    state: dict[str, Any], run: _SuiteRun | None, sha: str
+) -> tuple[int | None, str]:
+    """Before: the current suite attempt has been classified.
+    During: choose the first attempt, a same-attempt PS retry, or one relaunch.
+    After: return an attempt number or an explanatory blocking cause.
+    """
+
+    kind = _suite_kind(run, sha)
+    if kind == "ninguna":
+        return 1, ""
+    if kind == "ilegible":
+        return (
+            None,
+            _suite_unlaunched_cause(run, sha),
+        )
+    if kind == "repetir":
+        return (
+            (run.intento, "")
+            if run is not None and _presuite_after(state, run.finished_at)
+            else (None, _suite_unlaunched_cause(run, sha))
+        )
+    if kind == "muerta" and run is not None:
+        if run.intento >= SUITE_MAX_ATTEMPTS:
+            return (
+                None,
+                _suite_unlaunched_cause(run, sha),
+            )
+        return run.intento + 1, ""
+    return None, _suite_unlaunched_cause(run, sha)
+
+
+def _is_delivery_tree(state: dict[str, Any], context: PhaseContext) -> bool:
+    """Before: state records the motor that passed delivery preflight.
+    During: resolve that path and compare it with the active context motor.
+    After: return whether detached execution targets the registered tree.
+    """
+
+    value = (
+        state.get("delivery_tree", {}).get("motor")
+        if isinstance(state.get("delivery_tree"), dict)
+        else None
+    )
+    try:
+        return Path(value).resolve() == context.motor_root.resolve()
+    except (TypeError, OSError, RuntimeError):
+        return False
+
+
+def _suite_entry_command(context: PhaseContext, sha: str, intento: int) -> list[str]:
+    """Before: context identifies the project, motor, and pipeline.
+    During: build the detached internal close command with fixed interpreter path.
+    After: return the complete command following the launch separator.
+    """
+
+    return [
+        str(context.motor_root / ".venv" / "Scripts" / "python.exe"),
+        str(context.motor_root / "scripts" / "flight" / "close_pipeline.py"),
+        "--project-root",
+        str(context.project_root),
+        "--motor-root",
+        str(context.motor_root),
+        "--pipeline",
+        context.pipeline_id,
+        "s-entrada",
+        "--sha",
+        sha,
+        "--intento",
+        str(intento),
+    ]
+
+
+def _launch_suite(
+    context: PhaseContext, state: dict[str, Any], sha: str, ops_dir: Path, intento: int
+) -> dict[str, Any]:
+    """Before: S has a valid delivery tree and an available suite attempt.
+    During: invoke the detached launcher while holding the caller's suite lock.
+    After: return running state on acceptance or a retryable blocked result.
+    """
+
+    if not _is_delivery_tree(state, context):
+        return _suite_blocked(
+            context, state, "motor-root no es el arbol de entrega registrado"
+        )
+    base = _suite_base(context)
+    cmd = _suite_entry_command(context, sha, intento)
+    rc, text = _run_launcher(
+        context,
+        "launch",
+        "--clone",
+        str(context.motor_root),
+        "--out-base",
+        str(base),
+        "--ops-dir",
+        str(ops_dir),
+        "--",
+        *cmd,
+    )
+    if rc != 0:
+        return _suite_blocked(
+            context,
+            state,
+            f"lanzador rechazo (rc={rc}): {text}",
+            retry=rc == 2 or intento < SUITE_MAX_ATTEMPTS,
+        )
+    return _suite_in_progress(state, _suite_run_fields(context))
+
+
+def _suite_phase_with_launch(
+    context: PhaseContext, state: dict[str, Any], sha: str, ops_dir: Path
+) -> dict[str, Any]:
+    """Before: S is launch-enabled and the suite directory may be absent.
+    During: serialize reading and launching through the dedicated close lock.
+    After: return a running, settled, or blocked suite result.
+    """
+
+    base = _suite_base(context)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    launcher = _load_suite_launcher()
+    lock = launcher._open_lock(base.parent / "cierre.lock")
+    if lock is None:
+        return _suite_blocked(
+            context, state, "otro cierre tiene suite/cierre.lock", retry=True
+        )
+    try:
+        run = _read_suite_run(context)
+        settled = _settled_suite_result(context, state, run, sha)
+        if settled is not None:
+            return settled
+        intento, cause = _next_suite_attempt(state, run, sha)
+        if intento is None:
+            return _suite_blocked(
+                context, state, cause, retry=_suite_kind(run, sha) == "repetir"
+            )
+        return _launch_suite(context, state, sha, ops_dir, intento)
+    finally:
+        launcher._close_lock(lock)
+
+
+def _suite_phase(
+    context: PhaseContext, state: dict[str, Any], sha: str
+) -> dict[str, Any]:
+    """Before: S has a current motor SHA and optional launch context.
+    During: honor a valid seal, then classify or launch the detached suite.
+    After: return the same green seal result or a fail-closed suite result.
+    """
+
+    if verify_suite(context.motor_root, sha, None):
+        return {"verdict": "GREEN", "rc": 0, "output": "suite seal verified"}
+    ops_dir = getattr(context, "ops_dir", None)
+    if ops_dir is not None:
+        return _suite_phase_with_launch(context, state, sha, ops_dir)
+    run = _read_suite_run(context)
+    settled = _settled_suite_result(context, state, run, sha)
+    if settled is not None:
+        return settled
+    kind = _suite_kind(run, sha)
+    if kind == "ninguna":
+        return dict(SUITE_REJECTED)
+    return _suite_unlaunched(context, state, run, sha)
+
+
+def _suite_unlaunched(
+    context: PhaseContext, state: dict[str, Any], run: _SuiteRun | None, sha: str
+) -> dict[str, Any]:
+    """Before: a legacy no-flag S phase has a non-live suite attempt.
+    During: describe it and expose a launch retry only while an attempt remains.
+    After: return the fail-closed blocked result required by the legacy path.
+    """
+
+    kind = _suite_kind(run, sha)
+    retry = kind == "repetir" or (
+        kind == "muerta" and run is not None and run.intento < SUITE_MAX_ATTEMPTS
+    )
+    return _suite_blocked(
+        context, state, _suite_unlaunched_cause(run, sha), retry=retry
+    )
+
+
+def _suite_running_result(
+    state: dict[str, Any], context: PhaseContext, run: _SuiteRun
+) -> PipelineResult:
+    """Before: a launcher's check reports a live suite before resume planning.
+    During: copy its current fields and mark S as running without other changes.
+    After: return rc 3 with a durable S_RUNNING state.
+    """
+
+    state["s_run"] = _suite_run_fields(context)
+    state["status"] = "S_RUNNING"
+    state["current_phase"] = "S"
+    _write_state(context.state_path, state)
+    return PipelineResult(SUITE_RUNNING_RC, context.state_path, state)
+
+
+def _suite_needs_presuite(
+    state: dict[str, Any], context: PhaseContext, run: _SuiteRun | None
+) -> bool:
+    """Before: resume has observed a prior suite requiring possible PS retry.
+    During: require same current SHA, non-green S, and PS older than the run.
+    After: return whether both repositories must be invalidated for PS.
+    """
+
+    sha = state.get("sha_by_repo", {}).get("motor")
+    if run is None or _suite_kind(run, sha) != "repetir":
+        return False
+    if _phase_green(state, "S") or verify_suite(context.motor_root, sha, None):
+        return False
+    return not _presuite_after(state, run.finished_at)
 
 
 def _load_push_authority(motor_root: Path) -> tuple[Any, Any]:
@@ -1030,6 +1706,13 @@ def _block_failed_phase(
     After: el estado queda BLOCKED con la fase de reanudacion adecuada.
     """
 
+    if phase == "S" and result.get("reason") in SUITE_HELD_REASONS:
+        state["current_phase"] = "S"
+        state["status"] = (
+            "S_RUNNING" if result.get("reason") == "suite-en-curso" else "BLOCKED"
+        )
+        _write_state(context.state_path, state)
+        return
     if phase == "S":
         _record_failure(
             state,
@@ -1876,7 +2559,12 @@ def _execute_plan(
         _write_state(context.state_path, state)
         if not _is_satisfied(result, phase):
             _block_failed_phase(state, context, phase, result)
-            return PipelineResult(1, context.state_path, state)
+            rc = (
+                SUITE_RUNNING_RC
+                if phase == "S" and result.get("reason") == "suite-en-curso"
+                else 1
+            )
+            return PipelineResult(rc, context.state_path, state)
     missing = [phase for phase in PHASE_ORDER if not _phase_green(state, phase)]
     if missing:
         state["status"] = "BLOCKED"
@@ -1961,6 +2649,7 @@ def run_pipeline(
     phase_runner: Callable[[str, PhaseContext, dict[str, Any]], dict[str, Any]]
     | None = None,
     cierre_vuelo: bool = False,
+    lanzar_suite: str | Path | None = None,
 ) -> PipelineResult:
     """Before: no state exists or the caller intentionally starts a pipeline.
     During: initialize state and execute the fixed K/L1/PS/S/PP/P/OB/L2 plan.
@@ -1975,7 +2664,9 @@ def run_pipeline(
     state["cierre_vuelo"] = bool(cierre_vuelo)
     directory.mkdir(parents=True, exist_ok=True)
     _write_state(state_path, state)
-    context = _make_context(project, motor, pipeline_id, state_path)
+    context = _with_ops_dir(
+        _make_context(project, motor, pipeline_id, state_path), lanzar_suite
+    )
     return _execute_plan(state, context, list(PHASE_ORDER), phase_runner)
 
 
@@ -2098,7 +2789,7 @@ def _resume_plan(state: dict[str, Any], changed: set[str]) -> list[str]:
     return _union_missing_phases(state, plan)
 
 
-def resume_pipeline(
+def resume_pipeline(  # noqa: C901
     *,
     project_root: str | Path,
     motor_root: str | Path,
@@ -2106,6 +2797,7 @@ def resume_pipeline(
     phase_runner: Callable[[str, PhaseContext, dict[str, Any]], dict[str, Any]]
     | None = None,
     cierre_vuelo: bool = False,
+    lanzar_suite: str | Path | None = None,
 ) -> PipelineResult:
     """Before: a prior state.json exists and may contain valid phase results.
     During: revalidate HEAD invariants, derive the v3 rollback plan, and resume.
@@ -2118,9 +2810,14 @@ def resume_pipeline(
     if not state_path.exists():
         raise ClosePipelineError(f"RESUME_NOT_FOUND: {pipeline_id}")
     state = _read_json(state_path)
+    context = _with_ops_dir(
+        _make_context(project, motor, pipeline_id, state_path), lanzar_suite
+    )
+    live = _read_suite_run(context)
+    if live is not None and live.rc == 0:
+        return _suite_running_result(state, context, live)
     state.pop("blocked_reason", None)
     state["cierre_vuelo"] = bool(cierre_vuelo)
-    context = _make_context(project, motor, pipeline_id, state_path)
     cerrado = (
         state.get("status") == "CERRADO" and state.get("current_phase") == "CERRADO"
     )
@@ -2146,6 +2843,9 @@ def resume_pipeline(
     if "destino" in changed_repos:
         invalidated_repos.add("destino")
     invalidated_repos.update(changed_remotes)
+    if _suite_needs_presuite(state, context, live):
+        changed.add("motor")
+        invalidated_repos.update(REPOS)
     state["invalidated_repos"] = sorted(invalidated_repos)
     if not cerrado or changed_repos or changed_remotes:
         state.setdefault("phases", {}).pop("P", None)
@@ -2250,8 +2950,8 @@ def propose_rotation(base: str | Path, *, now: float | None = None) -> dict[str,
 
 
 def _parser() -> argparse.ArgumentParser:
-    """Before: the CLI must expose the three canonical subcommands.
-    During: build an argparse parser with destination and motor roots.
+    """Before: the CLI must expose the canonical close subcommands.
+    During: build an argparse parser with close and detached-suite arguments.
     After: return a parser reusable by tests and main.
     """
 
@@ -2260,10 +2960,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--motor-root", type=Path, default=Path.cwd())
     parser.add_argument("--pipeline", dest="pipeline_id", required=True)
     parser.add_argument("--cierre-vuelo", action="store_true")
+    parser.add_argument("--lanzar-suite", type=Path, metavar="DIR_VUELO")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run")
     commands.add_parser("resume")
     commands.add_parser("status")
+    suite_entry = commands.add_parser("s-entrada")
+    suite_entry.add_argument("--sha", required=True)
+    suite_entry.add_argument("--intento", type=int, required=True)
     return parser
 
 
@@ -2298,15 +3002,102 @@ def _preflight_run(motor: Path) -> None:
         raise ClosePipelineError(f"PREFLIGHT: {reason}")
 
 
+def _suite_running_lines(
+    command: str, result: PipelineResult, context: PhaseContext
+) -> list[str]:
+    """Before: a close result marks a detached suite as running.
+    During: render its identity, stale-HEAD warning, watch command, and resume command.
+    After: return robust operator lines even when state fields are absent.
+    """
+
+    state = result.state if isinstance(result.state, dict) else {}
+    run = state.get("s_run") if isinstance(state.get("s_run"), dict) else {}
+    lines = [
+        f"{command.upper()} S_RUNNING: la suite esta en curso (run_id={run.get('run_id')}, intento={run.get('intento')}, sha={run.get('sha')})"
+    ]
+    head = _head(context.motor_root)
+    if isinstance(run.get("sha"), str) and head and run["sha"] != head:
+        lines.append(
+            f"AVISO: la suite en curso es de {run['sha']}, no del HEAD actual {head}"
+        )
+    base = _suite_base(context)
+    lines.append(
+        f'VIGILAR: "{sys.executable}" "{context.motor_root / "scripts" / "flight" / "launch_suite_detached.py"}" watch --out-base "{base}"'
+    )
+    lines.append(
+        f"REANUDAR: {_suite_resume_command(context, state, launch=getattr(context, 'ops_dir', None) is not None)}"
+    )
+    return lines
+
+
+def _dead_lock_lines(state: dict[str, Any], context: PhaseContext) -> list[str]:
+    """Before: PS may have stopped because a dead suite lock blocked its gate.
+    During: read PS0b evidence and render one bounded unit-test recovery command.
+    After: return recovery lines only for a complete stale positive lock record.
+    """
+
+    if state.get("current_phase") != "PS":
+        return []
+    ops_dir = getattr(
+        context,
+        "ops_dir",
+        None,
+    )
+    if ops_dir is None:
+        return []
+    log = context.state_path.parent / "presuite" / "motor" / "PS0b.log"
+    try:
+        text = log.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return []
+    if (
+        re.search(
+            r"^pytest-lock: rc=1 pytest-lock: stale or malformed pid=[1-9]\d*\r?$",
+            text,
+            re.MULTILINE,
+        )
+        is None
+    ):
+        return []
+    runner = context.motor_root / ".venv" / "Scripts" / "python.exe"
+    return [
+        "PS se paro por el candado de una suite muerta",
+        f'SOLTAR EL CANDADO: "{runner}" "{context.motor_root / "scripts" / "run_pytest_safe.py"}" --level unit -- <un fichero de test>',
+        f"REANUDAR: {_suite_resume_command(context, state, launch=True)}",
+    ]
+
+
+def _suite_stopped_lines(result: PipelineResult, context: PhaseContext) -> list[str]:
+    """Before: a close result stopped before or at S.
+    During: render only suite-blocked detail and the stale-lock limits guidance.
+    After: return no unrelated new output and tolerate malformed state.
+    """
+
+    state = result.state if isinstance(result.state, dict) else {}
+    lines: list[str] = []
+    phases = state.get("phases")
+    phase = phases.get("S", {}) if isinstance(phases, dict) else {}
+    if isinstance(phase, dict) and phase.get("reason") == "suite-bloqueada":
+        detail = phase.get("output")
+        if isinstance(detail, str) and detail:
+            lines.append(detail)
+    if state.get("current_phase") == "PS":
+        lines.extend(_dead_lock_lines(state, context))
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
-    """Before: argv follows the documented run/resume/status interface.
-    During: preflight the motor for ``run``, dispatch one command, surface L2
+    """Before: argv follows the documented close or suite-entry interface.
+    During: dispatch detached suite entry before close preflight, or preflight
+        the motor for ``run`` and dispatch one command, surface L2
         sweep warnings, and emit the hoja-memoria warning before BLOCKED
         without changing the operation rc.
     After: print JSON for status or a concise named result for other commands.
     """
 
     args = _parser().parse_args(argv)
+    if args.command == "s-entrada":
+        return _suite_entry(args)
     try:
         if args.command == "run":
             _preflight_run(Path(args.motor_root).resolve())
@@ -2315,6 +3106,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 motor_root=args.motor_root,
                 pipeline_id=args.pipeline_id,
                 cierre_vuelo=args.cierre_vuelo,
+                lanzar_suite=args.lanzar_suite,
             )
         elif args.command == "resume":
             result = resume_pipeline(
@@ -2322,6 +3114,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 motor_root=args.motor_root,
                 pipeline_id=args.pipeline_id,
                 cierre_vuelo=args.cierre_vuelo,
+                lanzar_suite=args.lanzar_suite,
             )
         else:
             result = status_pipeline(args.project_root, args.pipeline_id)
@@ -2340,7 +3133,19 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     warning = _memory_sheet_warning(result, args)
     if warning:
         print(warning, file=sys.stderr)
-    if result.rc == 0:
+    context = _with_ops_dir(
+        _make_context(
+            Path(args.project_root).resolve(),
+            Path(args.motor_root).resolve(),
+            args.pipeline_id,
+            result.state_path,
+        ),
+        args.lanzar_suite,
+    )
+    if result.rc == SUITE_RUNNING_RC:
+        for line in _suite_running_lines(args.command, result, context):
+            print(line, file=sys.stderr)
+    elif result.rc == 0:
         print(f"{args.command.upper()} GREEN {result.state_path}")
     else:
         print(
@@ -2355,6 +3160,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 )
             if blocked_detail:
                 print(blocked_detail, file=sys.stderr)
+        for line in _suite_stopped_lines(result, context):
+            print(line, file=sys.stderr)
     return result.rc
 
 
