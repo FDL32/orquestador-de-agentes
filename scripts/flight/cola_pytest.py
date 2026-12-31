@@ -900,6 +900,7 @@ def _mark_step(
     attempt: int,
     started: str,
     ended: str,
+    cuentas: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Before: el paso acaba y rc es resultado real. During: guarda resultado bajo cerrojo.
     After: devuelve la entrada actualizada o None si la tanda ya no esta activa.
@@ -927,6 +928,7 @@ def _mark_step(
             "rojas": reds,
             "inicio": started,
             "fin": ended,
+            "cuentas": cuentas,
         }
         _atomic_write(path, data)
         _event_locked(
@@ -1121,6 +1123,22 @@ def _suelta(flight: Path, args: argparse.Namespace, entorno: Entorno) -> list[st
     return [value for value in args.objetivos if value not in fuera]
 
 
+def _cuentas(tree: Path, objetivos: list[str], start: datetime) -> dict[str, Any]:
+    """Before: el corredor acabo un paso sobre objetivos. During: lee su sello.
+    After: devuelve el resultado de cada prueba; vacio si el sello falta, es de
+        otra corrida o no trae resultados: nada contado no es nada roto.
+    """
+    seal = _read_json(tree / ".agent" / "runtime" / "pytest-safe" / "last-run.json")
+    try:
+        began = datetime.fromisoformat(str((seal or {})["started_at"]))
+        own = list((seal or {})["pytest_args"])[-len(objetivos) :] == objetivos
+        if not own or began < start - timedelta(seconds=1):
+            return {}
+        return dict((seal or {})["test_statuses"])
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
 def _paso(args: argparse.Namespace, entorno: Entorno, raw: list[str]) -> int:
     """Before: args describe un paso y raw conserva opciones peligrosas.
     During: valida, opcionalmente pregunta por focales, ejecuta y registra el paso.
@@ -1130,8 +1148,10 @@ def _paso(args: argparse.Namespace, entorno: Entorno, raw: list[str]) -> int:
     if isinstance(prepared, int):
         return prepared
     flight, tree, deadline_dt, start = prepared
+    pedidos = list(args.objetivos)
     if args.soltar:
         args.objetivos = _suelta(flight, args, entorno)
+    delegadas = [value for value in pedidos if value not in args.objetivos]
     if args.objetivos:
         result = _run_paso_attempts(flight, args, tree, deadline_dt, start, entorno)
     else:
@@ -1140,6 +1160,10 @@ def _paso(args: argparse.Namespace, entorno: Entorno, raw: list[str]) -> int:
         return 75
     final_rc, reds, attempt = result
     ended = entorno.ahora()
+    pruebas = _cuentas(tree, args.objetivos, start) if args.objetivos else {}
+    # The runner does not print FAILED lines: its seal is the only complete list.
+    reds = sorted(k for k, v in pruebas.items() if v in {"failed", "error"}) or reds
+    cuentas = {"pruebas": pruebas, "delegadas": delegadas, "pedidos": pedidos}
     data = _mark_step(
         flight,
         args.entrada,
@@ -1149,15 +1173,18 @@ def _paso(args: argparse.Namespace, entorno: Entorno, raw: list[str]) -> int:
         attempt,
         start.isoformat(),
         ended.isoformat(),
+        cuentas,
     )
     if data is None:
         return final_rc
     color = data["pasos_declarados"][args.nombre]
     expected = 0 if color == "verde" else 1
     result = 0 if final_rc == expected else 1
-    print(
+    line = (
         f"paso={args.nombre} color={color} codigo={final_rc} rojas={','.join(reds) or '-'}"
+        f" ejecutadas={len(pruebas)} delegadas={','.join(delegadas) or '-'}"
     )
+    print(_ascii(line))
     return result
 
 

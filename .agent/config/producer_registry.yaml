@@ -357,3 +357,21 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "una carpeta por ensayo, que el guion borra al acabar aunque falle; si no puede, lo dice y da rc 1; solo queda si se corta el proceso o falla el borrado, y nada la recoge despues, sin alta de backlog"
+
+  - ruta_o_patron: "<arbol de la entrega>/<ficheros del campo cambia de su declaracion>"
+    script_linea: "scripts/flight/tanda.py:185"
+    script_contiene: "path.write_bytes(text.encode(\"utf-8\"))"
+    dueno: "tanda.py (WOT-2026-440m)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "no deja ficheros: pone el cambio de cada paso y lo devuelve byte a byte al acabar el paso; solo queda puesto si se corta el proceso, y entonces el arbol sale sucio en git status"
+
+  - ruta_o_patron: "<arbol de la entrega>/tests/sandbox/llama_*/**"
+    script_linea: "scripts/flight/llama_pruebas.py:251"
+    script_contiene: "tempfile.mkdtemp(prefix=\"llama_\", dir=home)"
+    dueno: "llama_pruebas.py (WOT-2026-440m)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "una carpeta por llamada, que el guion borra al acabar aunque falle; si se corta el proceso o falla el borrado queda dentro del arbol de la entrega y se va al retirarlo"

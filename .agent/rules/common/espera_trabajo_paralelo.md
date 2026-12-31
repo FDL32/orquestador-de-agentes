@@ -82,7 +82,7 @@ al terminar la suite. Las baterias amplias lanzadas por la coordinadora corren S
 hay ningun IM en Builder o revision; toda corrida focal lleva `-- <ficheros de test>`.
 
 La tanda y la puerta no esperan un mensaje: se apuntan en la cola,
-`scripts/flight/cola_pytest.py`. El implantador entrega su guion y sus pasos con su color
+`scripts/flight/cola_pytest.py`. El implantador entrega su guion (`tanda.py corre <declaracion>`, 440m, ensayada con `ensaya`) y sus pasos con su color
 (`--pasos nombre=verde|rojo,...`); la coordinadora mira el guion y lo apunta con `apuntar
 --autoriza <CO-NNN> --hilo <su hilo>`, y eso autoriza a integrar ESE commit y nada mas.
 `correr --hasta <hora>`, lanzado con `scripts/flight/launch_suite_detached.py`, corre las
