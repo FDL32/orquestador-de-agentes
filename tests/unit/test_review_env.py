@@ -52,7 +52,8 @@ class TestReviewEnvIsolation:
         review_env = bridge._review_env()
 
         review_env["TEST_VAR"] = "test_value"
-        assert "TEST_VAR" not in os.environ
+        present = "TEST_VAR" in os.environ
+        assert not present
 
     def test_review_env_passes_what_the_backend_needs_and_nothing_else(
         self, tmp_path: Path
@@ -74,7 +75,8 @@ class TestReviewEnvIsolation:
         review_env = bridge._review_env()
 
         # Control POSITIVO: el backend necesita PATH para arrancar.
-        assert review_env.get("PATH"), "el saneado dejo al backend sin PATH"
+        has_path = bool(review_env.get("PATH"))
+        assert has_path, "el saneado dejo al backend sin PATH"
 
         # Ninguna credencial del proceso padre sobrevive.
         leaked = [
@@ -88,7 +90,8 @@ class TestReviewEnvIsolation:
         assert not leaked, f"credenciales heredadas por el subproceso: {leaked}"
 
         # El HOME scratch que prepara `build_review_env` sigue aplicandose.
-        assert review_env["HOME"] != os.environ.get("HOME")
+        parent_home = os.environ.get("HOME")
+        assert review_env["HOME"] != parent_home
 
 
 class TestManagerBackendFallback:

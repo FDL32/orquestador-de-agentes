@@ -197,7 +197,8 @@ class TestListProcessesForcesWideColumns:
         assert captured["env"] is not None
         assert captured["env"]["COLUMNS"] == "4096"
         # The override ADDS to the real environment rather than replacing it.
-        assert captured["env"].get("PATH") == os.environ.get("PATH")
+        same_path = captured["env"].get("PATH") == os.environ.get("PATH")
+        assert same_path
 
 
 class TestRealForeignPytestProbe:

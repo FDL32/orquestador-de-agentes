@@ -806,10 +806,12 @@ def test_s09_environment_capture(monkeypatch, tmp_path):
     monkeypatch.setenv("PYTHONUTF8", "sentinel")
     launcher._run_child(base, launch, state)
     assert captured["env"]["PATH"] == launch["path"]
-    assert all(
-        name not in captured["env"]
+    leaked = [
+        name
         for name in ("AGENT_PROJECT_ROOT", "PYTHONIOENCODING", "PYTHONUTF8")
-    )
+        if name in captured["env"]
+    ]
+    assert not leaked
     assert captured["creationflags"] == launcher.CREATE_NO_WINDOW
 
 
@@ -1551,10 +1553,11 @@ def test_160x_g2_child_env(caso, monkeypatch):
     elif caso == "no_texto":
         launch["run_pytest_safe_manager"] = 5
     environment = launcher._child_env(launch)
+    mark = environment.get(launcher.MANAGER_MARK_ENV)
     if caso == "gana_la_guardada":
-        assert environment.get(launcher.MANAGER_MARK_ENV) == " corte 1 "
+        assert mark == " corte 1 "
     else:
-        assert environment.get(launcher.MANAGER_MARK_ENV) is None
+        assert mark is None
 
 
 @win

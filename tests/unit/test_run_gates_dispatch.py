@@ -603,9 +603,8 @@ def test_117a_pytest_safe_invocation_carries_role_gate_exemption(monkeypatch, tm
     for cmd, _cwd, env in calls:
         if any("run_pytest_safe" in str(part) for part in cmd):
             assert env is not None, "run_pytest_safe debe recibir un env explicito"
-            assert env.get(SELFCHECK_EXEMPT_ENV, "").strip(), (
-                f"falta {SELFCHECK_EXEMPT_ENV} en el env de la invocacion: {env}"
-            )
+            exempt = bool(env.get(SELFCHECK_EXEMPT_ENV, "").strip())
+            assert exempt, f"falta {SELFCHECK_EXEMPT_ENV} en el env de la invocacion"
             break
     else:
         pytest.fail("el dispatcher no invoco run_pytest_safe")

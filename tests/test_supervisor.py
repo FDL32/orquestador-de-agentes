@@ -78,7 +78,8 @@ def test_supervisor_main_clears_project_root_cache_after_restore(monkeypatch, tm
     )
 
     assert _ticket_supervisor.main() == 0
-    assert "AGENT_PROJECT_ROOT" not in os.environ
+    present = "AGENT_PROJECT_ROOT" in os.environ
+    assert not present
     assert resolve_project_root() == Path(__file__).resolve().parent.parent
 
 

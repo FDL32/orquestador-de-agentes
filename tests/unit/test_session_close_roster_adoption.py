@@ -529,7 +529,8 @@ def _assert_parent_latido_env_absent() -> None:
     process environment. During: reads only the current process environment.
     After: raises an assertion if ``FLIGHT_LATIDO_FILES`` leaked into pytest.
     """
-    assert "FLIGHT_LATIDO_FILES" not in os.environ
+    present = "FLIGHT_LATIDO_FILES" in os.environ
+    assert not present
 
 
 def _run_closeout_step_in_child(
@@ -717,7 +718,8 @@ def test_roster_step_pass_when_acting_thread_matches(
         ("latido_alert_wiring", "FAIL", "Yes")
     ], report
     assert steps[-1][0] == "latido_alert_wiring", report
-    assert "FLIGHT_LATIDO_FILES" not in captured["env"]
+    present = "FLIGHT_LATIDO_FILES" in captured["env"]
+    assert not present
 
 
 def test_run_session_close_propagates_timeout_expired_when_subprocess_hangs(
@@ -777,7 +779,8 @@ def test_roster_step_pass_when_acting_thread_matches_stub(
         ("latido_alert_wiring", "FAIL", "Yes")
     ]
     assert steps[-1][0] == "latido_alert_wiring"
-    assert "FLIGHT_LATIDO_FILES" not in captured["env"]
+    present = "FLIGHT_LATIDO_FILES" in captured["env"]
+    assert not present
 
 
 def test_run_session_close_discards_stale_report_when_subprocess_writes_nothing(

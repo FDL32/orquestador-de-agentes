@@ -88,7 +88,8 @@ def test_global_ceiling_blocks_ascent_to_real_motor(
     # of letting us infer it from an exit code.
     # WOT-2026-023p: the global ceiling is tmp_path.PARENT (strict ancestor of
     # tmp_path), which also cuts a git invoked with cwd == tmp_path exactly.
-    assert os.environ.get("GIT_CEILING_DIRECTORIES") == str(tmp_path.parent)
+    ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    assert ceiling == str(tmp_path.parent)
 
     # CONTROL against a vacuous test: git works and DOES resolve where it should.
     # Without this, "git is missing from PATH" would make the barrier assert below

@@ -52,13 +52,15 @@ def test_git_env_without_repo_identity_removes_substituting_variables(
 
     sanitized = prefix_resolver._git_env_without_repo_identity()
 
-    assert variable not in sanitized
+    survives = variable in sanitized
+    assert not survives
     assert sanitized["GIT_CONFIG_COUNT"] == "1"
     assert sanitized["GIT_CONFIG_KEY_0"] == "core.bare"
     assert sanitized["GIT_CONFIG_VALUE_0"] == "true"
     assert sanitized["GIT_CEILING_DIRECTORIES"] == "ceiling"
     assert sanitized["LC_ALL"] == "es_ES"
-    assert variable in os.environ
+    kept_in_parent = variable in os.environ
+    assert kept_in_parent
 
 
 def _make_link(

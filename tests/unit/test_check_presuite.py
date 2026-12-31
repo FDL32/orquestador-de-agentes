@@ -5141,7 +5141,8 @@ def test_motor_precommit_keeps_inherited_skip_environment(tmp_path, monkeypatch)
 
     precommit = [item for item in calls if item["kind"] == "precommit"]
     assert len(precommit) == 1
-    assert precommit[0]["env"] is None
+    without_override = precommit[0]["env"] is None
+    assert without_override
     assert [item for item in calls if item["kind"] == "admission"] == []
 
 
@@ -7348,9 +7349,9 @@ def test_370q_collection_environment_is_sanitized(tmp_path: Path, monkeypatch) -
     assert rc == 0
     assert argv[2:5] == ["pytest", "--collect-only", "-q"]
     assert argv.count("-q") == 1
-    assert "AGENT_PROJECT_ROOT" not in env
-    assert "PYTEST_ADDOPTS" not in env
-    assert "PYTEST_PLUGINS" not in env
+    stripped = ("AGENT_PROJECT_ROOT", "PYTEST_ADDOPTS", "PYTEST_PLUGINS")
+    leaked = [name for name in stripped if name in env]
+    assert not leaked
     assert argv[0] == sys.executable
     for name in (
         "PYTEST_SAFE_REHEARSAL_ROOT",
@@ -7360,7 +7361,12 @@ def test_370q_collection_environment_is_sanitized(tmp_path: Path, monkeypatch) -
         safe_path = Path(env[name])
         assert safe_path.is_absolute()
         assert tmp_path not in safe_path.parents
-    assert dict(os.environ) == before
+    changed = sorted(
+        name
+        for name in {*before, *os.environ}
+        if before.get(name) != os.environ.get(name)
+    )
+    assert not changed
 
 
 @pytest.mark.parametrize("probe_result", [True, False])
@@ -7426,7 +7432,8 @@ def test_370q_collection_uses_root_venv_probe_without_resolve_interpreter(
     assert seen["argv"][0] == (str(venv_python) if probe_result else sys.executable)
     assert seen["argv"][0] != other_python
     assert resolve_calls == 0
-    assert "ACME_PAT" not in seen["env"], "PS13 passes a credential to pytest"
+    credential_passed = "ACME_PAT" in seen["env"]
+    assert not credential_passed, "PS13 passes a credential to pytest"
     assert seen["env"]["PATH"] == "listed"
 
 

@@ -470,7 +470,8 @@ def test_040l_m09_honours_pythonpycacheprefix(tmp_path):
     module, good, mutant = _040l_prepare_module(tmp_path)
     prefix = tmp_path / "cache-prefix"
     env = {"PYTHONPYCACHEPREFIX": str(prefix)}
-    assert _040l_import_value(tmp_path, _040l_clean_env(env)) == "True"
+    value = _040l_import_value(tmp_path, _040l_clean_env(env))
+    assert value == "True"
     assert list(prefix.rglob("m.*.pyc"))
     assert not (tmp_path / "__pycache__").exists()
 

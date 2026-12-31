@@ -123,7 +123,8 @@ def test_conftest_import_removes_repo_identity_environment(
         "GIT_CONFIG",
         "GIT_IMPLICIT_WORK_TREE",
     ):
-        assert name not in os.environ
+        present = name in os.environ
+        assert not present, name
     assert os.environ["GIT_CONFIG_COUNT"] == "1"
     assert os.environ["GIT_CONFIG_KEY_0"] == "core.bare"
     assert os.environ["GIT_CONFIG_VALUE_0"] == "true"
@@ -2365,10 +2366,12 @@ class TestErrorTestIdsInSummary:
         mod.stream_pytest(["pytest", "tests/"])
 
         assert cap.env is not None, "Popen must be called with an env= kwarg"
-        assert "PYTHONUTF8" not in cap.env, (
+        utf8_inherited = "PYTHONUTF8" in cap.env
+        assert not utf8_inherited, (
             "stream_pytest must pop PYTHONUTF8 from the pytest subprocess env"
         )
-        assert cap.env.get("PYTHONIOENCODING") == "utf-8", (
+        io_encoding = cap.env.get("PYTHONIOENCODING")
+        assert io_encoding == "utf-8", (
             "stream_pytest must NOT touch PYTHONIOENCODING (UNI-7 scope)"
         )
 
@@ -2443,7 +2446,8 @@ class TestErrorTestIdsInSummary:
             "GIT_CONFIG",
             "GIT_IMPLICIT_WORK_TREE",
         ):
-            assert name not in child_env
+            inherited = name in child_env
+            assert not inherited, name
         assert child_env["GIT_CONFIG_COUNT"] == "1"
         assert child_env["GIT_CONFIG_KEY_0"] == "core.bare"
         assert child_env["GIT_CONFIG_VALUE_0"] == "true"
@@ -7111,7 +7115,8 @@ def test_191a_p2_06_hijo_herda_ioenc_sin_utf8(tmp_path, monkeypatch):
     monkeypatch.setattr(mod.subprocess, "Popen", popen)
     mod.stream_pytest(["cmd"])
     assert captured["env"]["PYTHONIOENCODING"] == "utf-8"
-    assert "PYTHONUTF8" not in captured["env"]
+    present = "PYTHONUTF8" in captured["env"]
+    assert not present
 
 
 def _run_stream_pytest_child_370p(

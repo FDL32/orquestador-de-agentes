@@ -1119,7 +1119,8 @@ class TestEnvIsolation:
         os.environ["AGENT_PROJECT_ROOT"] = self.SENTINEL
         try:
             self._run_lifecycle(TestExtraRootDestination)
-            assert os.environ.get("AGENT_PROJECT_ROOT") == self.SENTINEL, (
+            restored = os.environ.get("AGENT_PROJECT_ROOT")
+            assert restored == self.SENTINEL, (
                 "teardown_method must restore the pre-existing "
                 "AGENT_PROJECT_ROOT, not pop it (WOT-2026-021r)"
             )
@@ -1134,7 +1135,8 @@ class TestEnvIsolation:
         os.environ["AGENT_PROJECT_ROOT"] = self.SENTINEL
         try:
             self._run_lifecycle(TestExtraRootViaTargetLink)
-            assert os.environ.get("AGENT_PROJECT_ROOT") == self.SENTINEL, (
+            restored = os.environ.get("AGENT_PROJECT_ROOT")
+            assert restored == self.SENTINEL, (
                 "teardown_method must restore the pre-existing "
                 "AGENT_PROJECT_ROOT, not pop it (WOT-2026-021r)"
             )
@@ -1149,7 +1151,8 @@ class TestEnvIsolation:
         saved = os.environ.pop("AGENT_PROJECT_ROOT", None)
         try:
             self._run_lifecycle(TestExtraRootDestination)
-            assert "AGENT_PROJECT_ROOT" not in os.environ, (
+            present = "AGENT_PROJECT_ROOT" in os.environ
+            assert not present, (
                 "teardown must not introduce AGENT_PROJECT_ROOT when it was "
                 "absent before the test (WOT-2026-021r)"
             )

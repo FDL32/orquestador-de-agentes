@@ -100,7 +100,8 @@ def test_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path):
     )
 
     assert agent_controller.main() == 0
-    assert "AGENT_PROJECT_ROOT" not in agent_controller.os.environ
+    present = "AGENT_PROJECT_ROOT" in agent_controller.os.environ
+    assert not present
     assert resolve_project_root() == PROJECT_ROOT.resolve()
 
 

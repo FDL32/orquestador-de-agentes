@@ -945,7 +945,8 @@ def test_m01_main_without_xdist_is_serial_and_keeps_red_rc(
     green = harness.run(registry=registered)
     assert green["rc"] == 0, "m-01 green serial rc"
     assert not green["summary"]["xdist"]["enabled"], "m-01 green is serial"
-    assert green["child_env"] == {}, "m-01 serial has no rehearsal env"
+    rehearsal_names = sorted(green["child_env"])
+    assert rehearsal_names == [], "m-01 serial has no rehearsal env"
     assert not (extended.repo / ".agent" / "runtime" / "pytest-rehearsal").exists(), (
         "m-01 no rehearsal artifacts"
     )
@@ -974,7 +975,8 @@ def test_m02_main_parallel_publishes_isolation_and_history(
         "m-02 loadfile distribution"
     )
     assert harness.kwargs[0]["terminate_tree"] is True, "m-02 tree termination enabled"
-    assert set(result["child_env"]) == {
+    isolation_names = set(result["child_env"])
+    assert isolation_names == {
         "PYTEST_SAFE_REHEARSAL_ROOT",
         "PYTEST_SAFE_GIT_GUARD_RUN_ID",
         "PYTEST_SAFE_HEARTBEAT_DIR",

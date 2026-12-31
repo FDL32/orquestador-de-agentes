@@ -114,7 +114,8 @@ def test_cli_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path)
 
     with pytest.raises(SystemExit, match="0"):
         _agents_config._cli_main()
-    assert "AGENT_PROJECT_ROOT" not in os.environ
+    present = "AGENT_PROJECT_ROOT" in os.environ
+    assert not present
     assert resolve_project_root() == _project_root.resolve()
 
 

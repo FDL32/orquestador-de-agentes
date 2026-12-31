@@ -89,7 +89,8 @@ def test_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path):
     )
 
     assert _manager_review_bridge.main() == 0
-    assert "AGENT_PROJECT_ROOT" not in os.environ
+    present = "AGENT_PROJECT_ROOT" in os.environ
+    assert not present
     assert resolve_project_root() == Path(__file__).resolve().parent.parent
 
 

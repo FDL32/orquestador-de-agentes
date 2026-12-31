@@ -519,7 +519,8 @@ def test_cli_run_from_a_destino_reads_the_destino_memory(tmp_path, monkeypatch, 
     capsys.readouterr()
     import os as _os
 
-    assert "AGENT_PROJECT_ROOT" not in _os.environ, "el CLI no deja el anclaje puesto"
+    present = "AGENT_PROJECT_ROOT" in _os.environ
+    assert not present, "el CLI no deja el anclaje puesto"
 
     # Ruta productiva: proceso nuevo (`get_agent_dir` esta cacheado por
     # proceso, asi que in-process no reproduce lo que ve un backend).

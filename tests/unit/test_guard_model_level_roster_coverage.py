@@ -2139,8 +2139,10 @@ def test_200b_g10_sin_revisor_header_rechaza_solo_su_familia(tmp_path):
     qwen = json.loads(json.dumps(sonnet))
     qwen["tool_input"]["target"]["providerInstanceId"] = "opencode_x"
     qwen["tool_input"]["target"]["model"] = "nan/qwen4-35b-a3b"
-    assert _run(sonnet, tree, DELEGATE, env=_real_env(flight)).returncode == 2
-    assert _run(qwen, tree, DELEGATE, env=_real_env(flight)).returncode == 0
+    sonnet_rc = _run(sonnet, tree, DELEGATE, env=_real_env(flight)).returncode
+    assert sonnet_rc == 2
+    qwen_rc = _run(qwen, tree, DELEGATE, env=_real_env(flight)).returncode
+    assert qwen_rc == 0
 
 
 def _p34_payload(tool_name, model, reviewer=None):

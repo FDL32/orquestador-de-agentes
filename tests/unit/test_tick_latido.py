@@ -1095,7 +1095,8 @@ def test_599b_b08_tick_id_compartido(tmp_path, monkeypatch) -> None:
     ids = {env.get("LATIDO_TICK_ID") for env in world.environments}
     assert len(ids) == 1
     assert ids == {world.receipts()[-1]["tick_id"]}
-    assert "LATIDO_TICK_ID" not in os.environ
+    present = "LATIDO_TICK_ID" in os.environ
+    assert not present
 
 
 @pytest.mark.parametrize("observer", ["coordinadora", "supervisora"])

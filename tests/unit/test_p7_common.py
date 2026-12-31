@@ -241,7 +241,8 @@ def test_git_tracked_files_or_empty_forces_locale_and_inherits_environment(
 
     assert p7_common.git_tracked_files_or_empty_if_no_repo(tmp_path) == {"tracked/path"}
     env = captured["env"]
-    assert isinstance(env, dict)
+    is_dict = isinstance(env, dict)
+    assert is_dict
     assert env["LC_ALL"] == "C"
     assert env["LANGUAGE"] == "C"
     assert env["P7_TEST_INHERITED"] == "yes"
