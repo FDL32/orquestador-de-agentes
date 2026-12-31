@@ -27,6 +27,10 @@ from scripts.prefix_resolver import (
 
 
 _KNOWN_SITES = {
+    ("scripts/flight/ensayar_orden.py", "_clonar"): (
+        1,
+        "075o; tests/unit/test_ensayar_orden.py",
+    ),
     ("scripts/flight/nightly_copy.py", "copia_repo"): (1, "480u; test_nightly_copy.py"),
     ("scripts/flight/nightly_copy.py", "recupera"): (1, "480u; test_nightly_copy.py"),
     ("scripts/probe_landed_guard_unpushed.py", "build_repo"): (2, "g-01"),

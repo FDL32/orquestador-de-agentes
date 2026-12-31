@@ -348,3 +348,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "solo hacen falta los tres ensayos que cita el registro vigente"
+
+  - ruta_o_patron: "<carpeta temporal del sistema>/ensayo_orden_*/**"
+    script_linea: "scripts/flight/ensayar_orden.py:530"
+    script_contiene: "tempfile.mkdtemp(prefix=\"ensayo_orden_\")"
+    dueno: "ensayar_orden.py (WOT-2026-075o)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "una carpeta por ensayo, que el guion borra al acabar aunque falle; si no puede, lo dice y da rc 1; solo queda si se corta el proceso o falla el borrado, y nada la recoge despues, sin alta de backlog"
