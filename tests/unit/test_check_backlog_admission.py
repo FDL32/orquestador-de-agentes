@@ -9069,3 +9069,619 @@ def test_200c_no_table_reviewer_literal() -> None:
     )
     assert rc == 1
     assert literal_present
+
+
+_231W_LANZADOR = r"""
+import json
+import sys
+from pathlib import Path
+
+base = sys.argv[2]
+registro = Path(sys.argv[3])
+sys.path.insert(0, sys.argv[1])
+import scripts.check_backlog_admission as cba
+# BORRA
+for nombre in ("PRIMARY_SOURCE_CUTOFF_SHA", "REVISION_MOTOR_CUTOFF_SHA", "LENSES_CUTOFF_SHA"):
+    if not hasattr(cba, nombre):
+        print(f"FALTA EL CORTE {nombre}")
+        sys.exit(97)
+    setattr(cba, nombre, base)
+
+def _audita_subprocess(event, args):
+    if event != "subprocess.Popen":
+        return
+    command = args[1]
+    if isinstance(command, (list, tuple)):
+        command = [str(item) for item in command]
+    else:
+        command = [str(command)]
+    with registro.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(json.dumps({"args": command, "cwd": str(args[2])}) + "\n")
+
+sys.addaudithook(_audita_subprocess)
+sys.exit(cba.main(sys.argv[4:]))
+"""
+
+
+def _231w_pone_enlace(repo: Path, motor: Path) -> None:
+    """Escribe el enlace de destino de un mundo de prueba.
+
+    Before: ``repo`` es el destino y ``motor`` uno de sus árboles candidatos.
+    During: conserva el prefijo del destino y reemplaza solo ``motor_root``.
+    After: el enlace queda listo para que el guard lo resuelva.
+    """
+    link = repo / ".agent" / "config" / "motor_destination_link.json"
+    link.write_text(
+        json.dumps({"ticket_prefix": "WOT", "motor_root": str(motor)}) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _231w_destino_receipt(ticket: str, *, sha: str | None, linea: int) -> str:
+    """Devuelve un recibo de destino para demostrar que no usa el argumento.
+
+    Before: ``ticket`` identifica la alta del destino.
+    During: conserva la forma de un recibo válido sin declarar ``repo_motor``.
+    After: devuelve el recibo que debe medirse en el repositorio del destino.
+    """
+    del sha, linea
+    return primary_source_receipt(ticket)
+
+
+def _231w_mundo(
+    tmp_path: Path,
+    *,
+    altas: bool = True,
+    revision_mode: str = "b",
+    receipt_builder=None,
+    tickets: tuple[str, ...] = ("WOT-2026-911a", "WOT-2026-912a"),
+) -> dict[str, object]:
+    """Crea dos worktrees del motor y un destino con altas controladas.
+
+    Before: ``tmp_path`` es un directorio temporal vacío para un escenario.
+    During: crea ``motor_a`` en main, ``motor_b`` en vuelo y altas con recibos
+        que citan el commit seleccionado; el enlace queda inicialmente en A.
+    After: devuelve rutas y SHA necesarios para lanzar el guard aislado.
+    """
+    motor_a = tmp_path / "motor_a"
+    motor_a.mkdir()
+    git(motor_a, "init", "-b", "main")
+    source_a = motor_a / "motor_src" / "evidencia.md"
+    source_a.parent.mkdir()
+    source_a.write_text("cero\n", encoding="utf-8", newline="\n")
+    git(motor_a, "add", "motor_src/evidencia.md")
+    git(
+        motor_a,
+        "-c",
+        "user.name=Builder 231w",
+        "-c",
+        "user.email=builder-231w@example.com",
+        "commit",
+        "-m",
+        "evidencia base",
+    )
+    sha_a = git(motor_a, "rev-parse", "HEAD").strip()
+
+    motor_b = tmp_path / "motor_b"
+    git(motor_a, "worktree", "add", "-b", "vuelo", str(motor_b))
+    source_b = motor_b / "motor_src" / "evidencia.md"
+    source_b.write_text("linea uno\n", encoding="utf-8", newline="\n")
+    git(motor_b, "add", "motor_src/evidencia.md")
+    git(
+        motor_b,
+        "-c",
+        "user.name=Builder 231w",
+        "-c",
+        "user.email=builder-231w@example.com",
+        "commit",
+        "-m",
+        "evidencia vuelo",
+    )
+    sha_b = git(motor_b, "rev-parse", "HEAD").strip()
+    revision = sha_b
+    if revision_mode == "pending":
+        tree = git(motor_b, "rev-parse", "HEAD^{tree}").strip()
+        revision = git(
+            motor_a,
+            "-c",
+            "user.name=Builder 231w",
+            "-c",
+            "user.email=builder-231w@example.com",
+            "commit-tree",
+            tree,
+            "-p",
+            sha_a,
+            "-m",
+            "pendiente",
+        ).strip()
+
+    destino = init_repo(tmp_path / "d")
+    base = git(destino, "rev-parse", "HEAD").strip()
+    _231w_pone_enlace(destino, motor_a)
+    if altas:
+        if receipt_builder is None:
+            receipt_builder = _231u_receipt
+        for ticket in tickets:
+            ficha = _primary_trigger_ficha(
+                receipt_builder(ticket, sha=revision, linea=1)
+            )
+            commit_alta_with_ficha(
+                destino, row(ticket), f"alta {ticket}", ticket, ficha
+            )
+    head = git(destino, "rev-parse", "HEAD").strip()
+    registro = tmp_path / "registro.jsonl"
+    registro.write_text("", encoding="utf-8", newline="\n")
+    return {
+        "motor_a": motor_a,
+        "motor_b": motor_b,
+        "destino": destino,
+        "base": base,
+        "head": head,
+        "sha_a": sha_a,
+        "sha_b": sha_b,
+        "revision": revision,
+        "registro": registro,
+        "tickets": tickets,
+        "tmp_path": tmp_path,
+    }
+
+
+def _231w_entorno(tmp_path: Path) -> dict[str, str]:
+    """Construye el entorno mínimo para un proceso del lanzador.
+
+    Before: ``tmp_path`` es la raíz del mundo de prueba.
+    During: copia el entorno del test y fija los límites de importación y Git.
+    After: devuelve un entorno sin ``AGENT_PROJECT_ROOT`` ni bytecode.
+    """
+    env = os.environ.copy()
+    env.pop("AGENT_PROJECT_ROOT", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["GIT_CEILING_DIRECTORIES"] = str(tmp_path)
+    return env
+
+
+def _231w_modo_args(mundo: dict[str, object], modo: str) -> list[str]:
+    """Traduce el nombre de modo a argumentos del guard.
+
+    Before: ``modo`` es uno de los tres modos contractuales.
+    During: toma los extremos del destino creados por ``_231w_mundo``.
+    After: devuelve los argumentos CLI correspondientes.
+    """
+    if modo == "defecto":
+        return []
+    if modo == "rango":
+        return ["--base", str(mundo["base"]), "--head", str(mundo["head"])]
+    if modo == "solo_head":
+        return ["--head", str(mundo["head"])]
+    raise ValueError(f"modo desconocido: {modo}")
+
+
+def _231w_corre(
+    mundo: dict[str, object], modo: str, *extra: str, codigo: str = _231W_LANZADOR
+) -> tuple[int, str]:
+    """Ejecuta el guard en un proceso aparte con los cortes del destino.
+
+    Before: ``mundo`` contiene un destino y sus dos árboles del motor.
+    During: invoca ``python -c`` con el lanzador y el modo solicitado.
+    After: devuelve ``(returncode, stdout + stderr)`` en UTF-8 reemplazable.
+    """
+    tmp_path = mundo["tmp_path"]
+    args = [
+        sys.executable,
+        "-X",
+        "utf8",
+        "-c",
+        codigo,
+        str(_REPO_ROOT),
+        str(mundo["base"]),
+        str(mundo["registro"]),
+        "--git-root",
+        str(mundo["destino"]),
+        "--grandfather-cutoff-sha",
+        str(mundo["head"]),
+        *_231w_modo_args(mundo, modo),
+        *extra,
+    ]
+    proc = subprocess.run(
+        args,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_231w_entorno(tmp_path),
+    )
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+def test_231w_lanzador_hace_correr_el_control_de_citas(
+    tmp_path: Path, modo: str
+) -> None:
+    """El lanzador aplica los cortes del mundo y el guion directo conserva el skip.
+
+    Before: dos altas citan una revisión que solo es ancestro del worktree B.
+    During: compara el proceso lanzado con la ejecución directa del guard.
+    After: el lanzador mide PRIMARY_SOURCE_CHECK y el guion directo no lo aplica.
+    """
+    mundo = _231w_mundo(tmp_path)
+    rc, salida = _231w_corre(mundo, modo)
+    assert rc == 1, salida
+    assert "PRIMARY_SOURCE_CHECK_NO_CONFORME" in salida
+    assert "PRIMARY_SOURCE_CHECK no aplicado" not in salida
+
+    direct_args = [
+        sys.executable,
+        "-X",
+        "utf8",
+        "-B",
+        str(_REPO_ROOT / "scripts" / "check_backlog_admission.py"),
+        "--git-root",
+        str(mundo["destino"]),
+        "--grandfather-cutoff-sha",
+        str(mundo["head"]),
+        *_231w_modo_args(mundo, modo),
+    ]
+    direct = subprocess.run(
+        direct_args,
+        cwd=mundo["tmp_path"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_231w_entorno(mundo["tmp_path"]),
+    )
+    assert direct.returncode == 0, direct.stdout + direct.stderr
+    assert "PRIMARY_SOURCE_CHECK no aplicado" in direct.stdout + direct.stderr
+
+
+@pytest.mark.parametrize(
+    "nombre",
+    ["PRIMARY_SOURCE_CUTOFF_SHA", "REVISION_MOTOR_CUTOFF_SHA", "LENSES_CUTOFF_SHA"],
+)
+def test_231w_lanzador_falla_si_falta_un_corte(tmp_path: Path, nombre: str) -> None:
+    """El lanzador aborta si se elimina uno de los tres cortes.
+
+    Before: el código importado declara los tres cortes contractuales.
+    During: sustituye la marca de borrado por una eliminación concreta.
+    After: devuelve 97 y nombra el corte ausente.
+    """
+    mundo = _231w_mundo(tmp_path)
+    codigo = _231W_LANZADOR.replace("# BORRA", f"del cba.{nombre}")
+    rc, salida = _231w_corre(mundo, "defecto", codigo=codigo)
+    assert rc == 97, salida
+    assert f"FALTA EL CORTE {nombre}" in salida
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango", "solo_head"])
+def test_231w_w01_la_ruta_dada_se_usa(tmp_path: Path, modo: str) -> None:
+    """La ruta explícita cambia el árbol que mide el control de citas.
+
+    Before: el enlace apunta a A y la revisión citada solo vive hacia B.
+    During: ejecuta el modo sin argumento y luego con ``--motor-root B``.
+    After: sin argumento falla por ascendencia y con B resulta conforme.
+    """
+    mundo = _231w_mundo(tmp_path)
+    rc, salida = _231w_corre(mundo, modo)
+    assert rc == 1, salida
+    assert "no es ancestro" in salida
+    rc, salida = _231w_corre(mundo, modo, "--motor-root", str(mundo["motor_b"]))
+    assert rc == 0, salida
+    assert "PRIMARY_SOURCE_CHECK_CONFORME" in salida
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+@pytest.mark.parametrize("enlace", ["a", "b"])
+def test_231w_w02_sin_argumento_manda_el_enlace(
+    tmp_path: Path, modo: str, enlace: str
+) -> None:
+    """Sin argumento, el enlace decide el árbol medido.
+
+    Before: el mundo tiene A y B disponibles como worktrees.
+    During: cambia el enlace y ejecuta el modo solicitado sin argumento.
+    After: A falla por ascendencia y B queda conforme.
+    """
+    mundo = _231w_mundo(tmp_path)
+    _231w_pone_enlace(
+        mundo["destino"], mundo["motor_a"] if enlace == "a" else mundo["motor_b"]
+    )
+    rc, salida = _231w_corre(mundo, modo)
+    assert rc == (1 if enlace == "a" else 0), salida
+    assert ("no es ancestro" in salida) is (enlace == "a")
+    assert ("PRIMARY_SOURCE_CHECK_CONFORME" in salida) is (enlace == "b")
+
+
+def test_231w_w02_enlace_sin_git_sigue_en_rojo(tmp_path: Path) -> None:
+    """Un enlace a una carpeta no Git no produce una medición verde.
+
+    Before: el destino enlaza a una carpeta existente sin repositorio Git.
+    During: el guard resuelve el enlace y trata de validar la cita.
+    After: devuelve rc 1 y anota que el HEAD no es medible.
+    """
+    mundo = _231w_mundo(tmp_path)
+    sin_git = tmp_path / "sin_git"
+    sin_git.mkdir()
+    _231w_pone_enlace(mundo["destino"], sin_git)
+    rc, salida = _231w_corre(mundo, "defecto")
+    assert rc == 1, salida
+    assert "no existe en el motor" in salida
+    assert "MOTOR MEDIDO:" in salida and "HEAD no medible" in salida
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+def test_231w_w03_la_ascendencia_se_exige(tmp_path: Path, modo: str) -> None:
+    """Una revisión existente pero no ancestral sigue siendo un fallo.
+
+    Before: las altas citan un commit paralelo creado con el árbol de B.
+    During: mide explícitamente el worktree B.
+    After: devuelve rc 1 por falta de ascendencia y nombra B.
+    """
+    mundo = _231w_mundo(tmp_path, revision_mode="pending")
+    rc, salida = _231w_corre(mundo, modo, "--motor-root", str(mundo["motor_b"]))
+    assert rc == 1, salida
+    assert "no es ancestro" in salida
+    assert str(mundo["motor_b"]) in salida
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+@pytest.mark.parametrize("caso", ["vacia", "inexistente", "sin_git", "subcarpeta"])
+def test_231w_w04_ruta_mala_no_cae_al_enlace(
+    tmp_path: Path, modo: str, caso: str
+) -> None:
+    """Una ruta inválida devuelve rc 2 antes de auditar el rango.
+
+    Before: el enlace es válido en B, pero ``--motor-root`` contiene un error.
+    During: selecciona vacío, inexistente, carpeta sin Git o subcarpeta.
+    After: imprime la ruta y causa exactas, sin altas ni veredictos.
+    """
+    mundo = _231w_mundo(tmp_path)
+    _231w_pone_enlace(mundo["destino"], mundo["motor_b"])
+    sin_git = tmp_path / "ruta_sin_git"
+    sin_git.mkdir()
+    rutas = {
+        "vacia": "",
+        "inexistente": str(tmp_path / "no-existe"),
+        "sin_git": str(sin_git),
+        "subcarpeta": str(mundo["motor_b"] / "motor_src"),
+    }
+    rc, salida = _231w_corre(mundo, modo, "--motor-root", rutas[caso])
+    assert rc == 2, salida
+    assert repr(rutas[caso]) in salida
+    causas = {
+        "vacia": "ruta vacia",
+        "inexistente": "no es una carpeta",
+        "sin_git": "no es la raiz de un arbol de git",
+        "subcarpeta": "no es la raiz de un arbol de git",
+    }
+    assert causas[caso] in salida
+    assert "ALTA " not in salida and "VEREDICTO" not in salida
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+@pytest.mark.parametrize("caso", ["ajeno", "clon"])
+def test_231w_w05_otro_repositorio_y_clon_se_rechazan(
+    tmp_path: Path, modo: str, caso: str
+) -> None:
+    """Solo se acepta un worktree del repositorio del enlace.
+
+    Before: el destino enlaza a A y B es su worktree válido.
+    During: pasa un repositorio ajeno o un clon con el mismo commit de B.
+    After: devuelve rc 2 porque el repositorio no lista el motor enlazado.
+    """
+    mundo = _231w_mundo(tmp_path)
+    if caso == "ajeno":
+        ruta = tmp_path / "ajeno"
+        ruta.mkdir()
+        git(ruta, "init", "-b", "main")
+        (ruta / "ajeno.txt").write_text("ajeno\n", encoding="utf-8", newline="\n")
+        git(ruta, "add", "ajeno.txt")
+        git(
+            ruta,
+            "-c",
+            "user.name=Builder 231w",
+            "-c",
+            "user.email=builder-231w@example.com",
+            "commit",
+            "-m",
+            "ajeno",
+        )
+        clone_head = ""
+    else:
+        ruta = tmp_path / "clon"
+        git(tmp_path, "clone", "-b", "vuelo", str(mundo["motor_a"]), str(ruta))
+        clone_head = git(ruta, "rev-parse", "HEAD").strip()
+    rc, salida = _231w_corre(mundo, modo, "--motor-root", str(ruta))
+    assert rc == 2, salida
+    assert "no incluye el motor_root del enlace" in salida
+    if caso == "clon":
+        assert clone_head == mundo["sha_b"]
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+@pytest.mark.parametrize("caso", ["ausente", "ilegible", "sin_motor_root"])
+def test_231w_w06_sin_enlace_no_hay_con_que_comparar(
+    tmp_path: Path, modo: str, caso: str
+) -> None:
+    """La ruta explícita exige un enlace legible con ``motor_root``.
+
+    Before: el mundo tiene altas y B disponible, pero el enlace está ausente o roto.
+    During: elimina el fichero o escribe JSON ilegible/incompleto.
+    After: devuelve rc 2 con la causa del enlace y no audita.
+    """
+    mundo = _231w_mundo(tmp_path)
+    link = mundo["destino"] / ".agent" / "config" / "motor_destination_link.json"
+    if caso == "ausente":
+        link.unlink()
+    elif caso == "ilegible":
+        link.write_text("{", encoding="utf-8", newline="\n")
+    else:
+        link.write_text('{"ticket_prefix": "WOT"}\n', encoding="utf-8", newline="\n")
+    rc, salida = _231w_corre(mundo, modo, "--motor-root", str(mundo["motor_b"]))
+    assert rc == 2, salida
+    assert "no da un motor_root" in salida
+
+
+@pytest.mark.parametrize("caso", ["rango_vacio", "defecto_vacio", "sin_origin"])
+def test_231w_w07_ruta_mala_falla_sin_altas(tmp_path: Path, caso: str) -> None:
+    """La ruta inválida se valida aunque el rango no tenga altas.
+
+    Before: el destino no tiene commits de alta que auditar.
+    During: hace vacío el rango explícito, el rango por defecto o su origin.
+    After: devuelve rc 2 y no cae en un ``SKIP`` verde.
+    """
+    mundo = _231w_mundo(tmp_path, altas=False)
+    if caso == "rango_vacio":
+        extra = ("--base", str(mundo["head"]), "--head", str(mundo["head"]))
+    elif caso == "defecto_vacio":
+        git(mundo["destino"], "update-ref", "refs/remotes/origin/main", mundo["head"])
+        extra = ()
+    else:
+        git(mundo["destino"], "update-ref", "-d", "refs/remotes/origin/main")
+        extra = ()
+    modo = "rango" if caso == "rango_vacio" else "defecto"
+    rc, salida = _231w_corre(
+        mundo, modo, "--motor-root", str(tmp_path / "no-existe"), *extra
+    )
+    assert rc == 2, salida
+    assert "no es una carpeta" in salida
+    assert "SKIP" not in salida
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+def test_231w_w08_no_se_abre_el_arbol_del_enlace(tmp_path: Path, modo: str) -> None:
+    """Con B explícito, ninguna orden de Git usa el árbol A del enlace.
+
+    Before: el enlace apunta a A y el argumento apunta a B.
+    During: registra cada ``subprocess.Popen`` del proceso lanzado.
+    After: el guard pasa y el registro solo nombra B entre los árboles del motor.
+    """
+    mundo = _231w_mundo(tmp_path)
+    rc, salida = _231w_corre(mundo, modo, "--motor-root", str(mundo["motor_b"]))
+    assert rc == 0, salida
+    registro = [
+        json.loads(line)
+        for line in mundo["registro"].read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any("motor_b" in json.dumps(item) for item in registro)
+    assert not [item for item in registro if "motor_a" in json.dumps(item)]
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+def test_231w_w09_la_ruta_del_enlace_se_acepta(tmp_path: Path, modo: str) -> None:
+    """El propio árbol enlazado es una ruta explícita válida.
+
+    Before: el enlace apunta a A y la revisión solo es ancestral de B.
+    During: compara la ejecución sin argumento con ``--motor-root A``.
+    After: ambas fallan igual por ascendencia y publican las mismas líneas.
+    """
+    mundo = _231w_mundo(tmp_path)
+    rc, sin = _231w_corre(mundo, modo)
+    assert rc == 1, sin
+    rc, con = _231w_corre(mundo, modo, "--motor-root", str(mundo["motor_a"]))
+    assert rc == 1, con
+    primary_sin = [line for line in sin.splitlines() if "PRIMARY_SOURCE_CHECK_" in line]
+    assert len(primary_sin) == 2
+    assert primary_sin == [
+        line for line in con.splitlines() if "PRIMARY_SOURCE_CHECK_" in line
+    ]
+
+
+@pytest.mark.parametrize("modo", ["defecto", "rango"])
+@pytest.mark.parametrize("caso", ["verde_sin", "rojo_sin", "verde_con", "rojo_con"])
+def test_231w_w10_la_salida_dice_arbol_y_head(
+    tmp_path: Path, modo: str, caso: str
+) -> None:
+    """La salida identifica exactamente el árbol, HEAD y origen medidos.
+
+    Before: cada caso combina enlace y argumento para producir verde o rojo.
+    During: ejecuta el modo solicitado y filtra las líneas ``MOTOR MEDIDO:``.
+    After: hay exactamente una línea con el SHA de HEAD y origen esperado.
+    """
+    mundo = _231w_mundo(tmp_path)
+    if caso == "verde_sin":
+        _231w_pone_enlace(mundo["destino"], mundo["motor_b"])
+        arbol, origen, esperado = mundo["motor_b"], "enlace", 0
+    elif caso == "rojo_sin":
+        arbol, origen, esperado = mundo["motor_a"], "enlace", 1
+    elif caso == "verde_con":
+        arbol, origen, esperado = mundo["motor_b"], "argumento", 0
+    else:
+        _231w_pone_enlace(mundo["destino"], mundo["motor_b"])
+        arbol, origen, esperado = mundo["motor_a"], "argumento", 1
+    extra = ("--motor-root", str(arbol)) if origen == "argumento" else ()
+    rc, salida = _231w_corre(mundo, modo, *extra)
+    assert rc == esperado, salida
+    sha = git(arbol, "rev-parse", "HEAD").strip()
+    medidas = [line for line in salida.splitlines() if line.startswith("MOTOR MEDIDO:")]
+    assert medidas == [f"MOTOR MEDIDO: {arbol.resolve()} HEAD {sha} (origen: {origen})"]
+
+
+@pytest.mark.parametrize(
+    "opcion",
+    ["--revalidate", "--check-ficha", "--check-tr-lenses", "--check-commit-local"],
+)
+def test_231w_w11_solo_vale_al_auditar_un_rango(tmp_path: Path, opcion: str) -> None:
+    """La opción de motor explícita se limita a auditorías de rango.
+
+    Before: B está disponible y el destino contiene una alta válida.
+    During: combina ``--motor-root B`` con cada modo no-rango prohibido.
+    After: argparse devuelve rc 2 con el mensaje contractual.
+    """
+    mundo = _231w_mundo(tmp_path)
+    extra = [opcion]
+    if opcion == "--check-ficha":
+        extra.append(
+            str(
+                mundo["destino"]
+                / ".agent"
+                / "collaboration"
+                / f"FICHA_{mundo['tickets'][0]}.md"
+            )
+        )
+    rc, salida = _231w_corre(
+        mundo, "defecto", "--motor-root", str(mundo["motor_b"]), *extra
+    )
+    assert rc == 2, salida
+    assert "--motor-root solo vale" in salida
+
+
+def test_231w_w12_alta_del_destino_no_usa_el_argumento(tmp_path: Path) -> None:
+    """Una alta ``repo_destino`` ignora el árbol del motor explícito.
+
+    Before: la única ficha tiene un recibo sin ``delivery_authority``.
+    During: audita el rango pasando B mientras el enlace sigue en A.
+    After: resulta conforme y no emite ``MOTOR MEDIDO:``.
+    """
+    mundo = _231w_mundo(
+        tmp_path,
+        receipt_builder=_231w_destino_receipt,
+        tickets=("WOT-2026-913a",),
+    )
+    rc, salida = _231w_corre(mundo, "rango", "--motor-root", str(mundo["motor_b"]))
+    assert rc == 0, salida
+    assert "PRIMARY_SOURCE_CHECK_CONFORME" in salida
+    assert "MOTOR MEDIDO:" not in salida
+
+
+def test_231w_lo_que_publica_mide_el_enlace(tmp_path: Path, monkeypatch) -> None:
+    """El camino de publicación conserva la medición por enlace.
+
+    Before: los cortes se ajustan al mundo y no se inyectan recibos externos.
+    During: ejecuta ``run_backlog_admission_check`` con A y después con B.
+    After: A falla por ascendencia y B pasa, ambos con origen enlace.
+    """
+    mundo = _231w_mundo(tmp_path)
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", mundo["base"])
+    monkeypatch.setattr(cba, "REVISION_MOTOR_CUTOFF_SHA", mundo["base"])
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", mundo["base"])
+    monkeypatch.setattr(cba, "GRANDFATHER_CUTOFF_SHA_DEFAULT", mundo["head"])
+    monkeypatch.delenv("BACKLOG_ADMISSION_RECIBO_FILES", raising=False)
+    result = run_backlog_admission_check(mundo["destino"])
+    assert result.passed is False, result.output
+    assert "no es ancestro" in result.output
+    assert "(origen: enlace)" in result.output
+    _231w_pone_enlace(mundo["destino"], mundo["motor_b"])
+    result = run_backlog_admission_check(mundo["destino"])
+    assert result.passed is True, result.output

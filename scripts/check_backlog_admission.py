@@ -17,6 +17,9 @@ Before (Pre-condiciones):
       `--recibo-file` (modo directo) / `--revalidate --recibo <file>`.
 
 During (Proceso y Recursos):
+    - `--motor-root` permite elegir un worktree del motor para auditar un rango;
+      cuando se mide `repo_motor`, emite una línea `MOTOR MEDIDO:` con su árbol,
+      HEAD y origen.
     - Extrae ids de las FILAS ANADIDAS del diff del rango (anclado a forma de
       fila `^+|`, nunca al id suelto) y declara ALTA solo si el id NO estaba
       en la UNION de cola viva + archive en la revision PADRE del commit
@@ -109,16 +112,20 @@ try:
     from scripts.backlog_db_compare import load_backlog_rows
     from scripts.check_process_decision_search import (
         _read_delivery_authority,
+        _resolve_motor_root,
         check_artifact,
         has_decision_marker,
+        has_primary_source_receipt,
     )
     from scripts.find_similar_signals import _split_row as _split_row_cells
 except ImportError:  # pragma: no cover - ejecucion directa fuera del motor
     from backlog_db_compare import load_backlog_rows  # type: ignore[no-redef]
     from check_process_decision_search import (  # type: ignore[no-redef]
         _read_delivery_authority,
+        _resolve_motor_root,
         check_artifact,
         has_decision_marker,
+        has_primary_source_receipt,
     )
     from find_similar_signals import (  # type: ignore[no-redef]
         _split_row as _split_row_cells,
@@ -128,6 +135,7 @@ RECIBO_MARKER = "BACKLOG-ADMISSION-RECIBO:"
 ADMISION_RECIBO_KEY = "admision_recibo"
 ADMISION_VEREDICTOS = frozenset({"conforme", "no_conforme"})
 GIT_COMMAND_TIMEOUT_SECONDS = 30.0
+MOTOR_MEDIDO_PREFIX = "MOTOR MEDIDO:"
 _FICHA_CENSUS_PRUNED_DIR_NAMES = frozenset({".venv", ".git", "node_modules"})
 _ADMISION_RECIBO_RE = re.compile(
     r"^admision_recibo: veredicto=(conforme|no_conforme) rc=(-?\d+) huella=([0-9a-f]{12})$"
@@ -2107,7 +2115,100 @@ def _check_ficha_id_collisions(  # noqa: C901
     return (1 if unique_collisions else 0), [*warnings, *collision_lines]
 
 
-def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | None:
+def _tree_key(path: str | Path) -> str:
+    """Normaliza una ruta para comparar árboles Git.
+
+    Before: ``path`` identifica una ruta de árbol local.
+    During: resuelve enlaces simbólicos y aplica la normalización del sistema.
+    After: devuelve una clave estable para comparar la misma ruta física.
+    """
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _validated_motor_root(repo: Path, given: str) -> Path:
+    """Valida que una ruta dada sea un worktree del motor enlazado.
+
+    Before: ``repo`` es el destino y ``given`` procede de ``--motor-root``.
+    During: comprueba la carpeta, el enlace del destino, la raíz Git y la lista
+        de worktrees sin abrir el árbol enlazado.
+    After: devuelve la ruta real validada o lanza ``MeasurementError`` con la
+        causa contractual de la primera comprobación que falle.
+    """
+    if not given.strip():
+        raise MeasurementError(f"--motor-root {given!r} no vale: ruta vacia")
+    given_real = os.path.realpath(given)
+    if not os.path.isdir(given_real):
+        raise MeasurementError(f"--motor-root {given!r} no vale: no es una carpeta")
+    try:
+        from runtime.motor_link import LINK_OK, read_motor_link
+    except ImportError as exc:
+        raise MeasurementError(
+            f"--motor-root {given!r} no vale: no se pudo leer el enlace ({exc})"
+        ) from exc
+    link = read_motor_link(repo / ".agent" / "config" / "motor_destination_link.json")
+    linked = (
+        link.data.get("motor_root") if link.state == LINK_OK and link.data else None
+    )
+    if not isinstance(linked, str) or not linked.strip():
+        raise MeasurementError(
+            f"--motor-root {given!r} no vale: el enlace del destino no da un motor_root ({link.state})"
+        )
+    try:
+        top = git(Path(given_real), "rev-parse", "--show-toplevel").strip()
+    except MeasurementError as exc:
+        raise MeasurementError(
+            f"--motor-root {given!r} no vale: no es la raiz de un arbol de git ({exc})"
+        ) from exc
+    if _tree_key(top) != _tree_key(given_real):
+        raise MeasurementError(
+            f"--motor-root {given!r} no vale: no es la raiz de un arbol de git"
+        )
+    try:
+        listed = {
+            _tree_key(path) for path, _branch in _git_worktree_entries(Path(given_real))
+        }
+    except MeasurementError as exc:
+        raise MeasurementError(
+            f"--motor-root {given!r} no vale: no pude leer sus worktrees ({exc})"
+        ) from exc
+    if _tree_key(linked) not in listed:
+        raise MeasurementError(
+            f"--motor-root {given!r} no vale: su repositorio no incluye el motor_root del enlace en git worktree list"
+        )
+    return Path(given_real)
+
+
+def _anota_motor_medido(
+    repo: Path, ficha_text: str, motor_dir: Path | None, lines: list[str]
+) -> None:
+    """Anota el árbol y HEAD usados para medir una cita del motor.
+
+    Before: ``ficha_text`` es la ficha de una alta y ``lines`` es su informe.
+    During: limita la anotación a recibos ``repo_motor`` y consulta el HEAD del
+        árbol explícito o del enlace, sin repetir la línea en el informe.
+    After: añade como máximo una línea ``MOTOR MEDIDO:`` y nunca modifica el
+        veredicto.
+    """
+    if not has_primary_source_receipt(ficha_text):
+        return
+    if _read_delivery_authority(ficha_text) != "repo_motor":
+        return
+    if any(line.startswith(MOTOR_MEDIDO_PREFIX) for line in lines):
+        return
+    tree = motor_dir if motor_dir is not None else _resolve_motor_root(repo)
+    if tree is None:
+        return
+    try:
+        head = git(tree, "rev-parse", "HEAD").strip()
+    except MeasurementError:
+        head = "no medible"
+    origin = "argumento" if motor_dir is not None else "enlace"
+    lines.append(f"{MOTOR_MEDIDO_PREFIX} {tree} HEAD {head} (origen: {origin})")
+
+
+def _primary_source_finding(
+    repo: Path, alta: dict, lines: list[str], motor_dir: Path | None = None
+) -> dict | None:
     """Aplica PRIMARY_SOURCE_CHECK a una alta posterior al cutoff.
 
     Before: ``alta`` procede de ``audit_range`` y el cutoff apunta al HEAD
@@ -2116,6 +2217,7 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
         contractuales y valida el recibo contra el mismo repo versionado;
         las altas descendientes de ``REVISION_MOTOR_CUTOFF_SHA`` exigen
         ``revision_motor`` cuando miden ``repo_motor``.
+        ``motor_dir=None`` usa el árbol indicado por el enlace del destino.
     After: devuelve un hallazgo verificable o ``None`` si la alta es anterior
         al cutoff o no activa (borrado permitido por contrato).
     """
@@ -2138,9 +2240,11 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
         mandatory=True,
         revision=commit,
         expected_candidate_id=alta["id"],
+        motor_dir=motor_dir,
         require_motor_revision=commit != REVISION_MOTOR_CUTOFF_SHA
         and _is_ancestor(repo, REVISION_MOTOR_CUTOFF_SHA, commit),
     )
+    _anota_motor_medido(repo, ficha_text, motor_dir, lines)
     if defect is None:
         verdict = VER_PRIMARY_SOURCE_CONFORME
         reason = f"trigger={trigger}; recibo valido"
@@ -4367,6 +4471,7 @@ def _audit_closeout(
     repo: Path,
     cutoff_sha: str | None = None,
     extra_recibos: list[dict] | None = None,
+    motor_dir: Path | None = None,
 ) -> tuple[int, list[str], bool, list[dict]]:
     """Camino del closeout: rango por defecto + SKIP nombrado si no resuelve.
 
@@ -4427,7 +4532,7 @@ def _audit_closeout(
         altas_out=altas,
     )
     code, lines, findings = _apply_lens_and_primary_checks(
-        repo, head, altas, lines, findings, code
+        repo, head, altas, lines, findings, code, motor_dir
     )
     return code, lines, False, findings
 
@@ -4456,13 +4561,15 @@ def _apply_lens_and_primary_checks(
     lines: list[str],
     findings: list[dict],
     code: int,
+    motor_dir: Path | None = None,
 ) -> tuple[int, list[str], list[dict]]:
     """Aplica c-14 y PRIMARY_SOURCE_CHECK a las altas de cualquier rango.
 
     Before: ``altas`` procede de ``audit_range`` y ``head`` es el extremo
         resuelto del rango que se está auditando.
     During: ejecuta los dos controles y agrega sus hallazgos, mutando el
-        veredicto global solo para fallos bloqueantes.
+        veredicto global solo para fallos bloqueantes; ``motor_dir=None`` usa
+        el árbol del enlace.
     After: devuelve la misma terna de auditoría con ambos controles aplicados.
     """
     family_findings: list[dict] = []
@@ -4506,7 +4613,7 @@ def _apply_lens_and_primary_checks(
         )
     else:
         primary_findings = [
-            _primary_source_finding(repo, alta, lines) for alta in altas
+            _primary_source_finding(repo, alta, lines, motor_dir) for alta in altas
         ]
         primary_findings = [finding for finding in primary_findings if finding]
     findings.extend(primary_findings)
@@ -4559,6 +4666,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     )
     parser.add_argument(
         "--git-root", type=Path, default=None, help="Repo del backlog (default: cwd)"
+    )
+    parser.add_argument(
+        "--motor-root", default=None, help="Worktree del motor para auditar el rango"
     )
     parser.add_argument(
         "--base",
@@ -4639,6 +4749,17 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     parser.add_argument("--json", action="store_true", help="Reporte JSON a stdout")
     args = parser.parse_args(argv)
 
+    if args.motor_root is not None and (
+        args.revalidate
+        or args.check_ficha is not None
+        or args.check_tr_lenses
+        or args.check_commit_local
+    ):
+        parser.error(
+            "--motor-root solo vale al auditar un rango; no vale con --revalidate, "
+            "--check-ficha, --check-tr-lenses ni --check-commit-local"
+        )
+
     if args.for_admission and args.check_ficha is None:
         parser.error("--for-admission exige --check-ficha <ruta>")
     if args.check_tr_lenses:
@@ -4660,6 +4781,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     repo = (args.git_root or Path.cwd()).resolve()
     surfaces = [args.backlog_file] + (args.archive_file or list(DEFAULT_ARCHIVES))
     try:
+        motor_dir = None
+        if args.motor_root is not None:
+            motor_dir = _validated_motor_root(repo, args.motor_root)
         extra: list[dict] = []
         for path in args.recibo_file or []:
             extra.extend(r for r in _load_recibo_file(path) if isinstance(r, dict))
@@ -4682,7 +4806,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 altas_out=altas,
             )
             code, lines, findings = _apply_lens_and_primary_checks(
-                repo, args.head, altas, lines, findings, code
+                repo, args.head, altas, lines, findings, code, motor_dir
             )
         elif args.base or args.head:
             altas = []
@@ -4699,7 +4823,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 altas_out=altas,
             )
             code, lines, findings = _apply_lens_and_primary_checks(
-                repo, resolved_head, altas, lines, findings, code
+                repo, resolved_head, altas, lines, findings, code, motor_dir
             )
         else:
             # WOT-2026-090s: los recibos de --recibo-file valen tambien sin
@@ -4709,6 +4833,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 repo,
                 cutoff_sha=args.grandfather_cutoff_sha,
                 extra_recibos=extra or None,
+                motor_dir=motor_dir,
             )
             if skipped:
                 print("\n".join(lines))
