@@ -255,6 +255,7 @@ CO_TERMINAL_RUNS = frozenset(
     {"completed", "failed", "interrupted", "cancelled", "canceled"}
 )
 FLIGHT_ROSTER_NAME = "flight_roster.json"
+DESTINOS_EQUIPO_RELPATH = Path(".agent") / "config" / "destinos_con_equipo.json"
 ENCARGOS_TR_NAME = "ENCARGOS_TR.json"
 STATE_NAME = "stall_state.json"
 TASK_STATE_NAME = "task_state.json"
@@ -3605,6 +3606,48 @@ def _is_resting_coordinator(title, active):
     return match is not None and active is not None and int(match[1]) > active
 
 
+def _destinos_con_equipo(connection):
+    """Read which T3 projects have their own flight team, and with which initials.
+
+    Before: ``connection`` is the open store; the list lives in the flight's own repository,
+        ``.agent/config/destinos_con_equipo.json``: ``{"destinos": [{"proyecto", "siglas"}]}``.
+    During: validate every row and match ``proyecto`` with the folder name of exactly one live
+        T3 project.
+    After: return ``({project_id: siglas}, None)``; with no list, ``({}, None)``; with any doubt,
+        ``({}, cause)``. An empty mapping leaves the orphan detector silencing nothing.
+    """
+    try:
+        root = _generalized_project_root()
+        path = None if root is None else root / DESTINOS_EQUIPO_RELPATH
+        if path is None or not path.exists():
+            return {}, None
+        rows = json.loads(path.read_text(encoding="utf-8"))["destinos"]
+        wanted = {str(row["proyecto"]).lower(): row["siglas"] for row in rows}
+        if len(wanted) != len(rows) or len(set(wanted.values())) != len(rows):
+            return {}, "repetido"
+        if not all(re.fullmatch(r"[A-Z]{2,5}", siglas) for siglas in wanted.values()):
+            return {}, "siglas"
+        if not wanted:
+            return {}, None
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        return {}, "ilegible"
+    try:
+        projects = connection.execute(
+            "SELECT project_id, workspace_root FROM projection_projects "
+            "WHERE deleted_at IS NULL"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}, "proyectos-de-t3"
+    found = {}
+    for project_id, folder in projects:
+        name = re.split(r"[\\/]", str(folder).rstrip("\\/"))[-1].lower()
+        if name in wanted:
+            found[project_id] = wanted[name]
+    if sorted(found.values()) != sorted(wanted.values()):
+        return {}, "proyecto-no-encontrado-o-repetido"
+    return found, None
+
+
 def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are contractual
     """Find first-level agent threads absent from the literal session registry.
 
@@ -3615,6 +3658,9 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
         The cap applies only to emitted findings while ``huerfano_activos`` retains every live key.
         A coordinator titled ``en reposo`` and numbered above the active one is not reported:
         its code is printed and kept in ``out["huerfano_en_reposo"]``.
+        A thread of a destination's own team (its project and its initials, ``IM-LLM-1``) is not
+        reported either: it is counted, printed and kept in ``out["huerfano_de_destino"]``. An
+        approval pending in one of those projects only escalates the orphans of that project.
     After: return AVISO/URGENTE findings, expose active keys and counters, or return an observable
         fail-closed finding with ``out["huerfano_ciego"]``; mark a missing pending-approval
         projection as ``out["huerfano_pending_esquema_cambiado"]``; never mutate ``st``.
@@ -3634,8 +3680,8 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
     try:
         try:
             rows = connection.execute(
-                "SELECT thread_id, title, runtime_mode, created_at, deleted_at, payload_json "
-                "FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL"
+                "SELECT thread_id, project_id, title, runtime_mode, created_at, deleted_at, "
+                "payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL"
             ).fetchall()
         except sqlite3.OperationalError as exc:
             return _huerfano_blind(
@@ -3649,21 +3695,25 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
         try:
             schema_ok, schema_cause = _runtime_requests_schema(connection)
             if not schema_ok:
-                pending = False
+                pending = set()
                 out["huerfano_pending_esquema_cambiado"] = True
                 out["huerfano_pending_no_medido_causa"] = schema_cause
             else:
-                pending = (
-                    connection.execute(
-                        "SELECT 1 FROM orchestration_v2_projection_runtime_requests "
-                        "WHERE resolved_at IS NULL AND status = 'pending' LIMIT 1"
-                    ).fetchone()
-                    is not None
-                )
+                pending = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT DISTINCT t.project_id "
+                        "FROM orchestration_v2_projection_runtime_requests r "
+                        "LEFT JOIN orchestration_v2_projection_threads t "
+                        "ON t.thread_id = r.thread_id "
+                        "WHERE r.resolved_at IS NULL AND r.status = 'pending'"
+                    )
+                }
         except sqlite3.OperationalError:
             return _huerfano_blind(out, "store-unavailable")
         except sqlite3.DatabaseError:
             return _huerfano_blind(out, "store-corrupt")
+        destinos, destinos_cause = _destinos_con_equipo(connection)
     finally:
         connection.close()
     if not rows:
@@ -3676,6 +3726,7 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
     illegible = 0
     bad_dates = 0
     resting = []
+    de_destino = []
     active = _active_coordinator_number()
     candidates = []
     for row in rows:
@@ -3709,16 +3760,38 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
         if _is_resting_coordinator(row["title"], active):
             resting.append(row["title"].split()[0])
             continue
+        siglas = destinos.get(row["project_id"])
+        if siglas and re.match(
+            rf"(?:CO|IM|TR)-{siglas}-[0-9]{{1,4}}(?:\s|$)", str(row["title"])
+        ):
+            de_destino.append(row["title"].split()[0])
+            continue
         thread_id = str(row["thread_id"])
         key = "huerfano-" + hashlib.sha1(str(thread_id).encode("utf-8")).hexdigest()[:12]  # noqa: S324  # fmt: skip
+        waiting = any(
+            project not in destinos or project == row["project_id"]
+            for project in pending
+        )
         level = (
-            "URGENTE" if pending or row["runtime_mode"] == "full-access" else "AVISO"
+            "URGENTE" if waiting or row["runtime_mode"] == "full-access" else "AVISO"
         )
         candidates.append((key, level, thread_id, row["created_at"]))
     out["huerfano_en_reposo"] = sorted(resting)
     if resting:
         print(
             f"huerfano: en reposo y sin relevar, no avisa: {', '.join(sorted(resting))}"
+        )
+    out["huerfano_de_destino"] = sorted(de_destino)
+    if de_destino:
+        print(
+            f"huerfano: del equipo de un destino, no avisa: {len(de_destino)} "
+            f"({', '.join(sorted(de_destino))})"
+        )
+    if destinos_cause:
+        out["huerfano_destinos_no_medido"] = destinos_cause
+        print(
+            f"huerfano: lista de destinos sin aplicar ({destinos_cause}): "
+            f"{DESTINOS_EQUIPO_RELPATH.as_posix()}"
         )
     out["huerfano_ilegibles"] = illegible
     out["huerfano_fecha_ilegible"] = bad_dates

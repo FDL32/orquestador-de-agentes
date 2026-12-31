@@ -16646,3 +16646,201 @@ def test_069u_b09_la_plantilla_cuelga_de_la_sesion(box):
     from tests.conftest import SESSION_RUNTIME_ROOT
 
     assert _TEMPLATES.built["repo"][0].parent == SESSION_RUNTIME_ROOT / "factory"
+
+
+def _184o_escena(box, hilos, pendientes=(), lista="buena", carpetas=None):
+    """Before: ``hilos`` lists ``(project, title)`` of first-level agent threads, 60 minutes old.
+    During: write the store, its projects, the pending approvals and the destination list.
+    After: run the detector and return ``({title: level}, out)``.
+    """
+    rows = []
+    for index, (project, title) in enumerate(hilos):
+        row = _orphan_row(box, thread_id=f"h{index}")
+        row.update(project_id=project, title=title)
+        rows.append(row)
+    for project in pendientes:
+        if project == "sin-hilo":
+            continue
+        row = _orphan_row(box, thread_id=f"pide-{project}", age_min=1)
+        row.update(project_id=project.removesuffix("-borrada"), title="hijo")
+        if project.endswith("-borrada"):
+            row["deleted_at"] = row["created_at"]
+        rows.append(row)
+    db = _orphan_store(box, rows)
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT)"
+    )
+    connection.executemany(
+        "INSERT INTO projection_projects VALUES (?, ?, NULL)",
+        carpetas
+        or [("motor", "C:\\x\\motor"), ("uno", "c:\\x\\Uno"), ("dos", "/x/dos/")],
+    )
+    connection.executemany(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES "
+        "(?, ?, 'n', NULL, 'command', 'pending', 'now', NULL, '{}')",
+        [(f"r-{project}", f"pide-{project}") for project in pendientes],
+    )
+    connection.commit()
+    connection.close()
+    root = box.root / "destino"
+    path = root / box.m.DESTINOS_EQUIPO_RELPATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if lista == "buena":
+        lista = json.dumps(
+            {
+                "destinos": [
+                    {"proyecto": "Uno", "siglas": "UNO"},
+                    {"proyecto": "Dos", "siglas": "DOS"},
+                ]
+            }
+        )
+    if lista is not None:
+        path.write_text(lista, encoding="utf-8")
+    box.monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    box.m.CFG = types.SimpleNamespace(
+        store=db, registry=box.flight / "session_registry.json"
+    )
+    out = {}
+    titles = {f"h{index}": title for index, (_project, title) in enumerate(hilos)}
+    found = box.m.check_huerfano(out, {})
+    return {titles[message.split()[2]]: level for _key, level, message in found}, out
+
+
+def test_184o_el_equipo_de_un_destino_no_avisa_y_se_cuenta(box, capsys):
+    """Before: the three seats of a destination hang from nobody. During: detect. After: silent and counted."""
+    found, out = _184o_escena(
+        box,
+        [
+            ("uno", "CO-UNO-1 · coordinadora"),
+            ("uno", "IM-UNO-12"),
+            ("dos", "TR-DOS-3 · x"),
+        ],
+    )
+    assert found == {}
+    assert out["huerfano_activos"] == []
+    assert out["huerfano_de_destino"] == ["CO-UNO-1", "IM-UNO-12", "TR-DOS-3"]
+    assert "no avisa: 3 (CO-UNO-1, IM-UNO-12, TR-DOS-3)" in capsys.readouterr().out
+    assert "huerfano_destinos_no_medido" not in out
+
+
+@pytest.mark.parametrize(
+    ("project", "title"),
+    [
+        ("uno", "IM-1034 · abierta por error en el destino"),
+        ("motor", "IM-UNO-1 · abierta por error en el motor"),
+        ("uno", "IM-DOS-1 · siglas de otro destino"),
+        ("uno", "Repasa los programas"),
+        ("uno", "Lente de IM-UNO-1"),
+        ("uno", "IM-UNO-1bis"),
+        ("uno", "IM-UNO-"),
+        ("uno", "SV-UNO-1"),
+        ("uno", None),
+    ],
+)
+def test_184o_cualquier_otro_hilo_sigue_avisando(box, project, title):
+    """Before: one thread fails the project or the title. During: detect. After: it is reported."""
+    found, out = _184o_escena(box, [(project, title), ("uno", "IM-UNO-9")])
+    assert found == {title: "AVISO"}
+    assert out["huerfano_de_destino"] == ["IM-UNO-9"]
+
+
+@pytest.mark.parametrize(
+    ("pendientes", "motor", "perdido"),
+    [
+        (["uno"], "AVISO", "URGENTE"),
+        (["dos"], "AVISO", "AVISO"),
+        (["motor"], "URGENTE", "URGENTE"),
+        (["sin-lista"], "URGENTE", "URGENTE"),
+        (["sin-hilo"], "URGENTE", "URGENTE"),
+        (["uno-borrada"], "AVISO", "URGENTE"),
+        (["motor-borrada"], "URGENTE", "URGENTE"),
+        (["uno", "motor"], "URGENTE", "URGENTE"),
+    ],
+)
+def test_184o_la_aprobacion_de_un_destino_solo_urge_alli(
+    box, pendientes, motor, perdido
+):
+    """Before: an approval waits in one project. During: detect two orphans. After: only its scope is urgent."""
+    found, _out = _184o_escena(
+        box, [("motor", "IM-7"), ("uno", "IM-1034")], pendientes=pendientes
+    )
+    assert found == {"IM-7": motor, "IM-1034": perdido}
+
+
+@pytest.mark.parametrize(
+    ("lista", "causa"),
+    [
+        (None, None),
+        ('{"destinos": []}', None),
+        ("", "ilegible"),
+        ("[]", "ilegible"),
+        ('{"destinos": [{"proyecto": "Uno"}]}', "ilegible"),
+        ('{"destinos": [{"proyecto": "Uno", "siglas": 7}]}', "ilegible"),
+        ('{"destinos": [{"proyecto": "Uno", "siglas": ".*"}]}', "siglas"),
+        ('{"destinos": [{"proyecto": "Uno", "siglas": ""}]}', "siglas"),
+        (
+            '{"destinos": [{"proyecto": "Uno", "siglas": "UNO"},'
+            ' {"proyecto": "Dos", "siglas": "UNO"}]}',
+            "repetido",
+        ),
+        (
+            '{"destinos": [{"proyecto": "Uno", "siglas": "UNO"},'
+            ' {"proyecto": "Tres", "siglas": "TRE"}]}',
+            "proyecto-no-encontrado-o-repetido",
+        ),
+    ],
+)
+def test_184o_sin_lista_valida_avisa_como_siempre(box, capsys, lista, causa):
+    """Before: the list is absent, empty or wrong. During: detect. After: nothing is silenced and the cause shows."""
+    found, out = _184o_escena(
+        box,
+        [("uno", "IM-UNO-1"), ("motor", "IM-7")],
+        pendientes=["uno"],
+        lista=lista,
+    )
+    assert found == {"IM-UNO-1": "URGENTE", "IM-7": "URGENTE"}
+    assert out["huerfano_de_destino"] == []
+    assert out.get("huerfano_destinos_no_medido") == causa
+    assert ("lista de destinos sin aplicar" in capsys.readouterr().out) is bool(causa)
+    assert "huerfano_ciego" not in out
+
+
+def test_184o_una_raiz_que_no_se_resuelve_no_tumba_el_detector(box, monkeypatch):
+    """Before: resolving the root fails. During: detect. After: nothing is silenced and the cause shows."""
+
+    def falla():
+        raise OSError("raiz")
+
+    monkeypatch.setattr(box.m, "_generalized_project_root", falla)
+    found, out = _184o_escena(box, [("uno", "IM-UNO-1")])
+    assert found == {"IM-UNO-1": "AVISO"}
+    assert out["huerfano_destinos_no_medido"] == "ilegible"
+
+
+def test_184o_dos_proyectos_con_la_misma_carpeta_no_callan(box):
+    """Before: two live projects share the folder name. During: detect. After: nothing is silenced."""
+    found, out = _184o_escena(
+        box,
+        [("uno", "IM-UNO-1")],
+        carpetas=[("uno", "C:/x/Uno"), ("copia", "D:/y/uno"), ("dos", "/x/dos")],
+    )
+    assert found == {"IM-UNO-1": "AVISO"}
+    assert out["huerfano_destinos_no_medido"] == "proyecto-no-encontrado-o-repetido"
+
+
+@pytest.mark.parametrize(
+    ("lista", "causa"),
+    [("buena", "proyectos-de-t3"), ('{"destinos": []}', None)],
+)
+def test_184o_sin_tabla_de_proyectos_no_calla(box, lista, causa):
+    """Before: T3 no longer has the projects table. During: detect. After: nothing is silenced and the cause shows."""
+    _184o_escena(box, [("uno", "IM-UNO-1")], lista=lista)
+    connection = sqlite3.connect(box.m.CFG.store)
+    connection.execute("DROP TABLE projection_projects")
+    connection.commit()
+    connection.close()
+    out = {}
+    assert len(box.m.check_huerfano(out, {})) == 1
+    assert out.get("huerfano_destinos_no_medido") == causa
+    assert "huerfano_ciego" not in out
