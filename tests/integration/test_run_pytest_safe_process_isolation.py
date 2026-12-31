@@ -245,6 +245,44 @@ def _write_waiting_launcher(path: Path) -> None:
     )
 
 
+def _write_invoker(path: Path) -> None:
+    """Write an intermediate process that launches and waits for the runner.
+
+    Before: *path* names a writable Python script.
+    During: writes the invoker, which records its own PID and the runner PID,
+        launches the supplied runner command with inherited output, and waits.
+    After: the invoker script exists and accepts its PID files followed by the
+        runner command.
+    """
+    path.write_text(
+        "import os\n"
+        "import subprocess\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "\n"
+        "own_pid_file = Path(sys.argv[1])\n"
+        "runner_pid_file = Path(sys.argv[2])\n"
+        "runner_command = sys.argv[3:]\n"
+        "own_pid_file.write_text(str(os.getpid()), encoding='ascii')\n"
+        "runner = subprocess.Popen(\n"
+        "    runner_command,\n"
+        "    stdout=sys.stdout,\n"
+        "    stderr=subprocess.STDOUT,\n"
+        ")\n"
+        "runner_pid_file.write_text(str(runner.pid), encoding='ascii')\n"
+        "runner.wait()\n",
+        encoding="ascii",
+    )
+
+
+def _recorded_pid(pid_file: Path) -> int:
+    """Return the complete PID in *pid_file*, or zero while it is unavailable."""
+    try:
+        return int(pid_file.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return 0
+
+
 def _wait_for(predicate, timeout: float, interval: float = 0.5) -> bool:
     """Poll *predicate* until true or *timeout* seconds elapse."""
     deadline = time.monotonic() + timeout
@@ -270,32 +308,43 @@ def _mirror_last_run(root: Path) -> Path:
 
 
 class TestProcessIsolationReal:
-    """C1: the runner survives termination of its invoking process.
+    """C1: the suite finishes and records completion after its launcher dies.
 
-    Spawns run_pytest_safe.py via subprocess.Popen (not via the runner's own
-    main() with patched subprocess), kills the runner PID, and verifies that
-    the subprocess pytest still completes and writes last-run.json.
-
-    WOT-2026-040v Limitation: if the harness has a Windows Job Object with
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, all processes in the tree die
-    regardless of CREATE_NEW_PROCESS_GROUP. The test DETECTS and reports
-    this condition explicitly instead of failing silently.
+    Spawns run_pytest_safe.py through an intermediate process, terminates only
+    that launcher, and verifies that the runner and pytest finish and write
+    last-run.json. This does not test what the process-group flags are for: on
+    Windows, killing a parent does not kill its children, with or without them.
 
     WOT-2026-090v: runs against the tmp_path mirror; the real runtime is never
     touched and the launched process tree is reaped in the teardown.
     """
 
     def test_runner_survives_parent_kill(self, tmp_path: Path) -> None:
-        """C1: kill the parent process -> runner + pytest should survive.
+        """Before: prepare a mirror, a launcher, and a probe waiting for release.
 
-        Spawns run_pytest_safe.py as a subprocess from the mirror root, finds
-        its PID, kills it, then checks that the pytest subprocess is still alive
-        and eventually completes (last-run.json gets status=finished).
+        During: kill only the intermediate launcher, release the probe, and
+        wait for the runner to record a finished run.
+        After: require exit_code zero and clean up any unfinished process tree.
         """
         root = _make_mirror_root(tmp_path)
         pytest_pid_file = tmp_path / "pytest_pid.txt"
+        runner_pid_file = tmp_path / "runner_pid.txt"
+        invoker_pid_file = tmp_path / "invoker_pid.txt"
+        invoker = tmp_path / "invoker.py"
+        invoker_output = tmp_path / "invoker.out"
+        release = tmp_path / "release.txt"
         probe = root / "tests" / "test_slow_probe.py"
-        _write_probe_test(probe, "time.sleep(4)", pytest_pid_file)
+        _write_probe_test(
+            probe,
+            f"release = {str(release)!r}\n"
+            "    "
+            f"end = time.monotonic() + {2 * TOPE_COLGADO_S}\n"
+            "    while not os.path.exists(release):\n"
+            "        assert time.monotonic() < end\n"
+            "        time.sleep(0.05)",
+            pytest_pid_file,
+        )
+        _write_invoker(invoker)
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -309,62 +358,81 @@ class TestProcessIsolationReal:
             str(probe),
         ]
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=env,
-            **_spawn_kwargs(),
-        )
-
-        last_run = _mirror_last_run(root)
-        try:
-            # Wait until pytest is actually running before killing the runner.
-            _wait_for(pytest_pid_file.exists, timeout=30)
-
-            # Kill the run_pytest_safe.py process itself (NOT its tree: the
-            # isolation flags are supposed to keep the pytest child alive).
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-
-            # Wait for the pytest subprocess to finish (with generous timeout).
-            completed = _wait_for(
-                lambda: (
-                    last_run.exists()
-                    and json.loads(last_run.read_text(encoding="utf-8")).get("status")
-                    == "finished"
-                ),
-                timeout=30,
-                interval=1.0,
+        with invoker_output.open("w", encoding="utf-8") as output:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(invoker),
+                    str(invoker_pid_file),
+                    str(runner_pid_file),
+                    *cmd,
+                ],
+                cwd=str(root),
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+                **_spawn_kwargs(),
             )
 
-            if completed:
+        last_run = _mirror_last_run(root)
+        gone = ended = False
+
+        def tail() -> str:
+            try:
+                return invoker_output.read_text(encoding="utf-8", errors="replace")[
+                    -3000:
+                ]
+            except OSError:
+                return ""
+
+        try:
+            _wait_for(
+                lambda: (
+                    (
+                        _recorded_pid(runner_pid_file) > 0
+                        and _recorded_pid(pytest_pid_file) > 0
+                    )
+                    or proc.poll() is not None
+                ),
+                timeout=TOPE_COLGADO_S,
+            )
+            runner_pid = _recorded_pid(runner_pid_file)
+            assert runner_pid and _recorded_pid(pytest_pid_file), (
+                f"the probe test never started; runner output:\n{tail()}"
+            )
+
+            proc.terminate()
+            proc.wait(timeout=TOPE_COLGADO_S)
+
+            invoker_pid = _recorded_pid(invoker_pid_file)
+            assert _wait_for(
+                lambda: not _pid_alive(invoker_pid), timeout=TOPE_COLGADO_S
+            ), f"the process that launched the runner is still alive\n{tail()}"
+
+            release.write_text("x", encoding="ascii")
+            gone = _wait_for(lambda: not _pid_alive(runner_pid), timeout=TOPE_COLGADO_S)
+            try:
                 data = json.loads(last_run.read_text(encoding="utf-8"))
-                assert data.get("status") == "finished", (
-                    "run_pytest_safe.py runner survived parent termination "
-                    "and completed normally"
-                )
-            else:
-                # If last-run.json was never updated, it could mean:
-                # 1. Job Object killed the whole tree (limitation declared in ticket)
-                # 2. Some other issue
-                # We detect and report this explicitly rather than failing silently.
-                pytest.skip(
-                    "Runner did not survive parent kill. This may indicate a Windows "
-                    "Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is present in "
-                    "the harness environment, which kills all child processes "
-                    "independently of CREATE_NEW_PROCESS_GROUP. This is a known "
-                    "limitation of WOT-2026-040v."
-                )
+            except (OSError, ValueError):
+                data = {}
+            ended = gone and data.get("status") == "finished"
+            assert ended, (
+                f"the run did not finish: status={data.get('status')!r}, "
+                f"runner alive={not gone}; runner output:\n"
+                f"{tail()}"
+            )
+            exit_code = data.get("exit_code")
+            assert exit_code == 0, f"exit_code={exit_code!r}; runner output:\n{tail()}"
         finally:
-            _kill_process_tree(proc.pid)
-            _kill_recorded_pid(pytest_pid_file)
+            if proc.poll() is None:
+                _kill_process_tree(proc.pid)
+                proc.wait()
+            # A PID already seen dead may belong to somebody else by now.
+            if not gone:
+                _kill_recorded_pid(runner_pid_file)
+            if not ended:
+                _kill_recorded_pid(pytest_pid_file)
 
 
 class TestProcessIsolationMutationVerify:
