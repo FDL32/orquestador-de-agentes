@@ -310,11 +310,12 @@ La tabla de rotacion es la de la seccion 2 de la ficha WOT-2026-480p. La fuente 
 | clase | carpeta | conserva | tope |
 |---|---|---|---|
 | copia nocturna | `copias` | 7 diarias y 4 semanales | 25 GB |
+| base de opencode | `opencode` | 30 dias | 25 GB |
 | carpetas de trabajo retiradas | `worktrees` y tandas cerradas | 90 dias | 10 GB |
 | borradores y rescates | `borradores` | 30 dias | 2 GB |
 | puntos de control de T3 | `puntos_t3` | 30 dias | 5 GB |
 
-Para estas clases y solo para ellas, lo caducado se borra sin lista aprobada, con registro y por
+Para estas clases y solo para ellas, lo caducado en D: se borra sin lista aprobada, con registro y por
 la decision del usuario `57f11467-9bec-4912-ab84-09a9e233d565`. Solo lo hace
 `rotate_archive.py`; lo que no esta en la tabla no se escribe en D:.
 
@@ -363,6 +364,25 @@ Orden versionada de la tarea, sin consola intermedia ni variables de entorno:
 - Un `.tmp` que no es suyo, o que lleva un enlace, se queda y se nombra.
 - Para elegir otra noche, usa `--copia <UTC>`.
 - Sin el programa valen `git clone motor.bundle` y abrir el zip.
+
+**Base de opencode**
+
+- Cada semana, si la conversacion mas vieja tiene siete dias; la tarea corre cada 10 minutos porque los huecos sin lentes, suites ni puertas son cortos (del 28 al 30 de diciembre: el 4,5 % del tiempo).
+- Espera ante `PARAR`, una suite, una puerta, un turno vivo de opencode en T3, una conversacion reciente o una base abierta. Esperar no es una pasada buena: deja `aplicado` falso, aunque el rc sea 0.
+- Antes de copiar vacia las cinco tablas de claves (`credential`, `account`, `account_state`, `control_account` y `session_share`) y compacta la base. Por eso la copia no es byte a byte la base que habia, pero si es identica a la base de C: que se borra despues.
+- Relee la copia completa y la de C: antes de borrar C:. Una pasada cortada se termina en la siguiente; solo se quita la base vieja cuando la huella y los bytes coinciden.
+- A las 48 horas sin una pasada buena, el tick avisa.
+- `opencode.jsonl` guarda las ultimas 2.000 lineas, unos 14 dias. Rc 0 es pasada buena o espera, rc 1 es copia ilegible o distinta y rc 4 es disco, sitio o T3 que no se puede leer.
+- La copia grande `20261230` no cuenta para los topes, lleva dentro tres credenciales y se va el 29 de enero.
+- Si falta la base, el tick dice `base ausente` y el gasto queda sin medir hasta que opencode la cree: es nivel AVISO.
+- Entre el cambio y la primera lente siguiente no hay base: el historico en C: va de 0 a 7 dias. Un hilo abierto antes del cambio no sigue su conversacion. El gasto anterior al 30-dic no esta en `gasto_anterior.db`.
+- Marchas atras: para leer una conversacion vieja se copia a otra carpeta y se abre opencode con `XDG_DATA_HOME`; para volver a la base vieja se aparta la nueva, se pone la de D: en su sitio y se aparta `gasto_anterior.db`.
+
+Orden versionada de la rotacion de opencode:
+
+```text
+-X utf8 "<repo_motor>\scripts\flight\rotate_opencode.py" --archive-root "D:\flight_archive" --flights-root "<repo_destino>\.agent\runtime\flight" --apply
+```
 
 Orden de copia:
 

@@ -13,7 +13,7 @@ import types
 from pathlib import Path
 
 import pytest
-from scripts.flight import rotate_archive
+from scripts.flight import p7_common, rotate_archive
 
 
 AHORA = dt.datetime(2027, 6, 2, 12, tzinfo=dt.timezone.utc)
@@ -1142,3 +1142,129 @@ def test_r13_la_orden_de_m13(entorno):
     args[args.index("--flights-root") + 1] = str(flights)
     rc = rotate_archive.main([arg for arg in args if arg != "--apply"])
     assert rc != 2, f"r-13: rc: {rc}"
+
+
+def _copy_opencode_480s(
+    root: Path,
+    day: dt.datetime,
+    *,
+    sealed=True,
+    name=None,
+    content: bytes | None = None,
+) -> Path:
+    """Crea una unidad temporal de la familia opencode.
+
+    Before: ``day`` determina el sello UTC de la unidad.
+    During: escribe ``opencode.db`` y, si corresponde, ``HUELLAS.json``.
+    After: devuelve la carpeta creada bajo ``root/opencode``.
+    """
+    stamp = name or _stamp(day)
+    path = root / "opencode" / stamp
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "opencode.db").write_bytes(
+        content if content is not None else stamp.encode() * 40
+    )
+    if sealed:
+        (path / "HUELLAS.json").write_text("{}", encoding="utf-8")
+    return path
+
+
+def test_480s_s08_en_d_un_mes(entorno):
+    """Borra la copia de opencode con 31 dias y conserva la de 29.
+
+    Before: D: contiene dos copias selladas de la clase opencode.
+    During: ejecuta la rotacion aplicada con la tabla de verdad.
+    After: solo desaparece la unidad que supera los 30 dias.
+    """
+    root, flights, table_path, _table = entorno
+    vieja = _copy_opencode_480s(root, AHORA - dt.timedelta(days=31))
+    reciente = _copy_opencode_480s(root, AHORA - dt.timedelta(days=29))
+    rc, _fila, _salida = _run(root, flights, table_path, apply=True)
+    assert rc == 0, "s-08: rc"
+    assert not vieja.exists(), "s-08: se va la de 31 dias"
+    assert reciente.exists(), "s-08: sigue la de 29 dias"
+
+
+def test_480s_s08_sin_sello_no_se_borra(entorno):
+    """Nombra y conserva una copia caducada sin HUELLAS.json.
+
+    Before: D: contiene una copia opencode de 33 dias sin sello.
+    During: ejecuta la rotacion aplicada.
+    After: rc 1 avisa y deja la carpeta intacta.
+    """
+    root, flights, table_path, _table = entorno
+    copia = _copy_opencode_480s(root, AHORA - dt.timedelta(days=33), sealed=False)
+    rc, fila, _salida = _run(root, flights, table_path, apply=True)
+    assert rc == 1, "s-08 sin sello: rc: aviso"
+    assert copia.exists(), "s-08 sin sello: sigue la copia"
+    assert any(
+        "HUELLAS.json" in aviso and copia.name in aviso for aviso in fila["avisos"]
+    ), "s-08 sin sello: aviso nombrado"
+
+
+def test_480s_s09_la_grande_no_cuenta(entorno):
+    """Excluye la copia grande del 30-dic del calculo de topes.
+
+    Before: existe una copia reciente y la unidad especial ``20261230``.
+    During: mide la ocupacion de la clase antes y despues de anadir la grande.
+    After: la ocupacion de la clase no cambia y la grande permanece.
+    """
+    root, flights, table_path, table = entorno
+    ahora = dt.datetime(2027, 1, 1, 12, tzinfo=dt.timezone.utc)
+    _copy_opencode_480s(root, ahora - dt.timedelta(days=1))
+    _rc1, first, _out1 = _run(root, flights, table_path, apply=True, now=ahora)
+    grande = _copy_opencode_480s(root, ahora, name="20261230", content=b"x" * 100_000)
+    _rc2, second, _out2 = _run(root, flights, table_path, apply=True, now=ahora)
+    assert (
+        abs(first["ocupa"]["base de opencode"] - second["ocupa"]["base de opencode"])
+        < 500
+    ), "s-09: ocupa: la grande no cuenta"
+    assert grande.exists(), "s-09: ocupa: la grande sigue"
+    assert table["familias"][-1]["no_cuenta"] == ["20261230"], "s-09: ocupa: tabla"
+
+
+@pytest.mark.parametrize("caso", ["d29", "d31"])
+def test_480s_s09_la_grande_caduca(entorno, caso):
+    """Aplica la fecha de caducidad de la copia grande.
+
+    Before: ``20261230`` tiene sello y se prueba a los 29 o 31 dias.
+    During: consulta directamente las candidatas de la familia opencode.
+    After: a los 29 dias sigue y a los 31 dias caduca.
+    """
+    root, _flights, _table_path, table = entorno
+    grande = _copy_opencode_480s(
+        root, dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc), name="20261230"
+    )
+    familia = table["familias"][-1]
+    ahora = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc) + dt.timedelta(
+        days=29 if caso == "d29" else 31
+    )
+    viejas = rotate_archive.caducadas(
+        root,
+        familia,
+        [(dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc), grande)],
+        ahora,
+        [],
+    )
+    assert (len(viejas) == 0) is (caso == "d29"), f"s-09 {caso}: fecha"
+    assert grande.exists(), f"s-09 {caso}: no borra caducadas aqui"
+
+
+def test_480s_s10_copia_y_rotacion_no_se_pisan(entorno):
+    """Hace esperar la rotacion cuando la copia opencode tiene el cerrojo.
+
+    Before: el cerrojo ``opencode/.p7.lock`` pertenece a este proceso.
+    During: intenta retirar una copia de 31 dias.
+    After: rc 0 marca espera y la copia sigue intacta.
+    """
+    root, flights, table_path, _table = entorno
+    copia = _copy_opencode_480s(root, AHORA - dt.timedelta(days=31))
+    lock = root / "opencode" / ".p7.lock"
+    p7_common.acquire_lock(lock, pid=os.getpid(), cwd=os.getcwd())
+    try:
+        rc, fila, _salida = _run(root, flights, table_path, apply=True)
+    finally:
+        p7_common.release_lock(lock)
+    assert rc == 0, "s-10: rc"
+    assert fila["aplicado"] is False, "s-10: aplicado falso"
+    assert copia.exists(), "s-10: copia intacta"

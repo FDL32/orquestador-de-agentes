@@ -809,3 +809,59 @@ def test_480q_el_tick_avisa_si_nadie_copia(tmp_path, caso):
     actual = [(key, level) for key, level, _ in found if key == "archivo-copia"]
     expected = [] if caso in {"h47", "vispera"} else [("archivo-copia", "AVISO")]
     assert actual == expected, f"q-10 {caso}: avisos: {actual}"
+
+
+@pytest.mark.parametrize("caso", ["h47", "h49", "solo_esperas"])
+def test_480s_s13_el_tick_avisa(tmp_path, caso):
+    """Avisa por la ausencia de una pasada buena de la base de opencode.
+
+    Before: ``opencode.jsonl`` tiene una pasada buena reciente o solo esperas.
+    During: consulta ``avisos`` en el reloj de vigilancia.
+    After: h47 no avisa y h49 o solo esperas producen ``archivo-opencode``.
+    """
+    module = _load_tope()
+    ahora = dt.datetime(2027, 2, 1, 12, tzinfo=dt.timezone.utc)
+    git_common = tmp_path / "git"
+    (git_common / "worktrees").mkdir(parents=True)
+    data = tmp_path / "d"
+    (data / "worktrees").mkdir(parents=True)
+    book = data / "opencode.jsonl"
+    if caso == "h47":
+        rows = [
+            {
+                "ts": (ahora - dt.timedelta(hours=47)).isoformat(),
+                "aplicado": True,
+                "rc": 0,
+            }
+        ]
+    elif caso == "h49":
+        rows = [
+            {
+                "ts": (ahora - dt.timedelta(hours=49)).isoformat(),
+                "aplicado": True,
+                "rc": 0,
+            }
+        ]
+    else:
+        rows = [
+            {
+                "ts": (ahora - dt.timedelta(hours=60)).isoformat(),
+                "aplicado": True,
+                "rc": 0,
+            },
+            {
+                "ts": (ahora - dt.timedelta(hours=1)).isoformat(),
+                "aplicado": False,
+                "rc": 0,
+            },
+        ]
+    book.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    found = module.avisos(
+        git_common,
+        ahora,
+        data / "worktrees" / "barridos.jsonl",
+        data / "worktrees" / "borradores.jsonl",
+    )
+    actual = [(key, level) for key, level, _text in found if key == "archivo-opencode"]
+    expected = [] if caso == "h47" else [("archivo-opencode", "AVISO")]
+    assert actual == expected, f"s-13 {caso}: aviso"

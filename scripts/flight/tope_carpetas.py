@@ -29,6 +29,7 @@ VIGILA_ARCHIVO_DESDE = "2027-01-12"
 ARCHIVO = (
     ("archivo-rotacion", "rotacion.jsonl", 48, "Rotacion del archivo en D"),
     ("archivo-copia", "copias.jsonl", 48, "Copia nocturna en D"),
+    ("archivo-opencode", "opencode.jsonl", 48, "Rotacion de la base de opencode"),
 )
 SIN_TOPE = frozenset({"co", "supervisora"})
 REMEDIO = "retira las de sesiones cerradas: docs/protocol/rotacion_disco_vuelo.md, m-06"

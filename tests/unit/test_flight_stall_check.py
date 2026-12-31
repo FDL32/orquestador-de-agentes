@@ -27,6 +27,7 @@ import types
 from pathlib import Path
 
 import pytest
+from scripts.flight import rotate_opencode as rotate_opencode_480s
 
 from tests._repo_templates import RepoTemplates, tree_manifest
 
@@ -16844,3 +16845,199 @@ def test_184o_sin_tabla_de_proyectos_no_calla(box, lista, causa):
     assert len(box.m.check_huerfano(out, {})) == 1
     assert out.get("huerfano_destinos_no_medido") == causa
     assert "huerfano_ciego" not in out
+
+
+def _base_rotation_480s(path: Path, now: float, rows: int = 2) -> None:
+    """Crea una base minima que puede rotar y conservar gasto.
+
+    Before: ``path`` es una ruta temporal bajo la caja de la prueba.
+    During: crea la tabla de sesiones y siembra filas dentro del periodo de gasto.
+    After: cierra la conexion y deja la base lista para el rotador.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = path.with_name(path.name + suffix)
+        if candidate.is_file():
+            candidate.unlink()
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, model TEXT, tokens_input INTEGER, "
+            "tokens_cache_read INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, "
+            "time_created INTEGER, time_updated INTEGER)"
+        )
+        for index in range(rows):
+            connection.execute(
+                "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"s{index}",
+                    "nan/modelo-pago",
+                    1_000_000,
+                    0,
+                    0,
+                    0,
+                    int((now - (2 if index == 0 else 8 * 24) * 3600) * 1000),
+                    int((now - 3600) * 1000),
+                ),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _t3_rotation_480s(path: Path) -> None:
+    """Crea una proyeccion T3 terminada para la rotacion de gasto.
+
+    Before: ``path`` es el fichero temporal de T3.
+    During: crea un hilo opencode y dos turnos, el ultimo terminado.
+    After: cierra SQLite y deja la consulta de actividad disponible.
+    """
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(
+            "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, provider_instance_id TEXT);"
+            "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, ordinal INTEGER, status TEXT);"
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('h', NULL, 'opencode')"
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('h', 1, 'failed'), ('h', 2, 'completed')"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _read_spend_480s(box, path: Path, now: float):
+    """Mide el gasto de una base viva con el registro anterior incluido.
+
+    Before: ``path`` es una fuente SQLite temporal y el registro de precios pertenece a ``box``.
+    During: fija reloj, periodo y fuente, y llama a ``_nan_sqlite_records``.
+    After: devuelve los dos creditos agregados o el motivo de fuente corrupta.
+    """
+    _agents_230c(box)
+    start = dt.datetime.fromtimestamp(now - 10 * 86400, tz=dt.timezone.utc)
+    box.monkeypatch.setattr(box.m, "_nan_period_start", lambda now=None: start)
+    box.m.CFG = types.SimpleNamespace(
+        nan_sources={"opencode": path},
+        nan_now=dt.datetime.fromtimestamp(now, tz=dt.timezone.utc),
+    )
+    records, _schema, error = box.m._nan_sqlite_records(path, "opencode", set())
+    if error is not None:
+        return error
+    aggregate = next(record for record in records if record.get("__nan_aggregate__"))
+    return aggregate["credits"], aggregate["credits_24h"]
+
+
+def _paths_480s(module, tmp_path, monkeypatch, *, kilo_exists=False, requested=False):
+    """Resuelve fuentes NaN con una casa y una peticion Kilo controladas.
+
+    Before: ``tmp_path`` es una casa de juguete sin fuentes externas.
+    During: crea opcionalmente ``kilo.db`` y llama a ``_resolve_paths``.
+    After: devuelve el mapa de fuentes resuelto por produccion.
+    """
+    monkeypatch.setattr(module.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.delenv("NAN_OPENCODE_DB", raising=False)
+    monkeypatch.delenv("NAN_KILO_DB", raising=False)
+    kilo = tmp_path / ".local" / "share" / "kilo" / "kilo.db"
+    if kilo_exists:
+        kilo.parent.mkdir(parents=True, exist_ok=True)
+        kilo.write_bytes(b"sqlite")
+    if requested:
+        monkeypatch.setenv("NAN_KILO_DB", str(tmp_path / "missing-kilo.db"))
+    args = types.SimpleNamespace(
+        flight_dir=None,
+        motor_wt=None,
+        quota_file=None,
+        archive_index=None,
+    )
+    config, _causas, _fatal = module._resolve_paths(args, None)
+    return config.nan_sources
+
+
+@pytest.mark.parametrize("caso", ["periodo", "dia"])
+def test_480s_s11_el_gasto_no_baja_al_cambiar(box, monkeypatch, tmp_path, caso):
+    """Conserva el gasto del periodo y de las ultimas 24 horas tras rotar.
+
+    Before: la base vieja tiene una fila reciente y otra de hace ocho dias.
+    During: mide, rota con ``rotate_opencode.main`` y vuelve a medir una base nueva vacia.
+    After: el credito seleccionado sigue siendo igual y mayor que cero.
+    """
+    now = box.clock.now
+    source = tmp_path / "c" / "opencode" / "opencode.db"
+    archive = tmp_path / "d"
+    flights = tmp_path / "flights"
+    t3 = tmp_path / "t3.sqlite"
+    archive.mkdir()
+    flights.mkdir()
+    monkeypatch.setattr(
+        rotate_opencode_480s.retire_worktree,
+        "must_wait",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        rotate_opencode_480s.shutil,
+        "disk_usage",
+        lambda _path: types.SimpleNamespace(free=10**15),
+    )
+    _base_rotation_480s(source, now)
+    _t3_rotation_480s(t3)
+    before = _read_spend_480s(box, source, now)
+    rc = rotate_opencode_480s.main(
+        [
+            "--base",
+            str(source),
+            "--t3-db",
+            str(t3),
+            "--archive-root",
+            str(archive),
+            "--flights-root",
+            str(flights),
+            "--apply",
+        ]
+    )
+    _base_rotation_480s(source, now, rows=0)
+    after = _read_spend_480s(box, source, now)
+    key = "credits_24h" if caso == "dia" else "credits"
+    assert rc == 0, f"s-11 {caso}: rc"
+    assert isinstance(before, tuple), f"s-11 {caso}: medicion inicial"
+    assert isinstance(after, tuple), f"s-11 {caso}: medicion final"
+    assert (
+        after[0 if key == "credits" else 1] == before[0 if key == "credits" else 1]
+    ), f"s-11 {caso}: gasto estable"
+    assert after[0 if key == "credits" else 1] > 0, f"s-11 {caso}: gasto positivo"
+
+
+def test_480s_s11_gasto_anterior_roto(box, monkeypatch, tmp_path):
+    """Declara corrupto un gasto anterior que no es una base SQLite.
+
+    Before: la base viva es legible y ``gasto_anterior.db`` contiene bytes invalidos.
+    During: mide mediante ``_nan_sqlite_records``.
+    After: devuelve exactamente ``source-corrupt``.
+    """
+    now = box.clock.now
+    source = tmp_path / "opencode.db"
+    _base_rotation_480s(source, now, rows=1)
+    source.with_name("gasto_anterior.db").write_bytes(b"roto" * 300)
+    measured = _read_spend_480s(box, source, now)
+    assert measured == "source-corrupt", "s-11 roto: motivo"
+
+
+@pytest.mark.parametrize("caso", ["sin_base", "con_base", "pedida_y_ausente"])
+def test_480s_s12_kilo_solo_se_pide_si_esta(caso, box, monkeypatch, tmp_path):
+    """Solo añade Kilo cuando su base existe o se solicita explícitamente.
+
+    Before: la casa temporal carece de Kilo, salvo en el caso parametrizado.
+    During: resuelve ``nan_sources`` con la misma función productiva.
+    After: Kilo queda fuera, dentro o dentro por petición explícita.
+    """
+    sources = _paths_480s(
+        box.m,
+        tmp_path,
+        monkeypatch,
+        kilo_exists=caso == "con_base",
+        requested=caso == "pedida_y_ausente",
+    )
+    assert ("kilo" in sources) is (caso != "sin_base"), f"s-12 {caso}: kilo"
+    assert "opencode" in sources, f"s-12 {caso}: opencode"

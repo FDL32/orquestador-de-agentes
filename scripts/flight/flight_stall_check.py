@@ -2794,6 +2794,8 @@ def _resolve_paths(a, ops):  # noqa: C901
     }
     for name, variable in zip(("opencode", "kilo"), NAN_SOURCE_ENV, strict=True):
         raw_source = env.get(variable, str(default_nan[name]))
+        if name == "kilo" and variable not in env and not default_nan[name].exists():
+            continue  # Kilo esta apagado: sin su base no hay nada que medir.
         cfg.nan_sources[name] = Path(raw_source) if raw_source else None
     cfg.wt_globs, cfg.free_gb_min, cfg.disk_anchor = [], FREE_GB_DEFAULT, Path("/")
     if ops is not None:
@@ -4102,6 +4104,23 @@ def _nan_rows_cost(rows, pricing_map, meta_cfg, excluded):
     return total, None
 
 
+def _nan_rows_previas(path, query, desde, hasta):
+    """Lee el gasto que ``rotate_opencode.py`` guardo de las bases ya cambiadas.
+
+    Before: ``path`` es la base viva; a su lado puede estar ``gasto_anterior.db``.
+    During: repite la misma consulta sobre ese fichero, en solo lectura.
+    After: devuelve sus filas, ninguna si no existe, o propaga ``sqlite3.Error``.
+    """
+    previo = path.with_name("gasto_anterior.db")
+    if not previo.is_file():
+        return []
+    conexion = sqlite3.connect(f"{previo.as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        return conexion.execute(query, (desde, hasta)).fetchall()
+    finally:
+        conexion.close()
+
+
 def _nan_sqlite_records(path, source, excluded):  # noqa: C901
     """Read a bounded metadata sample and a complete credit aggregate.
 
@@ -4260,6 +4279,7 @@ def _nan_sqlite_records(path, source, excluded):  # noqa: C901
                         'GROUP BY "model"'
                     )
                 agg_rows = connection.execute(agg_query, (start_ms, now_ms)).fetchall()
+                agg_rows += _nan_rows_previas(path, agg_query, start_ms, now_ms)
 
                 total_credits, err = _nan_rows_cost(
                     agg_rows, pricing_map, meta_cfg, excluded
@@ -4271,6 +4291,7 @@ def _nan_sqlite_records(path, source, excluded):  # noqa: C901
                 agg_24h_rows = connection.execute(
                     agg_query, (since_24h_ms, now_ms)
                 ).fetchall()
+                agg_24h_rows += _nan_rows_previas(path, agg_query, since_24h_ms, now_ms)
                 excluded_24h = set()
                 total_credits_24h, err_24h = _nan_rows_cost(
                     agg_24h_rows, pricing_map, meta_cfg, excluded_24h

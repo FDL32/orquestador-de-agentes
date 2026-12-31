@@ -172,6 +172,21 @@ def restos(raiz: Path, fam: dict) -> list[Path]:
     ]
 
 
+def con_sello(fam: dict, viejas: list[Path], avisos: list[str]) -> list[Path]:
+    """Before: ``viejas`` son unidades caducadas; ``exige`` nombra el fichero de sello.
+    During: aparta y nombra las que no lo llevan dentro.
+    After: devuelve las que se pueden borrar; todas, si la clase no exige sello.
+    """
+    if "exige" not in fam:
+        return viejas
+    sin = [p.name for p in viejas if not (p / fam["exige"]).is_file()]
+    if sin:
+        avisos.append(
+            f"{fam['nombre']}: {len(sin)} caducadas sin {fam['exige']}; se quedan: {', '.join(sin[:5])}"
+        )
+    return [p for p in viejas if p.name not in sin]
+
+
 def caducadas(
     raiz: Path, fam: dict, us: list, ahora: dt.datetime, avisos: list[str]
 ) -> list[Path]:
@@ -220,7 +235,7 @@ def caducadas(
                 f"{fam['nombre']}: {len(dudosas)} caducadas sin cerrar en el indice; se quedan: {', '.join(p.name for p in dudosas[:5])}"
             )
         viejas = [p for p in viejas if p not in dudosas]
-    return viejas
+    return con_sello(fam, viejas, avisos)
 
 
 def _escribible(funcion, ruta, info) -> None:
@@ -314,7 +329,7 @@ def cerrojo_de_clase(raiz: Path, fam: dict, aplica: bool):
     except p7_common.ArchiveError:
         if not p7_common.lock_is_held(llave):
             raise
-        motivo = "la retirada de carpetas esta en marcha"
+        motivo = f"{fam['nombre']}: otro programa la esta usando"
     if motivo:
         yield motivo
         return
@@ -380,6 +395,7 @@ def pasada(raiz: Path, tabla: dict, ahora: dt.datetime, aplica: bool, espera) ->
                     f.stat().st_size
                     for d in (sueltos, *(raiz / n for n in fam.get("enteras", {})))
                     for f in p7_common.walk_files_no_links(d)
+                    if not {*f.relative_to(d).parts[:1]} & {*fam.get("no_cuenta", ())}
                 )
         except (OSError, p7_common.ArchiveError) as exc:
             fila["avisos"].append(

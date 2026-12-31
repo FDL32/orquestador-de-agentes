@@ -1,5 +1,5 @@
 {
-  "tope_gb": 50,
+  "tope_gb": 75,
   "familias": [
     {
       "nombre": "copia nocturna",
@@ -60,6 +60,21 @@
       "dias": 30,
       "tope_gb": 5,
       "escribe": "scripts/flight/prune_checkpoints.py"
+    },
+    {
+      "nombre": "base de opencode",
+      "carpeta": "opencode",
+      "unidad": "^(\\d{8}(?:T\\d{6}Z)?)$",
+      "fijos": [
+        ".p7.lock"
+      ],
+      "dias": 30,
+      "exige": "HUELLAS.json",
+      "no_cuenta": [
+        "20261230"
+      ],
+      "tope_gb": 25,
+      "escribe": "scripts/flight/rotate_opencode.py"
     }
   ],
   "fijos": [
@@ -70,6 +85,7 @@
     "rotacion.jsonl",
     "purgas.jsonl",
     "copias.jsonl",
-    "puntos.jsonl"
+    "puntos.jsonl",
+    "opencode.jsonl"
   ]
 }
