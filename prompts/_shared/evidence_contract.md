@@ -2,7 +2,7 @@
 <!-- PROMPT-SUMMARY
 what: Fuente unica del criterio "evidencia antes que relato": que cuenta como evidencia, la regla probe-o-hipotesis y las etiquetas VERIFICADO / INFERIDO / NO VERIFICADO.
 when: Al redactar o auditar cualquier afirmacion causal, historica o de estado, o al citar este criterio desde otra superficie.
-not: NO es la barrera de ejecucion (el Stop hook native_stop_hook.py) ni el contrato CEM completo (prompts/audit_agent_output.md).
+not: NO es una barrera de ejecucion (es una norma: ningun gancho la comprueba) ni el contrato CEM completo (prompts/audit_agent_output.md).
 -->
 
 > Fuente unica de verdad del criterio de evidencia. Adoptada en WOT-2026-044v
@@ -28,12 +28,12 @@ real de test, evento de bus, commit/SHA, bytes, estado git y documentacion canon
 un output de agente es confiable solo si sus claims importantes se sostienen contra
 esos artefactos reales.
 
-## Vinculo con el Stop hook
+## Norma sin barrera
 
-La barrera de EJECUCION de esta norma vive en `.agent/hooks/native_stop_hook.py`, que
-exige abrir una linea del mensaje final con `[EVIDENCIA]` o `[HIPOTESIS]` tras mutar el
-repo. Esos marcadores y su mecanismo se CITAN aqui, no se redefinen: la fuente de su
-forma es el hook.
+Esta norma NO tiene barrera de ejecucion: ningun gancho comprueba, al parar, que un cierre
+traiga evidencia. Cumplirla toca a quien escribe, y comprobarla a quien revisa. El gancho de
+parada exigia antes un marcador en el mensaje final; se retiro en WOT-2026-591a porque solo
+miraba que estuviera la palabra, no la evidencia.
 
 ## Alcance
 

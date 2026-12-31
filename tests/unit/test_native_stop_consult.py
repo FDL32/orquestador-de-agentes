@@ -1047,40 +1047,7 @@ def test_pause_old_epoch_does_not_exempt(tmp_path):
 def _make_matrix_root(root: Path, scenario: str) -> Path:
     """Before: empty path; During: builds a synthetic legacy/flight scenario; After: root is ready for both hooks."""
     (root / ".claude").mkdir(parents=True)
-    if scenario == "044t":
-        subprocess.run(["git", "init", "-q", str(root)], check=True)
-        subprocess.run(
-            ["git", "-C", str(root), "config", "user.email", "t@example.invalid"],
-            check=True,
-        )
-        subprocess.run(["git", "-C", str(root), "config", "user.name", "T"], check=True)
-        (root / "seed.txt").write_text("seed\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(root), "add", "seed.txt"], check=True)
-        subprocess.run(
-            ["git", "-C", str(root), "commit", "-q", "-m", "seed"], check=True
-        )
-        head = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        status = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        sentinel = {
-            "baseline_head": head,
-            "baseline_status_hash": native_stop_hook.status_hash(status),
-            "activated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        target = root / native_stop_hook.SENTINEL_RELPATH
-        target.parent.mkdir(parents=True)
-        target.write_text(json.dumps(sentinel), encoding="utf-8")
-        (root / "mutacion.txt").write_text("cambio\n", encoding="utf-8")
-    elif scenario == "160z":
+    if scenario == "160z":
         target = root / native_stop_hook.ESPERA_SENTINEL_RELPATH
         target.parent.mkdir(parents=True)
         target.write_text(
