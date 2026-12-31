@@ -14,6 +14,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ NOTICE = (
     "Aviso informativo: antes de guardar un aprendizaje, lee el procedimiento "
     "prompts/memory_upload.md del motor. Este aviso no bloquea la operacion."
 )
+CHECK_TIMEOUT_S = 10
 
 
 def _normalize_path(value: object, cwd: object = None) -> Path | None:
@@ -127,15 +129,14 @@ def _is_portable_memory(file_path: Path) -> bool:
 
 
 def receipt_present(repo_root: Path, file_path: Path, payload: dict) -> bool:
-    """Return whether the matching route receipt is readable and consistent.
+    """Return whether the checker accepts the matching route receipt.
 
     Before: repo_root, file_path, and the complete decoded envelope are given.
-    During: the absolute file path hashes to one receipt name; its file_path
-        field is normalized without a cwd and compared as a Path. payload is
-        intentionally unused here and is needed by WOT-2026-216c.
-    After: true only when the matching receipt can be read and agrees on path.
+    During: an existing receipt is checked in a bounded subprocess using the
+        decoded envelope reserialized as JSON; every failure is fail-open for
+        the write notice.
+    After: true only when the checker exits zero, and this hook never raises.
     """
-    del payload
     try:
         normalized = _normalize_path(file_path)
         if normalized is None:
@@ -144,19 +145,30 @@ def receipt_present(repo_root: Path, file_path: Path, payload: dict) -> bool:
         receipt = (
             repo_root / ".agent" / "runtime" / "memory" / "receipts" / f"{digest}.json"
         )
-        content = json.loads(receipt.read_text(encoding="utf-8-sig"))
-        if not isinstance(content, dict):
+        if not receipt.is_file():
             return False
-        received_path = _normalize_path(content.get("file_path"))
-        return received_path == normalized
-    except (
-        OSError,
-        UnicodeError,
-        json.JSONDecodeError,
-        RuntimeError,
-        TypeError,
-        ValueError,
-    ):
+        checker = (
+            Path(__file__).resolve().parents[2]
+            / "scripts"
+            / "check_memory_admission.py"
+        )
+        result = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                str(checker),
+                "--check",
+                "--repo-root",
+                str(repo_root),
+                "--file-path",
+                str(normalized),
+            ],
+            input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            capture_output=True,
+            timeout=CHECK_TIMEOUT_S,
+            check=False,
+        )
+        return result.returncode == 0
+    except Exception:
         return False
 
 

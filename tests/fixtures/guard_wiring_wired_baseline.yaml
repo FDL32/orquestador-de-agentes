@@ -50,6 +50,8 @@ wired_baseline:
     - .pre-commit-config.yaml
   check_cold_script_imports:
     - .pre-commit-config.yaml
+  check_memory_admission:
+    - .pre-commit-config.yaml
   check_prompt_gitignored_paths:
     - .pre-commit-config.yaml
   check_launch_prompt_paths:

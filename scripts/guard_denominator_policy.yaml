@@ -324,6 +324,10 @@ guards:
     clase: no_denominator
     skip_explicito: 'no'
     nota: un solo fichero TURN.md; ausente => permite con mensaje (sin bus vivo)
+  scripts/check_memory_admission.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: recibo local de admision y barrera staged del archive
   scripts/check_memory_health.py:
     clase: external_targets
     skip_explicito: 'no'

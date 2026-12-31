@@ -141,15 +141,14 @@ Si no existe el sidecar o el guard rechazo, NO promuevas memoria hasta resolver.
 
 ### Como se identifica "la sesion actual" y el sidecar
 
-- **La "sesion actual"** se identifica por el ticket activo en `STATE.md` (`ACTIVE_TICKET`)
-  en el momento del cierre de sesion. No se necesita un campo `session_id` separado:
-  `ACTIVE_TICKET` es suficiente para identificar la sesion de forma inequivoca a este alcance.
+- **La "sesion actual"** se identifica por su `session_id`: `CLAUDE_CODE_SESSION_ID` o el que se
+  pase con `--session-id` a `scripts/check_memory_admission.py`. Es el mismo que lleva el recibo
+  de alta. El ticket de `STATE.md` no la identifica: en un vuelo suele nombrar uno ya cerrado.
 - **El sidecar** se escribe en `.agent/runtime/session/closure_adversarial_pass_<TICKET>.json`
   (ej. `closure_adversarial_pass_WOT-2026-027j.json`), tal como lo arma el Bloque 2.6 del cierre.
-  El campo `"ticket"` dentro del JSON del sidecar es el que ata el sidecar a la sesion; el guard
-  `check_closure_adversarial_pass.py` ya exige que este campo sea obligatorio (no puede estar
-  vacio). El prompt de memory_upload lo usa para localizar el sidecar canonico: lee
-  `ACTIVE_TICKET` de `STATE.md`, construye la ruta esperada, y la pasa al guard.
+  `<TICKET>` es el que declara quien promueve (el de su encargo o el id del cierre), no el de `STATE.md`.
+  El campo `"ticket"` del JSON es obligatorio y ata el sidecar a ese ticket; la sesion la lleva el recibo.
+  Construye la ruta con ese ticket y pasala a `check_closure_adversarial_pass.py`.
 
 Procedimiento de promoción (con confirmación humana explícita):
 
@@ -197,8 +196,9 @@ Procedimiento de promoción (con confirmación humana explícita):
    (`--project-root <raíz con backlog>`), el JSON exacto, sus vecinos y el nivel. Esa
    ficha es lo que se le enseña al usuario en el paso 1. Para escribir hay que repetir
    con `--apply --nivel <portable-motor|portable-destino> --ficha <huella>`; si el
-   texto, el nivel o la jerarquía cambian, la huella deja de valer. No cubre ediciones
-   a mano del archive (WOT-2026-041g) ni la consolidación automática.
+   texto, el nivel o la jerarquía cambian, la huella deja de valer. Las ediciones a mano del archive las para el
+   pre-commit (`scripts/check_memory_admission.py --archive-staged`, WOT-2026-216c): una lección nueva que no conste
+   en ningún `observations.jsonl` no entra en el commit. La ficha no cubre la consolidación automática.
 
 4. **COMMITEA el archive.** Sin commit, la promoción no existe.
 5. Barrera de verificación: `python scripts/check_portable_memory_promotion.py

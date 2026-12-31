@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -179,6 +180,71 @@ def pon_recibo(repo_root: Path, ruta: Path) -> Path:
     return receipt
 
 
+def emite_recibo(
+    repo_root: Path,
+    payload: dict[str, object],
+    *,
+    cwd: Path,
+    force_root: bool,
+) -> Path:
+    """Emit a real receipt for one isolated hook envelope.
+
+    Before: an isolated root and complete PreToolUse payload are available.
+    During: the public admission program emits a receipt in a subprocess.
+    After: the receipt path for the normalized route is returned.
+    """
+    tool_input = payload["tool_input"]
+    assert isinstance(tool_input, dict)
+    solicitud = {
+        "tool_name": payload["tool_name"],
+        "tool_input": tool_input,
+        "destinos": ["test"],
+        "decision": "nueva",
+        "vecinos": [],
+        "human_approved": True,
+        "pasos": {
+            name: {"estado": "hecho", "motivo": "test"}
+            for name in (
+                "destino_declarado",
+                "strict_antes",
+                "sidecar_027j",
+                "confirmacion_humana",
+                "strict_despues",
+                "promocion_curada",
+                "commit",
+                "check_promotion",
+            )
+        },
+        "lectura_manual": {"motivo": "prueba aislada"},
+    }
+    solicitud_path = repo_root / "solicitud-emision.json"
+    solicitud_path.write_text(json.dumps(solicitud), encoding="utf-8")
+    command = [
+        sys.executable,
+        "-B",
+        str(ROOT / "scripts" / "check_memory_admission.py"),
+        "--emit",
+        "--solicitud",
+        str(solicitud_path),
+    ]
+    if force_root:
+        command.extend(("--repo-root", str(repo_root)))
+    command.extend(("--session-id", str(payload["session_id"])))
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    marker = "recibo emitido "
+    assert marker in result.stdout, result.stdout
+    receipt = Path(result.stdout.split(marker, 1)[1].strip())
+    assert receipt.is_file(), receipt
+    return receipt
+
+
 def ejecuta(
     data: bytes, cwd: Path, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[bytes]:
@@ -321,8 +387,8 @@ def test_216b_b04_matching_receipt_is_silent(
     After: the result is silent.
     """
     ruta = destino(kind, entorno)
-    pon_recibo(entorno["repo"], ruta)
     tool_data = sobre(tool, str(ruta))
+    emite_recibo(entorno["repo"], tool_data, cwd=ROOT, force_root=True)
     assert MODULE.notice_for_payload(payload_bytes(tool_data), entorno["repo"]) is None
 
 
@@ -733,7 +799,7 @@ def test_216b_b09_telemetry_is_not_a_receipt(
         "Write", str(ruta), tool_input={"file_path": str(ruta), "content": content}
     )
     assert MODULE.notice_for_payload(payload_bytes(data), entorno["repo"]) is not None
-    pon_recibo(entorno["repo"], ruta)
+    emite_recibo(entorno["repo"], data, cwd=ROOT, force_root=True)
     assert MODULE.notice_for_payload(payload_bytes(data), entorno["repo"]) is None
 
 
@@ -997,3 +1063,143 @@ def test_216b_b11_second_configuration_is_not_active(entorno: dict[str, Path]) -
         )
         is not None
     )
+
+
+@pytest.mark.parametrize(
+    "case", ["file_path", "manual", "consumed", "content", "renamed"]
+)
+def test_216c_c11_recibo_invalido_avisa(case: str, entorno: dict[str, Path]) -> None:
+    """Before: a covered route has a receipt; During: invalidate it; After: notice returns."""
+    ruta = destino("observations-a", entorno)
+    payload = sobre(
+        "Write",
+        str(ruta),
+        tool_input={"file_path": str(ruta), "content": "alpha"},
+    )
+    if case == "file_path":
+        pon_recibo(entorno["repo"], ruta)
+        assert (
+            MODULE.notice_for_payload(payload_bytes(payload), entorno["repo"])
+            == MODULE.NOTICE
+        )
+        return
+    receipt = emite_recibo(entorno["repo"], payload, cwd=ROOT, force_root=True)
+    assert MODULE.notice_for_payload(payload_bytes(payload), entorno["repo"]) is None
+    if case == "manual":
+        receipt.with_name("emisiones.jsonl").unlink()
+    elif case == "consumed":
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_text("changed", encoding="utf-8")
+    elif case == "content":
+        payload = sobre(
+            "Write",
+            str(ruta),
+            tool_input={"file_path": str(ruta), "content": "beta"},
+        )
+    else:
+        receipt.rename(receipt.with_name("renombrado.json"))
+    assert (
+        MODULE.notice_for_payload(payload_bytes(payload), entorno["repo"])
+        == MODULE.NOTICE
+    )
+
+
+@pytest.mark.parametrize("case", ["private", "portable", "repo_root"])
+def test_216c_c14_misma_raiz(case: str, entorno: dict[str, Path]) -> None:
+    """Before: motor and destino are linked; During: emit and run the real guard; After: stdout is empty."""
+    motor = entorno["repo"].parent / "motor-c14"
+    destino_root = entorno["repo"].parent / "destino-c14"
+    neutral = entorno["neutral"]
+    motor.mkdir(parents=True, exist_ok=True)
+    destino_root.mkdir(parents=True, exist_ok=True)
+    (motor / ".claude").mkdir()
+    (motor / ".agent" / "hooks").mkdir(parents=True)
+    (motor / ".agent" / "hooks" / "guard_paths.py").write_text(
+        "raise SystemExit(0)\n", encoding="utf-8"
+    )
+    (destino_root / ".claude").mkdir()
+    link = destino_root / ".agent" / "config" / "motor_destination_link.json"
+    link.parent.mkdir(parents=True)
+    link.write_text(json.dumps({"motor_root": str(motor)}), encoding="utf-8")
+    private = entorno["config"] / "projects" / "p" / "memory" / "x.md"
+    portable = destino_root / ".agent" / "runtime" / "memory" / "observations.jsonl"
+    if case == "private":
+        payload = sobre("Write", str(private), cwd=str(motor))
+        receipt = emite_recibo(motor, payload, cwd=motor, force_root=False)
+        expected_root = motor
+        other_root = destino_root
+    elif case == "portable":
+        payload = sobre("Write", str(portable), cwd=str(motor))
+        receipt = emite_recibo(motor, payload, cwd=motor, force_root=False)
+        expected_root = destino_root
+        other_root = motor
+    else:
+        payload = sobre("Write", str(private), cwd=str(neutral))
+        receipt = emite_recibo(motor, payload, cwd=neutral, force_root=True)
+        expected_root = motor
+        other_root = neutral
+    assert (
+        receipt.parent == expected_root / ".agent" / "runtime" / "memory" / "receipts"
+    ), "Aviso: el recibo no quedo en la raiz esperada"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / ".agent" / "hooks" / "claude_guard_entry.py"),
+        ],
+        input=payload_bytes(payload),
+        cwd=motor,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout == b""
+    other_receipts = other_root / ".agent" / "runtime" / "memory" / "receipts"
+    other_receipts.mkdir(parents=True, exist_ok=True)
+    receipt.rename(other_receipts / receipt.name)
+    ledger = receipt.parent / "emisiones.jsonl"
+    ledger.rename(other_receipts / "emisiones.jsonl")
+    moved = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / ".agent" / "hooks" / "claude_guard_entry.py"),
+        ],
+        input=payload_bytes(payload),
+        cwd=motor,
+        capture_output=True,
+        check=False,
+    )
+    assert moved.returncode == 0
+    notice = json.loads(moved.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert notice == MODULE.NOTICE
+
+
+@pytest.mark.parametrize("case", ["missing", "raises", "timeout", "healthy"])
+def test_216c_c15_comprobador_que_falla(case: str, entorno: dict[str, Path]) -> None:
+    """Before: a copied hook has a receipt; During: vary its checker; After: only a healthy checker stays silent."""
+    root = entorno["repo"].parent / "checker-c15"
+    hook_path = root / ".agent" / "hooks" / "pretooluse_memory_admit_notice.py"
+    hook_path.parent.mkdir(parents=True)
+    (root / ".claude").mkdir()
+    shutil.copy2(MODULE_PATH, hook_path)
+    checker = root / "scripts" / "check_memory_admission.py"
+    if case == "raises":
+        checker.parent.mkdir(parents=True)
+        checker.write_text("raise SystemExit(3)\n", encoding="utf-8")
+    elif case == "timeout":
+        checker.parent.mkdir(parents=True)
+        checker.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    elif case == "healthy":
+        checker.parent.mkdir(parents=True)
+        checker.write_text("pass\n", encoding="utf-8")
+    ruta = root / ".agent" / "runtime" / "memory" / "observations.jsonl"
+    pon_recibo(root, ruta)
+    spec = importlib.util.spec_from_file_location(f"c15_{case}", hook_path)
+    assert spec is not None and spec.loader is not None
+    copied = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(copied)
+    if case == "timeout":
+        copied.CHECK_TIMEOUT_S = 1
+    notice = copied.notice_for_payload(payload_bytes(sobre("Write", str(ruta))), root)
+    assert notice == (None if case == "healthy" else copied.NOTICE)

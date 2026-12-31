@@ -158,6 +158,7 @@ checkpoint/
 .agent/runtime/memory/recall_log.jsonl
 .agent/runtime/memory/recall_log.*.jsonl
 .agent/runtime/memory/.recall_log.*.tmp
+.agent/runtime/memory/receipts/
 
 # Runtime state generado en sesion (WOT-2026-015c) - NO distribuir con el motor
 .agent/runtime/events/events.jsonl

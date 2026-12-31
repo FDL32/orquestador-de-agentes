@@ -375,3 +375,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "una carpeta por llamada, que el guion borra al acabar aunque falle; si se corta el proceso o falla el borrado queda dentro del arbol de la entrega y se va al retirarlo"
+
+  - ruta_o_patron: ".agent/runtime/memory/receipts/*.json|.agent/runtime/memory/receipts/emisiones.jsonl"
+    script_linea: "scripts/check_memory_admission.py:717"
+    script_contiene: "with ledger.open(\"a\", encoding=\"utf-8\", newline=\"\\n\") as handle:"
+    dueno: "check_memory_admission.py (WOT-2026-216c)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "un recibo por destino, que se reemplaza y vale una hora; emisiones.jsonl gana una linea por recibo y no rota; git ignora la carpeta"
