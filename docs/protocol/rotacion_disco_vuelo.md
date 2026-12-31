@@ -262,6 +262,8 @@ archivo fuera de P7. La regla de reutilizacion se refleja en estas herramientas 
 
 Excepcion: para las clases de la tabla de m-13, y solo para ellas, manda m-13: lo caducado se borra sin lista aprobada y con registro.
 
+Las copias de trabajo no son una familia de esta tabla: nunca se hacen dentro del arbol de una sesion; donde van lo dice WOT-2026-480f.
+
 - prune_git_recoverable.py es un paso MATERIAL dentro del contrato P7: solo tras archivo y hash verificados y con lista aprobada por el usuario con hash; no es una via de eliminacion paralela a P7.
 
 - Este diseno NO modifica ni autoriza el comportamiento propio de rotate_kilo_logs.py, prune_runtime_retention.py y prune_session_scratch.py (cada uno conserva su contrato actual de dry-run, retencion y locks); si se amplia su alcance a superficies archivadas o a nuevas familias, esa retirada pasa por P7 con lista aprobada con hash; si esas rotaciones automaticas deben quedar tambien bajo P7 es una DECISION DEL USUARIO (punto 7 de decisiones pendientes).

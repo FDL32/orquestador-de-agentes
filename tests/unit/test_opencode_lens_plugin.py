@@ -81,10 +81,11 @@ def _run(
     directory: Path,
     steps: list[dict[str, Any]],
     cwd: Path | None = None,
-) -> list[str | None]:
+) -> list[Any]:
     """Before: receive isolated paths and ordered hook steps.
     During: copy the plugin, execute it in one Node process, and decode every result.
-    After: return None for allowed steps or the thrown error text for rejected steps.
+    After: return None for allowed steps, the thrown error text for rejected steps,
+    or the configuration at that moment for a config_state step.
     """
     node = shutil.which("node")
     assert node, "node es obligatorio para ejecutar el plugin de verdad"
@@ -99,6 +100,7 @@ const pluginModule = await import(pathToFileURL(process.argv[2]).href);
 const plugin = await pluginModule.LensReadonly({ directory: process.argv[3] });
 const steps = JSON.parse(process.argv[4]);
 const results = [];
+let liveConfig = null;
 
 for (const step of steps) {
   try {
@@ -108,6 +110,15 @@ for (const step of steps) {
         { sessionID: step.session, agent: step.agent, messageID: \"message\" },
         { message: {}, parts: [{ type: \"file\" }, { type: \"text\", text: step.text }] },
       );
+    } else if (step.kind === \"config\") {
+      liveConfig = step.config;
+      if (step.freeze) {
+        Object.freeze(liveConfig);
+      }
+      await plugin.config?.(liveConfig);
+    } else if (step.kind === \"config_state\") {
+      results.push(liveConfig === null ? null : { ...liveConfig });
+      continue;
     } else {
       let args;
       if (step.throwing) {
@@ -779,3 +790,96 @@ def test_210d_exports_exactly_one_function(tmp_path: Path) -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    "puesto",
+    ["lentes_p34", "lente_de_cierre", "im.v1", "bucle_retro", "bucle_consulta"],
+    ids=["lentes_p34", "lente_de_cierre", "im.v1", "bucle_retro", "bucle_consulta"],
+)
+def test_480h_h01_cabecera_apaga_instantaneas(tmp_path: Path, puesto: str) -> None:
+    """Before: prepare live snapshot configuration for one accepted lens header.
+    During: inspect it, send the header, and inspect it again.
+    After: verify snapshot changes from true to false and the rest of the configuration stays unchanged.
+    """
+    session = _session_tree(tmp_path)
+    results = _run(
+        tmp_path,
+        session,
+        [
+            {"kind": "config", "config": {"snapshot": True, "model": "falso/m"}},
+            {"kind": "config_state"},
+            _message("s", _cell_line(puesto)),
+            {"kind": "config_state"},
+        ],
+    )
+    assert results[1] == {"snapshot": True, "model": "falso/m"}, (
+        f"h-01 config: {results[1]}"
+    )
+    assert results[3] == {"snapshot": False, "model": "falso/m"}, (
+        f"h-01 config: {results[3]}"
+    )
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["sin_cabecera", "en_mitad", "sin_clave"],
+    ids=["sin_cabecera", "en_mitad", "sin_clave"],
+)
+def test_480h_h02_mensaje_normal_no_las_toca(tmp_path: Path, caso: str) -> None:
+    """Before: prepare snapshot configuration for a non-lens message variant.
+    During: send the variant and inspect the resulting configuration.
+    After: verify normal messages preserve the complete configuration.
+    """
+    session = _session_tree(tmp_path)
+    config = {} if caso == "sin_clave" else {"snapshot": True, "model": "falso/m"}
+    text = {
+        "sin_cabecera": "mensaje normal",
+        "en_mitad": "prefijo " + _cell_line(),
+        "sin_clave": "mensaje normal",
+    }[caso]
+    results = _run(
+        tmp_path,
+        session,
+        [
+            {"kind": "config", "config": config},
+            _message("s", text),
+            {"kind": "config_state"},
+        ],
+    )
+    assert results[2] == config, f"h-02 config: {results[2]}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["sin_config", "congelado"],
+    ids=["sin_config", "congelado"],
+)
+def test_480h_h03_sin_apagar_sigue_limitada(tmp_path: Path, caso: str) -> None:
+    """Before: prepare a lens session with absent or frozen live configuration.
+    During: send a lens header and attempt bash, then inspect frozen state when relevant.
+    After: verify the lens remains limited and the message never escapes its hook.
+    """
+    session = _session_tree(tmp_path)
+    steps = []
+    if caso == "congelado":
+        steps.append({"kind": "config", "config": {"snapshot": True}, "freeze": True})
+    steps.extend(
+        [
+            _message("s", _cell_line("lentes_p34")),
+            _tool("s", "bash", args={}),
+        ]
+    )
+    if caso == "congelado":
+        steps.append({"kind": "config_state"})
+    results = _run(tmp_path, session, steps)
+    offset = 1 if caso == "congelado" else 0
+    assert (
+        isinstance(results[offset + 1], str)
+        and "lente de solo lectura" in results[offset + 1]
+    ), f"h-03 limitada: {results[offset + 1]}"
+    assert results[offset] is None, f"h-03 mensaje: {results[offset]}"
+    if caso == "congelado":
+        assert results[offset + 2] == {"snapshot": True}, (
+            f"h-03 congelada: {results[offset + 2]}"
+        )

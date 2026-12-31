@@ -281,6 +281,7 @@ OWNED_PREFIXES = (
     "fila-sin-archivar-",
     "carpetas-",
     "entrega-sin-integrar-",
+    "opencode-mensaje-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
 
@@ -311,6 +312,10 @@ DETECTOR_NAMES += ("asiento-generalizado-ciego",)
 DETECTOR_NAMES += ("fila-sin-archivar",)
 DETECTOR_NAMES += ("carpetas",)
 DETECTOR_NAMES += ("entrega-sin-integrar",)
+DETECTOR_NAMES += ("opencode-mensaje",)
+OPENCODE_MESSAGE_WINDOW_MS = 24 * 60 * 60 * 1000
+OPENCODE_MESSAGE_MAX_BYTES = 20_000_000
+OPENCODE_MESSAGE_TIMEOUT_S = 30
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
@@ -2490,6 +2495,63 @@ def check_carpetas(out):
     found = module.avisos(common, now)
     out["carpetas_ciego"] = False
     return found
+
+
+# Fijado al cargar: las pruebas sustituyen ``time`` por un reloj con solo ``time()``.
+_monotonic = time.monotonic
+
+
+def check_opencode_message(out, clock=_monotonic):
+    """Avisa de un mensaje gigante reciente en la base de opencode.
+
+    Before: ``CFG.nan_sources["opencode"]`` es la base o ``None``.
+    During: consulta en solo lectura, con tope de tiempo, el tamano de los mensajes recientes.
+    After: un aviso por sesion, o ``opencode-mensaje-no-medido`` y la marca de ceguera.
+    """
+    path = getattr(CFG, "nan_sources", {}).get("opencode")
+    if not path:
+        out["opencode_mensaje_ciego"] = "sin configurar"
+        return []
+    connection = None
+    try:
+        if sqlite3.sqlite_version_info < (3, 43):
+            raise ValueError(f"SQLite {sqlite3.sqlite_version} sin octet_length")
+        if not Path(path).is_file():
+            raise ValueError("base ausente")
+        connection = sqlite3.connect(
+            f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=5
+        )
+        limit = clock() + OPENCODE_MESSAGE_TIMEOUT_S
+        connection.set_progress_handler(lambda: int(clock() > limit), 1000)
+        rows = connection.execute(
+            "select session_id, max(octet_length(data)) from message "
+            "where time_updated > ? and octet_length(data) > ? group by session_id order by 2 desc",
+            (
+                int(time.time() * 1000) - OPENCODE_MESSAGE_WINDOW_MS,
+                OPENCODE_MESSAGE_MAX_BYTES,
+            ),
+        ).fetchall()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        out["opencode_mensaje_ciego"] = str(exc)[:120]
+        return [
+            (
+                "opencode-mensaje-no-medido",
+                "AVISO",
+                f"No se mide el tamano de los mensajes de opencode: {str(exc)[:120]}",
+            )
+        ]
+    finally:
+        if connection is not None:
+            connection.close()
+    return [
+        (
+            f"opencode-mensaje-{session}",
+            "AVISO",
+            f"La sesion {session} de opencode tiene un mensaje de {size / 1e6:.0f} MB: "
+            "se reescribe entero en cada paso. Parala, y saca del arbol las copias que haya",
+        )
+        for session, size in rows
+    ]
 
 
 def _disk_log_path(ops):
@@ -6612,6 +6674,7 @@ def _detect(out, st, only=None):
         "git": lambda: check_git(out, st),
         "disco": lambda: check_disk(out),
         "carpetas": lambda: check_carpetas(out),
+        "opencode-mensaje": lambda: check_opencode_message(out),
         "indexador": lambda: check_indexer(out),
         "hook": lambda: check_hook(out),
         "hueco-puestos": lambda: check_hueco_puestos(out, st),
@@ -6723,6 +6786,7 @@ def _reconcile(ca, out, found, a):
         "fila-sin-archivar-": out.get("fila_sin_archivar_ciego"),
         "carpetas-": out.get("carpetas_ciego"),
         "entrega-sin-integrar-": out.get("entrega_sin_integrar_ciego"),
+        "opencode-mensaje-": out.get("opencode_mensaje_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True

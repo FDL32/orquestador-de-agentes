@@ -9,6 +9,7 @@ lleva comms_alert.py y notify_user.ps1 al lado). Nada avisa de verdad: ``notify`
 import ast
 import builtins
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import locale
@@ -3175,9 +3176,10 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "fila-sin-archivar",
         "carpetas",
         "entrega-sin-integrar",
+        "opencode-mensaje",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 22
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 23
 
 
 def test_480l_la_caja_comun_no_mira_las_carpetas_reales(box):
@@ -4793,6 +4795,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "fila-sin-archivar",
         "carpetas",
         "entrega-sin-integrar",
+        "opencode-mensaje",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -4830,7 +4833,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 22
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 23
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -5261,7 +5264,8 @@ def test_nan_mutation_escalacion_sin_cero_tras_dos_lecturas(box, monkeypatch, tm
     _nan_source(kilo, [])
     _enable_nan_sources(box, monkeypatch, missing, kilo)
     first = box.tick()
-    assert first.rc == 0
+    assert first.rc == 1
+    assert first.keys == ["opencode-mensaje-no-medido"]
     assert '"nan_status": "UNKNOWN"' in first.out
     assert "gasto-unknown" not in first.keys
     box.ca.mark_seen("gasto-tope", "URGENTE", "stall")
@@ -15362,6 +15366,221 @@ def test_161p_box_no_usa_la_variable_del_registro(tmp_path, monkeypatch) -> None
 
     assert not external.exists()
     assert _disk_path_161p(box).exists()
+
+
+# ------------------------------------------------------------------ WOT-2026-480h: mensajes gigantes de opencode
+_MESSAGE_SCHEMA_480H = """
+CREATE TABLE message (
+    id text PRIMARY KEY,
+    session_id text NOT NULL,
+    time_created integer NOT NULL,
+    time_updated integer NOT NULL,
+    data text NOT NULL,
+    CONSTRAINT fk_message_session_id_session_id_fk
+        FOREIGN KEY (session_id) REFERENCES session (id) ON DELETE CASCADE
+)
+"""
+
+
+def _write_message_db_480h(path, box, rows, schema=None):
+    """Before: ``rows`` describe mensajes sinteticos y ``path`` es una ruta nueva.
+    During: crea el esquema real de ``message`` e inserta datos ASCII de tamano exacto.
+    After: cierra la base SQLite y deja cada mensaje con su antiguedad en milisegundos.
+    """
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(schema or _MESSAGE_SCHEMA_480H)
+        for index, (session, age, size) in enumerate(rows):
+            data = "SECRETO480H" + "x" * (size - len("SECRETO480H"))
+            updated = int((box.clock.now - age * 3600) * 1000)
+            if "time_updated integer" in (schema or _MESSAGE_SCHEMA_480H):
+                connection.execute(
+                    "INSERT INTO message "
+                    "(id, session_id, time_created, time_updated, data) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        f"message-480h-{index}",
+                        session,
+                        updated,
+                        updated,
+                        data,
+                    ),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO message (id, session_id, time_created, data) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        f"message-480h-{index}",
+                        session,
+                        updated,
+                        data,
+                    ),
+                )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _enable_opencode_db_480h(box, monkeypatch, opencode, kilo):
+    """Before: ``box`` tiene las fuentes NaN de juguete sin configurar.
+    During: prepara el kilo y fija ``NAN_OPENCODE_DB`` a la base indicada.
+    After: el tick puede resolver la base de opencode solo mediante su configuracion.
+    """
+    _nan_source(kilo, [])
+    _enable_nan_sources(box, monkeypatch, opencode, kilo)
+
+
+def test_480h_h05_un_aviso_por_sesion_sin_contenido(box, monkeypatch, tmp_path):
+    """Before: la base tiene mensajes recientes grandes en tres sesiones.
+    During: ejecuta un tick completo con el detector de opencode habilitado.
+    After: avisa una vez por sesion sobre el umbral y nunca expone el contenido.
+    """
+    database = tmp_path / "opencode-480h.db"
+    _write_message_db_480h(
+        database,
+        box,
+        [
+            ("ses_a", 1, 25_000_000),
+            ("ses_a", 2, 20_000_001),
+            ("ses_b", 1, 29_000_000),
+            ("ses_c", 1, 20_000_000),
+        ],
+    )
+    _enable_opencode_db_480h(box, monkeypatch, database, tmp_path / "kilo.json")
+
+    result = box.tick()
+    assert result.keys == [
+        "opencode-mensaje-ses_b",
+        "opencode-mensaje-ses_a",
+    ], f"h-05 avisos: {result.keys}"
+    lines = result.out.splitlines()
+    assert any("ses_b" in line and "29 MB" in line for line in lines), (
+        f"h-05 tamano: {lines}"
+    )
+    assert any("ses_a" in line and "25 MB" in line for line in lines), (
+        f"h-05 tamano: {lines}"
+    )
+    ledger = (box.ops / "comms_ledger.jsonl").read_text(encoding="utf-8")
+    assert "SECRETO480H" not in result.out and "SECRETO480H" not in ledger, (
+        "h-05 contenido: no se expone el contenido de los mensajes"
+    )
+
+
+def test_480h_h06_viejo_no_avisa(box, monkeypatch, tmp_path):
+    """Before: la base tiene un mensaje grande de hace 25 horas.
+    During: ejecuta un tick completo usando la ventana de 24 horas.
+    After: no crea aviso y el rc permanece limpio.
+    """
+    database = tmp_path / "opencode-480h.db"
+    _write_message_db_480h(database, box, [("ses_vieja", 25, 20_000_001)])
+    _enable_opencode_db_480h(box, monkeypatch, database, tmp_path / "kilo.json")
+
+    result = box.tick()
+    assert result.keys == [], f"h-06 viejo: {result.keys}"
+    assert result.rc == 0, f"h-06 rc: {result.rc}"
+
+
+def test_480h_h06_abierto_se_cierra(box, monkeypatch, tmp_path):
+    """Before: hay un mensaje reciente sin aviso previo.
+    During: el primer tick abre el aviso y el segundo avanza 25 horas.
+    After: el aviso se abre y despues se resuelve al desaparecer la causa.
+    """
+    database = tmp_path / "opencode-480h.db"
+    _write_message_db_480h(database, box, [("ses_abierta", 1, 20_000_001)])
+    _enable_opencode_db_480h(box, monkeypatch, database, tmp_path / "kilo.json")
+
+    first = box.tick()
+    assert "event:opencode-mensaje-ses_abierta" in box.ca_state(), (
+        f"h-06 abre: {box.ca_state()}"
+    )
+    assert first.keys == ["opencode-mensaje-ses_abierta"], f"h-06 abre: {first.keys}"
+    box.clock.now += 25 * 60 * 60
+    box.quota_touch(0)
+    box.tick()
+    assert "event:opencode-mensaje-ses_abierta" not in box.ca_state(), (
+        f"h-06 cierra: {box.ca_state()}"
+    )
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["ausente", "no_sqlite", "sin_time_updated", "cortada", "sin_configurar"],
+    ids=["ausente", "no_sqlite", "sin_time_updated", "cortada", "sin_configurar"],
+)
+def test_480h_h07_ciego_lo_dice_y_no_cierra(box, monkeypatch, tmp_path, caso):
+    """Before: hay un aviso abierto y una variante de base medible o ciega.
+    During: ejecuta un tick entero para que mida y reconcilie por la ruta real.
+    After: los cuatro fallos dicen no-medido y ningun caso ciego cierra el aviso.
+    """
+    database = tmp_path / f"opencode-{caso}.db"
+    schema = _MESSAGE_SCHEMA_480H
+    if caso == "ausente":
+        opencode = database
+    elif caso == "no_sqlite":
+        database.write_bytes(b"not sqlite")
+        opencode = database
+    elif caso == "sin_time_updated":
+        schema = _MESSAGE_SCHEMA_480H.replace(
+            "    time_updated integer NOT NULL,\n", ""
+        )
+        _write_message_db_480h(database, box, [("ses_sin_fecha", 1, 10)], schema)
+        opencode = database
+    elif caso == "cortada":
+        _write_message_db_480h(
+            database,
+            box,
+            [(f"ses_cortada_{index}", 1, 10) for index in range(3000)],
+        )
+        opencode = database
+
+        real = box.m.check_opencode_message
+
+        def check_480h(out):
+            clock = iter(range(0, 100_000, 100))
+            return real(out, clock=lambda: next(clock))
+
+        monkeypatch.setattr(box.m, "check_opencode_message", check_480h)
+    else:
+        opencode = ""
+    _enable_opencode_db_480h(box, monkeypatch, opencode, tmp_path / "kilo.json")
+    box.ca.mark_seen("opencode-mensaje-ses_previa", "AVISO", "stall")
+
+    result = box.tick()
+    expected = [] if caso == "sin_configurar" else ["opencode-mensaje-no-medido"]
+    assert result.keys == expected, f"h-07 avisos: {result.keys}"
+    assert "event:opencode-mensaje-ses_previa" in box.ca_state(), (
+        f"h-07 abierto: {box.ca_state()}"
+    )
+    if caso != "sin_configurar":
+        motivo = {
+            "ausente": "base ausente",
+            "no_sqlite": "not a database",
+            "sin_time_updated": "time_updated",
+            "cortada": "interrupted",
+        }[caso]
+        assert any(
+            line.startswith("AVISO opencode-mensaje-no-medido ") and motivo in line
+            for line in result.out.splitlines()
+        ), f"h-07 motivo: {result.out.splitlines()}"
+    if caso == "ausente":
+        assert not database.exists(), f"h-07 creada: {database}"
+
+
+def test_480h_h08_solo_lee(box, monkeypatch, tmp_path):
+    """Before: la base SQLite nueva contiene un mensaje grande reciente.
+    During: ejecuta un tick completo y calcula el hash antes y despues.
+    After: mide el mensaje y el detector no cambia ningun byte de la base.
+    """
+    database = tmp_path / "opencode-480h.db"
+    _write_message_db_480h(database, box, [("ses_lee", 1, 20_000_001)])
+    _enable_opencode_db_480h(box, monkeypatch, database, tmp_path / "kilo.json")
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+
+    result = box.tick()
+    assert result.keys == ["opencode-mensaje-ses_lee"], f"h-08 midio: {result.keys}"
+    after = hashlib.sha256(database.read_bytes()).hexdigest()
+    assert after == before, f"h-08 sha256: {before} != {after}"
 
 
 def _599a_tf_session(

@@ -183,6 +183,14 @@ export const LensReadonly = async ({ directory }) => {
   const marked = new Set();
   const ownedBySession = new Map();
 
+  let liveConfig = null;
+
+  // Before: opencode passes its live config. During: keep the reference, change nothing.
+  // After: chatMessage can turn snapshots off when a lens arrives.
+  const config = async (value) => {
+    liveConfig = value;
+  };
+
   const chatMessage = async (input, output) => {
     const sessionID = input?.sessionID;
     if (typeof sessionID !== "string" || !Array.isArray(output?.parts)) {
@@ -193,6 +201,11 @@ export const LensReadonly = async ({ directory }) => {
         marked.add(sessionID);
         if (!ownedBySession.has(sessionID)) {
           ownedBySession.set(sessionID, new Set());
+        }
+        try {
+          liveConfig.snapshot = false;
+        } catch {
+          // The lens still runs read-only; only the saving is lost.
         }
         return;
       }
@@ -236,5 +249,5 @@ export const LensReadonly = async ({ directory }) => {
     }
   };
 
-  return { "chat.message": chatMessage, "tool.execute.before": toolExecuteBefore };
+  return { config, "chat.message": chatMessage, "tool.execute.before": toolExecuteBefore };
 };
