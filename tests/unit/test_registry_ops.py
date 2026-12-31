@@ -11980,3 +11980,407 @@ def test_586d_a_broken_link_stops_the_transfer(tmp_path, capsys) -> None:
     assert registry.read_bytes() == before
     assert not ledger.exists()
     assert not (motor / ".git" / "agent-runtime" / "relevo.lock").exists()
+
+
+from tests.unit.test_check_asiento_relevo import (  # noqa: E402
+    _CHECK_ASIENTO_RELEVO_MODULE as _CHECK_227E_MODULE,
+    _add_session as _add_227e_session,
+    _iso as _iso_227e,
+    _patch_judge as _patch_227e_judge,
+    monta_vuelo,
+)
+
+
+def _alta_227e_args(
+    world, *, code, role="implantacion", status="ACTIVA", apply=False, ticket=True
+):
+    """Construye una alta minima para las pruebas de WOT-2026-227e."""
+    args = [
+        "alta",
+        "--registry",
+        str(world["flight"] / "session_registry.json"),
+        "--ledger",
+        str(world["flight"] / "registry_changes.jsonl"),
+        "--roster",
+        str(world["flight"] / "flight_roster.json"),
+        "--code",
+        code,
+        "--role",
+        role,
+        "--slot",
+        f"{role}-slot",
+        "--thread-id",
+        f"thread-{code}",
+        "--started",
+        _iso_227e(world["now"] - 3600),
+        "--status",
+        status,
+        "--by",
+        "test-227e",
+        "--reason",
+        "test-227e",
+        "--lentes-previstas",
+        json.dumps(["opencode|nan/a", "opencode|nan/b"]),
+    ]
+    if role == "implantacion":
+        args.extend(
+            [
+                "--ticket",
+                ticket if isinstance(ticket, str) else "WOT-2026-227e",
+                "--celda",
+                '{"builder":"codex"}',
+            ]
+        )
+    elif role == "triaje":
+        args.extend(
+            [
+                "--celda-de",
+                "tr",
+                "--orden-message-id",
+                "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
+                "--motivo",
+                "alta 227e",
+            ]
+        )
+    if apply:
+        args.append("--apply")
+    return args
+
+
+def _neutralize_227e_validators(monkeypatch):
+    """Aisla el gate de relevo del resto de contratos de alta ya probados."""
+    checker = _REGISTRY_OPS_MODULE._load_cell_checker()
+    monkeypatch.setattr(checker, "check_alta_cuenta", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE,
+        "_validate_cell_requirements",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE, "_validate_lentes_previstas", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE, "_validate_recibo_preflight", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE, "_hashed_cell", lambda *args, **kwargs: ({}, {})
+    )
+
+
+def _run_227e_alta(
+    world,
+    monkeypatch,
+    *,
+    code,
+    role="implantacion",
+    status="ACTIVA",
+    apply=False,
+    ticket=True,
+):
+    """Ejecuta una alta 227e con los validadores no relacionados doblados."""
+    monkeypatch.setenv("T3_STATE_DB", str(world["db"]))
+    monkeypatch.delenv("FLIGHT_OPS_DIR", raising=False)
+    _neutralize_227e_validators(monkeypatch)
+    return _REGISTRY_OPS_MODULE.main(
+        _alta_227e_args(
+            world, code=code, role=role, status=status, apply=apply, ticket=ticket
+        )
+    )
+
+
+@pytest.mark.parametrize("mode", ["im-simula", "im-aplica", "tr-simula", "tr-aplica"])
+def test_227e_a09_el_alta_nueva_se_rechaza(tmp_path, monkeypatch, mode, capsys):
+    """Una alta IM/TR nueva se rechaza si CO-9 sigue atrasada."""
+    world = monta_vuelo(tmp_path)
+    is_tr = mode.startswith("tr")
+    apply = mode.endswith("aplica")
+    ledger = world["flight"] / "registry_changes.jsonl"
+    ledger.write_text('{"old":true}\n', encoding="utf-8")
+    before_registry = (world["flight"] / "session_registry.json").read_bytes()
+    before_ledger = ledger.read_bytes()
+    rc = _run_227e_alta(
+        world,
+        monkeypatch,
+        code="TR-1" if is_tr else "IM-1",
+        role="triaje" if is_tr else "implantacion",
+        apply=apply,
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "CO-9" in captured.err
+    assert captured.out == ""
+    assert (world["flight"] / "session_registry.json").read_bytes() == before_registry
+    assert ledger.read_bytes() == before_ledger
+
+
+@pytest.mark.parametrize("role", ["orquestadora", "supervisora"])
+def test_227e_a10_el_alta_de_una_co_pasa(tmp_path, monkeypatch, role):
+    """Las altas de coordinacion no pasan por el gate IM/TR."""
+    world = monta_vuelo(tmp_path)
+    rc = _run_227e_alta(
+        world, monkeypatch, code="CO-13", role=role, apply=True, ticket=False
+    )
+    assert rc == 0
+    data = json.loads(
+        (world["flight"] / "session_registry.json").read_text(encoding="utf-8")
+    )
+    assert any(item.get("code") == "CO-13" for item in data["sessions"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "k2_activa_sin_ticket",
+        "k3_relevada",
+        "k2_pausada",
+        "k2_parada",
+        "k2_fallida",
+        "tr_k2",
+        "k2_asentada",
+        "k2_otro_ticket",
+        "k2_sin_predecesora",
+        "k1",
+    ],
+    ids=[
+        "k2_activa_sin_ticket",
+        "k3_relevada",
+        "k2_pausada",
+        "k2_parada",
+        "k2_fallida",
+        "tr_k2",
+        "k2_asentada",
+        "k2_otro_ticket",
+        "k2_sin_predecesora",
+        "k1",
+    ],
+)
+def test_227e_a11_el_alta_que_releva_pasa(tmp_path, monkeypatch, case):  # noqa: C901
+    """La generacion siguiente pasa solo con una predecesora relevable."""
+    world = monta_vuelo(tmp_path)
+    ledger_path = world["flight"] / "registry_changes.jsonl"
+    ledger_path.write_text('{"old":true}\n', encoding="utf-8")
+    if case == "k2_activa_sin_ticket":
+        previous, code, role, status, ticket = (
+            "IM-2-1",
+            "IM-2-2",
+            "implantacion",
+            "ACTIVA",
+            "WOT-2026-227e",
+        )
+    elif case == "k3_relevada":
+        previous, code, role, status, ticket = (
+            "IM-2-2",
+            "IM-2-3",
+            "implantacion",
+            "RELEVADA",
+            "WOT-2026-227e",
+        )
+    elif case in {"k2_pausada", "k2_parada", "k2_fallida"}:
+        previous, code, role, status, ticket = (
+            "IM-2-1",
+            "IM-2-2",
+            "implantacion",
+            case[3:].upper(),
+            "WOT-2026-227e",
+        )
+    elif case == "tr_k2":
+        previous, code, role, status, ticket = (
+            "TR-2-1",
+            "TR-2-2",
+            "triaje",
+            "ACTIVA",
+            True,
+        )
+    elif case == "k2_asentada":
+        previous, code, role, status, ticket = (
+            "IM-2-1",
+            "IM-2-2",
+            "implantacion",
+            "ASENTADA",
+            "WOT-2026-227e",
+        )
+    elif case == "k2_otro_ticket":
+        previous, code, role, status, ticket = (
+            "IM-2-1",
+            "IM-2-2",
+            "implantacion",
+            "PARADA",
+            "WOT-2026-227e",
+        )
+    elif case == "k2_sin_predecesora":
+        previous, code, role, status, ticket = (
+            None,
+            "IM-9-2",
+            "implantacion",
+            "ACTIVA",
+            "WOT-2026-227e",
+        )
+    else:
+        previous, code, role, status, ticket = (
+            None,
+            "IM-1-1",
+            "implantacion",
+            "ACTIVA",
+            "WOT-2026-227e",
+        )
+    if previous is not None:
+        previous_row = {
+            "code": previous,
+            "role": role,
+            "threadId": f"{previous}-thread",
+            "status": status,
+        }
+        if role == "implantacion":
+            previous_row["ticket"] = "WOT-2026-227e"
+        _add_227e_session(world, previous_row)
+    if case == "k2_otro_ticket":
+        data = json.loads(
+            (world["flight"] / "session_registry.json").read_text(encoding="utf-8")
+        )
+        data["sessions"][-1]["ticket"] = "WOT-2026-other"
+        (world["flight"] / "session_registry.json").write_text(
+            json.dumps(data) + "\n", encoding="utf-8"
+        )
+    if case == "k2_activa_sin_ticket":
+        data = json.loads(
+            (world["flight"] / "session_registry.json").read_text(encoding="utf-8")
+        )
+        data["sessions"][-1].pop("ticket", None)
+        (world["flight"] / "session_registry.json").write_text(
+            json.dumps(data) + "\n", encoding="utf-8"
+        )
+    before_registry = (world["flight"] / "session_registry.json").read_bytes()
+    before_ledger = (world["flight"] / "registry_changes.jsonl").read_bytes()
+    rc = _run_227e_alta(
+        world, monkeypatch, code=code, role=role, ticket=ticket, apply=True
+    )
+    passes = case in {
+        "k2_activa_sin_ticket",
+        "k3_relevada",
+        "k2_pausada",
+        "k2_parada",
+        "k2_fallida",
+        "tr_k2",
+    }
+    assert rc == (0 if passes else 2)
+    after_registry = (world["flight"] / "session_registry.json").read_bytes()
+    after_ledger = (world["flight"] / "registry_changes.jsonl").read_bytes()
+    if passes:
+        assert after_registry != before_registry
+        data = json.loads(after_registry.decode("utf-8"))
+        assert any(item.get("code") == code for item in data["sessions"])
+    else:
+        assert after_registry == before_registry
+        assert after_ledger == before_ledger
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "almacen-simula",
+        "almacen-aplica",
+        "sin_marca-simula",
+        "sin_marca-aplica",
+        "error-simula",
+        "error-aplica",
+    ],
+)
+def test_227e_a12_sin_medir_se_avisa_y_se_sigue(tmp_path, monkeypatch, case, capsys):
+    """Una medicion ciega avisa una sola vez y deja pasar el alta."""
+    world = monta_vuelo(tmp_path)
+    apply = case.endswith("aplica")
+    if case.startswith("almacen"):
+        world["db"].write_bytes(b"not sqlite")
+    elif case.startswith("sin_marca"):
+        path = world["flight"] / "session_registry.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["sessions"][0].pop("activo_ts")
+        data["sessions"][0].pop("post_relevo_plazo")
+        path.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        monkeypatch.setattr(
+            _REGISTRY_OPS_MODULE,
+            "_load_asiento_relevo",
+            lambda: (_ for _ in ()).throw(RuntimeError("doble")),
+        )
+    rc = _run_227e_alta(world, monkeypatch, code="IM-1", apply=apply)
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err.count("NO MEDIDAS") == 1
+    if apply:
+        data = json.loads(
+            (world["flight"] / "session_registry.json").read_text(encoding="utf-8")
+        )
+        assert any(item.get("code") == "IM-1" for item in data["sessions"])
+
+
+def test_227e_a12_limpio_no_avisa(tmp_path, monkeypatch, capsys):
+    """Una CO-9 ya asentada no produce aviso de medicion."""
+    world = monta_vuelo(tmp_path, co9_asentada=True)
+    rc = _run_227e_alta(world, monkeypatch, code="IM-1")
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "NO MEDIDAS" not in captured.err
+
+
+def test_227e_a19_se_repite_dentro_del_cerrojo(tmp_path, monkeypatch, capsys):
+    """La medicion se repite bajo lock si aparece una fila nueva."""
+    world = monta_vuelo(tmp_path, co9_asentada=True)
+    connection = sqlite3.connect(world["db"])
+    from tests.unit.test_check_asiento_relevo import _thread_row as _thread_row_227e
+
+    _thread_row_227e(connection, "htr")
+    connection.commit()
+    connection.close()
+    ledger = world["flight"] / "registry_changes.jsonl"
+    ledger.write_text('{"old":true}\n', encoding="utf-8")
+    before_ledger = ledger.read_bytes()
+    checker = _REGISTRY_OPS_MODULE._load_cell_checker()
+    monkeypatch.setattr(checker, "check_alta_cuenta", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE,
+        "_validate_cell_requirements",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE, "_validate_lentes_previstas", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE, "_validate_recibo_preflight", lambda *args, **kwargs: None
+    )
+    _CHECK_227E_MODULE._HERMANOS.clear()
+    _patch_227e_judge(monkeypatch)
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE, "_load_asiento_relevo", lambda: _CHECK_227E_MODULE
+    )
+    real_gate = _REGISTRY_OPS_MODULE._check_roster_gate
+    injected = {"done": False}
+
+    def gate(path):
+        real_gate(path)
+        if not injected["done"]:
+            injected["done"] = True
+            data = json.loads(
+                path.with_name("session_registry.json").read_text(encoding="utf-8")
+            )
+            data["sessions"].append(
+                {
+                    "code": "TR-2",
+                    "role": "triaje",
+                    "threadId": "htr",
+                    "status": "PARADA",
+                    "started": _iso_227e(world["now"] - 7200),
+                }
+            )
+            path.with_name("session_registry.json").write_text(
+                json.dumps(data) + "\n", encoding="utf-8"
+            )
+            injected["bytes"] = path.with_name("session_registry.json").read_bytes()
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_check_roster_gate", gate)
+    rc = _run_227e_alta(world, monkeypatch, code="IM-1", apply=True)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "TR-2" in captured.err
+    assert (world["flight"] / "session_registry.json").read_bytes() == injected["bytes"]
+    assert ledger.read_bytes() == before_ledger

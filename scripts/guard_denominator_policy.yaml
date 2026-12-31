@@ -425,6 +425,10 @@ guards:
     skip_explicito: 'no'
     nota: 'hook pre-push: lee session registry/estado, decide por tipo de sesion;
       sin conjunto de ficheros'
+  scripts/flight/check_asiento_relevo.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: universo = cadena del roster y sesiones IM/TR del registro de --flight-dir; fuente ilegible => rc 2 NO_MEDIDO, nunca SKIP
   scripts/flight/check_pipeline_close_receipt.py:
     clase: external_targets
     skip_explicito: 'no'

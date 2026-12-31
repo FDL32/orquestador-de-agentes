@@ -437,6 +437,10 @@ EXPECTED_WIRED_REAL = {
     "review_level",
     # WOT-2026-215b: hook Stop declarado en extra_guards y cableado en settings.json.
     "native_stop_hook",
+    # WOT-2026-227e: lo carga registry_ops.py (`_load_asiento_relevo`) en el alta de
+    # una IM o un TR. registry_ops esta en la frontera, asi que no se declara en
+    # guard_wiring_policy.yaml.
+    "check_asiento_relevo",
 }
 
 

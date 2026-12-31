@@ -124,6 +124,7 @@ NON_CANONICAL_CLOSURE_PREFIXES = (
 _CELL_CHECKER = None
 _ASSIGNMENT_RESOLVER = None
 _PREFLIGHT_BRIEF = None
+_ASIENTO_RELEVO = None
 LOCK_ATTEMPTS = 20
 LOCK_DELAY_S = 0.05
 REPLACE_ATTEMPTS = 10
@@ -253,6 +254,27 @@ def _load_preflight_brief():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     _PREFLIGHT_BRIEF = module
+    return module
+
+
+def _load_asiento_relevo():
+    """Carga el medidor de sesiones relevadas solo cuando una alta lo exige.
+
+    Before: ``check_asiento_relevo.py`` vive junto a este modulo.
+    During: importa por ruta y conserva una instancia cacheada.
+    After: devuelve el modulo medidor o eleva ``RuntimeError``.
+    """
+    global _ASIENTO_RELEVO
+    if _ASIENTO_RELEVO is not None:
+        return _ASIENTO_RELEVO
+    path = Path(__file__).resolve().with_name("check_asiento_relevo.py")
+    spec = importlib.util.spec_from_file_location("check_asiento_relevo", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"no se pudo cargar {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    _ASIENTO_RELEVO = module
     return module
 
 
@@ -2245,8 +2267,81 @@ def _hashed_cell(
     return cell, receipt
 
 
+_ESTADOS_RELEVABLES = ("ACTIVA", "PARADA", "PAUSADA", "RELEVADA", "FALLIDA")
+
+
+def _alta_que_releva(data, item):
+    """Decide si una alta IM/TR releva una generacion anterior.
+
+    Before: ``data`` es el registro actual y ``item`` la nueva fila candidata.
+    During: busca la predecesora inmediata, valida rol, ticket y estado
+        relevable, y permite cualquier generacion desde la segunda.
+    After: devuelve ``True`` solo cuando la exencion de relevo es aplicable.
+    """
+    code = item.get("code")
+    match = re.match(r"^(IM|TR)-(\d+)-(\d+)$", code or "")
+    if match is None:
+        return False
+    prefijo, numero, generacion_texto = match.groups()
+    generacion = int(generacion_texto)
+    if generacion < 2:
+        return False
+    predecessor = f"{prefijo}-{numero}-{generacion - 1}"
+    previous = next(
+        (
+            row
+            for row in data.get("sessions", [])
+            if isinstance(row, dict) and row.get("code") == predecessor
+        ),
+        None,
+    )
+    if previous is None or previous.get("role") != item.get("role"):
+        return False
+    old_ticket = previous.get("ticket")
+    new_ticket = item.get("ticket")
+    if old_ticket is not None and new_ticket is not None:
+        if not isinstance(old_ticket, str) or not isinstance(new_ticket, str):
+            return False
+        if old_ticket.casefold() != new_ticket.casefold():
+            return False
+    state_match = re.match(r"[A-Za-z_]+", str(previous.get("status", "")))
+    state = state_match.group(0).upper() if state_match else ""
+    return state in _ESTADOS_RELEVABLES
+
+
+def _exige_asiento(path, data, item, avisos):
+    """Before: alta validada y registro disponible.
+    During: mide sesiones sin asentar y conserva el flujo ante ceguera.
+    After: rechaza solo una atrasada y avisa una sola vez por alta si no mide.
+    """
+    if item["role"] not in ("implantacion", "triaje"):
+        return
+    if _alta_que_releva(data, item):
+        return
+    rechazo = causa = None
+    try:
+        guion = _load_asiento_relevo()
+        resultado = guion.revisa(
+            path.parent,
+            motor_root=Path(__file__).resolve().parents[2],
+            registro=data,
+        )
+        rechazo, causa = resultado.rechazo, resultado.causa
+    except Exception as exc:
+        causa = f"{type(exc).__name__}: {exc}"
+    if rechazo is not None:
+        raise RegistryError(rechazo, RC_INVALID)
+    if causa is not None and not avisos:
+        avisos.append(" ".join(causa.split()))
+        print(
+            "registry_ops: sesiones sin asentar NO MEDIDAS, el alta sigue: "
+            + avisos[0],
+            file=sys.stderr,
+        )
+
+
 def _handle_alta(args):
-    """Valida o aplica una alta.
+    """Valida o aplica una alta, incluyendo el gate de asentamiento.
 
     Before: argparse ha validado los argumentos obligatorios.
     During: genera el plan sin escribir o ejecuta la mutacion bajo lock. En
@@ -2268,12 +2363,15 @@ def _handle_alta(args):
             RC_INVALID,
         )
     path = Path(args.registry)
-    item = _session_for_alta(args, _read_registry(path))
+    registro = _read_registry(path)
+    item = _session_for_alta(args, registro)
     _load_cell_checker().check_alta_cuenta(
         item,
         getattr(args, "agents_json", None),
         output=lambda message: print(message, file=sys.stderr),
     )
+    avisos = []
+    _exige_asiento(path, registro, item, avisos)
     if getattr(args, "quota_gate_rc", None) == 3 and args.role in (
         "implantacion",
         "triaje",
@@ -2298,7 +2396,9 @@ def _handle_alta(args):
         return RC_OK
 
     def mutate(data):
-        data["sessions"].append(_session_for_alta(args, data))
+        nueva = _session_for_alta(args, data)
+        _exige_asiento(path, data, nueva, avisos)
+        data["sessions"].append(nueva)
 
     _apply_change(
         path,
