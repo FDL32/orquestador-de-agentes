@@ -31,7 +31,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -1280,21 +1279,21 @@ def test_check_ficha_git_worktree_timeout_is_bounded_and_fail_closed(
     ficha = tmp_path / "FICHA_WOT-2026-232o.md"
     ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
     original_run = cba.subprocess.run
+    llamadas = []
 
     def blocked_worktree_list(args, **kwargs):
         if args[:4] == ["git", "-C", str(tmp_path), "worktree"]:
-            assert kwargs["timeout"] == cba.GIT_COMMAND_TIMEOUT_SECONDS
-            time.sleep(0.01)
+            llamadas.append(kwargs.get("timeout"))
             raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
         return original_run(args, **kwargs)
 
     monkeypatch.setattr(cba.subprocess, "run", blocked_worktree_list)
-    started = time.monotonic()
     rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
-    elapsed = time.monotonic() - started
 
     assert rc == 2
-    assert elapsed < 1
+    assert llamadas == [cba.GIT_COMMAND_TIMEOUT_SECONDS], (
+        f"e-08 git: llamadas={llamadas!r}"
+    )
     output = capsys.readouterr().out
     assert "MEDICION_FALLIDA" in output
     assert "timeout" in output.casefold()

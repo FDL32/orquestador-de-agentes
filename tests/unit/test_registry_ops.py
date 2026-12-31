@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._espera import TOPE_COLGADO_S, hasta
 from tests.unit.test_resolver_asignacion import panel_con_sonnet_200b
 
 
@@ -1522,14 +1523,13 @@ def test_dod_c_two_real_registry_ops_writers_keep_both_updates(tmp_path):
             text=True,
             env=slow_env,
         )
-        deadline = time.monotonic() + 5
-        while not witness.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        if not witness.exists():
+        try:
+            hasta(witness.exists, vivo=slow_process)
+        except AssertionError:
             slow_process.terminate()
             slow_result = slow_process.communicate()
             pytest.fail(
-                f"slow writer did not create witness within 5 seconds: {slow_result}"
+                f"slow writer did not create witness within {TOPE_COLGADO_S:g}s: {slow_result}"
             )
         normal_process = subprocess.Popen(
             [
@@ -1554,20 +1554,24 @@ def test_dod_c_two_real_registry_ops_writers_keep_both_updates(tmp_path):
             },
         )
         try:
-            slow_result = slow_process.communicate(timeout=30)
-            normal_result = normal_process.communicate(timeout=30)
+            slow_result = slow_process.communicate(timeout=TOPE_COLGADO_S)
+            normal_result = normal_process.communicate(timeout=TOPE_COLGADO_S)
         except subprocess.TimeoutExpired as exc:
             slow_process.terminate()
             normal_process.terminate()
             slow_process.communicate()
             normal_process.communicate()
-            pytest.fail(f"escritores concurrentes excedieron 30s: {exc}")
+            pytest.fail(
+                f"escritores concurrentes excedieron {TOPE_COLGADO_S:g}s: {exc}"
+            )
         assert slow_process.returncode == 0, slow_result
         assert normal_process.returncode == 0, normal_result
         assert attempted.exists()
         assert acquired.exists()
         final = json.loads(registry.read_text(encoding="utf-8"))
-        assert {item["status"] for item in final["sessions"]} == {"SETTLED"}
+        assert {item["status"] for item in final["sessions"]} == {"SETTLED"}, (
+            f"e-06 dod_c: {final['sessions']!r}"
+        )
         rows = [
             json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()
         ]

@@ -49,6 +49,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._espera import TOPE_COLGADO_S, hasta, vence_tras
+
 
 _MOTOR_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = _MOTOR_ROOT / "scripts"
@@ -173,6 +175,17 @@ def _read_pids(pidfile: Path, *, wait_s: float = 10.0) -> list[int]:
                 return [int(p) for p in parts]
         time.sleep(0.05)
     return []
+
+
+def _pids_written(pidfile: Path) -> bool:
+    """Before: el hijo puede estar arrancando y su pidfile estar incompleto.
+    During: lee sin esperar hasta encontrar exactamente dos PID.
+    After: devuelve si ambos PID ya se pueden leer.
+    """
+    try:
+        return len(pidfile.read_text().split()) == 2
+    except OSError:
+        return False
 
 
 def _patch_sleeper_child(monkeypatch, tmp_path: Path, *, write_row: bool) -> Path:
@@ -338,8 +351,19 @@ def test_watchdog_does_not_duplicate_a_row_the_child_already_wrote(
     pidfile = _patch_sleeper_child(monkeypatch, tmp_path, write_row=True)
     pids: list[int] = []
     try:
+        topes = vence_tras(
+            monkeypatch,
+            ed,
+            lambda: (
+                _pids_written(pidfile)
+                and (tmp_path / ed.SCORECARD_REL).exists()
+                and (tmp_path / ed.SCORECARD_REL).read_text().endswith("\n")
+            ),
+        )
         rc = ed.main(_argv(tmp_path, "--watchdog-s", "3"))
         pids = _read_pids(pidfile)
+        assert topes == [3.0], f"e-03 no_duplica: topes={topes!r}"
+        assert len(pids) == 2, "e-01 no_duplica: sin los pid"
         assert rc == ed.EXIT_WATCHDOG_TIMEOUT
         rows = _rows(tmp_path)
         assert [r["failure_mode"] for r in rows] == ["fila-del-hijo"], rows
@@ -379,8 +403,11 @@ def test_watchdog_ignores_a_child_row_of_another_backend_key(tmp_path, monkeypat
 
     monkeypatch.setattr(ed, "_watchdog_child_argv", _with_foreign_row)
     try:
+        topes = vence_tras(monkeypatch, ed, lambda: _pids_written(pidfile))
         rc = ed.main(_argv(tmp_path, "--watchdog-s", "3"))
         pids = _read_pids(pidfile)
+        assert topes == [3.0], f"e-03 otra_clave: topes={topes!r}"
+        assert len(pids) == 2, "e-01 otra_clave: sin los pid"
         assert rc == ed.EXIT_WATCHDOG_TIMEOUT
         keys = [r["backend_key"] for r in _rows(tmp_path)]
         assert keys.count("BKA") == 1 and "OTRA" in keys, keys
@@ -464,10 +491,10 @@ def test_child_that_finishes_in_time_passes_through_rc_and_streams(
     )
     monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
 
-    rc = ed.main(_argv(tmp_path, "--watchdog-s", "30"))
+    rc = ed.main(_argv(tmp_path, "--watchdog-s", "300"))
 
     captured = capfd.readouterr()
-    assert rc == child_rc
+    assert rc == child_rc, f"e-01 a_tiempo: rc={rc}"
     assert "SALIDA-HIJO env=1" in captured.out
     assert "ERROR-HIJO" in captured.err
     assert _rows(tmp_path) == [], "el supervisor no escribe fila si el hijo termino"
@@ -566,16 +593,12 @@ def test_probe_detached_grandchild_survives_taskkill_tree(tmp_path):
     root = subprocess.Popen([sys.executable, str(script), str(pidfile)])
     orphan_pid = None
     try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not (
-            pidfile.exists() and pidfile.read_text().strip()
-        ):
-            time.sleep(0.05)
+        hasta(lambda: pidfile.exists() and pidfile.read_text().strip(), vivo=root)
         orphan_pid = int(pidfile.read_text().strip())
         assert _alive(orphan_pid), "control positivo: el nieto esta vivo antes del kill"
 
         ed._kill_process_tree(root.pid)
-        root.wait(timeout=10)
+        root.wait(timeout=TOPE_COLGADO_S)
 
         assert not _alive(root.pid), "la raiz debe morir"
         assert _alive(orphan_pid), (
@@ -651,8 +674,11 @@ def test_unconfirmed_kill_is_not_reported_as_killed(
     monkeypatch.setattr(ed, "WATCHDOG_KILL_CONFIRM_S", 0.5)
     pids: list[int] = []
     try:
+        topes = vence_tras(monkeypatch, ed, lambda: _pids_written(pidfile))
         rc = ed.main(_argv(tmp_path, "--watchdog-s", "2"))
         pids = _read_pids(pidfile)
+        assert topes == [2.0], f"e-03 sin_confirmar: topes={topes!r}"
+        assert len(pids) == 2, "e-01 sin_confirmar: sin los pid"
         assert rc == ed.EXIT_WATCHDOG_TIMEOUT
         assert pids and _alive(pids[0]), "premisa: el hijo REAL sigue vivo"
 
@@ -696,8 +722,11 @@ def test_dedupe_fails_open_to_recording_when_the_scorecard_is_unreadable(
     monkeypatch.setattr(ed, "_count_round_rows", lambda *_a, **_k: next(counts))
     pids: list[int] = []
     try:
+        topes = vence_tras(monkeypatch, ed, lambda: _pids_written(pidfile))
         assert ed.main(_argv(tmp_path, "--watchdog-s", "2")) == ed.EXIT_WATCHDOG_TIMEOUT
         pids = _read_pids(pidfile)
+        assert topes == [2.0], f"e-03 abierto: topes={topes!r}"
+        assert len(pids) == 2, "e-01 abierto: sin los pid"
         rows = _rows(tmp_path)
         assert len(rows) == 1 and rows[0]["failure_mode"].startswith("timeout:")
     finally:
@@ -715,8 +744,11 @@ def test_dedupe_still_skips_when_both_counts_are_readable_and_grew(
     monkeypatch.setattr(ed, "_count_round_rows", lambda *_a, **_k: next(counts))
     pids: list[int] = []
     try:
+        topes = vence_tras(monkeypatch, ed, lambda: _pids_written(pidfile))
         assert ed.main(_argv(tmp_path, "--watchdog-s", "2")) == ed.EXIT_WATCHDOG_TIMEOUT
         pids = _read_pids(pidfile)
+        assert topes == [2.0], f"e-03 crecio: topes={topes!r}"
+        assert len(pids) == 2, "e-01 crecio: sin los pid"
         assert _rows(tmp_path) == []
     finally:
         _cleanup(pids)
@@ -785,8 +817,11 @@ def test_stale_row_of_the_same_key_does_not_suppress_the_timeout_row(
     )
     pids: list[int] = []
     try:
+        topes = vence_tras(monkeypatch, ed, lambda: _pids_written(pidfile))
         assert ed.main(_argv(tmp_path, "--watchdog-s", "2")) == ed.EXIT_WATCHDOG_TIMEOUT
         pids = _read_pids(pidfile)
+        assert topes == [2.0], f"e-03 antigua: topes={topes!r}"
+        assert len(pids) == 2, "e-01 antigua: sin los pid"
         modes = [r["failure_mode"] for r in _rows(tmp_path)]
         assert len(modes) == 2 and modes[0] == "fila-antigua", modes
         assert modes[1].startswith("timeout:"), modes

@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests._espera import TOPE_COLGADO_S
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -127,7 +128,7 @@ def _pid_alive(pid: int) -> bool:
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=TOPE_COLGADO_S,
         )
         return result.returncode == 0 and str(pid) in result.stdout
     try:
@@ -445,7 +446,7 @@ class TestProcessIsolationMutationVerify:
             _wait_for(grandchild_pid_file.exists, timeout=300)
             _kill_process_tree(proc.pid)
             try:
-                proc.wait(timeout=10)
+                proc.wait(timeout=TOPE_COLGADO_S)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
@@ -471,9 +472,11 @@ class TestProcessIsolationMutationVerify:
         # at the deadline and fails; a poll that races the kill no longer does.
         if grandchild_pid_file.exists():
             recorded = int(grandchild_pid_file.read_text(encoding="ascii").strip())
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and _pid_alive(recorded):
-                time.sleep(0.25)
+            _wait_for(
+                lambda: not _pid_alive(recorded),
+                timeout=TOPE_COLGADO_S,
+                interval=0.25,
+            )
             assert not _pid_alive(recorded), (
                 f"orphan sleep process {recorded} survived teardown"
             )

@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from bus.event_bus import EventBus
 
+from tests._espera import TOPE_COLGADO_S, hasta
+
 
 class TestAntiDuplicateEmit:
     """Test anti-duplicate protection in EventBus.emit()."""
@@ -401,22 +403,28 @@ class TestArchiveTicketEvents:
                     stderr=subprocess.PIPE,
                     text=True,
                 )
-                deadline = time.monotonic() + 5
-                while not started_path.exists() and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                hasta(
+                    lambda: (
+                        started_path.exists()
+                        and started_path.read_text(encoding="ascii").strip()
+                    ),
+                    vivo=child,
+                )
                 time.sleep(1.0)
             release_time = time.time()
 
-            stdout, stderr = child.communicate(timeout=5)
+            stdout, stderr = child.communicate(timeout=TOPE_COLGADO_S)
         finally:
             if child is not None and child.poll() is None:
                 child.terminate()
-                child.wait(timeout=5)
+                child.wait(timeout=TOPE_COLGADO_S)
 
         started_time = float(started_path.read_text(encoding="ascii"))
         finished_time = float(finished_path.read_text(encoding="ascii"))
         assert started_time < release_time
-        assert finished_time + 0.01 >= release_time
+        assert finished_time + 0.01 >= release_time, (
+            "e-06 excluye: el hijo escribio con el candado puesto"
+        )
         assert child.returncode == 0, stderr
         assert stdout.strip() == "2"
 
@@ -434,12 +442,13 @@ class TestArchiveTicketEvents:
         )
         replace_started = threading.Event()
         release_replace = threading.Event()
+        emit_started = threading.Event()
         emit_finished = threading.Event()
         original_replace = os.replace
 
         def blocking_replace(source: str, destination: str) -> None:
             replace_started.set()
-            assert release_replace.wait(timeout=2)
+            assert release_replace.wait(timeout=TOPE_COLGADO_S)
             original_replace(source, destination)
 
         monkeypatch.setattr(os, "replace", blocking_replace)
@@ -448,9 +457,10 @@ class TestArchiveTicketEvents:
             target=bus.archive_ticket_events, args=("WP-001",)
         )
         archive_thread.start()
-        assert replace_started.wait(timeout=2)
+        assert replace_started.wait(timeout=TOPE_COLGADO_S)
 
         def emit_during_archive() -> None:
+            emit_started.set()
             bus.emit(
                 event_type="EVENT_NEW",
                 ticket_id="WP-001",
@@ -461,11 +471,14 @@ class TestArchiveTicketEvents:
 
         emit_thread = threading.Thread(target=emit_during_archive)
         emit_thread.start()
-        assert not emit_finished.wait(timeout=0.2)
+        assert emit_started.wait(timeout=TOPE_COLGADO_S)
+        assert not emit_finished.wait(timeout=0.2), (
+            "e-06 archivo: se escribio durante el reemplazo"
+        )
 
         release_replace.set()
-        archive_thread.join(timeout=2)
-        emit_thread.join(timeout=2)
+        archive_thread.join(timeout=TOPE_COLGADO_S)
+        emit_thread.join(timeout=TOPE_COLGADO_S)
         assert not archive_thread.is_alive()
         assert not emit_thread.is_alive()
         assert [

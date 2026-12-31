@@ -25,6 +25,8 @@ from scripts.validate_contract_formation import (
     validate_ticket_contracts,
 )
 
+from tests._espera import TOPE_COLGADO_S
+
 
 FIXTURES = (
     Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "contract_formation"
@@ -1086,7 +1088,7 @@ def _real_archive_shas():
             ["git", "-C", str(motor), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=TOPE_COLGADO_S,
         )
     except FileNotFoundError:
         pytest.skip("git is not available")
@@ -1099,7 +1101,7 @@ def _real_archive_shas():
             ["git", "-C", str(motor), "log", "-1", "--format=%H", "--", str(relative)],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=TOPE_COLGADO_S,
         )
         if output.returncode == 0 and output.stdout.strip():
             result[archive_file.name] = output.stdout.strip()[:12]

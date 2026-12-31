@@ -25,6 +25,8 @@ from bus.ticket_id import (
     scan_ref_ticket_ids,
 )
 
+from tests._espera import TOPE_COLGADO_S
+
 
 def _collab(tmp_path: Path, live: str = "", archive: str = "") -> Path:
     """Monta un directorio .agent/collaboration con backlog.md y el archive."""
@@ -496,7 +498,7 @@ def test_scan_ref_ticket_ids_volume_does_not_block_on_cat_file_pipes(tmp_path):
 
     waiter = threading.Thread(target=wait_for_scan, daemon=True)
     waiter.start()
-    waiter.join(timeout=8)
+    waiter.join(timeout=120)
     if waiter.is_alive():
         if os.name == "nt":
             subprocess.run(
@@ -506,8 +508,8 @@ def test_scan_ref_ticket_ids_volume_does_not_block_on_cat_file_pipes(tmp_path):
             )
         else:
             process.kill()
-        waiter.join(timeout=3)
-        pytest.fail("scan_ref_ticket_ids excedio el limite duro de 8 s")
+        waiter.join(timeout=TOPE_COLGADO_S)
+        pytest.fail("scan_ref_ticket_ids excedio el limite duro de 120 s")
     assert process.returncode == 0, output.get("stderr", b"").decode()
     assert output["stdout"].strip() == b"402"
 

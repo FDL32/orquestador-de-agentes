@@ -14,7 +14,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 from contextlib import suppress
 from pathlib import Path
 from typing import NamedTuple
@@ -22,6 +21,8 @@ from typing import NamedTuple
 import pytest
 from scripts.flight import check_presuite
 from scripts.install_agent_system import write_motor_destination_link
+
+from tests._espera import TOPE_COLGADO_S, vence_tras
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -402,21 +403,28 @@ def test_p29_e01_run_bounded_receives_step_timeout_and_preserves_rc():
     }
 
 
-def test_p29_e02_bounded_timeout_does_not_wait_for_inherited_stdout_handle(tmp_path):
+def test_p29_e02_bounded_timeout_does_not_wait_for_inherited_stdout_handle(
+    tmp_path, monkeypatch
+):
     """Before: a child leaves a finite-lived grandchild holding stdout open.
     During: impose a finite bound on the real bounded executor.
     After: rc 124 returns promptly instead of waiting for the grandchild.
     """
     pid_file = tmp_path / "grandchild.pid"
-    grandchild_code = "import time; time.sleep(30)"
+    acabo = tmp_path / "acabo"
+    grandchild_code = (
+        f"import pathlib, time; time.sleep(120); pathlib.Path({str(acabo)!r}).touch()"
+    )
     child_code = (
         "import pathlib, subprocess, sys, time; "
         f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
         f"pathlib.Path({str(pid_file)!r}).write_text(str(grandchild.pid)); "
-        "time.sleep(30)"
+        "time.sleep(120)"
     )
-    started = time.monotonic()
     try:
+        topes = vence_tras(
+            monkeypatch, check_presuite, lambda: _read_pid(pid_file) is not None
+        )
         result = check_presuite.run_bounded(
             [sys.executable, "-c", child_code],
             cwd=tmp_path,
@@ -424,12 +432,14 @@ def test_p29_e02_bounded_timeout_does_not_wait_for_inherited_stdout_handle(tmp_p
             encoding="utf-8",
             errors="replace",
         )
-        elapsed = time.monotonic() - started
-
+        assert topes == [3], f"e-04 bounded: topes={topes!r}"
         assert result.returncode == 124
         assert pid_file.exists()
         assert "TIMEOUT tras 3 s" in result.stderr
-        assert elapsed < 15
+        assert not _pid_is_alive(_read_pid(pid_file)), (
+            "e-03 bounded: el nieto sigue vivo"
+        )
+        assert not acabo.exists(), "e-04 bounded: espero al nieto"
     finally:
         _cleanup_pids(pid_file)
 
@@ -440,26 +450,24 @@ def test_p29_e02_child_exit_does_not_wait_for_inherited_stdout_grandchild(tmp_pa
     After: return promptly with rc 7 even while the grandchild remains alive.
     """
     pid_file = tmp_path / "grandchild.pid"
-    grandchild_code = "import time; time.sleep(30)"
+    grandchild_code = "import time; time.sleep(120)"
     child_code = (
         "import pathlib, subprocess, sys; "
         f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
         f"pathlib.Path({str(pid_file)!r}).write_text(str(grandchild.pid)); "
         "sys.exit(7)"
     )
-    started = time.monotonic()
     try:
         result = check_presuite.run_bounded(
             [sys.executable, "-c", child_code],
             cwd=tmp_path,
-            timeout_s=2,
+            timeout_s=TOPE_COLGADO_S,
             encoding="utf-8",
             errors="replace",
         )
-        elapsed = time.monotonic() - started
         assert result.returncode == 7
         assert not getattr(result, "timed_out", False)
-        assert elapsed < 5
+        assert _pid_is_alive(_read_pid(pid_file)), "e-04 child_exit: espero al nieto"
     finally:
         _cleanup_pids(pid_file)
 
@@ -471,17 +479,24 @@ def test_p29_e03_timeout_reports_unconfirmed_tree_but_returns(tmp_path, monkeypa
     """
     child_pid_file = tmp_path / "child.pid"
     grandchild_pid_file = tmp_path / "grandchild.pid"
-    grandchild_code = "import time; time.sleep(30)"
+    grandchild_code = "import time; time.sleep(120)"
     child_code = (
         "import os, pathlib, subprocess, sys, time; "
         f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
         f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
         f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(grandchild.pid)); "
-        "time.sleep(30)"
+        "time.sleep(120)"
     )
     monkeypatch.setattr(check_presuite, "_kill_process_tree", lambda _process: False)
-    started = time.monotonic()
     try:
+        topes = vence_tras(
+            monkeypatch,
+            check_presuite,
+            lambda: (
+                _read_pid(child_pid_file) is not None
+                and _read_pid(grandchild_pid_file) is not None
+            ),
+        )
         result = check_presuite.run_bounded(
             [sys.executable, "-c", child_code],
             cwd=tmp_path,
@@ -489,29 +504,41 @@ def test_p29_e03_timeout_reports_unconfirmed_tree_but_returns(tmp_path, monkeypa
             encoding="utf-8",
             errors="replace",
         )
-        elapsed = time.monotonic() - started
+        assert topes == [0.05], f"e-03 unconfirmed: topes={topes!r}"
         assert result.returncode == 124
         assert "muerte del arbol no confirmada" in result.stderr
         assert "muerte del hijo no confirmada" in result.stderr
-        assert elapsed < 20
+        vivos = [
+            _pid_is_alive(_read_pid(path))
+            for path in (child_pid_file, grandchild_pid_file)
+        ]
+        assert vivos == [True, True], f"e-03 unconfirmed: vivos={vivos!r}"
     finally:
         _cleanup_pids(child_pid_file, grandchild_pid_file)
 
 
-def test_p29_e03_timeout_kills_grandchild_tree(tmp_path):
+def test_p29_e03_timeout_kills_grandchild_tree(tmp_path, monkeypatch):
     """Before: a timed-out child owns a grandchild with inherited output.
     During: use the real tree termination path and record the grandchild PID.
     After: the grandchild no longer exists after the bounded cut.
     """
     grandchild_pid_file = tmp_path / "grandchild.pid"
-    grandchild_code = "import time; time.sleep(30)"
+    acabo = tmp_path / "acabo"
+    grandchild_code = (
+        f"import pathlib, time; time.sleep(120); pathlib.Path({str(acabo)!r}).touch()"
+    )
     child_code = (
         "import pathlib, subprocess, sys, time; "
         f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
         f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(grandchild.pid)); "
-        "time.sleep(30)"
+        "time.sleep(120)"
     )
     try:
+        topes = vence_tras(
+            monkeypatch,
+            check_presuite,
+            lambda: _read_pid(grandchild_pid_file) is not None,
+        )
         result = check_presuite.run_bounded(
             [sys.executable, "-c", child_code],
             cwd=tmp_path,
@@ -519,20 +546,29 @@ def test_p29_e03_timeout_kills_grandchild_tree(tmp_path):
             encoding="utf-8",
             errors="replace",
         )
+        assert topes == [5], f"e-03 kills_grandchild: topes={topes!r}"
         grandchild_pid = _read_pid(grandchild_pid_file)
         assert result.returncode == 124
-        assert grandchild_pid is not None
-        assert not _pid_is_alive(grandchild_pid)
+        assert grandchild_pid is not None, "e-01 kills_grandchild: sin el pid"
+        assert not _pid_is_alive(grandchild_pid), (
+            "e-03 kills_grandchild: el nieto sigue vivo"
+        )
+        assert not acabo.exists(), "e-04 kills_grandchild: espero al nieto"
     finally:
         _cleanup_pids(grandchild_pid_file)
 
 
-def test_p29_e04_timeout_keeps_partial_or_reports_empty_output(tmp_path):
+def test_p29_e04_timeout_keeps_partial_or_reports_empty_output(tmp_path, monkeypatch):
     """Before: a child can flush useful output before it stalls.
     During: let the bounded executor cut it after the flush.
     After: the partial text and explicit timeout diagnosis are retained.
     """
-    code = "import sys, time; print('partial', flush=True); time.sleep(30)"
+    dicho = tmp_path / "dicho"
+    code = (
+        f"import pathlib, sys, time; print('partial', flush=True); "
+        f"pathlib.Path({str(dicho)!r}).touch(); time.sleep(120)"
+    )
+    topes = vence_tras(monkeypatch, check_presuite, dicho.exists)
     result = check_presuite.run_bounded(
         [sys.executable, "-c", code],
         cwd=tmp_path,
@@ -541,17 +577,23 @@ def test_p29_e04_timeout_keeps_partial_or_reports_empty_output(tmp_path):
         errors="replace",
     )
 
+    assert topes == [5], f"e-05 partial: topes={topes!r}"
     assert result.returncode == 124
-    assert result.stdout == "partial\n"
+    assert result.stdout == "partial\n", f"e-05 partial: {result.stdout!r}"
     assert "salida parcial conservada" in result.stderr
 
 
-def test_p29_e04_timeout_message_starts_on_its_own_line(tmp_path):
+def test_p29_e04_timeout_message_starts_on_its_own_line(tmp_path, monkeypatch):
     """Before: partial stdout may omit its final newline.
     During: cut the child after flushing that unterminated text.
     After: concatenated streams place ``TIMEOUT`` on a new line.
     """
-    code = "import sys, time; sys.stdout.write('partial'); sys.stdout.flush(); time.sleep(30)"
+    dicho = tmp_path / "dicho"
+    code = (
+        f"import pathlib, sys, time; sys.stdout.write('partial'); sys.stdout.flush(); "
+        f"pathlib.Path({str(dicho)!r}).touch(); time.sleep(120)"
+    )
+    topes = vence_tras(monkeypatch, check_presuite, dicho.exists)
     result = check_presuite.run_bounded(
         [sys.executable, "-c", code],
         cwd=tmp_path,
@@ -561,8 +603,9 @@ def test_p29_e04_timeout_message_starts_on_its_own_line(tmp_path):
     )
 
     combined = result.stdout + result.stderr
+    assert topes == [5], f"e-05 own_line: topes={topes!r}"
     assert result.returncode == 124
-    assert "partial\nTIMEOUT" in combined
+    assert "partial\nTIMEOUT" in combined, f"e-05 own_line: {combined!r}"
 
 
 def test_p29_e04_silent_timeout_reports_no_partial_output(tmp_path):

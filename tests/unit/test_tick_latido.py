@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 from scripts.flight import render_latido, tick_latido
 
+from tests._espera import vence_tras
+
 
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = Path(sys.executable).as_posix()
@@ -742,15 +744,59 @@ def test_599b_b04f_redireccion_no_final(tmp_path, monkeypatch, role) -> None:
 def test_599b_b04c_tope_mata_arbol(tmp_path, monkeypatch) -> None:
     """Before: child creates sleeping descendant. During: execute with one second limit. After: timeout is bounded and stdout survives."""
     monkeypatch.setattr(tick_latido, "TOPE_S", 1)
-    code = "import subprocess,sys,time;print('antes',flush=True);subprocess.Popen([sys.executable,'-c','import time;time.sleep(25)']);time.sleep(25)"
-    started = time.monotonic()
-    rc, stdout, _stderr, reason = tick_latido.ejecuta_orden(
-        [sys.executable, "-c", code], os.environ.copy()
+    pid_file = tmp_path / "nieto.pid"
+    acabo = tmp_path / "acabo"
+    grandchild_code = (
+        f"import pathlib,time; time.sleep(120); pathlib.Path({str(acabo)!r}).touch()"
     )
-    assert rc is None
-    assert reason != ""
-    assert b"antes" in stdout
-    assert time.monotonic() - started < 12
+    code = (
+        "import pathlib,subprocess,sys,time;"
+        "print('antes',flush=True);"
+        f"p=subprocess.Popen([sys.executable,'-c',{grandchild_code!r}]);"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid));"
+        "time.sleep(120)"
+    )
+    topes = vence_tras(
+        monkeypatch,
+        tick_latido,
+        lambda: pid_file.exists() and pid_file.read_text().strip().isdigit(),
+    )
+    nieto_pid = None
+    try:
+        rc, stdout, _stderr, reason = tick_latido.ejecuta_orden(
+            [sys.executable, "-c", code], os.environ.copy()
+        )
+        assert rc is None
+        assert reason != ""
+        assert topes == [1], f"e-03 b04c: topes={topes!r}"
+        assert b"antes" in stdout, f"e-05 b04c: {stdout!r}"
+        nieto_pid = int(pid_file.read_text())
+        if os.name == "nt":
+            tasklist = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {nieto_pid}", "/NH", "/FO", "CSV"],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
+            assert f'"{nieto_pid}"' not in tasklist, "e-03 b04c: el nieto sigue vivo"
+            assert not acabo.exists(), "e-03 b04c: espero al nieto"
+    finally:
+        if (
+            nieto_pid is None
+            and pid_file.exists()
+            and pid_file.read_text().strip().isdigit()
+        ):
+            nieto_pid = int(pid_file.read_text())
+        if nieto_pid is not None:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(nieto_pid)],
+                    check=False,
+                    capture_output=True,
+                )
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(nieto_pid, 9)
 
 
 def test_599b_b04d_interprete_inexistente(tmp_path, monkeypatch) -> None:

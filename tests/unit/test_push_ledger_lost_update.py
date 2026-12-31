@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 from scripts.flight import verify_user_authorization as vua
 
+from tests._espera import TOPE_COLGADO_S, hasta
+
 
 _CANDIDATE_CREATED = "2026-01-01T00:00:01.000Z"
 _ANCHOR = "anchor-message"
@@ -116,7 +118,7 @@ def _run_thread_reconciliations(
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=5)
+        thread.join(timeout=TOPE_COLGADO_S)
     assert all(not thread.is_alive() for thread in threads)
     return results, events, errors
 
@@ -163,7 +165,9 @@ def test_m01_distinct_concurrent_reconciliations_are_not_lost(
     tmp_path: Path, monkeypatch
 ):
     """m-01: dos messageId distintos conservan ambos CONSUMIDO."""
-    ledger = vua.PushAuthorityLedger(tmp_path / "ledger.jsonl")
+    ledger = vua.PushAuthorityLedger(
+        tmp_path / "ledger.jsonl", lock_timeout=TOPE_COLGADO_S
+    )
     records = [
         _record("message-a", full_sha="a" * 40),
         _record("message-b", full_sha="c" * 40),
@@ -176,12 +180,16 @@ def test_m01_distinct_concurrent_reconciliations_are_not_lost(
     assert errors == []
     assert results == [True, True]
     states = {row["messageId"]: row["state"] for row in _rows(ledger.path)}
-    assert states == {"message-a": "CONSUMIDO", "message-b": "CONSUMIDO"}
+    assert states == {"message-a": "CONSUMIDO", "message-b": "CONSUMIDO"}, (
+        f"e-06 m01: {states!r}"
+    )
 
 
 def test_m02_barrier_proves_serialized_second_read(tmp_path: Path, monkeypatch):
     """m-02: el gancho no puede desaparecer sin que la prueba falle."""
-    ledger = vua.PushAuthorityLedger(tmp_path / "ledger.jsonl")
+    ledger = vua.PushAuthorityLedger(
+        tmp_path / "ledger.jsonl", lock_timeout=TOPE_COLGADO_S
+    )
     records = [
         _record("message-a", full_sha="a" * 40),
         _record("message-b", full_sha="c" * 40),
@@ -199,7 +207,7 @@ def test_m02_barrier_proves_serialized_second_read(tmp_path: Path, monkeypatch):
         index for index, event in enumerate(events) if event[0] == "replace"
     ]
     assert len(read_positions) == 2
-    assert len(replace_positions) == 2
+    assert len(replace_positions) == 2, f"e-06 m02: {events!r}"
     barrier_calls = [event for event in events if event[0] == "barrier-called"]
     assert len(barrier_calls) == 2
     assert len(barrier_events) >= 1
@@ -209,7 +217,7 @@ def test_m02_barrier_proves_serialized_second_read(tmp_path: Path, monkeypatch):
 def test_m03_processes_share_the_ledger_serialization(tmp_path: Path):
     """m-03: una barrera de fichero comprueba exclusion entre procesos reales."""
     ledger_path = tmp_path / "ledger.jsonl"
-    ledger = vua.PushAuthorityLedger(ledger_path)
+    ledger = vua.PushAuthorityLedger(ledger_path, lock_timeout=TOPE_COLGADO_S)
     records = [
         _record("process-a", full_sha="a" * 40),
         _record("process-b", full_sha="c" * 40),
@@ -237,7 +245,7 @@ def synchronized_read(path, *args, **kwargs):
     value = original_read_bytes(path, *args, **kwargs)
     if path.resolve() == ledger_path:
         (barrier_dir / ("ready-" + index)).write_text("ready", encoding="ascii")
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 300
         while not (barrier_dir / "go").exists() and time.monotonic() < deadline:
             time.sleep(0.005)
         (barrier_dir / ("arrived-" + index)).write_text("arrived", encoding="ascii")
@@ -247,7 +255,7 @@ def synchronized_read(path, *args, **kwargs):
     return value
 
 module.Path.read_bytes = synchronized_read
-ledger = module.PushAuthorityLedger(ledger_path)
+ledger = module.PushAuthorityLedger(ledger_path, lock_timeout=300)
 record = json.loads(record_json)
 if not module.reconcile_push_attempt(ledger, record, record["fullSha"]):
     raise SystemExit("reconcile returned false")
@@ -277,21 +285,11 @@ print("OK", flush=True)
     ]
     outputs = []
     try:
-        deadline = time.monotonic() + 5
-        while len(list(barrier_dir.glob("ready-*"))) < 1:
-            if time.monotonic() >= deadline:
-                diagnostics = []
-                for process in processes:
-                    stdout, stderr = process.communicate(timeout=5)
-                    diagnostics.append((stdout, stderr, process.returncode))
-                raise AssertionError(
-                    f"los procesos no alcanzaron la barrera: {diagnostics}"
-                )
-            time.sleep(0.01)
+        hasta(lambda: bool(list(barrier_dir.glob("ready-*"))), vivo=processes[0])
         (barrier_dir / "go").write_text("go", encoding="ascii")
         outputs = []
         for process in processes:
-            stdout, stderr = process.communicate(timeout=10)
+            stdout, stderr = process.communicate(timeout=TOPE_COLGADO_S)
             outputs.append((stdout, stderr, process.returncode))
     finally:
         for process in processes:
@@ -304,7 +302,9 @@ print("OK", flush=True)
         outputs
     )
     states = {row["messageId"]: row["state"] for row in _rows(ledger_path)}
-    assert states == {"process-a": "CONSUMIDO", "process-b": "CONSUMIDO"}
+    assert states == {"process-a": "CONSUMIDO", "process-b": "CONSUMIDO"}, (
+        f"e-06 m03: {states!r}"
+    )
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["reserve", "legacy"])
@@ -312,7 +312,9 @@ def test_m04_append_during_rewrite_is_retained(
     tmp_path: Path, monkeypatch, legacy: bool
 ):
     """m-04: ambos caminos de append quedan dentro de la misma serializacion."""
-    ledger = vua.PushAuthorityLedger(tmp_path / f"ledger-{legacy}.jsonl")
+    ledger = vua.PushAuthorityLedger(
+        tmp_path / f"ledger-{legacy}.jsonl", lock_timeout=TOPE_COLGADO_S
+    )
     primary = _record("primary", full_sha="a" * 40)
     appended = _record("appended", full_sha="c" * 40)
     if legacy:
@@ -342,7 +344,7 @@ def test_m04_append_during_rewrite_is_retained(
             armed = False
             append_thread = threading.Thread(target=append_worker)
             append_thread.start()
-            assert append_started.wait(timeout=1)
+            assert append_started.wait(timeout=TOPE_COLGADO_S)
             time.sleep(0.05)
         return value
 
@@ -351,13 +353,13 @@ def test_m04_append_during_rewrite_is_retained(
         assert vua.reconcile_push_attempt(ledger, primary, primary["fullSha"])
 
     assert append_thread is not None
-    append_thread.join(timeout=5)
+    append_thread.join(timeout=TOPE_COLGADO_S)
     assert not append_thread.is_alive()
     assert append_errors == []
     appended_rows = [
         row for row in _rows(ledger.path) if row.get("messageId") == "appended"
     ]
-    assert len(appended_rows) == 1
+    assert len(appended_rows) == 1, f"e-06 m04: {appended_rows!r}"
     if legacy:
         assert ledger._lock_path("appended").exists()
     else:
@@ -369,7 +371,9 @@ def test_m05_repeated_reconciliations_have_no_static_temp_collision(
 ):
     """m-05: veinte carreras no pierden filas ni producen ledger-append-failed."""
     for iteration in range(20):
-        ledger = vua.PushAuthorityLedger(tmp_path / f"ledger-{iteration}.jsonl")
+        ledger = vua.PushAuthorityLedger(
+            tmp_path / f"ledger-{iteration}.jsonl", lock_timeout=TOPE_COLGADO_S
+        )
         records = [
             _record(f"a-{iteration}", full_sha="a" * 40),
             _record(f"b-{iteration}", full_sha="c" * 40),
@@ -385,7 +389,7 @@ def test_m05_repeated_reconciliations_have_no_static_temp_collision(
         assert states == {
             f"a-{iteration}": "CONSUMIDO",
             f"b-{iteration}": "CONSUMIDO",
-        }
+        }, f"e-06 m05: {states!r}"
 
 
 @pytest.mark.skipif(
@@ -413,7 +417,7 @@ def test_m06_open_reader_does_not_create_unnamed_ledger_failure(tmp_path: Path):
     thread.start()
     time.sleep(0.05)
     reader.close()
-    thread.join(timeout=5)
+    thread.join(timeout=TOPE_COLGADO_S)
     assert not thread.is_alive()
     if "error" in outcome:
         error = outcome["error"]
@@ -469,7 +473,9 @@ def test_m09_same_record_concurrent_reconciliation_has_one_effective_state(
     tmp_path: Path, monkeypatch
 ):
     """m-09: dos reconciliaciones del mismo intento convergen a CONSUMIDO."""
-    ledger = vua.PushAuthorityLedger(tmp_path / "ledger.jsonl")
+    ledger = vua.PushAuthorityLedger(
+        tmp_path / "ledger.jsonl", lock_timeout=TOPE_COLGADO_S
+    )
     record = _record("same-record", full_sha="a" * 40)
     assert ledger.consume(record)
     with monkeypatch.context() as patch:

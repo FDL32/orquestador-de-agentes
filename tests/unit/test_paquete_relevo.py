@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 from scripts.flight import paquete_relevo as pr
 
+from tests._espera import TOPE_COLGADO_S, hasta
 from tests._repo_templates import RepoTemplates
 
 
@@ -1234,7 +1235,7 @@ def _queue_holder(motor: Path, tmp_path: Path):
         "with CerrojoCola(Path(sys.argv[1])):\n"
         "    Path(sys.argv[2]).write_text('ready')\n"
         "    started = time.monotonic()\n"
-        "    while not Path(sys.argv[3]).exists() and time.monotonic() - started < 30:\n"
+        "    while not Path(sys.argv[3]).exists() and time.monotonic() - started < 300:\n"
         "        time.sleep(0.01)\n"
     )
     process = subprocess.Popen(
@@ -1243,13 +1244,13 @@ def _queue_holder(motor: Path, tmp_path: Path):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    for _ in range(200):
-        if ready.exists():
-            return process, release
-        time.sleep(0.01)
-    process.kill()
-    process.wait(timeout=5)
-    raise AssertionError("el hijo no tomo el cerrojo real de cola")
+    try:
+        hasta(ready.exists, vivo=process)
+    except AssertionError as exc:
+        process.kill()
+        process.wait(timeout=TOPE_COLGADO_S)
+        raise AssertionError("el hijo no tomo el cerrojo real de cola") from exc
+    return process, release
 
 
 def _create_ack_store(
@@ -1849,7 +1850,7 @@ def test_586e_e01_cola_viva_no_frena_la_fase_a(tmp_path: Path, monkeypatch) -> N
         assert visto == (0, 0, 1, True), f"e-01 cola viva: {visto}"
     finally:
         release.write_text("release", encoding="utf-8")
-        child.wait(timeout=5)
+        child.wait(timeout=TOPE_COLGADO_S)
 
 
 @pytest.mark.parametrize(
@@ -2483,7 +2484,7 @@ def test_232v_v18d_fase_b_no_mira_la_cola_viva(tmp_path: Path, monkeypatch) -> N
         )
     finally:
         release.write_text("release", encoding="utf-8")
-        child.wait(timeout=5)
+        child.wait(timeout=TOPE_COLGADO_S)
     assert sleeps == []
 
 

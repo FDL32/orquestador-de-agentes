@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._espera import TOPE_COLGADO_S, hasta
+
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
@@ -199,7 +201,9 @@ class TestListProcessesForcesWideColumns:
 
 
 class TestRealForeignPytestProbe:
-    def test_detects_a_real_orphan_pytest_process(self) -> None:
+    def test_detects_a_real_orphan_pytest_process(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Positive control on the REAL listing path (no mocks).
 
         A grandchild whose command line carries ``-m pytest`` is started by an
@@ -211,7 +215,7 @@ class TestRealForeignPytestProbe:
         spawner = (
             "import subprocess, sys\n"
             "p = subprocess.Popen([sys.executable, '-c', "
-            "'import time; time.sleep(60)', '-m', 'pytest'], "
+            "'import time; time.sleep(900)', '-m', 'pytest'], "
             "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
             "stderr=subprocess.DEVNULL)\n"
             "print(p.pid, flush=True)\n"
@@ -220,21 +224,36 @@ class TestRealForeignPytestProbe:
             [sys.executable, "-c", spawner],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=TOPE_COLGADO_S,
             check=True,
         ).stdout.strip()
         orphan_pid = int(out)
         try:
-            rows = None
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
+            original_run_cmd = rps._run_cmd
+
+            def slow_run_cmd(cmd, timeout=10.0, **kwargs):
+                """Before: the probe may use a short command timeout.
+                During: run the real command with the bounded test timeout.
+                After: return the real command result unchanged.
+                """
+                return original_run_cmd(cmd, timeout=TOPE_COLGADO_S, **kwargs)
+
+            monkeypatch.setattr(rps, "_run_cmd", slow_run_cmd)
+            snapshots = []
+
+            def orphan_is_listed() -> bool:
+                """Before: the orphan process may not be visible yet.
+                During: list processes and retain the current snapshot.
+                After: report whether the orphan PID is present.
+                """
                 rows, errors = rps._list_processes()
                 if rows is None:
                     pytest.skip(f"process listing unavailable here: {errors}")
-                if any(pid == orphan_pid for pid, _, _ in rows):
-                    break
-                time.sleep(0.5)
-            assert rows is not None
+                snapshots.append(rows)
+                return any(pid == orphan_pid for pid, _, _ in rows)
+
+            hasta(orphan_is_listed, tope=TOPE_COLGADO_S)
+            rows = snapshots[-1]
             assert any(pid == orphan_pid for pid, _, _ in rows), "orphan not listed"
             # Same snapshot with and without the orphan: other sessions running
             # on the machine cancel out, so the difference is the orphan alone.
@@ -259,7 +278,7 @@ class TestRealForeignPytestProbe:
                 subprocess.run(
                     ["taskkill", "/F", "/PID", str(orphan_pid)],
                     capture_output=True,
-                    timeout=15,
+                    timeout=TOPE_COLGADO_S,
                     check=False,
                 )
             else:
