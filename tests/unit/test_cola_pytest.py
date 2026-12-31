@@ -214,6 +214,8 @@ class Mundo:
             args.append("--solo-tanda")
         else:
             args.extend(["--modo", changes.pop("modo", "cherry-pick")])
+        if changes.get("tras"):
+            args.extend(["--tras", changes.pop("tras")])
         if changes.pop("bloquea", False):
             args.append("--bloquea-si-roja")
         return cola.main(args, self.entorno())
@@ -2550,15 +2552,10 @@ def test_440h_h11_pointing_warns_about_the_motor(
     After: only that M overlap is warned and stdout remains the entry id.
     """
     world = _440h_world(tmp_path, "h11")
-    _440h_delivery_many(
-        world,
-        "WOT-2026-440h",
-        [
-            ("a.txt", _440h_lines({15: "delivery"})),
-            ("n.txt", "delivery\n"),
-        ],
-    )
-    _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "440h motor")
+    _440h_delivery(world, "WOT-2026-440h", "a.txt", _440h_lines({15: "delivery"}))
+    _440l_amend(world, "WOT-2026-440h", "n.txt")
+    # M already has the same content: a warning, not a rejection (440l).
+    _commit(world.motor, "a.txt", _440h_lines({15: "delivery"}), "440h motor")
     capsys.readouterr()
     rc = world.apunta("WOT-2026-440h")
     captured = capsys.readouterr()
@@ -3004,3 +3001,356 @@ def test_440n_no_process_of_the_queue_receives_a_credential(
         present = {key.upper() for key in call["env_keys"]}
         assert not present & names, call["tipo"]
         assert {"PATH", "TEMP"} <= present, call["tipo"]
+
+
+_ANTES, _DESPUES = "WOT-2026-440a", "WOT-2026-440b"
+
+
+def _440l_amend(
+    world: Mundo, ticket: str, relative: str, content: str = "own\n"
+) -> None:
+    """Before: ticket has one commit. During: add relative to that same commit.
+    After: the delivery is still one commit, with another name.
+    """
+    tree = world.arboles[ticket][0]
+    (tree / relative).parent.mkdir(parents=True, exist_ok=True)
+    (tree / relative).write_text(content, encoding="utf-8")
+    _git(tree, "add", "--", relative)
+    _git(tree, "commit", "-q", "--amend", "--no-edit")
+    world.arboles[ticket] = (tree, _git(tree, "rev-parse", "HEAD"))
+
+
+def _440l_pair(tmp_path: Path, name: str, second: str = "encima") -> Mundo:
+    """Before: tmp_path is isolated. During: point one delivery and prepare another
+    that is made on top of it, or beside it with the same shared file.
+    After: return the world; only the first one is in the queue.
+    """
+    world = _440h_world(tmp_path, name)
+    world.codigos["m1"] = [1]
+    _440h_delivery(world, _ANTES, "a.txt", _440h_lines({2: "first"}))
+    assert world.apunta(_ANTES) == 0, "the first delivery is pointed"
+    if second == "encima":
+        world.base = world.arboles[_ANTES][1]
+    _440h_delivery(world, _DESPUES, "a.txt", _440h_lines({2: "first", 15: "second"}))
+    return world
+
+
+def _440l_reject(world: Mundo, capsys, ticket: str, **changes: Any) -> str:
+    """Before: ticket must not enter. During: point it. After: return its cause and
+    prove that neither an entry nor an event was written.
+    """
+    events = (cola._queue_dir(world.flight) / "eventos.jsonl").read_bytes()
+    entries = cola._entry_paths(world.flight)
+    capsys.readouterr()
+    assert world.apunta(ticket, **changes) == 2, "a proven clash is not pointed"
+    assert cola._entry_paths(world.flight) == entries
+    assert (cola._queue_dir(world.flight) / "eventos.jsonl").read_bytes() == events
+    captured = capsys.readouterr()
+    return captured.out + captured.err
+
+
+def test_440l_a_delivery_beside_another_names_it_and_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: two deliveries leave a.txt different and none is on top of the other.
+    During: point the second. After: it names the first one, the file and the order.
+    """
+    world = _440l_pair(tmp_path, "l1", "al lado")
+    ident = world.entrada(_ANTES)["id"]
+    cause = _440l_reject(world, capsys, _DESPUES)
+    assert ident in cause and "a.txt" in cause and f"--tras {ident}" in cause
+    cause = _440l_reject(world, capsys, _DESPUES, tras=ident)
+    assert "no esta hecha encima" in cause, "declaring it does not make it true"
+
+
+def test_440l_sharing_a_file_with_the_same_content_is_compatible(
+    tmp_path: Path,
+) -> None:
+    """Before: two deliveries make the same change in a.txt and each adds its own file.
+    During: point both. After: neither has to wait for the other.
+    """
+    world = _440h_world(tmp_path, "l8")
+    world.codigos["m1"] = [1]
+    for ticket, own in ((_ANTES, "x.txt"), (_DESPUES, "y.txt")):
+        _440h_delivery(world, ticket, "a.txt", _440h_lines({2: "same"}))
+        _440l_amend(world, ticket, own)
+        assert world.apunta(ticket) == 0, ticket
+    world.corre()
+    assert [_state(world, t) for t in (_ANTES, _DESPUES)] == ["integrada"] * 2
+
+
+def test_440l_on_top_of_another_must_be_declared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the second is made on the first. During: point it bare, then with a
+    name that is not alive. After: both causes say what to write.
+    """
+    world = _440l_pair(tmp_path, "l2")
+    ident = world.entrada(_ANTES)["id"]
+    _440h_delivery(world, "WOT-2026-440d", "b.txt", "another file\n")
+    assert f"declara --tras {ident}" in _440l_reject(world, capsys, "WOT-2026-440d"), (
+        "it carries the first one even without touching its files"
+    )
+    assert f"declara --tras {ident}" in _440l_reject(world, capsys, _DESPUES)
+    cause = _440l_reject(world, capsys, _DESPUES, tras="0099-WOT-2026-440z")
+    assert "no es una entrada viva" in cause
+    alone = _440l_reject(world, capsys, _DESPUES, tras=ident, solo=True)
+    assert "--tras no vale con --solo-tanda" in alone
+
+
+def test_440l_the_declared_one_waits_and_enters_without_changing_a_byte(
+    tmp_path: Path,
+) -> None:
+    """Before: the second is shorter, so the queue would pick it first.
+    During: run the queue. After: the first enters, the second is moved onto M and
+    enters too, with the content it was pointed with and without running any hook.
+    """
+    world = _440l_pair(tmp_path, "l3")
+    tree, pointed = world.arboles[_DESPUES]
+    hook = world.motor / ".git" / "hooks" / "post-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(
+        '#!/bin/sh\ntop=$(git rev-parse --show-toplevel)\ntouch "$top.hook"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    hook.chmod(0o755)
+    assert world.apunta(_DESPUES, tras=world.entrada(_ANTES)["id"], minutos=1) == 0
+    assert world.corre() == 0
+    first, second = world.entrada(_ANTES), world.entrada(_DESPUES)
+    assert (first["estado"], second["estado"]) == ("integrada", "integrada"), second
+    order = [
+        Path(call["argv"][1]).stem for call in world.llamadas if call["tipo"] == "guion"
+    ]
+    assert order == [_ANTES, _DESPUES], "the shorter one waited for its turn"
+    assert second["commit_apuntado"] == pointed != second["commit"]
+    assert _git(tree, "rev-parse", f"{pointed}:a.txt") == _git(
+        world.motor, "rev-parse", "HEAD:a.txt"
+    ), "M has exactly what was tested"
+    assert Path(f"{world.motor}.hook").exists(), "control: the hook does run in M"
+    assert not Path(f"{tree}.hook").exists(), "a hook would leave a .venv in its tree"
+    assert len(_git(world.motor, "log", "--format=%s", "HEAD~2..HEAD").split("\n")) == 2
+
+
+def test_440l_the_declared_one_leaves_when_the_first_fails(tmp_path: Path) -> None:
+    """Before: the gate of the first is red. During: run the queue.
+    After: the second leaves without spending its batch and M has neither.
+    """
+    world = _440l_pair(tmp_path, "l4")
+    head = _git(world.motor, "rev-parse", "HEAD")
+    ident = world.entrada(_ANTES)["id"]
+    assert world.apunta(_DESPUES, tras=ident) == 0
+    world.puertas = [lambda _w, _argv, _env, out: out.write_text("FAIL x\n") and 1]
+    world.corre()
+    second = world.entrada(_DESPUES)
+    assert second["estado"] == "retirada", second
+    assert second["detalle"] == f"iba detras de {ident}: acabo roja_puerta"
+    assert sum(call["tipo"] == "guion" for call in world.llamadas) == 1
+    assert _git(world.motor, "rev-parse", "HEAD") == head
+
+
+def test_440l_it_does_not_move_over_a_file_that_m_changed(tmp_path: Path) -> None:
+    """Before: after the first enters, somebody changes the same file in M.
+    During: the turn of the second comes. After: red, naming the file, and its tree
+    keeps the pointed commit.
+    """
+    world = _440l_pair(tmp_path, "l5")
+    tree, pointed = world.arboles[_DESPUES]
+    ident = world.entrada(_ANTES)["id"]
+    assert world.apunta(_DESPUES, tras=ident, minutos=600) == 0
+    world.corre(hasta="2030-01-01T01:00:00+00:00")
+    assert _state(world, _DESPUES) == "apuntada", "it does not fit yet"
+    _commit(world.motor, "a.txt", _440h_lines({2: "first", 9: "foreign"}), "foreign")
+    world.corre()
+    second = world.entrada(_DESPUES)
+    assert second["estado"] == "roja_puerta" and "a.txt" in second["detalle"], second
+    assert _git(tree, "rev-parse", "HEAD") == pointed
+    assert _git(tree, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("variant", ["fichero", "ya_dentro", "vistas", "ff"])
+def test_440l_what_the_gate_would_reject_today_is_not_pointed(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str], variant: str
+) -> None:
+    """Before: M already moved, or the delivery lacks a view. During: point it with
+    every way of making a checkout closed. After: the cause is the one of the gate.
+    """
+    world = _440h_world(tmp_path, f"l6-{variant}")
+    world.apunta("WOT-2026-440z")
+    ticket, changes = "WOT-2026-440h", {}
+    expected = "M ya cambio estos ficheros: a.txt"
+    _440h_delivery(world, ticket, "a.txt", _440h_lines({15: "delivery"}))
+    if variant == "fichero":
+        _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "motor")
+    elif variant == "ya_dentro":
+        _commit(world.motor, "b.txt", "other\n", "motor")
+        _git(world.motor, "cherry-pick", world.arboles[ticket][1])
+        tree = world.arboles[ticket][0]
+        world.arboles[ticket] = (tree, _commit(tree, "c.txt", "new\n", "second"))
+        expected = "ya esta en M con otro nombre"
+    elif variant == "vistas":
+        _440l_amend(
+            world,
+            ticket,
+            "scripts/flight/check_pilares_views_fresh.py",
+            "import sys\nprint('vistas viejas', sys.argv[1])\nraise SystemExit(1)\n",
+        )
+        assert world.apunta(ticket) == 0, "it touches no document: nobody asks"
+        entry_id = world.entrada(ticket)["id"]
+        order = ["retirar", "--flight-dir", str(world.flight), "--entrada", entry_id]
+        cola.main(order, world.entorno())
+        _440l_amend(world, ticket, "docs/x.md")
+        expected = "vistas viejas --check"
+    else:
+        _commit(world.motor, "b.txt", "other\n", "motor")
+        changes, expected = {"modo": "ff"}, "no permite fast-forward"
+
+    def closed(*_args: Any) -> None:
+        raise AssertionError(
+            "pointing must not make a checkout: a batch may be running"
+        )
+
+    monkeypatch.setattr(it, "_resultant_tree_checkout", closed)
+    assert expected in _440l_reject(world, capsys, ticket, **changes)
+
+
+@pytest.mark.parametrize(
+    "when", ["esperando", "corriendo", "m_cambia_lo_de_la_primera"]
+)
+def test_440l_a_third_one_goes_behind_the_second(tmp_path: Path, when: str) -> None:
+    """Before: the third was made on the commit that the second was pointed with.
+    During: point it while the second waits, or from inside its batch, when the
+    second already has another commit; or M changes a file of the first ones after
+    they entered. After: the three enter in order; only its own files matter.
+    """
+    world = _440l_pair(tmp_path, "l7")
+    third = "WOT-2026-440c"
+    world.base = world.arboles[_DESPUES][1]
+    _440h_delivery(world, third, "b.txt", "third\n")
+    assert world.apunta(_DESPUES, tras=world.entrada(_ANTES)["id"]) == 0
+
+    def batch(w: Mundo, entry: dict[str, Any]) -> int:
+        del w.guiones[_DESPUES]
+        assert w.apunta(third, tras=entry["id"]) == 0, "its old name still counts"
+        return w._script(_DESPUES)
+
+    if when == "corriendo":
+        world.guiones[_DESPUES] = batch
+    else:
+        ident = world.entrada(_DESPUES)["id"]
+        later = 600 if when.startswith("m_") else 1
+        assert world.apunta(third, tras=ident, minutos=later) == 0, "one name is enough"
+    if when.startswith("m_"):
+        world.corre(hasta="2030-01-01T01:00:00+00:00")
+        assert _state(world, third) == "apuntada", "it does not fit yet"
+        text = _440h_lines({2: "first", 9: "foreign", 15: "second"})
+        _commit(world.motor, "a.txt", text, "foreign")
+    world.corre()
+    states = [_state(world, ticket) for ticket in (_ANTES, _DESPUES, third)]
+    assert states == ["integrada"] * 3, world.entrada(third)["detalle"]
+
+
+@pytest.mark.parametrize("variant", ["revertida", "intermedia", "borrada"])
+def test_440l_pointing_answers_like_the_gate(tmp_path: Path, variant: str) -> None:
+    """Before: M reverted the delivery, has its first step, or changed a file that it
+    deletes. During: ask with trees only and with the real preview of the gate.
+    After: both accept it, or both reject it and pointing names the file.
+    """
+    world, ticket = _440h_world(tmp_path, f"l9-{variant}"), "WOT-2026-440h"
+    if variant == "intermedia":
+        steps = [{5: "B", 15: "own"}, {5: "C", 15: "own"}]
+        _440h_delivery_many(
+            world, ticket, [("a.txt", _440h_lines(step)) for step in steps]
+        )
+        _commit(world.motor, "a.txt", _440h_lines({5: "B"}), "motor")
+    else:
+        _440h_delivery(world, ticket, "a.txt", _440h_lines({15: "delivery"}))
+        _commit(world.motor, "b.txt", "other\n", "motor")
+    tree, commit = world.arboles[ticket]
+    if variant == "revertida":
+        _git(world.motor, "cherry-pick", commit)
+        _git(world.motor, "revert", "--no-edit", "HEAD")
+    elif variant == "borrada":
+        _git(tree, "rm", "-q", "a.txt")
+        _git(tree, "commit", "-q", "--amend", "--no-edit")
+        commit = _git(tree, "rev-parse", "HEAD")
+        _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "motor")
+    asked = cola._choque_con_m(world.motor, tree, commit, "cherry-pick", "")
+    gate = cola._rechazo_previsto(world.motor, commit, "cherry-pick")
+    if variant == "borrada":
+        assert str(gate).startswith("FAIL"), gate
+        assert str(asked).startswith("FAIL M ya cambio estos ficheros: a.txt"), asked
+    else:
+        assert (asked, gate) == (None, None)
+
+
+@pytest.mark.parametrize("variant", ["m", "viva", "vistas"])
+def test_440l_what_cannot_be_measured_is_a_warning(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str], variant: str
+) -> None:
+    """Before: Git cannot compare two trees, or the views checker breaks by itself.
+    During: point the delivery. After: it enters, and a warning says what is missing.
+    """
+    ticket = _DESPUES
+    if variant == "viva":
+        world = _440l_pair(tmp_path, "l10", "al lado")
+    else:
+        world = _440h_world(tmp_path, f"l10-{variant}")
+        _440h_delivery(world, ticket, "a.txt", _440h_lines({15: "delivery"}))
+    if variant == "vistas":
+        checker = "scripts/flight/check_pilares_views_fresh.py"
+        _440l_amend(world, ticket, checker, "raise RuntimeError('roto')\n")
+        _440l_amend(world, ticket, "docs/x.md")
+    else:
+
+        def silent(*_args: Any) -> list[str]:
+            raise OSError("git calla")
+
+        monkeypatch.setattr(cola, "_distintos", silent)
+    capsys.readouterr()
+    assert world.apunta(ticket) == 0, "what is not proven does not reject"
+    expected = "vistas sin medir" if variant == "vistas" else "git calla"
+    assert expected in capsys.readouterr().err
+    assert _state(world, ticket) == "apuntada"
+
+
+def test_440l_the_order_is_measured_with_the_lock_free(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: two deliveries leave a.txt different. During: the first one is pointed
+    just after the second measured an empty queue. After: the first did not find the
+    lock taken, and the second measures again and is rejected.
+    """
+    world = _440h_world(tmp_path, "l11")
+    _440h_delivery(world, _ANTES, "a.txt", _440h_lines({2: "first"}))
+    _440h_delivery(world, _DESPUES, "a.txt", _440h_lines({15: "second"}))
+    measure, inner = cola._exige_orden, []
+
+    def meanwhile(*args: Any) -> None:
+        measure(*args)
+        if not inner:
+            inner.append(None)
+            inner[0] = world.apunta(_ANTES)
+
+    monkeypatch.setattr(cola, "_exige_orden", meanwhile)
+    rc = world.apunta(_DESPUES)
+    assert inner == [0], "a running batch waits for that lock only one second"
+    assert rc == 2, "it was measured against an old queue"
+    assert "deja distinto a.txt" in capsys.readouterr().out
+    assert [
+        cola._entry(path)["ticket"] for path in cola._entry_paths(world.flight)
+    ] == [_ANTES]
+
+
+def test_440l_many_files_are_still_compared(tmp_path: Path) -> None:
+    """Before: a delivery touches more files than fit in one command line.
+    During: compare two commits that differ in a.txt and b.txt. After: only the
+    one that belongs to the delivery is named, instead of an unmeasured clash.
+    """
+    world = _440h_world(tmp_path, "l12")
+    _commit(world.motor, "a.txt", _440h_lines({2: "motor"}), "motor")
+    head = _commit(world.motor, "b.txt", "other\n", "motor")
+    paths = {f"{'x' * 90}/{number:05d}.txt" for number in range(30000)}
+    assert cola._distintos(world.motor, world.base, head, paths | {"a.txt"}) == [
+        "a.txt"
+    ]

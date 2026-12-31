@@ -703,6 +703,7 @@ def _parser() -> argparse.ArgumentParser:
     point.add_argument("--pasos")
     point.add_argument("--solo-tanda", action="store_true")
     point.add_argument("--bloquea-si-roja", action="store_true")
+    point.add_argument("--tras", default="", metavar="ENTRADA")
 
     step = subs.add_parser("paso", allow_abbrev=False)
     step.add_argument(
@@ -802,7 +803,11 @@ def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
         raise RechazoError(
             "apuntar", f"{args.autoriza} no es la coordinadora activa del roster"
         )
-    with _data_lock(flight):
+    if solo and args.tras:
+        raise RechazoError("apuntar", "--tras no vale con --solo-tanda")
+    _check_live_duplicate(_entry_paths(flight), args.ticket)
+    avisos = [] if solo else _mira_m(motor, tree, args)
+    with _data_lock(flight) if solo else _cerrojo_en_orden(flight, motor, args):
         paths = _entry_paths(flight)
         _check_live_duplicate(paths, args.ticket)
         sequence = _next_sequence(paths)
@@ -824,6 +829,7 @@ def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
             "pasos_declarados": steps,
             "solo_tanda": solo,
             "bloquea_si_roja": bool(args.bloquea_si_roja),
+            "tras": args.tras,
             "estado": "apuntada",
             "detalle": "",
             "creada": now.isoformat(),
@@ -850,9 +856,9 @@ def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
     print(entry_id)
     if not solo:
         try:
-            avisos = _cruces(flight, motor, entry_id)
+            avisos += _cruces(flight, motor, entry_id)
         except Exception as exc:
-            avisos = [f"AVISO choques sin medir: {exc!r}"]
+            avisos.append(f"AVISO choques sin medir: {exc!r}")
         for aviso in avisos:
             print(_ascii(aviso), file=sys.stderr)
     return 0
@@ -2024,6 +2030,298 @@ def _rutas_entrega(motor: Path, head: str, commit: str) -> tuple[str, set[str]] 
     return base, set(output.splitlines())
 
 
+IN_MOTOR_STATES = {"integrada", "integrada_sin_recibo"}
+
+
+def _mira_m(motor: Path, tree: Path, args: argparse.Namespace) -> list[str]:
+    """Before: args es una entrega con puerta. During: pregunta por su choque con M.
+    After: devuelve los avisos; solo un choque probado lanza RechazoError.
+    """
+    try:
+        choque = _choque_con_m(motor, tree, args.commit, args.modo, args.tras)
+    except (OSError, subprocess.SubprocessError) as exc:
+        choque = f"NO VERIFICABLE choques sin medir: {exc}"
+    if choque is not None and choque.startswith("FAIL"):
+        raise RechazoError("apuntar", choque)
+    return [] if choque is None else [f"AVISO {choque}"]
+
+
+def _choque_con_m(
+    motor: Path, tree: Path, commit: str, modo: str, tras: str
+) -> str | None:
+    """Before: tree es el arbol limpio de la entrega, con commit puesto.
+    During: anticipa lo que la puerta rechazaria hoy sin crear ningun checkout.
+        Con ``tras`` no se juzga contra M, que aun no trae a la anterior.
+    After: devuelve None, FAIL con la salida o NO VERIFICABLE. No es la ultima
+        palabra: ``prever`` lo repite entero cuando a la entrada le toca.
+    """
+    rc, head = _git(motor, "rev-parse", "HEAD")
+    rutas = _rutas_entrega(motor, head, commit) if rc == 0 else None
+    if rutas is None:
+        return "NO VERIFICABLE choques sin medir: git no lista sus ficheros"
+    base, propias = rutas
+    choque = None
+    if not tras and modo == "ff":
+        if base not in (head, commit):
+            choque = "FAIL M avanzo y la entrega no permite fast-forward"
+    elif not tras:
+        choque = _copia_en_seco(motor, head, base, commit, propias)
+    return choque or _vistas_propias(tree, propias)
+
+
+def _copia_en_seco(
+    motor: Path, head: str, base: str, commit: str, propias: set[str]
+) -> str | None:
+    """Before: base es el antepasado comun de head y commit.
+    During: copia los commits uno a uno sobre M, como la puerta, pero solo con
+        arboles de Git (``merge-tree``). Un commit que no cambia nada ya esta en
+        M; uno que M revirtio, no. Un conflicto deja sus marcas en el fichero.
+    After: devuelve None, FAIL si la puerta la rechazaria o NO VERIFICABLE.
+    """
+    rc, picks = _git(
+        motor, "rev-list", "--topo-order", "--reverse", f"{base}..{commit}"
+    )
+    rc_tree, unido = _git(motor, "rev-parse", f"{head}^{{tree}}")
+    if rc != 0 or rc_tree != 0:
+        return "NO VERIFICABLE choques sin medir: git no lista sus commits"
+    for uno in picks.split():
+        rc, output = _git(
+            motor,
+            *("merge-tree", "--write-tree", "--name-only", "--no-messages"),
+            *(f"--merge-base={uno}^", unido, uno),
+        )
+        if rc not in (0, 1) or not output:
+            return "NO VERIFICABLE choques sin medir: git no une los arboles"
+        siguiente = output.splitlines()[0]
+        if rc == 0 and siguiente == unido:
+            return (
+                f"FAIL lleva debajo {uno[:12]}, que ya esta en M con otro "
+                "nombre: recoloca la entrega sobre M y apuntala otra vez"
+            )
+        unido = siguiente
+    distintos = _distintos(motor, unido, commit, propias)
+    if not distintos:
+        return None
+    return (
+        f"FAIL M ya cambio estos ficheros: {', '.join(distintos)}. "
+        "Recoloca la entrega sobre M y apuntala otra vez"
+    )
+
+
+def _vistas_propias(tree: Path, propias: set[str]) -> str | None:
+    """Before: propias son los ficheros de la entrega. During: si toca algun
+    documento, pasa su propio comprobador de vistas: el de M puede ser posterior
+    y rechazar una entrega sana. After: None, FAIL con su primera causa, o NO
+    VERIFICABLE si el comprobador se rompe sin decir ninguna.
+    """
+    program = tree / "scripts" / "flight" / "check_pilares_views_fresh.py"
+    if not program.is_file() or not any(path.endswith(".md") for path in propias):
+        return None
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-B", str(program), "--check", "--project-root", str(tree)],
+        cwd=tree,
+        env=_clean_env({"PYTHONUTF8": "1"}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=PREVER_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if result.returncode == 0:
+        return None
+    causa = _first_door_line(result.stdout)
+    if result.returncode != 1 or not causa:
+        return f"NO VERIFICABLE vistas sin medir: rc={result.returncode}"
+    return f"FAIL vistas de pilares sin regenerar en la entrega: {causa}"
+
+
+def _distintos(motor: Path, uno: str, otro: str, rutas: set[str]) -> list[str]:
+    """Before: uno y otro son arboles o commits. During: los compara enteros y se
+    queda con rutas: como argumentos, muchas no caben en una orden de Windows.
+    After: devuelve las que no acaban con el mismo contenido, u OSError si git calla.
+    """
+    rc, output = _git(motor, "diff", "--no-renames", "--name-only", uno, otro)
+    if rc != 0:
+        raise OSError(f"git no compara {uno} con {otro}")
+    return sorted(rutas & set(output.splitlines()))
+
+
+def _debajo(motor: Path, otra: dict[str, Any], commit: str) -> str:
+    """Before: otra es una entrada. During: busca su commit, tambien el que tenia
+    antes de recolocarla. After: el que commit lleva debajo, o '' si ninguno.
+    """
+    for debajo in (otra["commit"], otra.get("commit_apuntado")):
+        if (
+            debajo
+            and _git(motor, "merge-base", "--is-ancestor", debajo, commit)[0] == 0
+        ):
+            return str(debajo)
+    return ""
+
+
+def _vivas(flight: Path) -> dict[str, dict[str, Any]]:
+    """Before: flight contiene entradas. During: lee las vivas que van a la puerta.
+    After: devuelve, por id, solo lo que decide el orden entre ellas.
+    """
+    return {
+        data["id"]: {
+            key: data.get(key) for key in ("commit", "commit_apuntado", "tras")
+        }
+        for path in _entry_paths(flight)
+        if (data := _entry(path)) is not None
+        and data.get("estado") in LIVE_STATES
+        and not data.get("solo_tanda")
+    }
+
+
+@contextlib.contextmanager
+def _cerrojo_en_orden(flight: Path, motor: Path, args: argparse.Namespace):
+    """Before: args es una entrega con puerta. During: mide el orden SIN el cerrojo
+    de datos, que una tanda en marcha solo espera un segundo; ya con el, comprueba
+    que las vivas son las medidas y, si cambiaron, vuelve a medir.
+    After: entrega el cerrojo tomado, o propaga el rechazo sin escribir nada.
+    """
+    while True:
+        vivas = _vivas(flight)
+        _exige_orden(vivas, motor, args.commit, args.tras)
+        with _data_lock(flight):
+            if _vivas(flight) == vivas:
+                yield
+                return
+
+
+def _cadena(vivas: dict[str, dict[str, Any]], tras: str) -> set[str]:
+    """Before: tras es un id vivo o ''. During: sigue de cada una a la suya.
+    After: devuelve todas las que van delante.
+    """
+    delante: set[str] = set()
+    while tras in vivas and tras not in delante:
+        delante.add(tras)
+        tras = str(vivas[tras].get("tras") or "")
+    return delante
+
+
+def _exige_orden(
+    vivas: dict[str, dict[str, Any]], motor: Path, commit: str, tras: str
+) -> None:
+    """Before: vivas son las entradas vivas con puerta.
+    During: busca las que esta entrega lleva debajo o con las que comparte un
+        fichero que las dos dejan distinto. Compartirlo con el mismo contenido no
+        estorba: la puerta acepta a las dos.
+    After: termina en silencio o lanza el rechazo con lo que hay que hacer.
+    """
+    if tras and tras not in vivas:
+        raise RechazoError("apuntar", f"--tras no es una entrada viva: {tras}")
+    if tras and not _debajo(motor, vivas[tras], commit):
+        raise RechazoError(
+            "apuntar", f"--tras {tras}, pero la entrega no esta hecha encima de ella"
+        )
+    rc, head = _git(motor, "rev-parse", "HEAD")
+    propias = _rutas_entrega(motor, head, commit) if rc == 0 else None
+    if propias is None:
+        return  # _choque_con_m y _cruces ya avisan de lo que no se pudo medir
+    delante = _cadena(vivas, tras)
+    for ident, otra in vivas.items():
+        if ident in delante:
+            continue
+        if _debajo(motor, otra, commit):
+            raise RechazoError(
+                "apuntar", f"esta hecha encima de {ident}: declara --tras {ident}"
+            )
+        suyas = _rutas_entrega(motor, head, otra["commit"])
+        if suyas is None:
+            continue
+        try:
+            choca = _distintos(motor, otra["commit"], commit, propias[1] & suyas[1])
+        except OSError:
+            continue  # sin medir no se rechaza: _cruces avisa del fichero comun
+        if choca:
+            raise RechazoError(
+                "apuntar",
+                f"{ident} deja distinto {', '.join(choca)}: hazla encima de ella y "
+                f"declara --tras {ident}, o espera a que entre y recolocala",
+            )
+
+
+def _recoloca(motor: Path, chosen: dict[str, Any], anterior: str) -> tuple[str, str]:
+    """Before: anterior es el commit que chosen lleva debajo y ya esta en M.
+    During: pasa a M solo lo de chosen, en su propio arbol, sin tocar un byte y
+        sin ganchos: el de post-commit crearia un .venv en el arbol de la entrega.
+    After: devuelve (commit nuevo, ''), o ('', causa) con el arbol como estaba.
+    """
+    tree, viejo = Path(chosen["arbol"]), chosen["commit"]
+    rc, head = _git(motor, "rev-parse", "HEAD")
+    rutas = _rutas_entrega(motor, anterior, viejo) if rc == 0 else None
+    if rutas is None:
+        return "", "git no lista sus ficheros"
+    try:
+        ajenas = _distintos(motor, anterior, head, rutas[1])
+        if ajenas:
+            return "", f"M ya cambio estos ficheros: {', '.join(ajenas)}"
+        rc, output = _git(
+            tree,
+            *("-c", "core.hooksPath=/dev/null", "rebase", "--onto", head, anterior),
+        )
+        if rc != 0:
+            _git(tree, "rebase", "--abort")
+            return "", f"git no la recoloca: {output[-200:]}"
+        rc, nuevo = _git(tree, "rev-parse", "HEAD")
+        if rc != 0 or _distintos(motor, viejo, nuevo, rutas[1]):
+            _git(tree, "reset", "--keep", viejo)
+            return "", "al recolocarla cambio su contenido"
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            _git(tree, "reset", "--keep", viejo)
+        return "", str(exc)
+    return nuevo, ""
+
+
+def _tras_la_anterior(
+    flight: Path, motor: Path, chosen: dict[str, Any], entorno: Entorno
+) -> bool:
+    """Before: chosen es la siguiente y su anterior, si la tiene, ya acabo.
+    During: si la anterior entro, recoloca chosen sobre M y guarda su commit.
+    After: devuelve True si chosen puede seguir; si no, queda cerrada con su causa.
+    """
+    ident = str(chosen.get("tras") or "")
+    if not ident:
+        return True
+    anterior = _load_entry(flight, ident) or {}
+    estado = str(anterior.get("estado") or "ilegible")
+    nuevo, causa = "", f"acabo {estado}"
+    if estado in IN_MOTOR_STATES:
+        # Si la anterior tambien se recoloco, chosen lleva debajo su commit de antes.
+        nuevo, causa = _recoloca(
+            motor, chosen, _debajo(motor, anterior, chosen["commit"])
+        )
+    if not nuevo:
+        detail = f"iba detras de {ident}: {causa}"
+        final = "roja_puerta" if estado in IN_MOTOR_STATES else "retirada"
+        _transition(flight, chosen["id"], {"apuntada"}, final, detail, entorno.ahora())
+        print(f"{chosen['ticket']}: {_ascii(detail)}")
+        return False
+    with _data_lock(flight):
+        path = _queue_dir(flight) / f"{chosen['id']}.json"
+        data = _entry(path)
+        if data is None or data.get("estado") != "apuntada":
+            return False
+        data.update(commit=nuevo, commit_apuntado=chosen["commit"], tras="")
+        _atomic_write(path, data)
+        _event_locked(
+            flight,
+            {
+                "ts": entorno.ahora().isoformat(),
+                "entrada": chosen["id"],
+                "ticket": chosen["ticket"],
+                "recolocada": nuevo,
+                "tras": ident,
+            },
+        )
+    chosen.update(commit=nuevo, tras="")
+    return True
+
+
 def _cruces(flight: Path, motor: Path, entry_id: str) -> list[str]:
     """Before: entry_id identifica una entrada recien guardada.
     During: compara sus rutas con M y con otras entradas vivas sin escribir estado.
@@ -2140,7 +2438,9 @@ def _run_queue(
             return _queue_end(
                 flight, f"nada apuntado; ilegibles={','.join(unreadable) or 'ninguna'}"
             )
-        chosen = _choose(entries, entorno.ahora(), until)
+        vivas = _vivas(flight)
+        libres = [data for data in entries if data.get("tras") not in vivas]
+        chosen = _choose(libres, entorno.ahora(), until)
         if chosen is None:
             return _queue_end(flight, "ninguna entrada cabe antes de la hora limite")
         try:
@@ -2163,6 +2463,8 @@ def _run_queue(
                 problem,
                 entorno.ahora(),
             )
+            continue
+        if not _tras_la_anterior(flight, motor, chosen, entorno):
             continue
         if _descarta(flight, motor, chosen, entorno):
             continue
@@ -2313,6 +2615,7 @@ def _estado(args: argparse.Namespace, entorno: Entorno) -> int:
                         "autoriza",
                         "hilo",
                         "pasos",
+                        "tras",
                     )
                 }
             )

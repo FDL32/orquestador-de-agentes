@@ -88,7 +88,7 @@ La tanda y la puerta no esperan un mensaje: se apuntan en la cola,
 `correr --hasta <hora>`, lanzado con `scripts/flight/launch_suite_detached.py`, corre las
 entradas una tras otra; `estado` dice que corre, que espera y cuantos minutos se han perdido.
 Un relevo no la cancela: la entrante mira `estado` y puede `retirar`. Antes de un ensayo de la
-suite, `pausar`: la cola no ve el ensayo.
+suite, `pausar`: la cola no ve el ensayo. La que va encima de otra viva se apunta con `--tras <entrada>` (440l).
 
 R4. Traer sigue esta cadena real: (1) rebasar con `git rebase <base>`. La orden
 `git rebase --ff-only` NO existe (medido 2026-11-14 y re-medido 2026-11-15, con git 2.53 y
