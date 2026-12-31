@@ -338,3 +338,15 @@ El flag `--emit-recibo` en `backlog_db_compare.py`:
 El schema del recibo es EL MISMO que `check_backlog_admission.py` contrasta:
 mismos campos, mismas constantes, misma version. El generador y el guard
 comparten la fuente (import), no una copia.
+
+## Ensayo de una ORDEN
+
+Antes de entregar una ORDEN, pruebala en un clon del destino. Sus bloques van en un fichero de pasos:
+
+    python scripts/flight/ensayar_orden.py --project-root <destino> --pasos <fichero.sh>
+
+- No se copian guiones de ensayo de otra carpeta: este es el unico.
+- Los pasos corren con `bash -eu` dentro del clon. Usan `"$ENSAYO_DESTINO"`, `"$ENSAYO_MOTOR/scripts/..."`, `"$ENSAYO_PYTHON"` y `"$ENSAYO_CARPETA"` (la del fichero de pasos), nunca la ruta real del destino.
+- Lo que tiene que fallar se comprueba con `if orden; then exit 1; fi`; `! orden` solo cuenta si es la ultima.
+- rc 0, todo bien; rc 1, falla un paso, un control, la config de git o el borrado; rc 2, no se pudo montar y no ha corrido ningun paso.
+- No es una jaula: un paso con la ruta real del destino o del motor escribe alli.
