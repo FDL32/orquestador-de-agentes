@@ -3086,6 +3086,22 @@ def _suite_stopped_lines(result: PipelineResult, context: PhaseContext) -> list[
     return lines
 
 
+def _paused_heartbeats(args: argparse.Namespace) -> list[str]:
+    """Before: a flight closeout has just reached CERRADO.
+    During: load the P43 module of this motor and list the paused heartbeats.
+    After: return warning lines; any failure becomes one line, never an rc.
+    """
+
+    try:
+        path = Path(__file__).with_name("ventana_latidos.py")
+        spec = importlib.util.spec_from_file_location("close_ventana_latidos", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.tras_cierre(Path(args.project_root), args.pipeline_id)
+    except Exception as exc:
+        return [f"NO_MEDIDO latido-en-pausa: {type(exc).__name__}: {exc}"]
+
+
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Before: argv follows the documented close or suite-entry interface.
     During: dispatch detached suite entry before close preflight, or preflight
@@ -3146,6 +3162,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         for line in _suite_running_lines(args.command, result, context):
             print(line, file=sys.stderr)
     elif result.rc == 0:
+        if args.cierre_vuelo:
+            for line in _paused_heartbeats(args):
+                print(line, file=sys.stderr)
         print(f"{args.command.upper()} GREEN {result.state_path}")
     else:
         print(

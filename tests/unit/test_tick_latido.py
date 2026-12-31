@@ -2439,3 +2439,150 @@ def test_195b_p09_tick_supervisora(tmp_path, monkeypatch) -> None:
     assert not llamadas, vio
     assert not (world.flight / "ci_publicado.json").exists(), vio
     assert "ci motor" not in world.output and "CI motor" not in world.output, vio
+
+
+def _etapa_p43(monkeypatch, etapa: str, desde: float = 0.0) -> None:
+    """Before: el modulo de la ventana esta cargado. During: fija su etapa. After: el tick la lee."""
+    modulo = tick_latido._ventana()
+    monkeypatch.setattr(
+        modulo, "mira", lambda *_args: modulo.Ventana(etapa, desde), raising=True
+    )
+
+
+def _pon(world: Mundo, code: str, enabled: int, minutes: int) -> str:
+    """Before: hay un latido de ese puesto. During: cambia su estado. After: devuelve su id."""
+    world.sql(
+        "UPDATE scheduled_tasks SET enabled=?, schedule_json=? WHERE thread_id=?",
+        enabled,
+        json.dumps({"type": "interval", "everyMs": minutes * 60000}),
+        HANDLES[code],
+    )
+    connection = sqlite3.connect(world.db)
+    row = connection.execute(
+        "SELECT task_id FROM scheduled_tasks WHERE thread_id=?", (HANDLES[code],)
+    ).fetchone()
+    connection.close()
+    return row[0]
+
+
+def _ordenes(world: Mundo) -> dict[str, dict]:
+    """Before: ha corrido un tick. During: lee las llamadas de sus avisos. After: por familia."""
+    return {
+        line.split()[1]: json.loads(line.split(" schedule_task ", 1)[1])
+        for line in world.output.splitlines()
+        if " schedule_task " in line
+    }
+
+
+@pytest.mark.parametrize("etapa", ["ensayo", "suite"])
+def test_236d_en_la_ventana_sobra_la_supervisora(tmp_path, monkeypatch, etapa) -> None:
+    """Before: ventana abierta y los dos como siempre. During: tick. After: pausar una, espaciar la otra; hecho, calla."""
+    world = Mundo(tmp_path, monkeypatch)
+    _etapa_p43(monkeypatch, etapa)
+    propia, otra = _pon(world, "CO-901", 1, 15), _pon(world, "CO-900", 1, 30)
+    assert world.tick() == 1
+    assert _ordenes(world) == {
+        "latido-tarea-texto-o-intervalo-distinto": {
+            "scheduledTaskId": propia,
+            "enabled": True,
+            "schedule": {"type": "interval", "everyMs": 1800000},
+        },
+        "latido-tarea-otro-sobra": {"scheduledTaskId": otra, "enabled": False},
+    }
+    assert world.tick("supervisora") == 1
+    assert _ordenes(world)["latido-tarea-sobra"] == {
+        "scheduledTaskId": otra,
+        "enabled": False,
+    }
+
+    _pon(world, "CO-901", 1, 30)
+    _pon(world, "CO-900", 0, 30)
+    world.clear_receipts()
+    assert world.tick() == 0
+    assert world.tick(now=NOW + 5 * 3600) == 0
+    assert world.receipts()[-1]["familias"] == {}
+    assert f"P43 {etapa}" in world.output
+
+
+def test_236d_esperando_el_push_sobran_los_dos(tmp_path, monkeypatch) -> None:
+    """Before: suite acabada, sin publicar. During: tick de la activa. After: pausar tambien el suyo."""
+    world = Mundo(tmp_path, monkeypatch)
+    _etapa_p43(monkeypatch, "espera")
+    propia = _pon(world, "CO-901", 1, 30)
+    _pon(world, "CO-900", 0, 30)
+    assert world.tick() == 1
+    assert _ordenes(world) == {
+        "latido-tarea-sobra": {"scheduledTaskId": propia, "enabled": False}
+    }
+
+
+def test_236d_en_la_ventana_sobra_el_de_otra_sesion(tmp_path, monkeypatch) -> None:
+    """Before: ventana abierta y una IM con latido. During: tick. After: lo nombra; ni otro vuelo ni una tarea que solo lo menciona."""
+    world = Mundo(tmp_path, monkeypatch)
+    _etapa_p43(monkeypatch, "suite")
+    _pon(world, "CO-901", 1, 30)
+    _pon(world, "CO-900", 0, 30)
+    plan = json.dumps({"type": "interval", "everyMs": 600000})
+    textos = {
+        "im": "LATIDO de IM-1 del vuelo-j.",
+        "ajena": "Latido de IM-1 del vuelo-k.",
+        "larga": "Latido de IM-1 del vuelo-j2.",
+        "prefijo": "Latido de IM-1 del otro-vuelo-j.",
+        "mencion": "Mira si acabo la suite del vuelo-j.",
+    }
+    for name, texto in textos.items():
+        world.sql(
+            "INSERT INTO scheduled_tasks VALUES (?,?,?,?,?)",
+            f"task-{name}",
+            f"mcp:{name}",
+            texto,
+            1,
+            plan,
+        )
+    assert world.tick() == 1
+    assert _ordenes(world) == {
+        "latido-tarea-ajena-sobra": {"scheduledTaskId": "task-im", "enabled": False}
+    }
+
+
+@pytest.mark.parametrize("etapa", ["cerrada", "roja"])
+def test_236d_fuera_de_la_ventana_falta_el_que_sigue_en_pausa(
+    tmp_path, monkeypatch, etapa
+) -> None:
+    """Before: ventana cerrada y todo como en ella. During: tick. After: reactivar y volver a 15; hecho, calla."""
+    world = Mundo(tmp_path, monkeypatch)
+    world.tick("supervisora")
+    ahora = NOW + 5 * 3600
+    _etapa_p43(monkeypatch, etapa, ahora - 60)
+    propia, otra = _pon(world, "CO-901", 1, 30), _pon(world, "CO-900", 0, 30)
+    assert world.tick(now=ahora) == 1
+    assert _ordenes(world) == {
+        "latido-tarea-texto-o-intervalo-distinto": {
+            "scheduledTaskId": propia,
+            "enabled": True,
+            "schedule": {"type": "interval", "everyMs": 900000},
+        },
+        "latido-tarea-otro-ninguna": {"scheduledTaskId": otra, "enabled": True},
+    }
+    _pon(world, "CO-901", 1, 15)
+    _pon(world, "CO-900", 1, 30)
+    assert world.tick(now=ahora) == 0
+    assert world.receipts()[-1]["familias"] == {}
+    assert world.tick(now=ahora + 2 * 3600) == 1
+    assert "latido-recibo CO-900" in world.output
+
+
+def test_236d_el_tick_mide_la_ventana_de_verdad(tmp_path, monkeypatch) -> None:
+    """Before: un corte ilegible y luego una base sin ids. During: tick sin dobles. After: lo dice y sigue como fuera."""
+    world = Mundo(tmp_path, monkeypatch)
+    corte = world.flight / "diseno" / "tr1" / "corte" / "corte_sha.txt"
+    corte.parent.mkdir(parents=True)
+    corte.write_text("a medias", encoding="utf-8")
+    assert world.tick() == 1
+    assert "NO_MEDIDO latido-p43 ValueError" in world.output
+    assert world.receipts()[-1]["familias"] == {}
+
+    corte.unlink()
+    world.sql("ALTER TABLE scheduled_tasks DROP COLUMN task_id")
+    assert world.tick() == 1
+    assert "NO_MEDIDO latido-p43 tareas" in world.output

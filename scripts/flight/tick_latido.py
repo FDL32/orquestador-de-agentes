@@ -51,6 +51,7 @@ _WIRING: Any | None = None
 _ROSTER_ROLE_KEY: Any | None = None
 _GUIONES: Any | None = None
 _CI: Any | None = None
+_VENTANA: Any | None = None
 
 
 def _wiring():
@@ -130,6 +131,26 @@ def _ci():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     _CI = module
+    return module
+
+
+def _ventana():
+    """Carga la ventana de P43 por la ruta del motor.
+
+    Before: ``ventana_latidos.py`` vive junto a este guion.
+    During: carga una unica vez el modulo sin usar imports globales.
+    After: devuelve el modulo cargado o propaga un error legible.
+    """
+    global _VENTANA
+    if _VENTANA is not None:
+        return _VENTANA
+    path = Path(__file__).with_name("ventana_latidos.py")
+    spec = importlib.util.spec_from_file_location("tick_latido_ventana", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"ventana de latidos ilegible: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _VENTANA = module
     return module
 
 
@@ -856,13 +877,35 @@ def _sqlite_tasks(  # noqa: C901
             connection.close()
 
 
+def _aviso_p43(
+    familia: str, codigo: object, tarea: dict[str, Any] | None, minutos: int | None
+) -> str:
+    """Escribe un aviso de latido fuera de sitio con la llamada que lo arregla.
+
+    Before: ``tarea`` es la de T3, o ``None`` si no se ha encontrado.
+    During: ``minutos`` es la cadencia que toca ahora; ``None`` es en pausa y 0,
+        la que ya tenia.
+    After: devuelve una linea; sin tarea, solo la familia y el codigo.
+    """
+    linea = f"AVISO {familia} {codigo}"
+    if tarea is None:
+        return linea
+    return f"{linea}: {_ventana().orden(tarea['id'], minutos)}"
+
+
 def _task_control_engine(  # noqa: C901
-    identity: dict[str, Any], role: str, latido: Path, roster: Path, now: float
+    identity: dict[str, Any],
+    role: str,
+    latido: Path,
+    roster: Path,
+    now: float,
+    etapa: str = "cerrada",
 ) -> tuple[list[str], int]:
     """Check task ownership and interval for both active heartbeat posts.
 
-    Before: identity, role, heartbeat path, roster, and current time are available.
-    During: validate the roster, state database tasks, and both heartbeat assignments.
+    Before: identity, role, heartbeat path, roster, current time, and P43 stage are available.
+    During: validate the roster, state database tasks, and both heartbeat assignments
+        against the cadence that the stage asks for.
     After: return task diagnostics and the highest task-control status.
     """
     try:
@@ -910,40 +953,97 @@ def _task_control_engine(  # noqa: C901
     other = supervisor if role == "coordinadora" else coordinator
     messages: list[str] = []
     status = 0
+    ventana = _ventana()
+    try:
+        todas = ventana.tareas(db)
+    except sqlite3.Error as exc:
+        todas = []
+        messages.append(f"NO_MEDIDO latido-p43 tareas: {exc}")
+
+    def tarea_de(puesto: dict[str, Any], rol: str, encendida: bool):
+        """Before: puesto y rol son los del roster. During: busca su latido por el texto.
+        After: devuelve el ultimo en ese estado, o ``None``.
+        """
+        inicio = f"Latido de {puesto.get('session_code')}, {rol} "
+        suyas = [
+            tarea
+            for tarea in todas
+            if tarea["hilo"] == puesto.get("threadId")
+            and tarea["encendida"] is encendida
+            and tarea["texto"].startswith(inicio)
+        ]
+        return suyas[-1] if suyas else None
+
+    toca = ventana.cadencia(etapa, role, identity["cadencia"])
     if own.get("session_code") != identity.get("codigo"):
         messages.append(f"AVISO latido-tarea-puesto-distinto {identity.get('codigo')}")
         status = 1
     matches = [task for task in tasks if task["thread_id"] == own.get("threadId")]
-    if len(matches) != 1:
+    if toca is None:
+        if matches:
+            messages.append(
+                _aviso_p43(
+                    "latido-tarea-sobra",
+                    identity.get("codigo"),
+                    tarea_de(own, role, True),
+                    None,
+                )
+            )
+            status = 1
+    elif len(matches) != 1:
         messages.append(
-            f"AVISO latido-tarea-{'ninguna' if not matches else 'mas-de-una'} {identity.get('codigo')}"
+            _aviso_p43(
+                f"latido-tarea-{'ninguna' if not matches else 'mas-de-una'}",
+                identity.get("codigo"),
+                None if matches else tarea_de(own, role, False),
+                toca,
+            )
         )
         status = 1
-    elif (
-        matches[0]["prompt"] != expected
-        or matches[0]["every"] != identity["cadencia"] * 60000
-    ):
+    elif matches[0]["prompt"] != expected or matches[0]["every"] != toca * 60000:
         messages.append(
-            f"AVISO latido-tarea-texto-o-intervalo-distinto {identity.get('codigo')}"
+            _aviso_p43(
+                "latido-tarea-texto-o-intervalo-distinto",
+                identity.get("codigo"),
+                tarea_de(own, role, True) if matches[0]["prompt"] == expected else None,
+                toca,
+            )
         )
         status = 1
     other_matches = [
         task for task in tasks if task["thread_id"] == other.get("threadId")
     ]
-    if len(other_matches) != 1:
+    # La cadencia habitual del otro se lee mas abajo; aqui solo si toca pausa.
+    otro_en_pausa = ventana.cadencia(etapa, other_role, 0) is None
+    if otro_en_pausa and other_matches:
         messages.append(
-            f"AVISO latido-tarea-otro-{'ninguna' if not other_matches else 'mas-de-una'} {other.get('session_code')}"
+            _aviso_p43(
+                "latido-tarea-otro-sobra",
+                other.get("session_code"),
+                tarea_de(other, other_role, True),
+                None,
+            )
         )
         status = 1
-    if len(other_matches) != 1:
+    elif not otro_en_pausa and len(other_matches) != 1:
+        parada = None if other_matches else tarea_de(other, other_role, False)
+        messages.append(
+            _aviso_p43(
+                f"latido-tarea-otro-{'ninguna' if not other_matches else 'mas-de-una'}",
+                other.get("session_code"),
+                parada,
+                0,
+            )
+        )
+        status = 1
+    if otro_en_pausa or len(other_matches) != 1:
         other_matches = []
     other_prompt = "" if not other_matches else str(other_matches[0]["prompt"])
     route_match = re.search(r"Sigue ENTERO (.+?)\. Su bloque", other_prompt)
-    if route_match is None:
-        if other_matches:
-            messages.append(
-                f"AVISO latido-tarea-otro-texto-distinto {other.get('session_code')}"
-            )
+    if route_match is None and other_matches:
+        messages.append(
+            f"AVISO latido-tarea-otro-texto-distinto {other.get('session_code')}"
+        )
         status = 1
     if route_match is not None:
         try:
@@ -965,13 +1065,19 @@ def _task_control_engine(  # noqa: C901
                 other_python,
                 MOTOR,
             )
-            if (
+            toca_otro = ventana.cadencia(etapa, other_role, other_identity["cadencia"])
+            mal_texto = (
                 other_identity["codigo"] != other.get("session_code")
                 or other_prompt != expected_other
-                or other_matches[0]["every"] != other_identity["cadencia"] * 60000
-            ):
+            )
+            if mal_texto or other_matches[0]["every"] != toca_otro * 60000:
                 messages.append(
-                    f"AVISO latido-tarea-otro-texto-o-intervalo-distinto {other.get('session_code')}"
+                    _aviso_p43(
+                        "latido-tarea-otro-texto-o-intervalo-distinto",
+                        other.get("session_code"),
+                        None if mal_texto else tarea_de(other, other_role, True),
+                        toca_otro,
+                    )
                 )
                 status = 1
         except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
@@ -986,6 +1092,17 @@ def _task_control_engine(  # noqa: C901
                 f"AVISO latido-tarea-viva {entry.get('session_code', entry.get('threadId'))}"
             )
             status = 1
+    if etapa in ventana.ABIERTAS:
+        for tarea in todas:
+            if (
+                tarea["encendida"]
+                and tarea["hilo"] not in watched
+                and ventana.es_latido(tarea["texto"], identity["vuelo"])
+            ):
+                messages.append(
+                    _aviso_p43("latido-tarea-ajena-sobra", tarea["hilo"], tarea, None)
+                )
+                status = 1
     return messages, status
 
 
@@ -1009,12 +1126,18 @@ def _cleanup(ops: Path, now: float, keep: Path | None = None) -> None:
 
 
 def _control_recibo(  # noqa: C901
-    ops: Path, role: str, roster: Path, now: float
+    ops: Path,
+    role: str,
+    roster: Path,
+    now: float,
+    etapa: str = "cerrada",
+    desde: float = 0.0,
 ) -> tuple[list[str], int, str]:
     """Check freshness of the other heartbeat receipt.
 
     Before: ``ops`` contains zero or more JSONL tick records and roster names both posts.
-    During: ignore broken JSON lines, select the other role/code, and compare age to three cadences.
+    During: ignore broken JSON lines, select the other role/code, and compare age to three
+        cadences; the age never counts time before the current P43 stage began.
     After: return messages, rc, and the other session code for the next record.
     """
     try:
@@ -1027,6 +1150,8 @@ def _control_recibo(  # noqa: C901
         other_code = other["session_code"]
     except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
         return [f"NO_MEDIDO latido-recibo roster={exc}"], 2, ""
+    if _ventana().cadencia(etapa, other_role, 0) is None:
+        return [], 0, other_code
     path = ops / "latido_ticks.jsonl"
     if not path.exists():
         return [], 0, other_code
@@ -1081,7 +1206,7 @@ def _control_recibo(  # noqa: C901
                 )
                 if other_task and other_task.get("every"):
                     cadence = float(other_task["every"]) / 60000
-        age = now - float(source.get("fecha"))
+        age = now - max(float(source.get("fecha")), desde)
     except (TypeError, ValueError):
         return ["NO_MEDIDO latido-recibo cadencia o fecha ilegible"], 2, other_code
     if age >= cadence * 3 * 60:
@@ -1432,13 +1557,18 @@ def _main_engine(  # noqa: C901
             print(f"{name} rc {rc if rc is not None else 'None'} {_first_line(data)}")
             if reason:
                 print(f"NO EJECUTADA {name}: {reason}")
+        ventana = _ventana().mira(roster.parent, MOTOR)
         control_lines, control_rc = _task_control_engine(
-            identity, args.rol, latido, roster, now
+            identity, args.rol, latido, roster, now, ventana.etapa
         )
         receipt_lines, receipt_rc, other_code = _control_recibo(
-            ops, args.rol, roster, now
+            ops, args.rol, roster, now, ventana.etapa, ventana.desde
         )
         control_lines.extend(receipt_lines)
+        if ventana.motivo:
+            control_lines.append(f"NO_MEDIDO latido-p43 {ventana.motivo}")
+        elif ventana.etapa != "cerrada":
+            control_lines.append(f"P43 {ventana.etapa}")
         control_lines.extend(reset_lines)
         try:
             own_lines, own_rc = _guiones().revisa(
