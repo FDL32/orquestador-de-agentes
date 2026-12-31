@@ -473,12 +473,54 @@ def test_t14_gate_executes_exactly_derived_candidates_not_entire_suite(
     assert captured == ["tests/unit/test_importer_428a.py::test_doble"]
 
 
+def _popen_waiting_for_child(
+    pid_path: Path, received: list[float | None]
+) -> type[subprocess.Popen]:
+    """Build a Popen whose focal deadline starts once the child has spoken.
+
+    Before: ``pid_path`` names the file the candidate writes with its child's
+        pid, and ``received`` is an empty list for the budget it is given.
+    During: subclass the ``subprocess.Popen`` in force, so the isolation that
+        ``conftest.py`` installs in a parallel run stays in place. Only the
+        process running ``test_timeout_428a.py`` waits, in its first
+        ``communicate``, until that file exists; it fails at once if the
+        process dies or came without a budget of at most two seconds.
+    After: the real ``communicate`` runs with the budget the program passed, so
+        a slow start of the machine no longer counts against it.
+    """
+
+    class _ChildSpokeFirst(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            command = " ".join(map(str, self.args))
+            if not received and "test_timeout_428a.py" in command:
+                received.append(timeout)
+                assert timeout is not None and timeout <= 2, f"tope recibido: {timeout}"
+                limit = time.monotonic() + 300
+                while not pid_path.exists():
+                    assert self.poll() is None, "el candidato acabo antes de hablar"
+                    assert time.monotonic() < limit, "el candidato no hablo en 300 s"
+                    time.sleep(0.01)
+            return super().communicate(input, timeout)
+
+    return _ChildSpokeFirst
+
+
 def test_t15_timeout_kills_focal_process_descendants_and_names_unfinished(
     tmp_path, monkeypatch
 ):
+    """The deadline kills the whole focal tree, however loaded the machine is.
+
+    Before: the candidate starts a child that would write ``acabo`` in 120 s.
+    During: the two-second budget starts counting once the child's pid is known.
+    After: rc 2, the unfinished focal is named, there is no receipt, the child
+        is dead and it never got to write ``acabo``.
+    """
     child_pid_path = tmp_path / "focal-child.pid"
+    finished_path = tmp_path / "acabo"
     monkeypatch.setenv("WOT428A_CHILD_PID", str(child_pid_path))
+    monkeypatch.setenv("WOT428A_CHILD_DONE", str(finished_path))
     monkeypatch.setattr(it, "DERIVED_FOCALES_TIMEOUT_SECONDS", 2.0)
+    received: list[float | None] = []
     w = _non_ff_world(
         tmp_path,
         candidate_change=(
@@ -491,26 +533,31 @@ def test_t15_timeout_kills_focal_process_descendants_and_names_unfinished(
                 "from pathlib import Path\n\n\n"
                 "def test_timeout_tree():\n"
                 "    child = subprocess.Popen([sys.executable, '-c', "
-                "'import time; time.sleep(60)'])\n"
-                "    Path(os.environ['WOT428A_CHILD_PID']).write_text("
-                "str(child.pid), encoding='ascii')\n"
-                "    time.sleep(60)\n"
+                "'import os, pathlib, time; time.sleep(120); "
+                'pathlib.Path(os.environ["WOT428A_CHILD_DONE"]).touch()\'])\n'
+                "    pid_path = Path(os.environ['WOT428A_CHILD_PID'])\n"
+                "    partial = pid_path.with_suffix('.parcial')\n"
+                "    partial.write_text(str(child.pid), encoding='ascii')\n"
+                "    os.replace(partial, pid_path)\n"
+                "    time.sleep(120)\n"
             ),
             f"{TICKET}: limita el arbol de procesos del gate",
         ),
     )
-    started = time.monotonic()
+    monkeypatch.setattr(
+        subprocess, "Popen", _popen_waiting_for_child(child_pid_path, received)
+    )
     child_pid = None
     try:
         rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
         assert rc == 2, lines
         assert any("Focales sin terminar" in line for line in lines), lines
-        assert child_pid_path.exists(), lines
+        assert len(received) == 1, received
         child_pid = int(child_pid_path.read_text(encoding="ascii"))
-        assert time.monotonic() - started < 10
         assert not _process_is_alive(child_pid), (
             "el mutante que solo mata el proceso directo deja vivo al descendiente"
         )
+        assert not finished_path.exists(), "la puerta espero a que el hijo acabara"
         assert not (w.destino / it.RECEIPTS_REL).exists()
     finally:
         if child_pid is None and child_pid_path.exists():
@@ -1807,45 +1854,181 @@ def test_428e_d_06_deleted_reader_blocks(tmp_path: Path) -> None:
     _assert_nothing_integrated(world, head_before)
 
 
-def test_428e_r_07a_second_timeout_integrates_with_full_warnings(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """The size-ordered second tranche reports every unfinished file."""
-    files = {
-        "docs/y.md": "old\n",
-        "tests/unit/test_reader_z_428e.py": 'VALUE = "docs/y.md"\n\ndef test_reader_428e():\n    assert True\n',
-        "tests/unit/test_reader_m_428e.py": _428e_reader_body("docs/y.md")
-        + "\n\ndef test_second_reader():\n    assert True\n",
-        "tests/unit/test_reader_a_428e.py": _428e_reader_body("docs/y.md")
-        + "# a\n" * 30,
+_428I_Z = "tests/unit/test_reader_z_428i.py"
+_428I_M = "tests/unit/test_reader_m_428i.py"
+_428I_A = "tests/unit/test_reader_a_428i.py"
+_428I_FIRST = "tests/unit/test_first_428i.py"
+
+
+def _428i_world(tmp_path: Path, readers: tuple[str, ...], *, first: bool = False):
+    """Create a world whose second tranche is ``readers``, in z, m, a order.
+
+    Before: ``readers`` names some of the three reader files above; ``first``
+        asks for a changed test, which is the whole first tranche.
+    During: give each reader a different size, because size orders the tranche;
+        the ``m`` reader holds two tests, so a file can appear twice by node.
+    After: return the world and the motor HEAD before the gate.
+    """
+    body = _428e_reader_body("docs/y.md")
+    bodies = {
+        _428I_Z: body,
+        _428I_M: body + "\n\ndef test_second_reader():\n    assert True\n",
+        _428I_A: body + "# a\n" * 30,
     }
+    files = {"docs/y.md": "old\n", **{name: bodies[name] for name in readers}}
     world = _non_ff_world(tmp_path, extra_base_files=files)
+    if first:
+        _commit(
+            world.cand,
+            _428I_FIRST,
+            "def test_first():\n    assert True\n",
+            f"{TICKET}: first",
+        )
     _commit(world.cand, "docs/y.md", "new\n", f"{TICKET}: cambia docs/y.md")
     _428e_refresh_tip(world)
-    calls = _428e_reloj(
-        monkeypatch,
-        {
-            "tests/unit/test_reader_z_428e.py": 100,
-            "tests/unit/test_reader_m_428e.py": 900,
-            "tests/unit/test_reader_a_428e.py": 10,
-        },
-    )
+    return world, _git(world.motor, "rev-parse", "HEAD")
+
+
+def _428i_not_run(lines: list[str]) -> list[str]:
+    """Return only the warning lines that name focales left without running."""
+    return [line for line in lines if line.startswith("AVISO focales sin correr")]
+
+
+def test_428i_i01_long_gate_finishes_and_names_all(tmp_path: Path, monkeypatch) -> None:
+    """i-01: a second tranche of 1800 s runs whole and is reported whole.
+
+    Before: two second-tranche readers take 900 s each on the injected clock.
+    During: integrate through the real gate.
+    After: both are launched, counted and named, and the candidate integrates.
+    """
+    world, _head = _428i_world(tmp_path, (_428I_Z, _428I_A))
+    calls = _428e_reloj(monkeypatch, {_428I_Z: 900, _428I_A: 900})
     rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
-    assert rc == 0
+    assert calls == [(_428I_Z, 3600), (_428I_A, 2700)], f"i-01 lanzadas: {calls}"
+    assert rc == 0, lines
     assert (
-        "OK 1 focal(es) derivados en verde: tests/unit/test_reader_z_428e.py::test_reader_428e"
-        in lines
-    )
-    assert [line for line in lines if line.startswith("AVISO")] == [
-        "AVISO focales sin correr (2): tests/unit/test_reader_m_428e.py, tests/unit/test_reader_a_428e.py",
-        "AVISO sin prueba que lo lea: src/a.py",
-        "AVISO sin prueba que lo lea: src/b.py",
-    ]
-    assert calls == [
-        ("tests/unit/test_reader_z_428e.py", 600),
-        ("tests/unit/test_reader_m_428e.py", 500),
-    ]
+        f"OK 2 focal(es) derivados en verde: {_428I_Z}::test_reader_428e, "
+        f"{_428I_A}::test_reader_428e"
+    ) in lines, lines
+    assert _428i_not_run(lines) == []
     assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+
+
+@pytest.mark.parametrize("cut", ["ultimo", "primero"])
+def test_428i_i02_second_timeout_does_not_integrate(
+    tmp_path: Path, monkeypatch, cut: str
+) -> None:
+    """i-02: a second tranche cut by its deadline is never a green gate.
+
+    Before: three readers; the last or the first one outlasts the 3600 s.
+    During: integrate through the real gate.
+    After: rc 2, the warning names each unfinished file once and no finished
+        one, and neither Git nor the receipts change.
+    """
+    world, head_before = _428i_world(tmp_path, (_428I_Z, _428I_M, _428I_A))
+    slow = _428I_A if cut == "ultimo" else _428I_Z
+    durations = {_428I_Z: 100, _428I_M: 100, _428I_A: 100, slow: 4000}
+    calls = _428e_reloj(monkeypatch, durations)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2, f"i-02 rc: {rc} {lines}"
+    assert lines[0] == (
+        "NO VERIFICABLE ejecucion de focales derivados: timeout (3600s)"
+    ), f"i-02 primera linea: {lines}"
+    expected = [_428I_A] if cut == "ultimo" else [_428I_Z, _428I_M, _428I_A]
+    assert _428i_not_run(lines) == [
+        f"AVISO focales sin correr ({len(expected)}): " + ", ".join(expected)
+    ], f"i-02 aviso: {lines}"
+    assert calls == (
+        [(_428I_Z, 3600), (_428I_M, 3500), (_428I_A, 3400)]
+        if cut == "ultimo"
+        else [(_428I_Z, 3600)]
+    ), f"i-02 lanzadas: {calls}"
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428i_i03_each_tranche_has_its_own_deadline(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """i-03: what the first tranche spends is not taken from the second.
+
+    Before: one focal per tranche, 3500 s each on the injected clock.
+    During: integrate through the real gate.
+    After: the second is launched with the full 3600 s and all integrates.
+    """
+    world, _head = _428i_world(tmp_path, (_428I_Z,), first=True)
+    calls = _428e_reloj(monkeypatch, {_428I_FIRST: 3500, _428I_Z: 3500})
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert calls == [(_428I_FIRST, 3600), (_428I_Z, 3600)], f"i-03 lanzadas: {calls}"
+    assert rc == 0, lines
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+
+
+def test_428i_i04_slow_red_is_red(tmp_path: Path, monkeypatch) -> None:
+    """i-04: a second-tranche red that takes 700 s still blocks as a red.
+
+    Before: one reader that turns red after 700 s on the injected clock.
+    During: integrate through the real gate.
+    After: rc 1 naming the reader, with Git and receipts untouched.
+    """
+    world, head_before = _428i_world(tmp_path, (_428I_Z,))
+    _428e_reloj(monkeypatch, {_428I_Z: 700}, rojos={_428I_Z})
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1, f"i-04 rc: {rc} {lines}"
+    assert lines[0].startswith("FAIL focal derivado en rojo"), lines
+    assert _428I_Z in lines[0], lines
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428i_i05_first_timeout_names_the_whole_second(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """i-05: a first tranche cut by its deadline leaves all the second to run.
+
+    Before: a first-tranche focal outlasts 3600 s; two readers wait behind it.
+    During: integrate through the real gate.
+    After: rc 2, no reader is launched, the warning names both and the derived
+        count includes the two tranches.
+    """
+    world, head_before = _428i_world(tmp_path, (_428I_Z, _428I_A), first=True)
+    calls = _428e_reloj(monkeypatch, {_428I_FIRST: 4000})
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2, lines
+    assert calls == [(_428I_FIRST, 3600)], f"i-05 lanzadas: {calls}"
+    assert _428i_not_run(lines) == [
+        f"AVISO focales sin correr (2): {_428I_Z}, {_428I_A}"
+    ], f"i-05 aviso: {lines}"
+    assert lines[1] == (
+        f"Focales derivados (3): {_428I_FIRST}::test_first, "
+        f"{_428I_Z}::test_reader_428e, {_428I_A}::test_reader_428e"
+    ), f"i-05 derivados: {lines}"
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428i_i06_green_with_something_pending_does_not_integrate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """i-06: the second barrier bites alone when a timeout is painted green.
+
+    Before: the runner returns its real result, with its ``execution``.
+    During: repaint only ``status`` and ``unfinished_files`` before the gate
+        reads them.
+    After: exactly rc 2, the pending file is named and nothing integrates.
+    """
+    world, head_before = _428i_world(tmp_path, (_428I_Z,))
+    _428e_reloj(monkeypatch, {_428I_Z: 1})
+    real = it.derive_and_run_ticket_focales
+
+    def painted(*args, **kwargs):
+        result = real(*args, **kwargs)
+        assert "execution" in result
+        return {**result, "status": "green", "unfinished_files": [_428I_Z]}
+
+    monkeypatch.setattr(it, "derive_and_run_ticket_focales", painted)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 2, f"i-06 rc: {rc} {lines}"
+    assert lines[0].startswith("NO VERIFICABLE ejecucion de focales derivados"), lines
+    assert _428i_not_run(lines) == [f"AVISO focales sin correr (1): {_428I_Z}"], lines
+    _assert_nothing_integrated(world, head_before)
 
 
 def test_428e_r_07b_second_red_stops_before_c(tmp_path: Path, monkeypatch) -> None:
@@ -1871,8 +2054,8 @@ def test_428e_r_07b_second_red_stops_before_c(tmp_path: Path, monkeypatch) -> No
     assert rc == 1
     assert "test_reader_m_428e.py" in lines[0]
     assert calls == [
-        ("tests/unit/test_reader_z_428e.py", 600),
-        ("tests/unit/test_reader_m_428e.py", 500),
+        ("tests/unit/test_reader_z_428e.py", 3600),
+        ("tests/unit/test_reader_m_428e.py", 3500),
     ]
     _assert_nothing_integrated(world, head_before)
 

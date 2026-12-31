@@ -1000,13 +1000,9 @@ def _ticket_window_focales_gate(  # noqa: C901
         )
 
         not_run = list(unfinished_files)
-        if status == "timeout":
+        if status == "timeout" and not unfinished_files:
             not_run.extend(
-                path
-                for path in result.get("sources", {})
-                .get("path_consumers", {})
-                .get("second", [])
-                if path not in not_run
+                result.get("sources", {}).get("path_consumers", {}).get("second", [])
             )
         warnings = []
         if not_run:
@@ -1030,21 +1026,12 @@ def _ticket_window_focales_gate(  # noqa: C901
             )
         elif status == "empty":
             result_rc, result_lines = 0, ["OK 0 focales derivados"]
-        elif status == "green":
-            unfinished = set(unfinished_files)
-            green_candidates = [
-                candidate
-                for candidate in all_candidates
-                if candidate.split("::", 1)[0] not in unfinished
-            ]
-            green_text = (
-                ", ".join(green_candidates) if green_candidates else "(ninguno)"
-            )
+        elif status == "green" and not not_run:
             result_rc, result_lines = (
                 0,
                 [
-                    f"OK {len(green_candidates)} focal(es) derivados en verde: "
-                    f"{green_text}"
+                    f"OK {len(all_candidates)} focal(es) derivados en verde: "
+                    f"{focales_text}"
                 ],
             )
         elif status == "red":
@@ -1064,8 +1051,7 @@ def _ticket_window_focales_gate(  # noqa: C901
                 [
                     "NO VERIFICABLE ejecucion de focales derivados: timeout "
                     f"({DERIVED_FOCALES_TIMEOUT_SECONDS}s)",
-                    f"Focales derivados ({len(candidates)}): "
-                    f"{', '.join(candidates) if candidates else '(ninguno)'}",
+                    f"Focales derivados ({len(all_candidates)}): {focales_text}",
                     f"Focales sin terminar: {unfinished_text}",
                 ],
             )

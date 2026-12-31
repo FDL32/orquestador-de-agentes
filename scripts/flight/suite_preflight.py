@@ -31,7 +31,6 @@ from scripts.flight.repo_walk_tests import find_repo_walking_tests  # noqa: E402
 
 SCHEMA_VERSION = 1
 CMDLINE_BUDGET = 28000
-SECOND_TRANCHE_BUDGET_SECONDS = 600
 # WOT-2026-428m: 20 of the 148 deliveries of 25 to 29 December added more than
 # this, and they add up to two thirds of the seconds added by all of them.
 NEW_TESTS_MAX_SECONDS = 30
@@ -2092,14 +2091,12 @@ def derive_and_run_ticket_focales(
     During: derive the first tranche and the ordered second-tranche files with
         ``derive_ticket_focales``; acquire one shared turn and run the first
         tranche with its existing budget, then run ``second_candidates`` with a
-        600-second total budget when the first tranche is green or empty.
+        fresh budget of the same size when the first tranche is green or empty.
         ``processes`` is forwarded to both execution tranches.
     After: return ``{"status": ..., "candidates": [...],
         "second_candidates": [...], "unfinished_files": [...], ...}``; a
-        timeout in the second tranche becomes ``green`` with unfinished files
-        only when no red file remains pending repetition; otherwise it remains
-        ``timeout``,
-        while a first-tranche timeout remains ``timeout``. The shared turn
+        timeout in either tranche is ``timeout``, never ``green``; only the
+        second one names its ``unfinished_files``. The shared turn
         context must yield ``None`` before any candidate runs. Empty and
         unverifiable derivations return without requesting the turn or invoking
         pytest. Otherwise ``status`` is ``no_turn`` when the turn is refused,
@@ -2159,9 +2156,9 @@ def derive_and_run_ticket_focales(
         second_execution = _run_candidates(
             project_root,
             second_candidates,
-            budget_seconds=SECOND_TRANCHE_BUDGET_SECONDS,
+            budget_seconds=budget_seconds,
             env=env,
-            kill_process_tree=True,
+            kill_process_tree=budget_seconds is not None,
             report_files=True,
             processes=processes,
         )
@@ -2171,17 +2168,8 @@ def derive_and_run_ticket_focales(
             candidate.split("::", 1)[0] for candidate in unfinished_candidates
         )
     )
-    # A timeout may leave an accompanied red unconfirmed because its repeat ran out of time.
-    status = (
-        "green"
-        if (
-            second_execution["status"] == "timeout"
-            and second_execution.get("first_red") is None
-        )
-        else second_execution["status"]
-    )
     return {
-        "status": status,
+        "status": second_execution["status"],
         "candidates": candidates,
         "second_candidates": second_candidates,
         "sources": sources,

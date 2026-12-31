@@ -4153,11 +4153,11 @@ def test_428j_comando_largo_no_se_repite(tmp_path: Path, monkeypatch) -> None:
 def test_428j_segundo_tramo_en_timeout(
     monkeypatch, tmp_path: Path, con_rojo: bool
 ) -> None:
-    """p-06 keeps a second-tranche timeout blocked only with a pending red.
+    """p-06 keeps a second-tranche timeout blocked, with a pending red or not.
 
     Before: derivation supplies one first-tranche candidate and one reader.
     During: return green for the first tranche and timeout for the second.
-    After: only the red-bearing timeout remains blocked; a clean timeout is green.
+    After: both timeouts stay ``timeout`` and name the unfinished file.
     """
     monkeypatch.setattr(
         sp,
@@ -4187,7 +4187,7 @@ def test_428j_segundo_tramo_en_timeout(
 
     monkeypatch.setattr(sp, "_run_candidates", _run)
     result = sp.derive_and_run_ticket_focales(tmp_path, [], [])
-    assert result["status"] == ("timeout" if con_rojo else "green")
+    assert result["status"] == "timeout"
     assert result["execution"]["first_red"] == (
         {"candidate": "tests/b.py", "exit_code": 1} if con_rojo else None
     )
