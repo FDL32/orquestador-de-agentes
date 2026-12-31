@@ -85,6 +85,8 @@ La tanda y la puerta no esperan un mensaje: se apuntan en la cola,
 `scripts/flight/cola_pytest.py`. El implantador entrega su guion (`tanda.py corre <declaracion>`, 440m, ensayada con `ensaya`) y sus pasos con su color
 (`--pasos nombre=verde|rojo,...`); la coordinadora mira el guion y lo apunta con `apuntar
 --autoriza <CO-NNN> --hilo <su hilo>`, y eso autoriza a integrar ESE commit y nada mas.
+Si la entrega no puede traer un paso rojo, `--sin-rojo "<motivo>"`; si corre prisa,
+`--primera "<motivo>"` la pone delante de todas. Los dos motivos quedan en la entrada.
 `correr --hasta <hora>`, lanzado con `scripts/flight/launch_suite_detached.py`, corre las
 entradas una tras otra; `estado` dice que corre, que espera y cuantos minutos se han perdido.
 Un relevo no la cancela: la entrante mira `estado` y puede `retirar`. Antes de un ensayo de la

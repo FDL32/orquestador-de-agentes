@@ -605,8 +605,11 @@ def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _parse_steps(raw: str | None, solo: bool) -> dict[str, str] | None:
+def _parse_steps(
+    raw: str | None, solo: bool, sin_rojo: bool = False
+) -> dict[str, str] | None:
     """Before: raw es la lista nombre=color. During: valida nombres, colores y cobertura.
+    Falta un rojo salvo en una tanda sola o si quien apunta escribio por que no lo hay.
     After: devuelve el mapa declarado o None para un rechazo de apuntar.
     """
     if raw is None or not raw:
@@ -622,7 +625,7 @@ def _parse_steps(raw: str | None, solo: bool) -> dict[str, str] | None:
     if (
         not result
         or "verde" not in result.values()
-        or (not solo and "rojo" not in result.values())
+        or (not solo and not sin_rojo and "rojo" not in result.values())
     ):
         return None
     return result
@@ -704,6 +707,8 @@ def _parser() -> argparse.ArgumentParser:
     point.add_argument("--solo-tanda", action="store_true")
     point.add_argument("--bloquea-si-roja", action="store_true")
     point.add_argument("--tras", default="", metavar="ENTRADA")
+    point.add_argument("--sin-rojo", metavar="MOTIVO")
+    point.add_argument("--primera", metavar="MOTIVO")
 
     step = subs.add_parser("paso", allow_abbrev=False)
     step.add_argument(
@@ -744,6 +749,18 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _motivo(value: str | None, option: str) -> str:
+    """Before: value es el texto de una opcion con motivo, o None si no se dio.
+    During: lo deja en una linea. After: devuelve el motivo, "" sin opcion, o rechaza.
+    """
+    if value is None:
+        return ""
+    text = " ".join(value.split())
+    if not text:
+        raise RechazoError("apuntar", f"{option} pide un motivo escrito")
+    return text
+
+
 def _validate_pointing(args: argparse.Namespace, solo: bool) -> dict[str, str]:
     """Before: args contiene los campos de apuntar.
     During: valida contrato de ticket, commit y pasos sin tocar el vuelo.
@@ -760,9 +777,19 @@ def _validate_pointing(args: argparse.Namespace, solo: bool) -> dict[str, str]:
         raise RechazoError("apuntar", f"ticket ilegible: {args.ticket}")
     if not COMMIT_RE.fullmatch(args.commit):
         raise RechazoError("apuntar", "el commit no son 40 hexadecimales")
-    steps = _parse_steps(args.pasos, solo)
+    sin_rojo = bool(_motivo(args.sin_rojo, "--sin-rojo"))
+    _motivo(args.primera, "--primera")
+    steps = _parse_steps(args.pasos, solo, sin_rojo)
     if steps is None:
-        raise RechazoError("apuntar", "--pasos ilegible")
+        raise RechazoError(
+            "apuntar",
+            "--pasos ilegible, o le falta un paso verde o uno rojo "
+            '(sin rojo, solo con --sin-rojo "<motivo>")',
+        )
+    if sin_rojo and (solo or "rojo" in steps.values()):
+        raise RechazoError(
+            "apuntar", "--sin-rojo sobra: hay un paso rojo o es una tanda sola"
+        )
     return steps
 
 
@@ -781,6 +808,17 @@ def _check_live_duplicate(paths: list[Path], ticket: str) -> None:
             and data.get("estado") in LIVE_STATES
         ):
             raise RechazoError("apuntar", f"ya hay una entrada viva: {data['id']}")
+
+
+def _marcas(data: dict[str, Any]) -> str:
+    """Before: data es una entrada, quiza anterior a las marcas. During: solo lee.
+    After: devuelve los motivos escritos al apuntar, o "" si no hay ninguno.
+    """
+    return "".join(
+        f" {field}={data[field]!a}"
+        for field in ("sin_rojo", "primera")
+        if data.get(field)
+    )
 
 
 def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
@@ -813,6 +851,10 @@ def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
         sequence = _next_sequence(paths)
         entry_id = f"{sequence:04d}-{args.ticket}"
         now = entorno.ahora()
+        marks = {
+            "sin_rojo": _motivo(args.sin_rojo, "--sin-rojo"),
+            "primera": _motivo(args.primera, "--primera"),
+        }
         data = {
             "id": entry_id,
             "secuencia": sequence,
@@ -841,6 +883,7 @@ def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
             "guion_rc": None,
             "head_m": "",
             "llamadas_puerta": 0,
+            **marks,
         }
         _atomic_write(_queue_dir(flight) / f"{entry_id}.json", data)
         _event_locked(
@@ -850,7 +893,7 @@ def _apuntar(args: argparse.Namespace, entorno: Entorno) -> int:
                 "entrada": entry_id,
                 "ticket": args.ticket,
                 "estado": "apuntada",
-                "detalle": "",
+                "detalle": _marcas(marks).strip(),
             },
         )
     print(entry_id)
@@ -1414,6 +1457,7 @@ def _choose(
     entries: list[dict[str, Any]], now: datetime, until: datetime
 ) -> dict[str, Any] | None:
     """Before: entries son apuntadas y legibles. During: filtra por hora y aplica el tope.
+    Las apuntadas con --primera van antes que las demas, por orden de llegada entre ellas.
     After: devuelve la siguiente entrada o None.
     """
     fitting = [
@@ -1423,6 +1467,9 @@ def _choose(
     ]
     if not fitting:
         return None
+    first = [data for data in fitting if data.get("primera")]
+    if first:
+        return min(first, key=lambda value: int(value["secuencia"]))
     advanced = [data for data in fitting if int(data.get("adelantos", 0)) >= 2]
     pool = advanced or fitting
     return (
@@ -2643,6 +2690,8 @@ def _estado(args: argparse.Namespace, entorno: Entorno) -> int:
                         "hilo",
                         "pasos",
                         "tras",
+                        "sin_rojo",
+                        "primera",
                     )
                 }
             )
@@ -2693,7 +2742,7 @@ def _estado(args: argparse.Namespace, entorno: Entorno) -> int:
             + (
                 "; ".join(
                     f"{item['id']} estado={item['estado']} minutos={item['minutos']} "
-                    f"autoriza={item['autoriza']} detalle={item['detalle'] or '-'}"
+                    f"autoriza={item['autoriza']} detalle={item['detalle'] or '-'}{_marcas(item)}"
                     for item in result["corriendo"]
                 )
                 or "ninguna"
@@ -2704,7 +2753,7 @@ def _estado(args: argparse.Namespace, entorno: Entorno) -> int:
             + (
                 "; ".join(
                     f"{item['id']} estado={item['estado']} minutos={item['minutos']} "
-                    f"autoriza={item['autoriza']} detalle={item['detalle'] or '-'}"
+                    f"autoriza={item['autoriza']} detalle={item['detalle'] or '-'}{_marcas(item)}"
                     for item in result["esperan"]
                 )
                 or "ninguna"
@@ -2715,7 +2764,7 @@ def _estado(args: argparse.Namespace, entorno: Entorno) -> int:
             + (
                 "; ".join(
                     f"{item['id']} estado={item['estado']} minutos={item['minutos']} "
-                    f"autoriza={item['autoriza']} detalle={item['detalle'] or '-'}"
+                    f"autoriza={item['autoriza']} detalle={item['detalle'] or '-'}{_marcas(item)}"
                     for item in result["terminadas"]
                 )
                 or "ninguna"

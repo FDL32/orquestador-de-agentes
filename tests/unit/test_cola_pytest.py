@@ -216,6 +216,10 @@ class Mundo:
             args.extend(["--modo", changes.pop("modo", "cherry-pick")])
         if changes.get("tras"):
             args.extend(["--tras", changes.pop("tras")])
+        if "sin_rojo" in changes:
+            args.extend(["--sin-rojo", changes.pop("sin_rojo")])
+        if "primera" in changes:
+            args.extend(["--primera", changes.pop("primera")])
         if changes.pop("bloquea", False):
             args.append("--bloquea-si-roja")
         return cola.main(args, self.entorno())
@@ -3354,3 +3358,298 @@ def test_440l_many_files_are_still_compared(tmp_path: Path) -> None:
     assert cola._distintos(world.motor, world.base, head, paths | {"a.txt"}) == [
         "a.txt"
     ]
+
+
+def test_440i_without_a_red_and_with_its_reason_it_enters(
+    mundo: Mundo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: the delivery declares only a green step and explains the missing red.
+    During: point and run it. After: the reason is stored and the gate integrates it.
+    """
+    assert (
+        mundo.apunta(
+            "WOT-2026-401a",
+            pasos="focal=verde",
+            sin_rojo="sin pruebas,\n orden del usuario",
+        )
+        == 0
+    )
+    assert mundo.entrada("WOT-2026-401a")["sin_rojo"] == (
+        "sin pruebas, orden del usuario"
+    )
+    capsys.readouterr()
+    mundo.corre()
+    assert mundo.entrada("WOT-2026-401a")["estado"] == "integrada"
+    assert len([call for call in mundo.llamadas if call["tipo"] == "puerta"]) == 1
+
+
+def test_440i_without_a_red_and_without_a_reason_it_does_not_enter(
+    mundo: Mundo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: a delivery declares only a green step without an exemption reason.
+    During: point it. After: pointing rejects it and names the missing option.
+    """
+    assert mundo.apunta("WOT-2026-402a", pasos="focal=verde") == 2
+    captured = capsys.readouterr()
+    assert "--sin-rojo" in captured.out + captured.err
+    assert not cola._entry_paths(mundo.flight)
+
+
+@pytest.mark.parametrize("option", ["sin_rojo", "primera"])
+def test_440i_a_blank_reason_is_not_a_reason(
+    mundo: Mundo, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    """Before: one of the marked options contains only whitespace and newlines.
+    During: point the matching green-only or normal delivery. After: it is rejected.
+    """
+    changes: dict[str, Any] = {option: " \n "}
+    if option == "sin_rojo":
+        changes["pasos"] = "focal=verde"
+    assert mundo.apunta("WOT-2026-403a", **changes) == 2
+    captured = capsys.readouterr()
+    assert f"--{option.replace('_', '-')} pide un motivo" in captured.out + captured.err
+    assert not cola._entry_paths(mundo.flight)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sin_rojo": "x", "pasos": "nuevas=verde,m1=rojo"},
+        {"sin_rojo": "x", "solo": True, "pasos": "focal=verde"},
+    ],
+)
+def test_440i_the_reason_does_not_cover_a_contradiction(
+    mundo: Mundo, capsys: pytest.CaptureFixture[str], changes: dict[str, Any]
+) -> None:
+    """Before: a reason is paired with a red step or with a solo batch.
+    During: point the delivery. After: the contradictory exemption is rejected.
+    """
+    assert mundo.apunta("WOT-2026-404a", **changes) == 2
+    captured = capsys.readouterr()
+    assert "--sin-rojo sobra" in captured.out + captured.err
+    assert not cola._entry_paths(mundo.flight)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sin_rojo": "x", "pasos": "focal=rojo"},
+        {"solo": True, "pasos": "focal=rojo"},
+    ],
+)
+def test_440i_one_green_is_always_needed(
+    mundo: Mundo, capsys: pytest.CaptureFixture[str], changes: dict[str, Any]
+) -> None:
+    """Before: the declared steps contain only a red step.
+    During: point the delivery with each allowed mode. After: a green step is required.
+    """
+    assert mundo.apunta("WOT-2026-405a", **changes) == 2
+    captured = capsys.readouterr()
+    assert "paso verde" in captured.out + captured.err
+    assert not cola._entry_paths(mundo.flight)
+
+
+def test_440i_a_failed_step_still_stops_it(mundo: Mundo) -> None:
+    """Before: a green-only delivery has a written no-red reason.
+    During: its only step fails and the queue runs. After: the gate is never called.
+    """
+    mundo.codigos["focal"] = [1]
+    assert mundo.apunta("WOT-2026-406a", pasos="focal=verde", sin_rojo="x") == 0
+    mundo.corre()
+    assert mundo.entrada("WOT-2026-406a")["estado"] == "roja_tanda"
+    assert not [call for call in mundo.llamadas if call["tipo"] == "puerta"]
+
+
+def test_440i_the_marked_ones_go_first_as_they_came(mundo: Mundo) -> None:
+    """Before: four entries have 5, 60, 50 and 6 minute estimates.
+    During: mark the second and third as first and run the queue. After: marked order wins.
+    """
+    mundo.codigos["m1"] = [1]
+    for ticket, minutes, first in zip(
+        ("WOT-2026-401a", "WOT-2026-402a", "WOT-2026-403a", "WOT-2026-404a"),
+        (5, 60, 50, 6),
+        ("", "urge", "urge", ""),
+        strict=True,
+    ):
+        changes: dict[str, Any] = {"minutos": minutes}
+        if first:
+            changes["primera"] = first
+        assert mundo.apunta(ticket, **changes) == 0
+    mundo.corre()
+    order = [
+        Path(call["argv"][1]).stem for call in mundo.llamadas if call["tipo"] == "guion"
+    ]
+    assert order == [
+        "WOT-2026-402a",
+        "WOT-2026-403a",
+        "WOT-2026-401a",
+        "WOT-2026-404a",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (
+            [
+                {"ticket": "A", "secuencia": 1, "minutos": 10, "adelantos": 2},
+                {
+                    "ticket": "B",
+                    "secuencia": 2,
+                    "minutos": 10,
+                    "adelantos": 0,
+                    "primera": "urge",
+                },
+            ],
+            "B",
+        ),
+        (
+            [
+                {"ticket": "A", "secuencia": 1, "minutos": 10, "adelantos": 0},
+                {
+                    "ticket": "B",
+                    "secuencia": 2,
+                    "minutos": 90,
+                    "adelantos": 0,
+                    "primera": "urge",
+                },
+            ],
+            "A",
+        ),
+        (
+            [
+                {
+                    "ticket": "A",
+                    "secuencia": 1,
+                    "minutos": 20,
+                    "adelantos": 0,
+                    "primera": "",
+                },
+                {"ticket": "B", "secuencia": 2, "minutos": 11, "adelantos": 0},
+            ],
+            "B",
+        ),
+    ],
+    ids=["adelantada", "no_cabe", "vacia"],
+)
+def test_440i_the_limits_of_the_choice(
+    entries: list[dict[str, Any]], expected: str
+) -> None:
+    """Before: entries exercise first priority, the time limit and an empty marker.
+    During: choose among them with one hour available. After: only fitting marks win.
+    """
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    chosen = cola._choose(entries, now, now + timedelta(minutes=60))
+    assert chosen is not None
+    assert chosen["ticket"] == expected
+
+
+def test_440i_both_reasons_are_seen(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: one entry has both written reasons and the next one has neither.
+    During: inspect JSON, text status and events. After: both reasons survive visibly.
+    """
+    world = _new(tmp_path, "i09")
+    world.codigos["m1"] = [1]
+    first_reason = "la otra \u2192 espera"
+    assert (
+        world.apunta(
+            "WOT-2026-401a",
+            pasos="focal=verde",
+            sin_rojo="por esto",
+            primera=first_reason,
+        )
+        == 0
+    )
+    assert world.apunta("WOT-2026-402a") == 0
+    capsys.readouterr()
+    assert (
+        cola.main(
+            ["estado", "--flight-dir", str(world.flight), "--json"], world.entorno()
+        )
+        == 0
+    )
+    status = json.loads(capsys.readouterr().out)
+    marked = next(
+        item for item in status["esperan"] if item["ticket"] == "WOT-2026-401a"
+    )
+    plain = next(
+        item for item in status["esperan"] if item["ticket"] == "WOT-2026-402a"
+    )
+    assert (marked["sin_rojo"], marked["primera"]) == (
+        "por esto",
+        first_reason,
+    )
+    assert (plain["sin_rojo"], plain["primera"]) == ("", "")
+    assert (
+        cola.main(["estado", "--flight-dir", str(world.flight)], world.entorno()) == 0
+    )
+    output = capsys.readouterr().out
+    assert output.isascii(), "a console may not know every character"
+    assert output.count("por esto") == 1
+    assert output.count("la otra") == 1
+    assert output.count("primera=") == 1
+    events = [
+        json.loads(line)
+        for line in (world.flight / "cola_pytest" / "eventos.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    pointed = {
+        event["ticket"]: event for event in events if event["estado"] == "apuntada"
+    }
+    assert "por esto" in pointed["WOT-2026-401a"]["detalle"], "the event says why"
+    assert "la otra" in pointed["WOT-2026-401a"]["detalle"], "the event says why"
+    assert pointed["WOT-2026-402a"]["detalle"] == ""
+
+
+def test_440i_an_older_entry_is_still_good(
+    mundo: Mundo, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: a normal entry is stored and then loses the two new JSON keys.
+    During: inspect and run that older shape. After: status and integration still work.
+    """
+    mundo.codigos["m1"] = [1]
+    assert mundo.apunta("WOT-2026-407a") == 0
+    path = cola._entry_paths(mundo.flight)[0]
+    data = cola._entry(path)
+    assert data is not None
+    data.pop("sin_rojo", None)
+    data.pop("primera", None)
+    cola._atomic_write(path, data)
+    capsys.readouterr()
+    assert (
+        cola.main(["estado", "--flight-dir", str(mundo.flight)], mundo.entorno()) == 0
+    )
+    assert "Esperan:" in capsys.readouterr().out
+    mundo.corre()
+    assert mundo.entrada("WOT-2026-407a")["estado"] == "integrada"
+
+
+def test_440i_a_marked_one_still_waits_for_the_one_below(tmp_path: Path) -> None:
+    """Before: a marked delivery is declared behind another live delivery.
+    During: add two unrelated entries and run. After: dependency order beats urgency.
+    """
+    world = _440l_pair(tmp_path, "i2")
+    before_id = world.entrada(_ANTES)["id"]
+    assert (
+        world.apunta(
+            _DESPUES,
+            tras=before_id,
+            primera="urge",
+            minutos=100,
+        )
+        == 0
+    )
+    world.base = _git(world.motor, "rev-parse", "HEAD")
+    world.codigos["m1"] = [1]
+    assert world.apunta("WOT-2026-401a", minutos=5) == 0
+    assert world.apunta("WOT-2026-402a", minutos=60) == 0
+    assert world.corre() == 0
+    order = [
+        Path(call["argv"][1]).stem for call in world.llamadas if call["tipo"] == "guion"
+    ]
+    expected = ["WOT-2026-401a", _ANTES, _DESPUES, "WOT-2026-402a"]
+    assert order == expected
+    assert [_state(world, ticket) for ticket in expected] == ["integrada"] * 4
