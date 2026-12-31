@@ -550,19 +550,18 @@ def test_q03_lo_ajeno_se_queda(entorno, caso):
         (exterior / "f.md").write_text("f", encoding="utf-8")
         _enlaza(exterior, temporal)
     rc, salida = _ejecuta(entorno, "--apply")
-    files = sorted(
-        p.relative_to(entorno.tmp).as_posix()
-        for p in entorno.tmp.rglob("*")
-        if p.is_file()
-    )
-    if caso == "otro_nombre":
-        esperado = ["d/copias/guardar.tmp/x.md"]
-    elif caso == "enlace_dentro":
-        esperado = ["d/copias/20270601T000000Z.tmp/enl/f.md", "exterior/f.md"]
-    else:
-        esperado = ["d/copias/20270601T000000Z.tmp/f.md", "exterior/f.md"]
+    # Por su ruta: rglob entra en una junction de Windows y no en un enlace de Linux.
+    sigue = {
+        "otro_nombre": temporal / "x.md",
+        "enlace_dentro": temporal / "enl" / "f.md",
+        "es_enlace": temporal / "f.md",
+    }[caso]
     assert rc == 0, f"q-03a {caso}: rc: {rc}"
-    assert all(item in files for item in esperado), f"q-03a {caso}: sigue: {files}"
+    assert sigue.is_file(), f"q-03a {caso}: sigue: {list(copias.iterdir())}"
+    if caso != "otro_nombre":
+        assert p7_common.is_reparse_or_link(sigue.parent) and sigue.samefile(
+            exterior / "f.md"
+        ), f"q-03a {caso}: sigue el enlace: {sigue.parent}"
     assert f"NO ES SUYO, SE QUEDA: {temporal}" in salida and _filas(entorno)[-1][
         "datos"
     ]["ajenos"] == [temporal.name], f"q-03a {caso}: nombra: {salida}"
