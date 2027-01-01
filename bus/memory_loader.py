@@ -44,13 +44,21 @@ Design:
       --strict`, wired in prepush.
 """
 
+from __future__ import annotations
+
+import contextlib
 import importlib
 import json
 import re
 import sys
 import types
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from bus.memory_root import MemoryRead
 
 
 _PROJECT_ROOT_BOOTSTRAP = Path(__file__).resolve().parent.parent
@@ -171,14 +179,56 @@ _REVIEW_BYTE_BUDGET = 40000
 
 # --- Paths (computed lazily for testability) ---
 
+#: WOT-2026-057c. Raiz de lectura decidida por el llamante (gancho o CLI), o
+#: ``None``: se lee la activa, como siempre. Solo la escribe `reading_memory`.
+_memory_read: MemoryRead | None = None
+
+
+@contextlib.contextmanager
+def reading_memory(memory_read: MemoryRead) -> Iterator[None]:
+    """Leer la memoria de ``memory_read.read`` SOLO durante el bloque.
+
+    WOT-2026-057c. No se hace cambiando ``AGENT_PROJECT_ROOT``: esa raiz decide
+    tambien el enlace con el motor, el work_plan y los roles, y el enlace del
+    destino vivo puede nombrar OTRO checkout del motor.
+
+    Before: ``memory_read`` sale de ``bus.memory_root.resolve_memory_read`` o
+        nombra una raiz elegida a mano.
+    During: fija la raiz de lectura del proceso; anidable.
+    After: restaura la anterior, tambien si el bloque lanza.
+    """
+    global _memory_read
+    previous = _memory_read
+    _memory_read = memory_read
+    try:
+        yield
+    finally:
+        _memory_read = previous
+
+
+def current_memory_read() -> MemoryRead | None:
+    """Raiz de lectura en vigor, o ``None`` si nadie la ha fijado."""
+    return _memory_read
+
+
+def _redirected_read() -> MemoryRead | None:
+    """La raiz de lectura en vigor, solo si difiere de la configurada."""
+    if _memory_read is not None and _memory_read.redirected:
+        return _memory_read
+    return None
+
 
 def _get_memory_dir() -> Path:
     """Get the memory directory path.
 
     Before: Requires get_agent_dir() to be available.
     During: Computes path lazily each call (no caching) so tests can patch.
-    After: Returns Path to .agent/runtime/memory/.
+    After: Returns Path to .agent/runtime/memory/, of the live destination
+        checkout when `reading_memory` redirects the read (WOT-2026-057c).
     """
+    redirected = _redirected_read()
+    if redirected is not None:
+        return redirected.read / ".agent" / "runtime" / "memory"
     return get_agent_dir() / "runtime" / "memory"
 
 
@@ -339,7 +389,12 @@ def _resolve_motor_root() -> Path | None:
         # "single point of truth for external-motor topology resolution", es
         # puro y devuelve `None` si no hay link. Importar de `scripts/` no solo
         # rompia la frontera: duplicaba logica ya escrita.
-        candidate = _resolve_motor_root_from_link(_get_repo_root())
+        # WOT-2026-057c: con la lectura desviada al destino vivo, el motor sale
+        # del enlace de la raiz CONFIGURADA; el del vivo puede nombrar otro.
+        redirected = _redirected_read()
+        candidate = _resolve_motor_root_from_link(
+            _get_repo_root() if redirected is None else redirected.configured
+        )
         if candidate is not None and candidate.is_dir():
             return candidate
     except (OSError, ValueError, KeyError, TypeError):

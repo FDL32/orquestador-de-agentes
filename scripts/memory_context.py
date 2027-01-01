@@ -65,7 +65,9 @@ import contextlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -194,19 +196,99 @@ def _anchored_env():
             os.environ["AGENT_PROJECT_ROOT"] = previo
 
 
+@contextlib.contextmanager
+def _anchored_memory() -> Iterator[None]:
+    """Anclar la raiz y fijar de donde se LEE la memoria, solo en el bloque.
+
+    WOT-2026-057c. La raiz configurada no cambia (`_anchored_env`); si es la
+    pareja del motor y un arbol de trabajo de git, sus lecciones se leen del
+    checkout principal. Una ``AGENT_PROJECT_ROOT`` puesta a mano manda: se lee
+    esa raiz y ninguna otra.
+
+    Before: el entorno puede traer o no ``AGENT_PROJECT_ROOT``.
+    During: solo lectura; un aviso por stderr si la viva no se puede leer.
+    After: restaura entorno y raiz de lectura. Nunca lanza por su cuenta.
+    """
+    chosen = os.environ.get("AGENT_PROJECT_ROOT")
+    with _anchored_env():
+        root = Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT)
+        memory_read = (
+            MemoryRead(root, root) if chosen else resolve_memory_read(root, _MOTOR_ROOT)
+        )
+        if memory_read.notice:
+            print(f"[WARN] {memory_read.notice}", file=sys.stderr)
+        with reading_memory(memory_read):
+            yield
+
+
+def _recall_log_root() -> Path:
+    """Raiz del registro de consultas: la misma de la que se lee la memoria.
+
+    WOT-2026-057c. El registro cuenta el uso de un archivo de lecciones, asi que
+    vive a su lado; y en la pareja no se escribe.
+    """
+    memory_read = current_memory_read()
+    if memory_read is not None and memory_read.redirected:
+        return memory_read.read
+    return Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT)
+
+
+def _searched_roots_note() -> str:
+    """En que raices se ha buscado y en que commit estaba cada una.
+
+    WOT-2026-057c. «No existe» sin decir donde se ha mirado es indistinguible de
+    haber mirado en una copia vieja. Solo se llama cuando no hay resultado.
+
+    Before: la raiz de lectura ya esta fijada.
+    During: un `git rev-parse` local por raiz, con 5 s de limite y sin red.
+    After: una linea por raiz; sin commit medible, lo dice. Nunca lanza.
+    """
+    from bus.memory_loader import _get_repo_root, _resolve_motor_root
+
+    # `_get_repo_root` sale del directorio de memoria: con la lectura desviada
+    # es el destino vivo, no la pareja.
+    roots: list[Path] = []
+    for root in (_get_repo_root(), _resolve_motor_root()):
+        if root is not None and root not in roots:
+            roots.append(root)
+    lines = ["Se ha mirado en:"]
+    for root in roots:
+        commit = ""
+        try:
+            from scripts.prefix_resolver import _git_env_without_repo_identity
+
+            if (root / ".git").exists():
+                result = subprocess.run(  # noqa: S603
+                    ["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"],  # noqa: S607
+                    env=_git_env_without_repo_identity(),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                commit = result.stdout.strip() if result.returncode == 0 else ""
+        except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+            commit = ""
+        lines.append(f"- {root.as_posix()} (commit {commit or 'no medido'})")
+    return "\n".join(lines)
+
+
 from bus.memory_loader import (  # noqa: E402
     FAMILY_NO_DOMAIN,
     INDEX_BUDGET_CHARS,
     VALID_DOMAINS,
+    current_memory_read,
     family_buckets,
     family_page,
     get_compact_context,
     get_memory_tier_status,
     get_session_index,
     index_line,
+    reading_memory,
     recall_observations,
     vigent_universe,
 )
+from bus.memory_root import MemoryRead, resolve_memory_read  # noqa: E402
 from bus.portable_memory_archive import iter_archive_months  # noqa: E402
 
 
@@ -615,7 +697,12 @@ def _locate_provenance_file_unsafe(entry: dict) -> str:
     from runtime.project_root import resolve_project_root
 
     wanted = record_key(entry)
-    active_root = resolve_project_root()
+    memory_read = current_memory_read()
+    active_root = (
+        memory_read.read
+        if memory_read is not None and memory_read.redirected
+        else resolve_project_root()
+    )
 
     obs_file = _get_observations_file()
     if obs_file.is_file() and _file_contains_record(obs_file, wanted):
@@ -672,6 +759,9 @@ def _format_status() -> str:
     status = get_memory_tier_status()
     parts: list[str] = ["# Memory Tier Status", ""]
     parts.append(f"Project root: {resolve_project_root()}")
+    memory_read = current_memory_read()
+    if memory_read is not None and memory_read.redirected:
+        parts.append(f"Memory root: {memory_read.read}")
     parts.append("")
     for tier in ("l3", "l2", "l1"):
         label = {
@@ -1440,7 +1530,7 @@ def main() -> int:
 
     # El anclaje vive SOLO durante el trabajo y se restaura al salir:
     # un CLI no deja variables globales puestas. Ver `_anchored_env`.
-    with _anchored_env():
+    with _anchored_memory():
         return _run(args)
 
 
@@ -1549,7 +1639,7 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
     elif mode == "families":
         observations = _print_families()
         _write_recall_log(
-            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            _recall_log_root(),
             args.caller,
             "families",
             "",
@@ -1561,7 +1651,7 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
         if observations is None:
             return 1
         _write_recall_log(
-            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            _recall_log_root(),
             args.caller,
             "family",
             args.family,
@@ -1601,11 +1691,11 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
                 print(
                     f"No lesson with id {wanted!r}. Los ids salen de --bootstrap "
                     "(`id: obs-xxx`); si no aparece, la leccion no esta en este "
-                    "archive.",
+                    f"archive.\n{_searched_roots_note()}",
                     file=sys.stderr,
                 )
                 _write_recall_log(
-                    Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+                    _recall_log_root(),
                     args.caller,
                     recall_mode,
                     recall_query,
@@ -1618,7 +1708,7 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
             else:
                 _print_recall(match, budget=effective_budget)
             _write_recall_log(
-                Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+                _recall_log_root(),
                 args.caller,
                 recall_mode,
                 recall_query,
@@ -1655,9 +1745,9 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
                 pool = _pool_for_multiword(args.query)
             observations = _rank_by_similarity(pool, args.query)[: args.limit]
         if not observations:
-            print("No observations found.", file=sys.stderr)
+            print(f"No observations found.\n{_searched_roots_note()}", file=sys.stderr)
             _write_recall_log(
-                Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+                _recall_log_root(),
                 args.caller,
                 recall_mode,
                 recall_query,
@@ -1688,7 +1778,7 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
         else:
             _print_recall(observations, budget=effective_budget)
         _write_recall_log(
-            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            _recall_log_root(),
             args.caller,
             recall_mode,
             recall_query,
@@ -1720,7 +1810,7 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
             print(
                 f"No lesson with id/topic {wanted!r}. Los ids salen de "
                 "--bootstrap (`id: obs-xxx`); los topics de cualquier entrada "
-                "de --recall.",
+                f"de --recall.\n{_searched_roots_note()}",
                 file=sys.stderr,
             )
             return 1
@@ -1728,14 +1818,14 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
 
     elif mode == "usage_report":
         return _usage_report(
-            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            _recall_log_root(),
             args.since,
             args.window_days,
         )
 
     elif mode == "rotate_recall_log":
         return _rotate_recall_log(
-            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            _recall_log_root(),
             getattr(args, "keep_since", None),
         )
 

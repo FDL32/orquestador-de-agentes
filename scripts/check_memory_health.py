@@ -70,6 +70,9 @@ from bus.memory_loader import (  # noqa: E402
 from bus.portable_memory_archive import dedup_key  # noqa: E402
 from memory_consolidate import MAX_L2_RULES, is_droppable_noise  # noqa: E402
 from runtime.project_root import get_agent_dir, resolve_project_root  # noqa: E402
+from scripts.prefix_resolver import (  # noqa: E402
+    _git_env_without_repo_identity,
+)
 
 
 def _is_motor(root: Path) -> bool:
@@ -463,6 +466,60 @@ def _validate_l1(path: Path) -> int | None:
     return result.returncode
 
 
+def _measure_lag(root: Path, *, is_motor: bool) -> dict[str, Any] | None:
+    """Lineas de lecciones que la raiz no tiene igual que su referencia viva.
+
+    WOT-2026-057c. `compute_motor_drift` (destination_context.py) no sirve para
+    esto: compara el `motor_sha` APUNTADO en el enlace, no el motor que se lee, y
+    cuenta todos los commits, toquen o no la memoria.
+
+    La referencia es la de un arbol de trabajo de un destino, su checkout
+    principal (`main-worktree/HEAD`); en lo demas, el `origin/main` que el
+    repositorio ya conoce. NUNCA hace fetch: un clon que nadie actualiza no se
+    puede ver atrasado, y es un limite declarado.
+
+    Before: ``root`` puede no ser un repositorio, no tener origin o no tener git.
+    During: a lo sumo dos `git` locales de 2 s, sin cerrojos opcionales; al
+        primer fallo deja de medir.
+    After: ``{"ref", "lines"}`` si va por detras; ``None`` si esta al dia, si solo
+        lleva lecciones de mas o si no se puede medir. Nunca lanza.
+    """
+    archive = ".agent/runtime/memory/archive"
+    git_marker = root / ".git"
+    if not git_marker.exists():
+        return None
+    ref = "origin/main"
+    if git_marker.is_file() and not is_motor:
+        ref = "main-worktree/HEAD"
+    env = {**_git_env_without_repo_identity(), "GIT_OPTIONAL_LOCKS": "0"}
+
+    def _git(*args: str) -> str:
+        return subprocess.run(  # noqa: S603
+            ["git", "-C", str(root), *args],  # noqa: S607
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout
+
+    try:
+        behind = _git("rev-list", "--count", f"HEAD..{ref}", "--", archive)
+        if int(behind) == 0:
+            return None
+        # Contra el DISCO, que es lo que se lee; la segunda columna son las
+        # lineas de la referencia que aqui faltan o son distintas.
+        stat = _git("diff", "--numstat", ref, "--", archive)
+        lines = sum(
+            int(row.split("\t")[1])
+            for row in stat.splitlines()
+            if row.split("\t")[1].isdigit()
+        )
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    return {"ref": ref, "lines": lines} if lines else None
+
+
 def _compute_verdict(measure: dict[str, Any]) -> str:
     if any(t["fired"] for t in measure["triggers"]):
         return "dispara"
@@ -572,6 +629,7 @@ def measure_root(root: Path, *, run_validate: bool = True) -> dict[str, Any]:
         "triggers": triggers,
         "layers": layers,
         "warnings": _layer_warnings(layers),
+        "lag": _measure_lag(root, is_motor=is_motor),
         "growth": growth,
         "is_motor": _is_motor(root),
     }
@@ -611,6 +669,11 @@ def _format(measure: dict[str, Any], label: str) -> str:
             f" recall_log_lines={growth.get('recall_log_lines', 0)}"
         )
     lines.extend(f"  AVISO: {w}" for w in measure.get("warnings", []))
+    if measure.get("lag"):
+        lag = measure["lag"]
+        lines.append(
+            f"  ATRASADA: {lag['lines']} lineas de lecciones distintas de {lag['ref']}"
+        )
     verdict = measure.get("verdict") or _compute_verdict(measure)
     if verdict == "dispara":
         lines.append("  -> dispara: aplicar prompts/memory_optimization.md")

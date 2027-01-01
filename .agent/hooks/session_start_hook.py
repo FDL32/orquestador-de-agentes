@@ -109,6 +109,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 
@@ -393,6 +394,34 @@ def _dogfooding_workspace(root: Path) -> Path | None:
         return None
 
 
+def _memory_read(root: Path) -> Any:
+    """De donde se lee la memoria en este arranque (``bus.memory_root.MemoryRead``).
+
+    WOT-2026-057c. Si el CLI ya ha fijado la raiz de lectura (`--bootstrap` corre
+    este ensamblador en su proceso), manda esa. Si no, la decide el resolvedor
+    compartido a partir de la pareja de ``root``.
+
+    Before: ``root`` es la raiz resuelta; puede no tener pareja.
+    During: pone la raiz del motor en ``sys.path``; solo lee ficheros.
+    After: un objeto con ``configured``, ``read`` y ``notice``; sin el modulo
+        (motor mas viejo que este hook), la raiz de siempre. Puede lanzar si el
+        enlace es ilegible: los llamantes son fail-open.
+    """
+    motor = _motor_root(root)
+    if str(motor) not in sys.path:
+        sys.path.insert(0, str(motor))
+    paired = _dogfooding_workspace(root)
+    anchor = paired or root
+    try:
+        from bus.memory_loader import current_memory_read
+        from bus.memory_root import resolve_memory_read
+    except ImportError:
+        return SimpleNamespace(configured=anchor, read=anchor, notice="")
+    return current_memory_read() or resolve_memory_read(
+        anchor, root if paired else motor
+    )
+
+
 def _motor_root(root: Path) -> Path:
     """Raiz del motor para este arranque: el link del destino, o el motor que aloja el hook.
 
@@ -483,7 +512,8 @@ def _health_line(root: Path) -> str:
         script = motor / "scripts" / "check_memory_health.py"
         if not script.is_file():
             return ""
-        anchor = _dogfooding_workspace(root) or root
+        memory_read = _memory_read(root)
+        anchor = memory_read.read
         proc = subprocess.run(  # noqa: S603 - script propio del motor, args controlados
             [
                 sys.executable,
@@ -503,10 +533,19 @@ def _health_line(root: Path) -> str:
         if proc.returncode != 0:
             return ""
         parts: list[str] = []
+        # Delante de las medidas: `_HEALTH_CAP` recorta por el final y el atraso
+        # es lo que dice si lo demas se puede creer (WOT-2026-057c).
+        late: list[str] = [memory_read.notice] if memory_read.notice else []
         fired_any = False
         for label, measure in json.loads(proc.stdout).items():
             fired = [t["id"] for t in measure["triggers"] if t["fired"]]
             fired_any = fired_any or bool(fired)
+            lag = measure.get("lag")
+            if lag:
+                late.append(
+                    f"ATRASADA la memoria del {label}: {lag['lines']} lineas de "
+                    f"lecciones distintas de {lag['ref']}"
+                )
             part = (
                 f"{label}: L1 {measure['l1']['parsed']} entradas "
                 f"(ruido {measure['l1']['noise']}), "
@@ -521,7 +560,7 @@ def _health_line(root: Path) -> str:
         # el tope `_HEALTH_CAP` recorta la medicion, nunca la accion.
         action = " Aplica prompts/memory_optimization.md." if fired_any else ""
         body = _cap(
-            "Salud de la memoria: " + "; ".join(parts) + ".",
+            "Salud de la memoria: " + "; ".join(late + parts) + ".",
             _HEALTH_CAP - len(action),
             "Salud",
         )
@@ -1098,19 +1137,25 @@ def _load_context(
         # ancla AHI: el loader une entonces workspace + motor y el agente que
         # programa el motor recibe las dos memorias. Sin esta rama, abrir en el
         # motor daba 207 en vez de 342 (ver `_dogfooding_workspace`).
-        anchor = _dogfooding_workspace(root) or root
+        # WOT-2026-057c: esa raiz sigue siendo la configurada; las lecciones se
+        # leen del destino vivo cuando la pareja es un arbol de trabajo suyo.
+        memory_read = _memory_read(root)
         # El anclaje vive SOLO durante la lectura y se restaura (ronda 5,
         # codex): ahora el ensamblador tambien se llama in-process desde el
         # CLI, y una variable global puesta y no restaurada es un state-leak.
         previous = os.environ.get("AGENT_PROJECT_ROOT")
-        os.environ["AGENT_PROJECT_ROOT"] = str(anchor)
+        os.environ["AGENT_PROJECT_ROOT"] = str(memory_read.configured)
         try:
             if str(motor) not in sys.path:
                 sys.path.insert(0, str(motor))
 
-            from bus.memory_loader import INDEX_BUDGET_CHARS, get_session_index
+            import bus.memory_loader as loader
 
-            return get_session_index(INDEX_BUDGET_CHARS if budget is None else budget)
+            wanted = loader.INDEX_BUDGET_CHARS if budget is None else budget
+            if memory_read.read == memory_read.configured:
+                return loader.get_session_index(wanted)
+            with loader.reading_memory(memory_read):
+                return loader.get_session_index(wanted)
         finally:
             if previous is None:
                 os.environ.pop("AGENT_PROJECT_ROOT", None)

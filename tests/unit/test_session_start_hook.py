@@ -66,6 +66,26 @@ def _run(payload: dict, cwd: Path) -> subprocess.CompletedProcess:
     )
 
 
+def _run_without_git(cwd: Path) -> subprocess.CompletedProcess:
+    """Arranque sin git en el PATH: el atraso del motor REAL no se mide.
+
+    WOT-2026-057c. La linea de salud mide tambien el checkout que aloja el hook;
+    si va por detras de `origin/main`, su aviso sale delante y el tope recorta lo
+    demas. Eso es estado de la maquina, no lo que fijan estas pruebas.
+    PATH va VACIO y no ausente: sin la variable, en Linux se buscaria en /bin y
+    /usr/bin, y alli esta git.
+    """
+    return subprocess.run(
+        [sys.executable, str(_HOOK)],
+        input=json.dumps({"session_id": "t", "hook_event_name": "SessionStart"}).encode(
+            "utf-8"
+        ),
+        capture_output=True,
+        cwd=str(cwd),
+        env={**os.environ, "PATH": ""},
+    )
+
+
 RAYA = "\u2014"
 
 
@@ -702,7 +722,7 @@ def test_089e_hook_shows_the_memory_health_of_both_roots(tmp_path: Path) -> None
         "".join(json.dumps(noise) + "\n" for _ in range(600)), encoding="utf-8"
     )
 
-    result = _run({"session_id": "t", "hook_event_name": "SessionStart"}, destino)
+    result = _run_without_git(destino)
 
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")[:400]
     ctx = _ctx(json.loads(result.stdout.decode("utf-8", "replace")))
@@ -742,7 +762,7 @@ def _destino_health_part(destino: Path) -> str:
     La linea une las raices con "; " y ningun aviso contiene ";" (lo fija
     `test_layer_warning_never_recommends_a_command_or_the_optimization`).
     """
-    result = _run({"session_id": "t", "hook_event_name": "SessionStart"}, destino)
+    result = _run_without_git(destino)
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")[:400]
     ctx = _ctx(json.loads(result.stdout.decode("utf-8", "replace")))
     line = next(ln for ln in ctx.splitlines() if ln.startswith("Salud de la memoria:"))
@@ -1426,7 +1446,7 @@ def test_hook_health_line_labels_motor_when_no_paired_destination(tmp_path) -> N
         encoding="utf-8",
     )
 
-    result = _run({"session_id": "t", "hook_event_name": "SessionStart"}, motor)
+    result = _run_without_git(motor)
 
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")[:400]
     ctx = _ctx(json.loads(result.stdout.decode("utf-8", "replace")))

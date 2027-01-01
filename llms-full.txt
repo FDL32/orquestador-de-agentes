@@ -1484,9 +1484,14 @@ revisar el otro en el mismo commit. No confundir con `.agent/runtime/memory/memo
   navegacion.
 - **El archive portable se lee como UNION de MOTOR + root activo.** Son conjuntos
   DISJUNTOS y ambos importan: el motor trae las lecciones de ingenieria, el
-  destino las de topologia. Medido 2026-08-17: 207 + 135, interseccion CERO.
+  destino las de topologia.
   Cada origen tiene CUOTA en el indice -- la recencia no es relevancia, y sin
   cuota el repo tocado mas recientemente expulsa al otro entero.
+- **La memoria del destino se lee del destino VIVO (WOT-2026-057c).** Si la raiz
+  es la pareja del motor y un arbol de git, el CLI y el hook leen la del checkout
+  principal, y alli va `recall_log.jsonl`. Motor, work_plan, roles, guards y quien
+  escribe lecciones usan la pareja. `AGENT_PROJECT_ROOT` explicita manda en el CLI.
+  Salud dice `ATRASADA` si va por detras.
 - **El hook `SessionStart` inyecta el indice al abrir sesion**, asi que la carga
   del indice dejo de ser una norma que alguien debia recordar. La EXPANSION sigue
   siendo manual.
@@ -1523,7 +1528,7 @@ pre-compact hook:
   Manager 14 de 74), `get_compact_context()` (capado por recencia con cuota por
   origen, para el hook de pre-compact).
 - **La memoria PRIVADA de un agente no es autoritativa.** Cada backend (Claude Code, Kilo, Codex...) tiene su propio almacen personal, invisible para los demas y para el repo. Lo canonico es lo VERSIONADO: `archive/observations.YYYY-MM.jsonl`, este AGENTS.md, los prompts, las skills y los tests. Si una leccion solo vive en la memoria privada de un backend, para el sistema NO EXISTE.
-- **WOT-2026-024r (A1): el archive es la fuente portable de memoria, y el loader LA LEE.** `bus/memory_loader.py` incluye SIEMPRE las entradas de `archive/observations.YYYY-MM.jsonl` en el contexto de bootstrap, recorriendo TODOS los meses, no solo el actual. La precedencia es POR ENTRADA: ante colision de `id` estable gana la copia VIVA de L1, porque pudo editarse despues de archivarse. Antes de A1 el loader solo miraba L3/L2/L1 -- las tres gitignoradas --, asi que la memoria promovida se versionaba, viajaba por git y **no la leia nadie**; coste medido (2026-07-27): una leccion guardada dos veces se reincidio igual y destruyo 7 tests. No fue laguna de memoria: fue memoria escrita, versionada y no leida.
+- **WOT-2026-024r (A1): el archive es la fuente portable de memoria, y el loader LA LEE.** `bus/memory_loader.py` incluye SIEMPRE las entradas de `archive/observations.YYYY-MM.jsonl` en el contexto de bootstrap, recorriendo TODOS los meses, no solo el actual. La precedencia es POR ENTRADA: ante colision de `id` estable gana la copia VIVA de L1, porque pudo editarse despues de archivarse.
 - **Limites declarados de A1 (no son huecos, son alcance):** A1 NO cierra `WOT-2026-024r`. (a) La REGENERACION en bootstrap (quien invoca, cuando, idempotencia, y la reconciliacion con `memory_consolidate`, que hoy regenera L2 desde L1 viva y pierde reglas cuya fuente ya se archivo) es **A2**. (b) A1 **no filtra entradas refutadas**: el schema no tiene campo de vigencia y hay 12 entradas con refutacion en prosa; tocar el schema es NON-GOAL. (c) A1 **no promete portabilidad entre repos**: `scripts/install_agent_system.py` no propaga el `archive/` (0 menciones), asi que un destino nuevo arranca sin el -- eso es `WOT-2026-025o`.
 - **Promocion de reglas privadas candidatas (WOT-2026-260d), distinta de la promocion de lecciones de arriba:** `scripts/flight/promote_private_rules.py` compara una fuente privada EXTERNA y de solo lectura contra `AGENTS.md`/`.agent/rules/common/*.md`/`PROJECT.md`, clasifica cada candidata como identica/divergente/faltante por contenido normalizado y redacta con `bus.redact.redact` cualquier muestra ANTES de persistirla. Nunca lee ni copia `privada/` ni reglas privadas reales; solo PROPONE (nunca ejecuta) el comando completo de la via curada existente de promocion (`reconcile_portable_memory.py`, ya documentada en el prompt de subida de memoria), con `--source --promote-id --apply --nivel --project-root`.
 
