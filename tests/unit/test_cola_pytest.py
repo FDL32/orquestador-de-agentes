@@ -2979,7 +2979,11 @@ def test_428k_k09_the_gate_always_gets_the_list(
     ]
     if requested:
         expected.extend(["--soltadas", *sorted([X, RJ])])
-    argvs = [call["argv"] for call in world.llamadas if call["tipo"] == "puerta"]
+    argvs = [
+        _428g_sin_llamada(call["argv"])
+        for call in world.llamadas
+        if call["tipo"] == "puerta"
+    ]
     assert argvs == [expected, expected], f"k-09 argv: {argvs}"
     assert len(argvs) == 2, f"k-09 llamadas: {argvs}"
     assert current["estado"] == "integrada", f"k-09 estado: {current}"
@@ -3657,3 +3661,281 @@ def test_440i_a_marked_one_still_waits_for_the_one_below(tmp_path: Path) -> None
     expected = ["WOT-2026-401a", _ANTES, _DESPUES, "WOT-2026-402a"]
     assert order == expected
     assert [_state(world, ticket) for ticket in expected] == ["integrada"] * 4
+
+
+def _428g_sin_llamada(argv: list[str]) -> list[str]:
+    """Before: argv puede llevar una opcion --llamada de la puerta.
+    During: comprueba y retira una pareja --llamada con 32 hexadecimales minusculos.
+    After: devuelve argv sin la pareja valida, o argv marcado si su forma es mala.
+    """
+    posiciones = [index for index, value in enumerate(argv) if value == "--llamada"]
+    if len(posiciones) != 1:
+        return [*argv, "LLAMADA MAL"]
+    index = posiciones[0]
+    if index + 1 >= len(argv):
+        return [*argv, "LLAMADA MAL"]
+    llamada = argv[index + 1]
+    if (
+        len(llamada) != 32
+        or not llamada
+        or not all(value in "0123456789abcdef" for value in llamada)
+    ):
+        return [*argv, "LLAMADA MAL"]
+    return argv[:index] + argv[index + 2 :]
+
+
+def _428g_numero_llamada(argv: list[str]) -> str:
+    """Before: argv es una llamada posible a la puerta.
+    During: localiza su unico valor inmediatamente posterior a --llamada.
+    After: devuelve el numero observado o LLAMADA MAL si falta o se repite.
+    """
+    posiciones = [index for index, value in enumerate(argv) if value == "--llamada"]
+    if len(posiciones) != 1 or posiciones[0] + 1 >= len(argv):
+        return "LLAMADA MAL"
+    return argv[posiciones[0] + 1]
+
+
+def _428g_reescribe_llamada(world: Mundo, ticket: str, llamada: str) -> None:
+    """Before: world has one receipt for ticket after a fake door applies it.
+    During: replace only that receipt's call number with the supplied number.
+    After: the receipt remains otherwise valid and points to the same integration.
+    """
+    directory = world.destino / it.RECEIPTS_REL
+    for path in directory.glob("*.json"):
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if value.get("ticket") == ticket:
+            value["llamada"] = llamada
+            it.write_receipt(world.destino, value)
+
+
+@pytest.mark.parametrize("modo", ["ff", "cherry-pick"], ids=["ff", "cherry"])
+def test_428g_g09_each_call_has_its_own_number(tmp_path: Path, modo: str) -> None:
+    """Before: one queued entry must retry its door after a moved HEAD.
+    During: record each argv and the entry before both fake door calls.
+    After: each call has a distinct saved number and the entry integrates.
+    """
+    ticket = "WOT-2026-440a"
+    world = _new(tmp_path, f"g09a-{modo}")
+    world.apunta(ticket, modo=modo)
+    world.codigos["m1"] = [1]
+    observed: list[tuple[list[str], Any]] = []
+
+    def first(w: Mundo, argv: list[str], _env: dict[str, str], out: Path) -> int:
+        """Before: the first door call has acquired its fresh number.
+        During: save its trailing arguments and entry numbers, then reject the call.
+        After: the queue can retry with a second number.
+        """
+        entry = w.entrada(ticket)
+        numbers = entry.get("numeros_puerta", "falta")
+        observed.append(
+            (
+                argv[argv.index("--llamada") + 2 :],
+                list(numbers) if isinstance(numbers, list) else numbers,
+            )
+        )
+        out.write_text(
+            "NO VERIFICABLE el HEAD del motor cambio durante la puerta de focales: evaluado x, actual y\n",
+            encoding="ascii",
+        )
+        return 2
+
+    def second(w: Mundo, argv: list[str], _env: dict[str, str], out: Path) -> int:
+        """Before: the retry has a second fresh number in its entry.
+        During: record the retry state and apply the fake integration normally.
+        After: the retry writes the valid receipt and returns success.
+        """
+        entry = w.entrada(ticket)
+        numbers = entry.get("numeros_puerta", "falta")
+        observed.append(
+            (
+                argv[argv.index("--llamada") + 2 :],
+                list(numbers) if isinstance(numbers, list) else numbers,
+            )
+        )
+        return w._door_default(argv, out)
+
+    world.puertas = [first, second]
+    world.corre()
+    arg_tails = [item[0] for item in observed]
+    numbers = [
+        _428g_numero_llamada(call["argv"])
+        for call in world.llamadas
+        if call["tipo"] == "puerta"
+    ]
+    expected_tail = [] if modo == "ff" else ["--cherry-pick"]
+    assert len(numbers) == 2 and all(
+        len(value) == 32 and all(char in "0123456789abcdef" for char in value)
+        for value in numbers
+    ), f"g-09 pasadas: {numbers}"
+    assert numbers[0] != numbers[1], f"g-09 distintos: {numbers}"
+    assert arg_tails == [expected_tail, expected_tail], f"g-09 restos: {arg_tails}"
+    assert [item[1] for item in observed] == [
+        [numbers[0]],
+        [numbers[0], numbers[1]],
+    ], f"g-09 antes: {observed}"
+    assert _state(world, ticket) == "integrada", f"g-09 estado: {world.entrada(ticket)}"
+
+
+@pytest.mark.parametrize("modo", ["ff", "cherry-pick"], ids=["ff", "cherry"])
+def test_428g_g09_a_receipt_of_another_call_is_not_ours(
+    tmp_path: Path, modo: str
+) -> None:
+    """Before: a door applies the candidate but records another call number.
+    During: reconcile the applied motor against the queue's own number.
+    After: the entry pauses without receipt ownership despite a valid receipt.
+    """
+    ticket = "WOT-2026-440a"
+    world = _new(tmp_path, f"g09b-{modo}")
+    world.apunta(ticket, modo=modo)
+    world.codigos["m1"] = [1]
+
+    def foreign(w: Mundo, argv: list[str], _env: dict[str, str], out: Path) -> int:
+        """Before: the fake door has the queue call number in argv.
+        During: apply the change, replace the receipt number, and return rc 2.
+        After: reconciliation must reject that otherwise valid receipt as foreign.
+        """
+        rc = w._door_default(argv, out)
+        _428g_reescribe_llamada(w, ticket, "f" * 32)
+        out.write_text("NO VERIFICABLE x\n", encoding="ascii")
+        return 2 if rc == 0 else rc
+
+    world.puertas = [foreign]
+    world.corre()
+    receipts = [
+        path
+        for path in (world.destino / it.RECEIPTS_REL).glob("*.json")
+        if json.loads(path.read_text(encoding="utf-8")).get("ticket") == ticket
+    ]
+    receipt = json.loads(receipts[0].read_text(encoding="utf-8")) if receipts else {}
+    assert _state(world, ticket) == "integrada_sin_recibo", (
+        f"g-09 estado: {world.entrada(ticket)}"
+    )
+    assert (world.flight / "cola_pytest" / "pausa.json").exists(), (
+        f"g-09 pausa: {world.flight}"
+    )
+    assert len(receipts) == 1, f"g-09 recibos: {receipts}"
+    assert it.receipt_problem(world.destino, receipt.get("tip", "")) is None, (
+        f"g-09 valido: {receipt}"
+    )
+
+
+@pytest.mark.parametrize("modo", ["ff", "cherry-pick"], ids=["ff", "cherry"])
+def test_428g_g09_our_receipt_is_ours(tmp_path: Path, modo: str) -> None:
+    """Before: a door applies the candidate and records its argv number.
+    During: return rc 2 so queue reconciliation must inspect that receipt.
+    After: the matching receipt integrates the entry and leaves no pause.
+    """
+    ticket = "WOT-2026-440a"
+    world = _new(tmp_path, f"g09c-{modo}")
+    world.apunta(ticket, modo=modo)
+    world.codigos["m1"] = [1]
+
+    def ours(w: Mundo, argv: list[str], _env: dict[str, str], out: Path) -> int:
+        """Before: the fake door has its generated number in argv.
+        During: apply the change, retain that number, and return rc 2.
+        After: reconciliation can match the receipt to this queue call.
+        """
+        rc = w._door_default(argv, out)
+        number = argv[argv.index("--llamada") + 1]
+        _428g_reescribe_llamada(w, ticket, number)
+        out.write_text("NO VERIFICABLE x\n", encoding="ascii")
+        return 2 if rc == 0 else rc
+
+    world.puertas = [ours]
+    world.corre()
+    receipts = [
+        path
+        for path in (world.destino / it.RECEIPTS_REL).glob("*.json")
+        if json.loads(path.read_text(encoding="utf-8")).get("ticket") == ticket
+    ]
+    receipt = json.loads(receipts[0].read_text(encoding="utf-8")) if receipts else {}
+    assert _state(world, ticket) == "integrada", f"g-09 estado: {world.entrada(ticket)}"
+    assert not (world.flight / "cola_pytest" / "pausa.json").exists(), (
+        f"g-09 pausa: {world.flight}"
+    )
+    assert len(receipts) == 1, f"g-09 recibos: {receipts}"
+    assert it.receipt_problem(world.destino, receipt.get("tip", "")) is None, (
+        f"g-09 valido: {receipt}"
+    )
+
+
+@pytest.mark.parametrize(
+    "variante",
+    ["ff", "cherry-pick", "vacia", "rota"],
+    ids=["ff", "cherry", "vacia", "rota"],
+)
+def test_428g_g09_an_entry_without_numbers(tmp_path: Path, variante: str) -> None:
+    """Before: an entry is already applied and has legacy or malformed numbers.
+    During: reconcile it without launching the script or the integration door.
+    After: only the malformed number value loses receipt reconciliation.
+    """
+    ticket = "WOT-2026-440a"
+    modo = "ff" if variante in {"vacia", "rota"} else variante
+    world = _new(tmp_path, f"g09d-{variante}")
+    world.apunta(ticket, modo=modo)
+    world.codigos["m1"] = [1]
+    path = next(p for p in cola._entry_paths(world.flight) if ticket in p.name)
+    data = cola._entry(path)
+    data["estado"] = "en_puerta"
+    data["head_m"] = world.base
+    if variante == "vacia":
+        data["numeros_puerta"] = []
+    elif variante == "rota":
+        data["numeros_puerta"] = "x"
+    cola._atomic_write(path, data)
+    if modo == "ff":
+        _git(world.motor, "merge", "--ff-only", data["commit"])
+        receipt = {
+            "schema": 1,
+            "tip": data["commit"],
+            "ticket": ticket,
+            "mode": "integrate",
+            "audit_ok": True,
+            "merged": True,
+            "head_after": data["commit"],
+            "blobs": {},
+        }
+    else:
+        merge_base = _git(world.motor, "merge-base", world.base, data["commit"])
+        _git(world.motor, "cherry-pick", f"{merge_base}..{data['commit']}")
+        head_after = _git(world.motor, "rev-parse", "HEAD")
+        receipt = {
+            "schema": 1,
+            "tip": head_after,
+            "ticket": ticket,
+            "mode": "cherry-pick",
+            "audit_ok": True,
+            "merged": True,
+            "head_after": head_after,
+            "audited_tip": data["commit"],
+            "merge_base": merge_base,
+            "blobs": {},
+        }
+    it.write_receipt(world.destino, receipt)
+    world.corre()
+    expected = "integrada_sin_recibo" if variante == "rota" else "integrada"
+    assert _state(world, ticket) == expected, f"g-09 estado: {world.entrada(ticket)}"
+    assert not [
+        call for call in world.llamadas if call["tipo"] in {"guion", "puerta"}
+    ], f"g-09 puertas: {world.llamadas}"
+    assert (world.flight / "cola_pytest" / "pausa.json").exists() is (
+        variante == "rota"
+    ), f"g-09 pausa: {world.flight}"
+
+
+def test_428g_g09_a_rejected_entry_spends_none(tmp_path: Path) -> None:
+    """Before: an ff entry is pointed and M advances with an unrelated commit.
+    During: run the queue precheck before any door call can allocate a number.
+    After: the entry is red and no script, door, or number was spent.
+    """
+    ticket = "WOT-2026-440a"
+    world = _new(tmp_path, "g09e")
+    world.apunta(ticket, modo="ff")
+    _commit(world.motor, "ajeno.txt", "ajeno\n", "ajeno antes del ticket")
+    world.corre()
+    entry = world.entrada(ticket)
+    assert "numeros_puerta" not in entry, f"g-09 numeros: {entry}"
+    assert _state(world, ticket) == "roja_puerta", f"g-09 estado: {entry}"
+    assert not [
+        call for call in world.llamadas if call["tipo"] in {"guion", "puerta"}
+    ], f"g-09 puertas: {world.llamadas}"

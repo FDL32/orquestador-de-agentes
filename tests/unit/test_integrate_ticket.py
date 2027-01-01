@@ -4920,3 +4920,457 @@ def test_570_d07_no_verificable(tmp_path: Path, monkeypatch, modo: str) -> None:
         assert any("FAIL: " + "a" * 40 + ": algo" in line for line in lines), (
             f"d-07 rc2: solo_hallazgos={lines!r}"
         )
+
+
+def _428g_mundo(tmp_path: Path, cherry: bool) -> World:
+    """Before: no existe aun el mundo especifico de 428g.
+    During: construir cambios en fuente y documento, y opcionalmente divergir M.
+    After: devolver un mundo con tip refrescado y evidencia de familia valida.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        flight_change=("vuelo_428g.txt", "ajeno\n", "flight_change")
+        if cherry
+        else None,
+        extra_base_files={
+            "lib/calc.py": "def doble(x):\n    return x * 2\n",
+            "tests/unit/test_calc_428g.py": (
+                "from lib.calc import doble\n\n\n"
+                "def test_dos():\n    assert doble(2) == 4\n\n\n"
+                "def test_uno():\n    assert doble(1) == 2\n"
+            ),
+            "docs/y.md": "version vieja\n",
+            "tests/unit/test_lee_428g.py": (
+                "from pathlib import Path\n\n\n"
+                "def test_lee():\n    assert Path('docs/y.md').read_text()\n"
+            ),
+        },
+    )
+    _commit(
+        w.cand, "lib/calc.py", "def doble(x):\n    return x * 3\n", f"{TICKET}: calc"
+    )
+    w.tip = _commit(w.cand, "docs/y.md", "version nueva\n", f"{TICKET}: docs")
+    _write_family_evidence(
+        w.destino,
+        w.tip,
+        [("nan_api", "deepseek-v4-flash"), ("kilo", "nan/glm5.3-flash")],
+    )
+    return w
+
+
+def _428g_llama(w: World, capsys, *extra: str) -> tuple[int, list[str]]:
+    """Before: w contiene una integracion de prueba y sus argumentos extra.
+    During: invocar main con rutas explicitas y capturar solo stdout no vacio.
+    After: devolver el codigo de salida y sus lineas en el orden emitido.
+    """
+    capsys.readouterr()
+    try:
+        rc = it.main(
+            [
+                "--ticket",
+                TICKET,
+                "--candidate",
+                w.tip,
+                "--project-root",
+                str(w.destino),
+                "--motor-root",
+                str(w.motor),
+                *extra,
+            ]
+        )
+    except SystemExit as exc:
+        rc = int(exc.code or 0)
+    return rc, capsys.readouterr().out.splitlines()
+
+
+def _428g_corre(monkeypatch, *estados: str) -> list[list[str]]:
+    """Before: estados describe the results wanted by each focal tranche.
+    During: replace suite_preflight._run_candidates and record every candidate list.
+    After: return the recorded lists while reporting green or the requested failure.
+    """
+    from scripts.flight import suite_preflight as sp
+
+    llamadas: list[list[str]] = []
+    secuencia = list(estados)
+
+    def corre(_root, candidates, **_kwargs):
+        """Before: receive one focal tranche from the production selector.
+        During: record it and return the next scripted execution status.
+        After: expose green or red execution data to the selector.
+        """
+        llamadas.append(list(candidates))
+        estado = secuencia.pop(0) if secuencia else "green"
+        if estado == "red":
+            return {"status": "red", "first_red": candidates[0]}
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", corre)
+    return llamadas
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["ff", "cherry", "sin_candidatas", "solo_segundo", "attest", "sin_lista"],
+    ids=["ff", "cherry", "sin_candidatas", "solo_segundo", "attest", "sin_lista"],
+)
+def test_428g_g01_the_receipt_says_what_ran(tmp_path, monkeypatch, capsys, caso):
+    """Before: prepare candidate and focal tranches for one receipt mode.
+    During: integrate through main while recording the runner inputs.
+    After: receipt focales and runner calls match the specified tranche contract.
+    """
+    cherry = caso == "cherry"
+    modo = caso
+    w = (
+        _428g_mundo(tmp_path, cherry)
+        if modo not in {"sin_candidatas", "solo_segundo"}
+        else None
+    )
+    if modo == "sin_candidatas":
+        w = _world(tmp_path / "plain", extra_base_files={"lib/calc.py": "x = 1\n"})
+        llamadas = _428g_corre(monkeypatch)
+    elif modo == "solo_segundo":
+        w = _world(
+            tmp_path / "second",
+            extra_base_files={
+                "docs/y.md": "version vieja\n",
+                "tests/unit/test_lee_428g.py": "from pathlib import Path\n\n\ndef test_lee():\n    assert Path('docs/y.md').read_text()\n",
+            },
+        )
+        w.tip = _commit(w.cand, "docs/y.md", "solo docs\n", f"{TICKET}: docs2")
+        _write_family_evidence(
+            w.destino,
+            w.tip,
+            [("nan_api", "deepseek-v4-flash"), ("kilo", "nan/glm5.3-flash")],
+        )
+        llamadas = _428g_corre(monkeypatch)
+    elif modo == "attest":
+        _git(w.motor, "merge", "--ff-only", w.tip)
+        llamadas = _428g_corre(monkeypatch)
+    elif modo == "sin_lista":
+        monkeypatch.setattr(it, "_ticket_window_focales_gate", lambda *args: (0, []))
+        llamadas = _428g_corre(monkeypatch)
+    else:
+        llamadas = _428g_corre(monkeypatch, "green")
+    extra = {"cherry": ["--cherry-pick"], "attest": ["--attest"]}.get(modo, [])
+    rc, _ = _428g_llama(w, capsys, *extra)
+    data = (
+        json.loads(
+            it.receipt_path(w.destino, _git(w.motor, "rev-parse", "HEAD")).read_text(
+                encoding="utf-8"
+            )
+        )
+        if rc == 0
+        else {}
+    )
+    expected = [
+        "tests/unit/test_calc_428g.py::test_dos",
+        "tests/unit/test_calc_428g.py::test_uno",
+    ]
+    expected_calls = [expected]
+    if modo in {"ff", "cherry"}:
+        expected_calls.append(["tests/unit/test_lee_428g.py::test_lee"])
+    if modo == "sin_candidatas":
+        expected = []
+        expected_calls = []
+    elif modo == "solo_segundo":
+        expected_calls = [["tests/unit/test_lee_428g.py::test_lee"]]
+        expected = []
+    elif modo in {"attest", "sin_lista"}:
+        expected = None
+        expected_calls = []
+    assert data.get("focales", "falta") == expected, (
+        f"g-01 focales: {data.get('focales', 'falta')}"
+    )
+    assert llamadas == expected_calls, f"g-01 lanzadas: {llamadas}"
+    assert rc == 0, f"g-01 rc: {rc}"
+
+
+@pytest.mark.parametrize(
+    "modo", ["con_ff", "con_cherry", "sin"], ids=["con_ff", "con_cherry", "sin"]
+)
+def test_428g_g02_the_number_reaches_the_receipt(tmp_path, monkeypatch, capsys, modo):
+    """Before: prepare an ff, cherry-pick, or legacy integration world.
+    During: replace focal execution and call main with the selected number.
+    After: the receipt preserves that number and the current receipt fields.
+    """
+    w = _428g_mundo(tmp_path, modo == "con_cherry")
+    _428g_corre(monkeypatch, "green")
+    n1 = "1" * 32
+    extra = (["--cherry-pick"] if modo == "con_cherry" else []) + (
+        ["--llamada", n1] if modo != "sin" else []
+    )
+    rc, _ = _428g_llama(w, capsys, *extra)
+    data = json.loads(
+        it.receipt_path(w.destino, _git(w.motor, "rev-parse", "HEAD")).read_text(
+            encoding="utf-8"
+        )
+    )
+    llamada = n1 if modo != "sin" else None
+    resto = {k: v for k, v in data.items() if k not in {"llamada", "focales"}}
+    esperado = {
+        "schema",
+        "ticket",
+        "tip",
+        "base_head",
+        "head_after",
+        "mode",
+        "merged",
+        "audit_ok",
+        "debt",
+        "ts",
+        "level",
+        "reasons",
+        "prev_level",
+    }
+    if modo == "con_cherry":
+        esperado.update({"audited_tip", "merge_base", "blobs"})
+    assert data.get("llamada") == llamada, f"g-02 llamada: {data.get('llamada')}"
+    assert set(resto) == esperado, f"g-02 resto: {resto}"
+    assert rc == 0, f"g-02 rc: {rc}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["corta", "mayusculas", "vacia", "attest", "check_family"],
+    ids=["corta", "mayusculas", "vacia", "attest", "check_family"],
+)
+def test_428g_g02_a_bad_number_changes_nothing(tmp_path, monkeypatch, capsys, caso):
+    """Before: prepare a world and an invalid or incompatible call number.
+    During: call main without allowing focal execution to run.
+    After: validation returns rc 2 before HEAD, receipts, or runner state changes.
+    """
+    w = _428g_mundo(tmp_path, False)
+    llamadas = _428g_corre(monkeypatch)
+    head = _git(w.motor, "rev-parse", "HEAD")
+    value = "A" * 32 if caso == "mayusculas" else ("1" * 31 if caso == "corta" else "")
+    extra = ["--llamada", value]
+    if caso == "attest":
+        _git(w.motor, "merge", "--ff-only", w.tip)
+        head = _git(w.motor, "rev-parse", "HEAD")
+        extra = ["--attest", "--llamada", "1" * 32]
+    if caso == "check_family":
+        extra = ["--check-family", "--llamada", "1" * 32]
+    rc, lines = _428g_llama(w, capsys, *extra)
+    receipts = list((w.destino / it.RECEIPTS_REL).glob("*.json"))
+    assert rc == 2, f"g-02 rc: {rc}"
+    assert lines[0].startswith("NO VERIFICABLE --llamada"), f"g-02 linea: {lines[0]}"
+    assert _git(w.motor, "rev-parse", "HEAD") == head, (
+        f"g-02 head: {_git(w.motor, 'rev-parse', 'HEAD')}"
+    )
+    assert receipts == [], f"g-02 recibos: {receipts}"
+    assert llamadas == [], f"g-02 lanzadas: {llamadas}"
+
+
+@pytest.mark.parametrize(
+    "caso", ["otro", "roto", "ilegible"], ids=["otro", "roto", "ilegible"]
+)
+def test_428g_g03_a_used_number_stops_before_anything(
+    tmp_path, monkeypatch, capsys, caso
+):
+    """Before: place the call number in another, broken, or unreadable receipt.
+    During: spy on auditing and invoke the integration entry point.
+    After: reject before audit, focal execution, or HEAD mutation.
+    """
+    w = _428g_mundo(tmp_path, False)
+    n1 = "1" * 32
+    receipts = w.destino / it.RECEIPTS_REL
+    receipts.mkdir(parents=True, exist_ok=True)
+    if caso == "otro":
+        it.write_receipt(w.destino, _receipt(w.base, llamada=n1))
+    elif caso == "roto":
+        (receipts / ("4" * 40 + ".json")).write_text(
+            '{"llamada": "' + n1, encoding="utf-8"
+        )
+    else:
+        (receipts / ("c" * 40 + ".json")).mkdir()
+    llamadas = _428g_corre(monkeypatch)
+    audit_calls: list[object] = []
+    original = it._audit_line
+
+    def espia(*args, **kwargs):
+        """Before: production audit is available for delegation.
+        During: record every audit invocation and call the original function.
+        After: return the original audit result unchanged.
+        """
+        audit_calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(it, "_audit_line", espia)
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = _428g_llama(w, capsys, "--llamada", n1)
+    assert rc == 2, f"g-03 rc: {rc}"
+    assert lines == ["NO VERIFICABLE --llamada ya usada o no comprobable"], (
+        f"g-03 linea: {lines}"
+    )
+    assert audit_calls == [], f"g-03 auditorias: {audit_calls}"
+    assert llamadas == [], f"g-03 lanzadas: {llamadas}"
+    assert _git(w.motor, "rev-parse", "HEAD") == head, (
+        f"g-03 head: {_git(w.motor, 'rev-parse', 'HEAD')}"
+    )
+
+
+def test_428g_g03_a_red_call_does_not_spend_it(tmp_path, monkeypatch, capsys):
+    """Before: the first focal tranche is red and the second attempt is green.
+    During: call the door twice with the same number and a real focal gate path.
+    After: the failed call leaves no receipt and the retry writes that number.
+    """
+    w = _428g_mundo(tmp_path, False)
+    n1 = "1" * 32
+    _428g_corre(monkeypatch, "red", "green")
+    rc1, _ = _428g_llama(w, capsys, "--llamada", n1)
+    rc2, _ = _428g_llama(w, capsys, "--llamada", n1)
+    receipt = it.receipt_path(w.destino, w.tip)
+    data = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
+    assert rc1 == 1, f"g-03 primera: {rc1}"
+    assert rc2 == 0, f"g-03 segunda: {rc2}"
+    assert data.get("llamada") == n1, f"g-03 recibo: {data.get('llamada')}"
+
+
+@pytest.mark.parametrize("cherry", [False, True], ids=["ff", "cherry"])
+def test_428g_g04_a_dead_receipt_does_not_survive(
+    tmp_path, monkeypatch, capsys, cherry
+):
+    """Before: integrate once, rewind M, and prepare a failing second receipt write.
+    During: integrate the same candidate again with a fresh call number.
+    After: the dead receipt is gone and both contrast calls fail closed.
+    """
+    w = _428g_mundo(tmp_path, cherry)
+    n1 = "1" * 32
+    n2 = "2" * 32
+    if cherry:
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-28T00:00:00+00:00")
+    _428g_corre(monkeypatch, "green", "green")
+    extra = ["--llamada", n1] + (["--cherry-pick"] if cherry else [])
+    original_head = _git(w.motor, "rev-parse", "HEAD")
+    rc1, _ = _428g_llama(w, capsys, *extra)
+    first_head = _git(w.motor, "rev-parse", "HEAD")
+    _git(w.motor, "reset", "--hard", original_head)
+
+    def falla(*args, **kwargs):
+        """Before: receipt writing is normally available.
+        During: raise the requested operating-system write failure.
+        After: never return and let the door report the failure.
+        """
+        raise OSError("no se puede escribir")
+
+    monkeypatch.setattr(it, "write_receipt", falla)
+    extra = ["--llamada", n2] + (["--cherry-pick"] if cherry else [])
+    rc2, _ = _428g_llama(w, capsys, *extra)
+    receipts = list((w.destino / it.RECEIPTS_REL).glob("*.json"))
+    from scripts.flight import gate_focales as gf, suite_preflight as sp
+
+    target = w.motor / "scripts" / "flight"
+    target.mkdir(parents=True, exist_ok=True)
+    for module in (sp, it):
+        shutil.copyfile(Path(module.__file__), target / Path(module.__file__).name)
+    contrast = [
+        gf.main(
+            [
+                "--contraste",
+                "--llamada",
+                number,
+                "--candidate",
+                w.tip,
+                "--motor-root",
+                str(w.motor),
+                "--project-root",
+                str(w.destino),
+                "--soltadas",
+                "docs/y.md",
+            ]
+        )
+        for number in (n1, n2)
+    ]
+    assert rc1 == 0, f"g-04 inicial: {rc1}"
+    assert _git(w.motor, "rev-parse", "HEAD") == first_head, (
+        f"g-04 mismo: {_git(w.motor, 'rev-parse', 'HEAD')}"
+    )
+    assert receipts == [], f"g-04 recibos: {receipts}"
+    assert rc2 == 2, f"g-04 rc: {rc2}"
+    assert contrast == [2, 2], f"g-04 contraste: {contrast}"
+
+
+@pytest.mark.parametrize("cherry", [False, True], ids=["ff", "cherry"])
+def test_428g_g04_what_cannot_be_deleted_is_said(tmp_path, monkeypatch, capsys, cherry):
+    """Before: make receipt deletion fail in the integration receipt directory.
+    During: invoke ff or cherry-pick through main.
+    After: report the mode-specific refusal and whether HEAD moved.
+    """
+    w = _428g_mundo(tmp_path, cherry)
+    if not cherry:
+        it.write_receipt(w.destino, _receipt(w.tip))
+    original = Path.unlink
+
+    def no_borrar(path, *args, **kwargs):
+        """Before: Path.unlink is the real filesystem deletion operation.
+        During: refuse only deletions inside integration_receipts.
+        After: delegate every other deletion to the original operation.
+        """
+        if path.parent.name == "integration_receipts":
+            raise PermissionError("bloqueado")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", no_borrar)
+    _428g_corre(monkeypatch, "green")
+    before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = _428g_llama(
+        w, capsys, "--llamada", "1" * 32, *(["--cherry-pick"] if cherry else [])
+    )
+    after = _git(w.motor, "rev-parse", "HEAD")
+    assert rc == 2, f"g-04 rc: {rc}"
+    if cherry:
+        assert "el HEAD ya avanzo" in lines[0], f"g-04 linea: {lines[0]}"
+        assert after != before, f"g-04 head: {after}"
+    else:
+        assert lines[0].startswith("NO VERIFICABLE recibo anterior no borrado"), (
+            f"g-04 linea: {lines[0]}"
+        )
+        assert after == before, f"g-04 head: {after}"
+
+
+def test_428g_g04_attest_deletes_nothing(tmp_path, monkeypatch, capsys):
+    """Before: integrate a tip and retain its valid receipt.
+    During: attest the same tip while making receipt writing fail.
+    After: attest reports rc 2 without deleting the prior receipt.
+    """
+    w = _428g_mundo(tmp_path, False)
+    n1 = "1" * 32
+    _428g_corre(monkeypatch, "green")
+    rc1, _ = _428g_llama(w, capsys, "--llamada", n1)
+
+    def falla(*args, **kwargs):
+        """Before: receipt writing is normally available.
+        During: raise the requested operating-system write failure.
+        After: never return and let the door report the failure.
+        """
+        raise OSError("no se puede escribir")
+
+    monkeypatch.setattr(it, "write_receipt", falla)
+    rc2, _ = _428g_llama(w, capsys, "--attest")
+    receipt = it.receipt_path(w.destino, w.tip)
+    data = json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
+    assert data.get("llamada") == n1, f"g-04 recibo: {data.get('llamada')}"
+    assert rc2 == 2, f"g-04 rc: {rc2}"
+    assert rc1 == 0, f"g-04 inicial: {rc1}"
+
+
+def test_428g_g10_old_and_new_receipts_close(tmp_path, monkeypatch, capsys):
+    """Before: store an old-schema receipt beside a newly written receipt.
+    During: validate both commits with verify_receipts after integration.
+    After: historical and current receipts both satisfy the closeout reader.
+    """
+    w = _428g_mundo(tmp_path, False)
+    it.write_receipt(w.destino, _receipt(w.base))
+    _428g_corre(monkeypatch, "green")
+    rc, _ = _428g_llama(w, capsys, "--llamada", "1" * 32)
+    problems, _notes = it.verify_receipts(w.destino, f"{w.base}\n{w.tip}\n", w.motor)
+    old = json.loads(it.receipt_path(w.destino, w.base).read_text(encoding="utf-8"))
+    new = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
+    assert problems == [], f"g-10 problemas: {problems}"
+    assert (
+        "llamada" not in old
+        and "focales" not in old
+        and "llamada" in new
+        and "focales" in new
+    ), f"g-10 claves: {(old, new)}"
+    assert rc == 0, f"g-10 rc: {rc}"

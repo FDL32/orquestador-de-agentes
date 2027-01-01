@@ -1,8 +1,9 @@
-"""List the focal tests for one integration preview without running pytest.
+"""List focal tests for a preview or contrast one recorded integration without pytest.
 
 Before: the motor, candidate and integration mode identify one resultant tree.
 During: verify the two motor modules, resolve the refs, preview the resultant
-    tree, derive focal candidates and remove the temporary checkout.
+    tree, derive focal candidates or contrast a recorded integration, and
+    remove the temporary checkout.
 After: print a list only for that motor/candidate/mode combination.  SOLTAR is
     data for the caller, not permission to drop tests from the batch.
 """
@@ -12,7 +13,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -37,6 +40,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--cherry-pick", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--focal", nargs="+", default=[])
+    parser.add_argument("--contraste", action="store_true")
+    parser.add_argument("--llamada")
+    parser.add_argument("--soltadas", nargs="+", action="extend", default=[])
+    parser.add_argument("--project-root", type=Path)
     return parser.parse_args(argv)
 
 
@@ -172,12 +179,126 @@ def _render_listing(
     return "\n".join(lines)
 
 
+def _contrast(  # noqa: C901
+    motor: Path, project: Path, candidate: str, llamada: str, soltadas: list[str]
+) -> tuple[int, list[str]]:
+    """Before: arguments identify one motor, destination, candidate and call.
+
+    During: validate the unique receipt, ancestry and exact blobs from its
+        resulting tree, deriving node ids from temporary copies only.
+    After: return rc 0/1 with the complete listing, or raise for rc 2 handling.
+    """
+    _verify_motor_code(motor)
+    if not integrate_ticket.valid_call_number(llamada):
+        raise RuntimeError("--llamada mal formada")
+    if len(candidate) != 40 or any(
+        char not in "0123456789abcdef" for char in candidate
+    ):
+        raise RuntimeError("--candidate no es SHA40 hexadecimal minuscula")
+    paths = integrate_ticket.receipts_with_call(project, llamada)
+    if len(paths) != 1:
+        raise RuntimeError("--llamada no identifica exactamente un recibo")
+    receipt_problem = integrate_ticket.receipt_problem(project, paths[0].stem)
+    if receipt_problem is not None:
+        raise RuntimeError(f"recibo no valido: {receipt_problem}")
+    try:
+        receipt = json.loads(paths[0].read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"recibo ilegible: {exc}") from exc
+    if not isinstance(receipt, dict) or receipt.get("llamada") != llamada:
+        raise RuntimeError("recibo sin llamada coincidente")
+    mode = receipt.get("mode")
+    expected_tip = (
+        receipt.get("audited_tip") if mode == "cherry-pick" else receipt.get("tip")
+    )
+    if mode not in {"integrate", "cherry-pick"} or expected_tip != candidate:
+        raise RuntimeError("recibo de otro candidato o modo")
+    if receipt.get("merged") is not True:
+        raise RuntimeError("recibo sin merge confirmado")
+    focales = receipt.get("focales")
+    if not isinstance(focales, list) or not all(
+        isinstance(item, str) for item in focales
+    ):
+        raise RuntimeError("recibo sin focales textuales")
+    head_after = receipt.get("head_after")
+    timestamp = receipt.get("ts")
+    if not isinstance(head_after, str) or not isinstance(timestamp, str):
+        raise RuntimeError("recibo sin head_after o ts textual")
+    if integrate_ticket._tip_in_head(motor, head_after) is not True:
+        raise RuntimeError("head_after no es HEAD ni antepasado del motor")
+
+    results: list[str] = []
+    result_rc = 0
+    with tempfile.TemporaryDirectory(prefix="gate-focales-") as temporary:
+        tree = Path(temporary)
+        focal_set = set(focales)
+        for raw_path in soltadas:
+            relative = suite_preflight._normalise_path(raw_path)
+            ls_rc, listing = integrate_ticket._git(
+                motor,
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                head_after,
+                "--",
+                relative,
+            )
+            if ls_rc != 0:
+                raise RuntimeError(f"git ls-tree rc={ls_rc} para {relative}")
+            record = next((item for item in listing.split("\x00") if "\t" in item), "")
+            meta, separator, route = record.partition("\t")
+            parts = meta.split()
+            if (
+                not separator
+                or route != relative
+                or len(parts) != 3
+                or parts[1] != "blob"
+            ):
+                results.append(f"NO CORRIDA {relative}")
+                result_rc = 1
+                continue
+            blob = parts[2]
+            try:
+                completed = subprocess.run(  # noqa: S603
+                    ["git", "-C", str(motor), "cat-file", "blob", blob],  # noqa: S607
+                    capture_output=True,
+                    check=False,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(
+                    f"git cat-file ilegible para {relative}: {exc}"
+                ) from exc
+            if completed.returncode != 0:
+                raise RuntimeError(
+                    f"git cat-file rc={completed.returncode} para {relative}"
+                )
+            target = tree / Path(relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(completed.stdout)
+            nodeids = suite_preflight._nodeids_for_file(tree, relative)
+            covered = relative in focal_set or (
+                bool(nodeids) and set(nodeids) <= focal_set
+            )
+            if covered:
+                results.append(f"CORRIDA {relative}")
+            else:
+                results.append(f"NO CORRIDA {relative}")
+                result_rc = 1
+    return result_rc, [
+        f"INTEGRACION {head_after} {timestamp} LLAMADA {llamada}",
+        *results,
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
-    """List derived focal tests without executing, merging or writing files.
+    """List derived focal tests or contrast one recorded integration without merging.
 
     Before: command-line refs identify a motor and candidate integration.
     During: verify code, resolve refs, preview the resultant tree, derive the
-        list, calculate all output while the tree exists and always remove it.
+        list or contrast a recorded call, calculate all output while the tree
+        exists and always remove it.
     After: print exactly one successful listing (or JSON) with rc 0; failures
         print only diagnostics to stderr and return rc 1 or 2.
     """
@@ -187,6 +308,33 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     temporary_tree: Path | None = None
     removal_lines: list[str] = []
     try:
+        if args.contraste:
+            if (
+                args.cherry_pick
+                or args.json
+                or args.focal
+                or args.llamada is None
+                or args.project_root is None
+                or not args.soltadas
+            ):
+                _emit_stderr(
+                    [
+                        "NO VERIFICABLE contraste requiere --llamada, "
+                        "--project-root y --soltadas; no va con --cherry-pick, "
+                        "--json ni --focal"
+                    ]
+                )
+                return 2
+            rc, lines = _contrast(
+                motor, args.project_root, args.candidate, args.llamada, args.soltadas
+            )
+            print("\n".join(_ascii(line) for line in lines))
+            return rc
+        if args.llamada is not None or args.soltadas or args.project_root is not None:
+            _emit_stderr(
+                ["NO VERIFICABLE las opciones nuevas solo valen con --contraste"]
+            )
+            return 2
         _verify_motor_code(motor)
         candidate_rc, candidate_sha = integrate_ticket._git(
             motor, "rev-parse", "--verify", f"{args.candidate}^{{commit}}"

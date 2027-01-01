@@ -558,3 +558,607 @@ def test_428k_k07_the_second_part_is_kept(
     assert observed[-1]["sources"]["path_consumers"]["second"] == [reader], (
         f"k-07 segunda: {observed}"
     )
+
+
+def _428g_integra(
+    world,
+    llamada: str,
+    cherry: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    candidatos: list[str] | None = None,
+    rojo: bool = False,
+) -> tuple[int, list[str]]:
+    """Before: a toy world and call number are ready for the integration door.
+    During: replace only candidate execution and optionally its derived list, then call the door.
+    After: return the door result while leaving the production runner untouched after the test.
+    """
+    if candidatos is not None:
+        original_derive = sp.derive_ticket_focales
+
+        def derive(*args, **kwargs):
+            """Before: the real focal derivation receives a toy resultant tree.
+            During: replace only its candidate list with the requested test list.
+            After: return the original derivation result with that list preserved.
+            """
+            result = original_derive(*args, **kwargs)
+            result["candidates"] = list(candidatos)
+            return result
+
+        monkeypatch.setattr(sp, "derive_ticket_focales", derive)
+
+    def run_candidates(_root, nodeids, **_kwargs):
+        """Before: the integration door has derived candidate node ids.
+        During: report green or red without invoking pytest.
+        After: return the runner-shaped result consumed by the production door.
+        """
+        if rojo:
+            return {"status": "red", "first_red": nodeids[0] if nodeids else "red"}
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", run_candidates)
+    return it.integrate(
+        TICKET,
+        world.tip,
+        world.destino,
+        world.motor,
+        cherry_pick=cherry,
+        llamada=llamada,
+    )
+
+
+def _428g_contrasta(
+    world,
+    capsys: pytest.CaptureFixture[str],
+    llamada: str,
+    *soltadas: str,
+    candidato: str | None = None,
+    extras: list[str] | None = None,
+    contraste: bool = True,
+    incluir_proyecto: bool = False,
+) -> tuple[int, str, str]:
+    """Before: a world, candidate and optional released files identify a contrast query.
+    During: invoke the real gate entry point and capture all three observable streams.
+    After: return its code, stdout and stderr without interpreting the result.
+    """
+    capsys.readouterr()
+    args = ["--motor-root", str(world.motor), "--candidate", candidato or world.tip]
+    if contraste:
+        args.append("--contraste")
+    if llamada:
+        args.extend(["--llamada", llamada])
+    if soltadas:
+        args.extend(["--soltadas", *soltadas])
+    if extras:
+        args.extend(extras)
+    if contraste or incluir_proyecto:
+        args.extend(["--project-root", str(world.destino)])
+    rc = gf.main(args)
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
+
+
+def _428g_receipt(world, tip: str | None = None) -> tuple[Path, dict]:
+    """Before: an integration receipt exists in the toy destination.
+    During: load its JSON object from the path selected by the supplied tip or current tip.
+    After: return both the path and decoded receipt for explicit test expectations.
+    """
+    path = it.receipt_path(world.destino, tip or world.tip)
+    return path, json.loads(path.read_text(encoding="utf-8"))
+
+
+def _428g_expected(receipt: dict, llamada: str, *lines: str) -> str:
+    """Before: receipt metadata and literal contrast statuses describe one expected listing.
+    During: compose the protocol header and the supplied literal result lines.
+    After: return the complete newline-terminated output expected from the gate.
+    """
+    return (
+        "\n".join(
+            [
+                f"INTEGRACION {receipt['head_after']} {receipt['ts']} LLAMADA {llamada}",
+                *lines,
+            ]
+        )
+        + "\n"
+    )
+
+
+def test_428g_g05_another_integration_of_the_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Before: the same candidate is integrated twice on different motor heads.
+    During: contrast the old call and then the newer call with a new motor test.
+    After: only the second call is verifiable and all three released files ran.
+    """
+    n1 = "1" * 32
+    n2 = "2" * 32
+    world = _focal_world(tmp_path, cherry_pick=True)
+    base = world.base
+    first = _428g_integra(world, n1, True, monkeypatch)
+    assert first[0] == 0, f"g-05 primera: rc {first[0]}"
+    assert first[1][0].startswith("OK cherry-pick"), f"g-05 primera: {first[1]}"
+    _git(world.motor, "reset", "--hard", base)
+    _commit(
+        world.motor,
+        "tests/unit/test_vuelo2_428g.py",
+        "from lib.calc import doble\n\n\ndef test_vuelo2():\n    assert doble(3) == 6\n",
+        "vuelo: test adicional 2",
+    )
+    second = _428g_integra(world, n2, True, monkeypatch)
+    assert second[0] == 0, f"g-05 segunda: rc {second[0]}"
+    rc_old, out_old, err_old = _428g_contrasta(
+        world,
+        capsys,
+        n1,
+        "tests/unit/test_changed_428f.py",
+        candidato=world.tip,
+    )
+    assert (rc_old, out_old) == (2, ""), f"g-05 primera: {(rc_old, out_old)}"
+    assert err_old.startswith("NO VERIFICABLE"), f"g-05 primera: error {err_old!r}"
+    rc_new, out_new, err_new = _428g_contrasta(
+        world,
+        capsys,
+        n2,
+        "tests/unit/test_changed_428f.py",
+        "tests/unit/test_calc_user_428f.py",
+        "tests/unit/test_vuelo2_428g.py",
+        candidato=world.tip,
+    )
+    _path, receipt = _428g_receipt(world, _git(world.motor, "rev-parse", "HEAD"))
+    expected = _428g_expected(
+        receipt,
+        n2,
+        "CORRIDA tests/unit/test_changed_428f.py",
+        "CORRIDA tests/unit/test_calc_user_428f.py",
+        "CORRIDA tests/unit/test_vuelo2_428g.py",
+    )
+    assert rc_new == 0, f"g-05 segunda: rc {rc_new}"
+    assert out_new == expected, f"g-05 segunda: salida {out_new!r}"
+    assert err_new == "", f"g-05 segunda: errores {err_new!r}"
+
+
+@pytest.mark.parametrize("cherry", [False, True], ids=["ff", "cherry"])
+def test_428g_g06_two_tries_on_the_same_head(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    cherry: bool,
+) -> None:
+    """Before: two successful calls use the same base head and frozen receipt time.
+    During: undo the first toy integration and contrast both call numbers after the retry.
+    After: the old call is rejected and the new call alone is valid with the expected receipt count.
+    """
+    n1 = "1" * 32
+    n2 = "2" * 32
+    world = _focal_world(tmp_path, cherry_pick=cherry)
+    _install_motor_code(world.motor)
+    real_datetime = it.datetime
+
+    class FrozenDateTime:
+        """Before: receipt time must not vary between the two toy integrations.
+        During: provide the fixed datetime factory expected by integrate_ticket.
+        After: every receipt created in this test has the same timestamp.
+        """
+
+        @classmethod
+        def now(cls, tz=None):
+            """Before: the production clock asks for an aware current datetime.
+            During: return the fixed instant with the requested timezone.
+            After: callers receive a stable datetime suitable for ISO rendering.
+            """
+            return real_datetime(2026, 12, 28, 12, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(it, "datetime", FrozenDateTime)
+    if cherry:
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-28T12:00:01+00:00")
+    first = _428g_integra(world, n1, cherry, monkeypatch)
+    assert first[0] == 0, f"g-06 primera: rc {first[0]}"
+    first_head = _git(world.motor, "rev-parse", "HEAD")
+    first_receipt = _428g_receipt(world, first_head if cherry else world.tip)[1]
+    _git(world.motor, "reset", "--hard", first_receipt["base_head"])
+    second_candidates = [
+        "tests/unit/test_changed_428f.py::test_dos",
+        "tests/unit/test_calc_user_428f.py::test_doble",
+        "tests/unit/test_viejo_user_428f.py::test_viejo",
+    ]
+    if cherry:
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-12-28T12:00:02+00:00")
+    second = _428g_integra(world, n2, cherry, monkeypatch, candidatos=second_candidates)
+    assert second[0] == 0, f"g-06 segunda: rc {second[0]}"
+    rc_old, out_old, err_old = _428g_contrasta(
+        world,
+        capsys,
+        n1,
+        "tests/unit/test_changed_428f.py",
+        candidato=world.tip,
+    )
+    assert (rc_old, out_old) == (2, ""), f"g-06 primera: {(rc_old, out_old)}"
+    assert err_old.startswith("NO VERIFICABLE"), f"g-06 primera: error {err_old!r}"
+    rc_new, out_new, err_new = _428g_contrasta(
+        world,
+        capsys,
+        n2,
+        "tests/unit/test_changed_428f.py",
+        "tests/unit/test_calc_user_428f.py",
+        candidato=world.tip,
+    )
+    _path, receipt = _428g_receipt(
+        world, world.tip if not cherry else _git(world.motor, "rev-parse", "HEAD")
+    )
+    expected = _428g_expected(
+        receipt,
+        n2,
+        "NO CORRIDA tests/unit/test_changed_428f.py",
+        "CORRIDA tests/unit/test_calc_user_428f.py",
+    )
+    receipts = sorted((world.destino / it.RECEIPTS_REL).glob("*.json"))
+    assert rc_new == 1, f"g-06 segunda: rc {rc_new}"
+    assert out_new == expected, f"g-06 segunda: salida {out_new!r}"
+    assert err_new == "", f"g-06 segunda: errores {err_new!r}"
+    assert len(receipts) == (2 if cherry else 1), f"g-06 recibos: {len(receipts)}"
+    values = [json.loads(path.read_text(encoding="utf-8")) for path in receipts]
+    if cherry:
+        observed = {(item["base_head"], item["ts"]) for item in values}
+        assert len(observed) == 1, f"g-06 reloj: {observed}"
+    else:
+        assert values[0]["ts"] == "2026-12-28T12:00:00+00:00", (
+            f"g-06 reloj: {values[0]['ts']}"
+        )
+
+
+@pytest.mark.parametrize("cherry", [False, True], ids=["ff", "cherry"])
+def test_428g_g06_a_red_second_try(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    cherry: bool,
+) -> None:
+    """Before: the first call is green and its integration is undone.
+    During: the second call reports a red candidate runner and is then contrasted.
+    After: both calls are unverifiable because the red retry leaves no valid receipt.
+    """
+    n1 = "1" * 32
+    n2 = "2" * 32
+    world = _focal_world(tmp_path, cherry_pick=cherry)
+    first = _428g_integra(world, n1, cherry, monkeypatch)
+    assert first[0] == 0, f"g-06 primera: rc {first[0]}"
+    first_head = _git(world.motor, "rev-parse", "HEAD")
+    first_receipt = _428g_receipt(world, first_head if cherry else world.tip)[1]
+    _git(world.motor, "reset", "--hard", first_receipt["base_head"])
+    second = _428g_integra(world, n2, cherry, monkeypatch, rojo=True)
+    assert second[0] == 1, f"g-06 segunda: rojo {second[0]}"
+    old_rc, old_out, old_err = _428g_contrasta(
+        world,
+        capsys,
+        n1,
+        "tests/unit/test_changed_428f.py",
+        candidato=world.tip,
+    )
+    assert (old_rc, old_out) == (2, ""), f"g-06 primera: {(old_rc, old_out)}"
+    assert old_err.startswith("NO VERIFICABLE"), f"g-06 primera: error {old_err!r}"
+    rc, out, err = _428g_contrasta(
+        world,
+        capsys,
+        n2,
+        "tests/unit/test_changed_428f.py",
+        candidato=world.tip,
+    )
+    assert (rc, out) == (2, ""), f"g-06 segunda: {(rc, out)}"
+    assert err.startswith("NO VERIFICABLE"), f"g-06 segunda: error {err!r}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    ["entera", "todos", "parte", "fantasma", "lista_vacia", "cambia_despues", "varios"],
+    ids=[
+        "entera",
+        "todos",
+        "parte",
+        "fantasma",
+        "lista_vacia",
+        "cambia_despues",
+        "varios",
+    ],
+)
+def test_428g_g07_only_what_ran_whole_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    caso: str,
+) -> None:
+    """Before: one green integration records a selected complete or incomplete focal list.
+    During: contrast one or more released files, including missing and changed-tree cases.
+    After: only complete recorded coverage returns CORRIDA and rc zero.
+    """
+    n1 = "1" * 32
+    world = _focal_world(tmp_path, cherry_pick=False)
+    full = [
+        "tests/unit/test_changed_428f.py::test_dos",
+        "tests/unit/test_changed_428f.py::test_uno",
+        "tests/unit/test_calc_user_428f.py::test_doble",
+        "tests/unit/test_viejo_user_428f.py::test_viejo",
+    ]
+    selected = full
+    if caso == "entera":
+        selected = ["tests/unit/test_changed_428f.py"]
+    elif caso in {"parte", "varios"}:
+        selected = [
+            item for item in full if item != "tests/unit/test_changed_428f.py::test_uno"
+        ]
+    elif caso == "fantasma":
+        selected = [*full, "tests/unit/test_fantasma_428g.py"]
+    integration_candidates = (
+        selected if caso in {"entera", "parte", "varios", "fantasma"} else None
+    )
+    first = _428g_integra(
+        world, n1, False, monkeypatch, candidatos=integration_candidates
+    )
+    assert first[0] == 0, f"g-07 salida: integra rc {first[0]}"
+    if caso == "lista_vacia":
+        monkeypatch.setattr(sp, "_nodeids_for_file", lambda *_args, **_kwargs: [])
+    if caso == "cambia_despues":
+        _commit(
+            world.motor,
+            "tests/unit/test_changed_428f.py",
+            "def test_uno():\n    assert True\n\ndef test_dos():\n    assert True\n\ndef test_tres():\n    assert True\n",
+            "vuelo: test despues",
+        )
+    if caso in {"entera", "todos", "parte", "cambia_despues"}:
+        soltadas = ["tests/unit/test_changed_428f.py"]
+    elif caso == "fantasma":
+        soltadas = ["tests/unit/test_fantasma_428g.py"]
+    elif caso == "varios":
+        soltadas = [
+            "tests/unit/test_changed_428f.py",
+            "tests/unit/test_calc_user_428f.py",
+        ]
+    else:
+        soltadas = ["tests/unit/test_changed_428f.py"]
+    rc, out, err = _428g_contrasta(world, capsys, n1, *soltadas)
+    _path, receipt = _428g_receipt(world)
+    statuses = {
+        "entera": (0, ["CORRIDA tests/unit/test_changed_428f.py"]),
+        "todos": (0, ["CORRIDA tests/unit/test_changed_428f.py"]),
+        "parte": (1, ["NO CORRIDA tests/unit/test_changed_428f.py"]),
+        "fantasma": (1, ["NO CORRIDA tests/unit/test_fantasma_428g.py"]),
+        "lista_vacia": (1, ["NO CORRIDA tests/unit/test_changed_428f.py"]),
+        "cambia_despues": (0, ["CORRIDA tests/unit/test_changed_428f.py"]),
+        "varios": (
+            1,
+            [
+                "NO CORRIDA tests/unit/test_changed_428f.py",
+                "CORRIDA tests/unit/test_calc_user_428f.py",
+            ],
+        ),
+    }
+    expected_rc, expected_lines = statuses[caso]
+    expected = _428g_expected(receipt, n1, *expected_lines)
+    assert rc == expected_rc, f"g-07 salida: rc {rc}"
+    assert out == expected, f"g-07 salida: {out!r}"
+    assert err == "", f"g-07 errores: {err!r}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    [
+        "dos",
+        "ninguno",
+        "otro_candidato",
+        "attest",
+        "no_aplicado",
+        "sin_audit",
+        "sin_focales",
+        "focales_nulo",
+        "focales_mezcla",
+        "sin_ts",
+        "codigo",
+        "git_historia",
+        "git_arbol",
+        "git_blob",
+    ],
+    ids=[
+        "dos",
+        "ninguno",
+        "otro_candidato",
+        "attest",
+        "no_aplicado",
+        "sin_audit",
+        "sin_focales",
+        "focales_nulo",
+        "focales_mezcla",
+        "sin_ts",
+        "codigo",
+        "git_historia",
+        "git_arbol",
+        "git_blob",
+    ],
+)
+def test_428g_g08_what_is_not_recorded_is_not_good(  # noqa: C901
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    caso: str,
+) -> None:
+    """Before: a valid receipt is created and one recorded fact is then corrupted.
+    During: ask the contrast gate to validate that receipt or its Git evidence.
+    After: every missing or inconsistent fact fails closed with no CORRIDA output.
+    """
+    n1 = "1" * 32
+    n2 = "2" * 32
+    world = _focal_world(tmp_path, cherry_pick=False)
+    first = _428g_integra(world, n1, False, monkeypatch)
+    assert first[0] == 0, f"g-08 rc: antes {first[0]}"
+    receipt_path, receipt = _428g_receipt(world)
+    before_rc, before_out, before_err = _428g_contrasta(
+        world,
+        capsys,
+        n1,
+        "tests/unit/test_changed_428f.py",
+    )
+    before_expected = _428g_expected(
+        receipt,
+        n1,
+        "CORRIDA tests/unit/test_changed_428f.py",
+    )
+    assert before_rc == 0, f"g-08 antes: rc {before_rc}"
+    assert before_out == before_expected, f"g-08 salida: {before_out!r}"
+    assert before_err == "", f"g-08 causa: {before_err!r}"
+    if caso == "dos":
+        receipt_path.with_name("f" * 40 + ".json").write_text(
+            receipt_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        assert len(it.receipts_with_call(world.destino, n1)) == 2, (
+            f"g-08 rc: recibos {it.receipts_with_call(world.destino, n1)}"
+        )
+    elif caso in {"ninguno", "otro_candidato"}:
+        pass
+    elif caso == "attest":
+        receipt["mode"] = "attest"
+        receipt["merged"] = False
+    elif caso == "no_aplicado":
+        receipt["merged"] = False
+    elif caso == "sin_audit":
+        receipt["audit_ok"] = False
+    elif caso == "sin_focales":
+        receipt.pop("focales")
+    elif caso == "focales_nulo":
+        receipt["focales"] = None
+    elif caso == "focales_mezcla":
+        receipt["focales"] = [*receipt["focales"], 7]
+    elif caso == "sin_ts":
+        receipt["ts"] = 5
+    elif caso == "codigo":
+        motor_copy = world.motor / "scripts" / "flight" / "suite_preflight.py"
+        motor_copy.write_text(
+            motor_copy.read_text(encoding="utf-8") + "\n# cambiado\n", encoding="utf-8"
+        )
+    elif caso == "git_historia":
+        monkeypatch.setattr(it, "_tip_in_head", lambda *_args, **_kwargs: None)
+    elif caso == "git_arbol":
+        original_git = it._git
+
+        def broken_tree(root, *args):
+            """Before: the contrast needs to enumerate a released Git tree.
+            During: fail only the ls-tree query and delegate all other Git calls.
+            After: the gate receives an unreadable tree response for this case.
+            """
+            if "ls-tree" in args:
+                return -1, ""
+            return original_git(root, *args)
+
+        monkeypatch.setattr(it, "_git", broken_tree)
+    elif caso == "git_blob":
+        import subprocess
+
+        original_run = gf.subprocess.run
+
+        def broken_blob(args, **kwargs):
+            """Before: the contrast needs to read a released blob from Git.
+            During: fail only cat-file and delegate every other subprocess call.
+            After: the gate receives an unreadable blob response for this case.
+            """
+            if "cat-file" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"")
+            return original_run(args, **kwargs)
+
+        monkeypatch.setattr(gf.subprocess, "run", broken_blob)
+    if caso in {
+        "dos",
+        "attest",
+        "no_aplicado",
+        "sin_audit",
+        "sin_focales",
+        "focales_nulo",
+        "focales_mezcla",
+        "sin_ts",
+    }:
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    candidate = world.base if caso == "otro_candidato" else world.tip
+    call = n2 if caso == "ninguno" else n1
+    rc, out, err = _428g_contrasta(
+        world,
+        capsys,
+        call,
+        "tests/unit/test_changed_428f.py",
+        candidato=candidate,
+    )
+    assert rc == 2, f"g-08 rc: {rc}"
+    assert out == "", f"g-08 salida: {out!r}"
+    assert err.startswith("NO VERIFICABLE"), f"g-08 causa: {err!r}"
+
+
+@pytest.mark.parametrize(
+    "caso",
+    [
+        "sin_soltadas",
+        "llamada_sola",
+        "soltadas_sola",
+        "proyecto_solo",
+        "con_json",
+        "con_cherry",
+        "con_focal",
+    ],
+    ids=[
+        "sin_soltadas",
+        "llamada_sola",
+        "soltadas_sola",
+        "proyecto_solo",
+        "con_json",
+        "con_cherry",
+        "con_focal",
+    ],
+)
+def test_428g_g08_options_go_together(  # noqa: C901
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    caso: str,
+) -> None:
+    """Before: contrast options are prepared either with or without a valid integration.
+    During: invoke the gate with one missing or mutually exclusive option combination.
+    After: every malformed option set returns rc 2 with empty stdout and a diagnostic.
+    """
+    n1 = "1" * 32
+    world = _focal_world(tmp_path, cherry_pick=False)
+    if caso in {"sin_soltadas", "con_json", "con_cherry", "con_focal"}:
+        first = _428g_integra(world, n1, False, monkeypatch)
+        assert first[0] == 0, f"g-08 rc: opciones integra {first[0]}"
+    extras = []
+    soltadas: tuple[str, ...] = ("tests/unit/test_changed_428f.py",)
+    contraste = True
+    llamada = n1
+    if caso == "sin_soltadas":
+        soltadas = ()
+    elif caso == "llamada_sola":
+        contraste = False
+    elif caso == "soltadas_sola":
+        contraste = False
+        llamada = ""
+    elif caso == "proyecto_solo":
+        contraste = False
+        llamada = ""
+        soltadas = ()
+    elif caso == "con_json":
+        extras = ["--json"]
+    elif caso == "con_cherry":
+        extras = ["--cherry-pick"]
+    elif caso == "con_focal":
+        extras = ["--focal", "tests/unit/test_changed_428f.py"]
+    if caso == "llamada_sola":
+        soltadas = ()
+    if caso == "soltadas_sola":
+        soltadas = ("tests/unit/test_changed_428f.py",)
+    incluir_proyecto = caso == "proyecto_solo"
+    rc, out, err = _428g_contrasta(
+        world,
+        capsys,
+        llamada,
+        *soltadas,
+        extras=extras,
+        contraste=contraste,
+        incluir_proyecto=incluir_proyecto,
+    )
+    assert rc == 2, f"g-08 rc: {rc}"
+    assert out == "", f"g-08 salida: {out!r}"
+    assert err.startswith("NO VERIFICABLE"), f"g-08 causa: {err!r}"

@@ -155,6 +155,56 @@ def receipt_problem(project_root: Path, tip: str) -> str | None:
     return None
 
 
+def receipts_with_call(project_root: Path, llamada: str) -> list[Path]:
+    """Before: ``project_root`` names a destination and ``llamada`` is a call id.
+
+    During: enumerate every JSON receipt and search its raw bytes for the call id,
+        including truncated or otherwise invalid JSON receipts.
+    After: return matching receipt paths in directory order; missing directories
+        return an empty list and filesystem errors propagate as ``OSError``.
+    """
+    directory = project_root / RECEIPTS_REL
+    needle = llamada.encode("ascii")
+    matches: list[Path] = []
+    try:
+        entries = os.scandir(directory)
+    except FileNotFoundError:
+        return []
+    with entries:
+        for entry in entries:
+            if entry.name.endswith(".json"):
+                path = Path(entry.path)
+                if needle in path.read_bytes():
+                    matches.append(path)
+    return matches
+
+
+def valid_call_number(value: object) -> bool:
+    """Before: ``value`` is a possible integration call number.
+
+    During: check that it is exactly 32 lowercase hexadecimal characters.
+    After: return ``True`` only for the canonical call-number format.
+    """
+    return (
+        isinstance(value, str)
+        and len(value) == 32
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+class _FocalesLines(list[str]):
+    """Before: lines are focal-gate output and ``focales`` is its first tranche.
+
+    During: retain normal list behavior while carrying the tranche separately.
+    After: callers can distinguish an unavailable tranche (``None``) from an
+        empty successful tranche (``[]``).
+    """
+
+    def __init__(self, lines: list[str], focales: list[str] | None = None):
+        super().__init__(lines)
+        self.focales = focales
+
+
 def required_receipt_shas(targets_text: str) -> list[str]:
     """Before: `targets_text` es el fichero de objetivos. During: toma el primer token de cada
     linea (sin comentarios) salvo las de `delivery_authority=repo_destino` (el wrapper integra
@@ -502,16 +552,20 @@ def _finish(  # noqa: C901
     classification: Classification | None = None,
     merge_base: str | None = None,
     prev_level: str | None = None,
+    llamada: str | None = None,
+    focales: list[str] | None = None,
 ) -> tuple[int, list[str]]:
     """Apply the review gate, then integrate and write the receipt.
 
     Before: ``classification`` is the result of the review-level subprocess for
         an integration, or ``None`` for attest mode. `merge_base` is required
-        only by cherry-pick mode.
+        only by cherry-pick mode; ``llamada`` identifies this door call and
+        ``focales`` records its first focal tranche.
     During: blocks fail-closed classifications before any Git mutation, rechecks
         the motor identity and commit identities, then applies either ff-only or
         the audited cherry-pick and atomically records the level, reasons and blob
-        evidence. Attest mode never checks identities.
+        evidence. It removes any dead receipt immediately before an ff merge or
+        before writing the cherry-pick receipt. Attest mode never checks identities.
     After: returns the wrapper contract without leaving a receipt on a block.
     """
     if mode in {"integrate", "cherry-pick"} and classification is not None:
@@ -542,6 +596,11 @@ def _finish(  # noqa: C901
         if identity is not None:
             return identity
     if mode == "integrate":
+        old_receipt = receipt_path(project_root, tip)
+        try:
+            old_receipt.unlink(missing_ok=True)
+        except OSError as exc:
+            return 2, [f"NO VERIFICABLE recibo anterior no borrado ({exc})"]
         rc, out = _git(motor_root, "merge", "--ff-only", tip)
         if rc != 0:
             head_change = _head_moved(motor_root, base)
@@ -609,6 +668,8 @@ def _finish(  # noqa: C901
         "audit_ok": True,
         "debt": _debt_ficha(tip),
         "ts": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "llamada": llamada,
+        "focales": focales,
         **review_fields,
     }
     if mode == "cherry-pick":
@@ -620,6 +681,9 @@ def _finish(  # noqa: C901
             }
         )
     try:
+        if mode == "cherry-pick":
+            old_receipt = receipt_path(project_root, head_after)
+            old_receipt.unlink(missing_ok=True)
         path = write_receipt(project_root, receipt)
     except OSError as exc:
         return 2, [f"NO VERIFICABLE recibo no escrito ({exc}); el HEAD ya avanzo"]
@@ -901,7 +965,8 @@ def _ticket_window_focales_gate(  # noqa: C901
         ceiling. All output inside the gate goes to stderr. With ``soltadas``,
         requires each of those files to be wholly in the first tranche, both
         before asking for the turn and against the list that ran.
-    After: rc 0 ("0 focales derivados" or all green); rc 1 FAIL naming the red
+    After: rc 0 ("0 focales derivados" or all green) and ``focales`` records
+        only the first tranche; rc 1 FAIL naming the red
         candidate, the cherry-pick preview conflict, or stale/missing pillar
         views (or a missing canon) in the resultant tree, without running
         focales, or a released file that the first tranche does not run; rc 2
@@ -914,6 +979,7 @@ def _ticket_window_focales_gate(  # noqa: C901
         added after the primary contract line, and a removal failure adds an
         exact warning line.
     """
+    focales: list[str] | None = None
     base_for_diff = merge_base if mode == "cherry-pick" else head
     changed = _diff_files(motor_root, base_for_diff, cand)
     deleted = _diff_files(motor_root, base_for_diff, cand, diff_filter="D")
@@ -1025,8 +1091,10 @@ def _ticket_window_focales_gate(  # noqa: C901
                 ],
             )
         elif status == "empty":
+            focales = []
             result_rc, result_lines = 0, ["OK 0 focales derivados"]
         elif status == "green" and not not_run:
+            focales = list(candidates)
             result_rc, result_lines = (
                 0,
                 [
@@ -1096,7 +1164,7 @@ def _ticket_window_focales_gate(  # noqa: C901
                 result_lines.extend(removal_lines)
             else:
                 print(removal_lines[-1], file=sys.stderr)
-    return result_rc, result_lines
+    return result_rc, _FocalesLines(result_lines, focales if result_rc == 0 else None)
 
 
 def _motor_changed_during_gate(
@@ -1309,6 +1377,7 @@ def integrate(  # noqa: C901
     prev_level: str | None = None,
     lower_reason: str | None = None,
     soltadas: list[str] | None = None,
+    llamada: str | None = None,
 ) -> tuple[int, list[str]]:
     """Audita el ultimo commit de `ticket` y, solo con OK, lo integra y deja el recibo.
 
@@ -1320,7 +1389,8 @@ def integrate(  # noqa: C901
         `--attest` no mira la traza de desbloqueo.
         En `--attest`, las citas solo anaden avisos y no bloquean; ``soltadas``
         son ficheros que la tanda no corrio y que tienen que ir enteros en la
-        primera parte de la puerta.
+        primera parte de la puerta. ``llamada`` se valida contra recibos previos
+        y el recibo final conserva ``focales``.
     After: `(rc, lineas)`; la primera linea es el contrato. rc 0/1/2 como el modulo.
     """
     if cherry_pick and attest:
@@ -1333,6 +1403,14 @@ def integrate(  # noqa: C901
     bad = _preflight(project_root, motor_root, attest)
     if bad is not None or project_root is None:
         return 2, [f"NO VERIFICABLE {bad[1] if bad else 'project-root ausente'}"]
+    if llamada is not None and not valid_call_number(llamada):
+        return 2, ["NO VERIFICABLE --llamada mal formada"]
+    if llamada is not None:
+        try:
+            if receipts_with_call(project_root, llamada):
+                return 2, ["NO VERIFICABLE --llamada ya usada o no comprobable"]
+        except OSError:
+            return 2, ["NO VERIFICABLE --llamada ya usada o no comprobable"]
     rc, cand = _git(motor_root, "rev-parse", "--verify", f"{candidate}^{{commit}}")
     rc_h, head = _git(motor_root, "rev-parse", "HEAD")
     if rc != 0 or rc_h != 0:
@@ -1478,6 +1556,8 @@ def integrate(  # noqa: C901
         classification,
         merge_base if cherry_pick else None,
         prev_level,
+        llamada,
+        getattr(focales_lines, "focales", None) if not attest else None,
     )
     return finish_rc, _append_equivalence_lines(
         [*finish_lines, *family_lines, *citation_lines, *focales_lines], veredictos
@@ -1912,6 +1992,9 @@ def main(argv: list[str] | None = None) -> int:
         "--lower-reason", default=None, help="motivo explicito para bajar de completo"
     )
     ap.add_argument(
+        "--llamada", default=None, help="numero unico de llamada a la puerta"
+    )
+    ap.add_argument(
         "--check-family",
         action="store_true",
         help="comprueba c-13 sin fusionar ni escribir recibo",
@@ -1927,7 +2010,9 @@ def main(argv: list[str] | None = None) -> int:
     project_root = Path(args.project_root).resolve() if args.project_root else None
     motor_root = Path(args.motor_root).resolve() if args.motor_root else _cwd_toplevel()
     try:
-        if args.soltadas and (args.attest or args.check_family):
+        if args.llamada is not None and (args.attest or args.check_family):
+            rc, lines = 2, ["NO VERIFICABLE --llamada solo vale al integrar"]
+        elif args.soltadas and (args.attest or args.check_family):
             rc, lines = 2, ["NO VERIFICABLE --soltadas solo vale al integrar"]
         elif args.cherry_pick and args.attest:
             rc, lines = 2, ["NO VERIFICABLE --cherry-pick es excluyente con --attest"]
@@ -1951,6 +2036,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.prev_level,
                 args.lower_reason,
                 args.soltadas,
+                args.llamada,
             )
     except Exception as exc:
         rc, lines = 2, [f"NO VERIFICABLE defecto del wrapper: {exc!r}"]

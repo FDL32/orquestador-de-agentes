@@ -1279,15 +1279,38 @@ def _out_path(flight: Path, entry_id: str, kind: str, call: int) -> tuple[Path, 
     return directory / f"{base}-stdout.txt", directory / f"{base}-stderr.txt"
 
 
-def _receipt_ok(project: Path, data: dict[str, Any]) -> bool:
-    """Before: data describe una entrada integrada potencialmente. During: valida recibos.
-    After: True solo para recibo del ticket y commit exactos.
+def _receipt_ok(project: Path, data: dict[str, Any]) -> bool:  # noqa: C901
+    """Before: data describe una entrada integrada potencialmente.
+
+    During: valida el recibo del ticket y commit, y cuando hay numeros de puerta
+        exige que su llamada figure en ellos; entradas antiguas sin numeros
+        conservan la regla previa.
+    After: True solo para un recibo valido bajo esas reglas.
     """
     from scripts.flight.integrate_ticket import RECEIPTS_REL, receipt_problem
 
+    has_call_numbers = "numeros_puerta" in data
+    call_numbers = data.get("numeros_puerta")
+    if has_call_numbers and (
+        not isinstance(call_numbers, list)
+        or not all(isinstance(item, str) for item in call_numbers)
+    ):
+        return False
+    legacy_numbers = not has_call_numbers or call_numbers == []
     directory = project / RECEIPTS_REL
     if data.get("modo") == "ff":
-        return receipt_problem(project, data["commit"]) is None
+        if receipt_problem(project, data["commit"]) is not None:
+            return False
+        if legacy_numbers:
+            return True
+        receipt = (
+            _read_json(directory / f"{data['commit']}.json")
+            if directory.is_dir()
+            else None
+        )
+        if not isinstance(receipt, dict):
+            return False
+        return receipt.get("llamada") in call_numbers
     if not directory.is_dir():
         return False
     for path in directory.glob("*.json"):
@@ -1295,6 +1318,8 @@ def _receipt_ok(project: Path, data: dict[str, Any]) -> bool:
         if not isinstance(value, dict) or value.get("ticket") != data.get("ticket"):
             continue
         if value.get("audited_tip") != data.get("commit"):
+            continue
+        if not legacy_numbers and value.get("llamada") not in call_numbers:
             continue
         if receipt_problem(project, str(value.get("tip", ""))) is None:
             return True
@@ -1574,11 +1599,14 @@ def _door_call(
     queue_lock: CerrojoCola,
 ) -> tuple[int, str]:
     """Before: la entrada esta en_puerta y el cerrojo global esta tomado.
-    During: escribe un pase nuevo, llama integrate_ticket con las soltadas de la
-        entrada, leidas bajo cerrojo en cada llamada, y revoca el pase siempre.
+    During: escribe un pase nuevo y un numero UUID, llama integrate_ticket con
+        ese numero y las soltadas de la entrada, leidas bajo cerrojo en cada
+        llamada, y revoca el pase siempre.
     After: devuelve rc y stdout de la puerta.
     """
     token = secrets.token_hex(16)
+    import uuid
+
     with _data_lock(flight):
         path = _queue_dir(flight) / f"{data['id']}.json"
         current = _entry(path)
@@ -1589,6 +1617,8 @@ def _door_call(
         ):
             return 75, "retirada"
         current["llamadas_puerta"] = int(current.get("llamadas_puerta", 0)) + 1
+        llamada = uuid.uuid4().hex
+        current.setdefault("numeros_puerta", []).append(llamada)
         _atomic_write(path, current)
     queue_lock.escribe_pase(token, data["id"], data["ticket"], data["commit"])
     stdout, stderr = _out_path(
@@ -1605,6 +1635,8 @@ def _door_call(
         str(project),
         "--motor-root",
         str(motor),
+        "--llamada",
+        llamada,
     ]
     if data.get("modo") == "cherry-pick":
         argv.append("--cherry-pick")
