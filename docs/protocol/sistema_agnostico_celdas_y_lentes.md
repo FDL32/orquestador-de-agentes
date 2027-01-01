@@ -65,9 +65,9 @@ no derivados:role_models/role_assignments reservados.
 
 **Lanzar un TR:** la MADRE del TR tria y escribe (primer candidato de triador y escritor en el bloque de arriba) y se
 lanza con `t3_thread_launch`. El REVISOR es un hijo suyo, de otra familia, que lanza con `delegate_task`: el primer
-candidato del revisor en ese mismo bloque. Desde el 2026-12-25 es Gemini por Antigravity (orden del usuario
-9eb75394-13fe-4614-ab8a-1ba0d385894e): `providerInstanceId` `antigravity`, `model` `gemini-4-hydrogen-medium`, el nombre
-del registro. Codex, en sus dos cuentas, queda de reserva y entra con recibo. La celda invertida del 2026-12-08 (madre
+candidato del revisor en ese mismo bloque, con el proveedor y el `model` que da el registro. Los siguientes son su
+reserva y entran con recibo. HISTORIA: la orden del usuario 9eb75394-13fe-4614-ab8a-1ba0d385894e (2026-12-25) puso ahi a
+Gemini por Antigravity con Codex de reserva; la celda invertida del 2026-12-08 (madre
 Codex, orden 295188af-7a79-4f50-bfaf-642e82e90468) ya no rige. Las lentes P34 las lanza la madre y su familia no es la
 del autor ni la del revisor. DeepSeek flash va a medium en todas sus intervenciones (`options`
 `[{"id": "variant", "value": "medium"}]`; orden del usuario 2026-12-07, por consumo de NaN; el esfuerzo del registro es
@@ -81,7 +81,7 @@ D2 PANELES (lens_panels): cada panel = lista de slots con selector por atributos
 D3 POLITICA DE INDEPENDENCIA (una regla): ninguna lente comparte family con el builder del ticket; al menos una comparte lab distinto; cambiar de cuenta, backend o version no cuenta. Si no hay candidata, la ronda se marca no independiente en el veredicto.
 R lens_panel.py (resolvedor, scripts/flight): lee panel + registro + el modelo REAL del builder (de un snapshot de t3_thread_configuration o del argumento) y emite el plan: lista de (profile, backend_key, variables de entorno de cuenta, tipo de bundle) y el script de lanzamiento. Los scripts de lanzamiento de rondas dejan de escribirse a mano: se generan. Los bundles (agent con ficheros, agent con material copiado, solo texto) los decide el atributo channel/fs de la clave.
 ## 3. Que cambia en el dia a dia
-- Para elegir lentes MEDIO, la prioridad es codex luna 5.6, claude sonnet 5, mimo-v2.6-flash y deepseek-v4-flash. Solo cambia la selección de lente; no cambia la configuración de IM ni TR. Cuando ambas cuentas estén disponibles, alvarovans tiene preferencia sobre brabander.
+- El orden para elegir lentes es el de `asignaciones.lentes_p34.papeles`. Solo cambia la selección de lente; no cambia la configuración de IM ni TR. HISTORIA (2026-11-23): para lentes MEDIO, la prioridad era codex luna 5.6, claude sonnet 5, mimo-v2.6-flash y deepseek-v4-flash. Cuando ambas cuentas estén disponibles, alvarovans tiene preferencia sobre brabander.
 - Cambiar una lente: editar una linea del panel (o su selector). Cambiar la cuenta de un proveedor: una linea en la tabla de cuentas. Cambiar la celda del IM: editar la celda. Nada de eso toca prompts, ARRANQUE ni scripts.
 - ARRANQUE y briefs: una frase con el nombre de la celda y del panel; el contenido sale del canon (render, como render_latido).
 ## 4. Cableado
@@ -121,10 +121,10 @@ El esquema aprobado de P34 resuelve dos revisiones con papel, no solo por
 modelo. La fuente unica de los ordenes por papel y celda es
 `asignaciones.lentes_p34.papeles` en `.agent/config/agents.json`; el resolvedor,
 el alta y el guard consumen esa misma declaracion y no mantienen listas
-paralelas. La revision 1 es el lector qwen4 (BA273), con MiMo V2.6 nan (BA257) y
-despues gemma4 (BA259) como reservas de su mismo papel. La revision 2 es el
-verificador: en la IM, Sonnet 5.6 (BA283), con deepseek (BA256) y MiMo (BA257) de
-reserva; en la TR, deepseek (BA256), con MiMo (BA257) de reserva. En ambos casos se
+paralelas. La revision 1 es el lector (lista `lector`) y la revision 2 es el
+verificador (lista `verificador`, una para la IM y otra para la TR). El primero de
+cada lista es el titular; los demas, en ese orden, son las reservas de su mismo
+papel. La lista `riesgo` es la de 8.6. En ambos casos se
 excluye todo candidato que sea el mismo modelo que el autor, el revisor o la
 otra lente (P33): Sonnet y Opus son modelos distintos, y dos versiones de
 Sonnet, el mismo. Si el modelo del autor o del revisor no consta, se excluye su
@@ -205,11 +205,11 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 - `d786167c-cc24-41a6-9b14-64aee366068d`: razonamiento medio y registro de consumo por proveedor.
 - `195d31d3-902b-417c-afba-42618754c8e2`: reparto de cuentas.
 - `a33de189-46d8-4ac9-8403-7c2ead5fcb3e`: "Me parece bien tu propuesta de antigravity".
-- Composicion vigente: la del bloque ASIGNACIONES de la seccion 1 y la tabla 8.1. TR: la madre Claude tria y escribe
-  y un hijo Gemini revisa, con Codex de reserva (orden `9eb75394-13fe-4614-ab8a-1ba0d385894e`, 2026-12-25). La celda
+- Composicion vigente: la del bloque ASIGNACIONES de la seccion 1; la tabla 8.1 dice que hace cada puesto. TR: la madre
+  tria y escribe y un hijo de otra familia revisa (reparto de la orden `9eb75394-13fe-4614-ab8a-1ba0d385894e`, 2026-12-25; el modelo lo dice el panel). La celda
   invertida del 2026-12-08 (ordenes `295188af-7a79-4f50-bfaf-642e82e90468`, `98c758b5-9bcd-4a57-81f5-edf892657789` y
-  `40fd6774-5549-43d8-ac8c-f888f40be2ba`: madre Codex e hijo DeepSeek) es historica. IM: dirige y revisa Claude y
-  escribe Codex. P34 mantiene dos lentes separadas de los puestos de la celda. La lente de la familia qwen es SIEMPRE
+  `40fd6774-5549-43d8-ac8c-f888f40be2ba`: madre Codex e hijo DeepSeek) es historica. IM: dirige y revisa el puesto
+  revisor y escribe el puesto builder. P34 mantiene dos lentes separadas de los puestos de la celda. La lente de la familia qwen es SIEMPRE
   qwen4-35b-a3b: qwen3.6 queda fuera de las listas de lentes (orden del usuario 2026-12-07, hilo de CO-283).
 - `9844dd09-9962-43c5-a1b0-df18a1386471` (2026-12-25): todos los puestos del panel van a esfuerzo MEDIO; el nivel no
   cambia. Claude, Codex y Gemini se lanzan a medium, y MiMo, gemma4, deepseek y glm de NaN con `variant` medium. No se
@@ -220,18 +220,21 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 
 ### 8.1 Composicion de las celdas TR e IM
 
+Quien ocupa cada puesto lo dice el bloque ASIGNACIONES de la seccion 1; se cambia en `asignaciones`
+(`.agent/config/agents.json`), no aqui.
+
 | Puesto | TR | IM |
 |---|---|---|
-| Escribe la celda | Claude | Codex |
-| Revisa la celda | Gemini por Antigravity (BA271; orden 9eb75394, 2026-12-25), reserva Codex | Claude |
+| Escribe la celda | la madre, puesto triador y escritor | el puesto builder |
+| Revisa la celda | un hijo de otra familia, puesto revisor (orden 9eb75394, 2026-12-25) | el puesto revisor, que dirige |
 | Revisor de la celda, dueño único de la matriz (P28) | el hijo revisor de la fila anterior | el propio `im.revisor` |
-| P34 revision 1, lector, con shell | qwen4 (BA273), reservas MiMo V2.6 nan (BA257) y gemma4 (BA259) | qwen4 (BA273), reservas MiMo V2.6 nan (BA257) y gemma4 (BA259) |
-| P34 revision 2, verificador, con shell | deepseek (BA256), reserva MiMo V2.6 nan (BA257) | Sonnet 5.6 (BA283), reservas deepseek (BA256) y MiMo V2.6 nan (BA257) |
+| P34 revision 1, lector, con shell | la lista `lector` de `papeles` | la misma lista |
+| P34 revision 2, verificador, con shell | la lista `verificador` de la TR | la lista `verificador` de la IM |
 | Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
-| Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) |
+| Solo si el cambio es arriesgado, manual, una pasada | la lista `riesgo` de `papeles`, en su orden; una lente premium, solo por peticion expresa del usuario | la misma lista, con la misma condicion |
 
-La excepcion de IM es simetrica: si la escritura la realiza Claude, la
-revision de la celda la realiza Codex. El revisor de la celda conserva el
+La excepcion de IM es simetrica: si escribe la familia que suele revisar, la
+revision de la celda la realiza la que suele escribir. El revisor de la celda conserva el
 dominio unico de la matriz en ambos casos.
 
 - Las revisiones y la pasada de paquete se lanzan a la vez sobre el MISMO commit y nonce; se corrige una vez; si hay
@@ -241,7 +244,7 @@ dominio unico de la matriz en ambos casos.
   (`auto_select: false`, premium, solo por peticion expresa del usuario). La orden `0574d35f-e884-4f69-9ced-ee44bc0a9e35`
   que lo puso como verificador del IM (celda vigente desde 2026-12-05, usuario `48b44271`, `ef0b212e`, `b908cc8a`,
   `4fe2816c`) queda sustituida por el panel vigente: el verificador del IM lo fija la orden de lentes del panel
-  (`cd332b51-64f7-4a79-92c5-2b88a4e8c623`, DeepSeek V4-Flash con reserva MiMo V2.6 Flash).
+  (`cd332b51-64f7-4a79-92c5-2b88a4e8c623`, que puso entonces DeepSeek V4-Flash con reserva MiMo V2.6 Flash).
 - El panel (`scripts/flight/resolver_asignacion.py` y la tabla derivada de este documento) manda sobre esta prosa en
   cualquier discrepancia futura.
 - Qwen 3.8 Flash deja de ser reserva (D3). Qwen 3.6 (BA258) NO se usa como lente ni como reserva (orden del usuario
@@ -297,11 +300,11 @@ python scripts/flight/resolver_asignacion.py --siguiente-reserva im.lector|im.ve
 ```
 
 Cada cadena `celda.papel` recorre el orden declarado para ese papel; `riesgo` recorre
-`BA271` (Gemini 4 Hydrogen) y `BA268` (nan/glm5.3). La familia excluida se pasa con
+la lista `riesgo` de `asignaciones.lentes_p34.papeles`. La familia excluida se pasa con
 `--excluir-familia`; el nivel y su `excepcion_nivel` se respetan. Cada
 sugerencia anade exactamente una linea JSON al fichero indicado, y un rc
-distinto de cero significa que no queda reserva elegible. BA268 es manual,
-con `auto_select: false`.
+distinto de cero significa que no queda reserva elegible. Una reserva con
+`auto_select: false` es manual.
 
 ### 8.7 Paquete mecanico de exploracion (WOT-2026-088t)
 

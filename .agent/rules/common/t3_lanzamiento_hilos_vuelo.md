@@ -47,9 +47,9 @@ usarse la renuncia explicita `--recibo-preflight-waiver "<motivo>"`; los
 mensajes de rc 2 dicen que falla y con que orden se arregla, y `RECIBO_CUTOFF`,
 en `registry_ops.py`, desde cuando se exige.
 
-Los marcadores de primera y segunda elegible se resuelven desde
-``resolver_asignacion.py::derive_eligible`` y la configuración vigente; no son
-nombres literales de modelo.
+Los marcadores de primera y segunda elegible salen de `asignaciones.lentes_p34.papeles`: la
+primera, de `lector`; la segunda, de `verificador` de su celda, sin las que excluye la
+independencia (P33). No son nombres literales de modelo.
 
 El asiento a `ASENTADA` exige `--lentes` con cada veredicto en forma canonica
 (`lente`, `veredicto` y `fuente`), nunca otra clave de identidad:

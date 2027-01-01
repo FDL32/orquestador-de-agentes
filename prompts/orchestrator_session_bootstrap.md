@@ -224,12 +224,12 @@ referencian sin redefinirla. Ver `QUICKSTART.md` "0d".
 ## Resumen breve del sistema
 
 - **Runtime activo:** `repo_motor` portable. La topologia worktree-dev (WOT-2026-019m) y la distincion worktree de desarrollo vs checkout principal se definen UNA vez en la **regla canonica de worktree-dev** (seccion "Vocabulario canónico", arriba). Especifico de este resumen: los destinos consumen el checkout principal via `motor_destination_link.json`; ver `QUICKSTART.md` "0d. Motor dev worktree" y `scripts/setup_dev_worktree.ps1`.
-- **Roles:** Manager (OpenCode via `scripts/manager_review_bridge.py`, modelo configurable en `.agent/config/agents.json`) y Builder (OpenCode, modelo `opencode-go/deepseek-v4-flash`).
+- **Roles:** Manager (OpenCode via `scripts/manager_review_bridge.py`, modelo configurable en `.agent/config/agents.json`) y Builder (backend y modelo, en `.agent/config/agents.json`: los deriva el panel de asignaciones).
 - **Bus canonico:** `.agent/runtime/events/events.jsonl` (append-only, autoridad absoluta).
 - **Proyecciones:** `TURN.md`, `STATE.md`, `work_plan.md`, `execution_log.md` se derivan del bus.
 - **Namespaces de tickets:** el `<PREFIX>` de ticket se lee del contrato del repo activo (`AGENTS.md`/`CLAUDE.md` autocargado del destino); `WOT-` es prefijo SOLO del motor/dogfooding, no universal. Motor usa `WOT-YYYY-NNNx` (canonical; `WP-`/`WT-` legacy historico); destino usa `XXX-YYYY-NNN` declarado en su contrato local. Verificacion via `agent_controller --validate`. El mapeo inverso prefijo->repo se deriva de los `motor_destination_link.json` bajo `parent(motor_root)` via `scripts/prefix_resolver.py` (WOT-2026-020s); el guard `--guard <TICKET>` bloquea (stderr + exit!=0, sin evento de bus) si el ticket no pertenece al cwd actual.
 - **Launcher:** `scripts/launch_agent_terminals.ps1` abre Supervisor + Bridge + Builder segun `TURN.md`. WP-2026-067 integro OpenCode con prompt compuesto desde ticket.
-- **Config de agentes:** `.agent/config/agents.json` mapea backend->ejecutable. Builder=opencode, Manager=opencode, Supervisor=default.
+- **Config de agentes:** `.agent/config/agents.json` mapea backend->ejecutable y dice que backend lleva cada rol.
 - **Validate:** `python .agent/agent_controller.py --validate --json --force` debe pasar antes de cualquier cierre. Verifica entre otras cosas que destinos `host-project` tengan `Ticket prefix:` declarado.
 - **Quality gates:** `ruff check .`, `python scripts/run_pytest_safe.py`, `python scripts/pip_audit_project.py`.
 
