@@ -3104,12 +3104,16 @@ def test_440l_on_top_of_another_must_be_declared(
 
 def test_440l_the_declared_one_waits_and_enters_without_changing_a_byte(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Before: the second is shorter, so the queue would pick it first.
     During: run the queue. After: the first enters, the second is moved onto M and
     enters too, with the content it was pointed with and without running any hook.
     """
-    world = _440l_pair(tmp_path, "l3")
+    with monkeypatch.context() as patch:
+        # Git stores dates to the second, so both deliveries need a fixed old second.
+        patch.setenv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00+00:00")
+        world = _440l_pair(tmp_path, "l3")
     tree, pointed = world.arboles[_DESPUES]
     hook = world.motor / ".git" / "hooks" / "post-commit"
     hook.parent.mkdir(exist_ok=True)

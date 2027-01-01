@@ -278,7 +278,13 @@ def test_440m_a_case_that_cannot_be_called_is_not_a_failure(tree: Path) -> None:
             {**RED, "cambia": [[CODE, "def suma", "raise ValueError\ndef suma"]]},
             "no se recoge",
         ),
-        ({**RED, "cambia": [[RUNNER, "dict(os.environ)", "{}"]]}, "no se recoge"),
+        (
+            {
+                **RED,
+                "cambia": [[RUNNER, "dict(os.environ)", '{"PYTHONHOME": "no-existe"}']],
+            },
+            "no se recoge",
+        ),
     ],
     ids=["retirada", "sin_efecto", "no_importa", "sin_entorno"],
 )
