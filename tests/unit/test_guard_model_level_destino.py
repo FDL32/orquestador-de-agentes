@@ -35,6 +35,29 @@ SWAPS = {
 }
 REVISOR = SWAPS.get(OPUS, OPUS)
 BACKENDS = PANEL["ensemble_registry"]["backend_keys"]
+
+
+def _active_model_outside_ladders(
+    puestos: tuple[str, ...], table: dict[str, str] | None
+) -> str:
+    """Return the alphabetically first active model outside the given ladders and table."""
+    ladder_models = {
+        item.get("model") or BACKENDS[item["backend_key"]]["model"]
+        for puesto in puestos
+        for item in PANEL["asignaciones"][puesto]["candidatos"]
+    }
+    table_models = set(table or {}) | set((table or {}).values())
+    available = sorted(
+        entry["model"]
+        for entry in BACKENDS.values()
+        if entry.get("status") == "active"
+        and entry.get("model")
+        and entry["model"] not in ladder_models | table_models
+    )
+    assert available, "no active model remains outside the requested ladders and table"
+    return available[0]
+
+
 MOTOR_FILES = (
     ".claude/settings.json",
     ".agent/config/agents.json",
@@ -304,10 +327,16 @@ def test_184r_co_destino_is_not_a_child_and_configure_does_not_open_it(
     child["modelSelection"] = {"model": SONNET, "options": {"effort": "medium"}}
     _check("r-04 hijo", _run(team, DELEGATE, child), "solo para abrir un hilo")
     _own_table(team, tmp_path / "motor", {OPUS: HAIKU})
+    outside_ladders = tuple(
+        puesto
+        for puesto in PANEL["asignaciones"]
+        if puesto not in {"co", "co_destino", "supervisora"}
+    )
+    outside_model = _active_model_outside_ladders(outside_ladders, {OPUS: HAIKU})
     chosen = {"modelSelection": {"instanceId": "claudeAgent", "model": OPUS}}
     for model, text in (
         (OPUS, f"usa {HAIKU}"),
-        (SONNET, "no pertenece"),
+        (outside_model, "no pertenece"),
         (HAIKU, None),
     ):
         chosen["modelSelection"]["model"] = model
@@ -336,7 +365,7 @@ def test_184r_withdrawn_models_are_replaced(tmp_path: Path, puesto: str) -> None
     [
         ({}, OPUS, None),
         ({"_nota": "x", OPUS: HAIKU}, HAIKU, None),
-        ({OPUS: HAIKU}, SONNET, "no pertenece a la escalera"),
+        ({OPUS: HAIKU}, None, "no pertenece a la escalera"),
         (None, REVISOR, "sin la tabla"),
         ({OPUS: "claude-inventado"}, REVISOR, "no es un modelo activo"),
         ({OPUS: None}, REVISOR, "no es un modelo activo"),
@@ -357,7 +386,21 @@ def test_184r_withdrawn_models_are_replaced(tmp_path: Path, puesto: str) -> None
 def test_184r_the_table_lives_in_the_motor(tmp_path: Path, table, model, text) -> None:
     """r-10: one line in the motor's file changes it; a table in doubt stops the launch."""
     team = _own_table(_installed(tmp_path), tmp_path / "motor", table)
+    if model is None:
+        model = _active_model_outside_ladders(("im.revisor",), table)
     _check("r-10", _run(team, DELEGATE, _delegate("im.revisor", model)), text)
+
+
+def test_184x_the_table_does_not_reach_the_coordinator(tmp_path: Path) -> None:
+    """r-11: co_destino uses its own row instead of the destination replacement table."""
+    table = {SONNET: HAIKU}
+    team = _own_table(_installed(tmp_path), tmp_path / "motor", table)
+    for model, text in ((SONNET, None), (HAIKU, "no pertenece a la escalera")):
+        _check(
+            "r-11",
+            _run(team, LAUNCH, _launch("co_destino", model, TITLE)),
+            text,
+        )
 
 
 def test_184r_only_a_premium_model_asks_for_an_order(tmp_path: Path) -> None:
