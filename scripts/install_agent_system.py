@@ -2577,6 +2577,32 @@ def _managed_hook_commands() -> dict[tuple[str, str], str]:
     }
 
 
+def _team_hook_commands(destination_root: Path) -> dict[tuple[str, str], str]:
+    """Return the two extra commands of a destination with its own flight team.
+
+    Before: the destination may have a motor link; the list lives in the flight workspace.
+    During: ask the guard itself who has a team, so the list has a single reader here.
+    After: return the model guard for every dispatch tool and the environment-dump guard for
+        Bash, or an empty dict; a list that cannot be trusted raises ``ValueError``.
+    """
+    agent_hooks_dir = str(Path(__file__).resolve().parent.parent / ".agent" / "hooks")
+    if agent_hooks_dir not in sys.path:
+        sys.path.insert(0, agent_hooks_dir)
+    import claude_guard_entry
+    import guard_model_level
+
+    if guard_model_level.destino_con_equipo(destination_root) is None:
+        return {}
+    scripts = dict.fromkeys(
+        sorted(guard_model_level.EXPECTED_MATCHERS), "guard_model_level.py"
+    )
+    scripts["Bash"] = "guard_bash_env_dump.py"
+    return {
+        ("PreToolUse", matcher): claude_guard_entry.canonical_command_for(script)
+        for matcher, script in scripts.items()
+    }
+
+
 def _render_for_log(value: object) -> str:
     """ASCII-safe, bounded rendering of a hook value for WARN lines.
 
@@ -2690,7 +2716,12 @@ def propagate_managed_claude_hooks(  # noqa: C901
     except ImportError:
         from check_claude_settings_portability import _gating_entries  # type: ignore
 
-    managed_commands = _managed_hook_commands()
+    try:
+        team_commands = _team_hook_commands(destination_root)
+    except ValueError as exc:
+        print(f"[ERROR] team guards not installed in {destination_root}: {exc}")
+        return False
+    managed_commands = {**_managed_hook_commands(), **team_commands}
     managed_matchers_by_event: dict[str, set[str]] = {}
     for managed_event, managed_matcher in managed_commands:
         managed_matchers_by_event.setdefault(managed_event, set()).add(managed_matcher)
@@ -2733,7 +2764,7 @@ def propagate_managed_claude_hooks(  # noqa: C901
             return False
         candidates = (
             _gating_entries({"hooks": {event: entries}})
-            if event == "PreToolUse"
+            if event == "PreToolUse" and (event, matcher) not in team_commands
             else [
                 entry
                 for entry in entries

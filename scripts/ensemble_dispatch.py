@@ -986,6 +986,7 @@ MODEL_FAMILY_MAP: dict[tuple[str, str | None], str] = {
     ("claude", "claude-opus-5-6"): "claude",
     ("claude", "claude-sonnet-5-6"): "claude",
     ("claude", "claude-fable-5-2"): "claude",
+    ("claude", "claude-opus-5-5"): "claude",
     # Backends mono-modelo (model=None por diseno VIGENTE, ver docstring de
     # regenerate_leaders): la familia coincide con el propio backend.
     ("codex", None): "codex",

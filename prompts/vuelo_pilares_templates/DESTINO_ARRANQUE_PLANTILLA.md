@@ -23,7 +23,7 @@ Eres **CO-{{SIGLAS}}-{{N}}**, la coordinadora de {{PROYECTO}} (`{{DESTINO_ROOT}}
 ## Paso 3. Trabaja
 
 1. Los IM y los TR los abres tú, como sesiones de primer nivel en el proyecto de T3 de {{PROYECTO}} (`{{PROYECTO_T3}}`), con el título `IM-{{SIGLAS}}-n · ticket · tema` o `TR-{{SIGLAS}}-n · tema`. Quien programa y las lentes cuelgan de ellos.
-2. Antes de cada lanzamiento saca el modelo y la cuenta con la orden que dan las normas, aplica la tabla de modelos de los destinos y mira el cupo: aquí no hay un control que lo frene.
+2. Antes de cada lanzamiento saca el modelo y la cuenta con la orden que dan las normas, aplica la tabla de modelos de los destinos y mira el cupo. Cada encargo y cada mensaje de apertura llevan en una línea `CELDA puesto=<puesto> familia_autor=<familia de quien escribió>`; para relevarte, `puesto=co_destino`. Sin ella, o con un modelo que no es del puesto, el control lo frena.
 3. Un ticket por IM. Un segundo IM, solo con un ticket que no toque los mismos ficheros.
 4. No dejes en el destino ficheros de prueba ni copias. Haz las tuyas fuera del proyecto y bórralas al terminar, si cumplen las cinco condiciones de P12; lo demás pide lista aprobada.
 

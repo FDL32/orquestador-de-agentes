@@ -2697,6 +2697,31 @@
         "nivel_max": "alto",
         "canal": "t3_session"
       },
+      "BA286": {
+        "backend": "claude",
+        "lens_class": "texto",
+        "model": "claude-opus-5-5",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Anthropic",
+        "family": "claude",
+        "tier": "full",
+        "generation": 1,
+        "variant": "opus-5-5",
+        "uso_restringido": true,
+        "uso_restringido_nota": "solo en los destinos con equipo, por la suscripcion: el motor no la tiene en su panel",
+        "nivel": "medio",
+        "esfuerzo": "medio",
+        "acceso": "cuenta_propia",
+        "presupuesto": "suscripcion_claude",
+        "limite": null,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario 2026-12-31 (messageId 37eb7b5c-c4a6-4d6a-955f-3bc6b2f9e286): Opus 5.5, en medio, en los destinos, donde el panel da Sonnet 5.6",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
       "BA273": {
         "backend": "opencode",
         "lens_class": "verificadora",
@@ -3663,6 +3688,36 @@
         "messageId": "d1cee4b5-c2a5-408c-a728-2c70aac19807"
       }
     },
+    "co_destino": {
+      "candidatos": [
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "alto",
+          "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5-5",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "d3fe8db3-7a1a-44d3-9f0b-1b40b777045a"
+          }
+        }
+      ],
+      "nivel": "alto",
+      "refugio": [
+        {
+          "backend_key": "BA05",
+          "cuenta": "codex"
+        },
+        {
+          "backend_key": "BA269",
+          "cuenta": "brabander"
+        }
+      ],
+      "orden": {
+        "messageId": "d3fe8db3-7a1a-44d3-9f0b-1b40b777045a"
+      }
+    },
     "co_subagentes": {
       "candidatos": [
         {
@@ -4514,6 +4569,11 @@
         "messageId": "bbb39d97-1f16-4deb-a810-6b139abf84d5"
       }
     }
+  },
+  "modelos_en_destinos": {
+    "_nota": "Solo en los destinos con equipo: donde el panel de un puesto da el modelo de la izquierda, alli va el de la derecha. Ordenes del usuario 45dc71ea-d828-4d96-81f2-275ed3813166 y 37eb7b5c-c4a6-4d6a-955f-3bc6b2f9e286.",
+    "claude-opus-5-6": "claude-sonnet-5-5",
+    "claude-sonnet-5-6": "claude-opus-5-5"
   },
   "skill_allowlists": {
     "BUILDER": [

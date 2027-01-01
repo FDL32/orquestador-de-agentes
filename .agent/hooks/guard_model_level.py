@@ -46,6 +46,11 @@ CELL_HEADER_RE = re.compile(
     r"(?:\s+orden=(?P<orden>[^\s]+))?\s*$"
 )
 PUESTO_CONSULTA = "bucle_consulta"
+PUESTO_CO_DESTINO = "co_destino"
+COORDINADORAS = frozenset({"co", "supervisora", PUESTO_CO_DESTINO})
+DESTINOS_EQUIPO_RELPATH = Path(".agent") / "config" / "destinos_con_equipo.json"
+TABLA_DESTINOS = "modelos_en_destinos"
+PREMIUM_NOTE = " (premium: solo con orden del usuario)"
 CONSULTA_LINE_RE = re.compile(rf"(?m)^\s*CELDA\s+puesto={PUESTO_CONSULTA}\b")
 CONSULTA_HEADER = (
     f"CELDA puesto={PUESTO_CONSULTA} familia_autor=<familia> "
@@ -84,6 +89,7 @@ RETIRED_POSTS = {
 }
 NON_REVIEWER_POSTS = {
     "co",
+    PUESTO_CO_DESTINO,
     "co_subagentes",
     "supervisora",
     "im.builder",
@@ -1384,6 +1390,220 @@ def _out_of_flight_denial(  # noqa: C901
     return f"nivel no autorizado (fuera de vuelo: {last_reason})"
 
 
+def siglas_de_destinos(lista: Path) -> dict[str, str]:
+    """Read the destinations that have their own flight team.
+
+    Before: ``lista`` is ``destinos_con_equipo.json`` of the motor's flight workspace.
+    During: map each ``proyecto`` (folder name, lower case) to its ``siglas``.
+    After: return the map, empty without a file; raise ``ValueError`` if it cannot be trusted.
+    """
+    if not lista.is_file():
+        return {}
+    try:
+        rows = json.loads(lista.read_text(encoding="utf-8"))["destinos"]
+        found = {str(row["proyecto"]).lower(): row["siglas"] for row in rows}
+        good = len(found) == len(set(found.values())) == len(rows) and all(
+            re.fullmatch(r"[A-Z]{2,5}", siglas) for siglas in found.values()
+        )
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError) as exc:
+        raise ValueError(f"{lista.name} ilegible") from exc
+    if not good:
+        raise ValueError(f"{lista.name} con filas repetidas o siglas invalidas")
+    return found
+
+
+def destino_con_equipo(root: Path) -> tuple[Path, str] | None:
+    """Tell whether ``root`` belongs to a destination with its own flight team.
+
+    Before: ``root`` is a repository root; only a destination (or a worktree of it) has a link.
+    During: follow the link to the list, and look for the folder of ``destination_root`` in it.
+    After: return the motor root that holds the panel and the initials, or ``None``; an
+        untrustworthy list raises ``ValueError``.
+    """
+    link = root / ".agent" / "config" / "motor_destination_link.json"
+    try:
+        data = json.loads(link.read_text(encoding="utf-8-sig"))
+        workspace, name = data["motor_workspace_root"], Path(data["destination_root"])
+        motor = Path(data["motor_root"])
+        lista = Path(workspace) / DESTINOS_EQUIPO_RELPATH
+    except (KeyError, OSError, RecursionError, TypeError, ValueError):
+        return None
+    siglas = siglas_de_destinos(lista).get(name.name.lower())
+    return None if siglas is None else (motor, siglas)
+
+
+def modelos_en_destinos(motor: Path, backend_keys: dict) -> dict[str, str]:
+    """Read which models of the panel are replaced in every destination, and by which.
+
+    Before: ``motor`` holds the panel and ``backend_keys`` its registered models.
+    During: read the ``modelos_en_destinos`` table; keys that start with ``_`` are notes.
+    After: return the map, maybe empty; raise ``ValueError`` if the table is missing, names a
+        model the registry does not know, or a replacement is not active or is itself replaced.
+    """
+    path = motor / ".agent" / "config" / "agents.json"
+    table = json.loads(path.read_text(encoding="utf-8")).get(TABLA_DESTINOS)
+    if not isinstance(table, dict):
+        raise ValueError(
+            f"agents.json del motor sin la tabla {TABLA_DESTINOS}: avisa al motor"
+        )
+    entries = [entry for entry in backend_keys.values() if isinstance(entry, dict)]
+    known = {entry.get("model") for entry in entries}
+    active = {
+        entry.get("model") for entry in entries if entry.get("status") == "active"
+    }
+    swaps = {old: new for old, new in table.items() if not old.startswith("_")}
+    for old, new in swaps.items():
+        problem = None
+        if old not in known:
+            problem = f"{old} no esta en el registro"
+        elif not isinstance(new, str) or new not in active:
+            problem = f"el sustituto de {old} no es un modelo activo"
+        elif new in swaps:
+            problem = f"el sustituto de {old} esta retirado a su vez"
+        if problem:
+            raise ValueError(f"{TABLA_DESTINOS}: {problem}; avisa al motor")
+    return swaps
+
+
+def _co_destino_problem(
+    tool_name: str, tool_input: dict, siglas: set[str], assignments: dict
+) -> str | None:
+    """Tell why a launch cannot use the post of a destination's coordinator.
+
+    Before: the header says ``co_destino``; ``siglas`` are the ones of the known destinations.
+    During: require a first-level thread, a ``CO-<siglas>-n`` title and the effort of the panel.
+    After: return the reason, or ``None``. The model is checked against the ladder elsewhere.
+    """
+    title = str(tool_input.get("title"))
+    match = re.match(r"CO-([A-Z]{2,5})-[0-9]{1,4}(?:\s|$)", title)
+    if tool_name != "mcp__t3-code__t3_thread_launch" or not match:
+        return "co_destino es solo para abrir un hilo titulado CO-<siglas>-n"
+    if match[1] not in siglas:
+        return f"las siglas {match[1]} no estan en la lista de destinos con equipo"
+    candidates = (assignments.get(PUESTO_CO_DESTINO) or {}).get("candidatos") or []
+    selection = tool_input.get("modelSelection") or {}
+    options = selection.get("options") or []
+    pairs = (
+        options.items()
+        if isinstance(options, dict)
+        else [(item.get("id"), item.get("value")) for item in options]
+    )
+    effort = dict(pairs).get("effort")
+    wanted = {
+        item.get("effort")
+        for item in candidates
+        if item.get("model") == selection.get("model")
+    }
+    if wanted and effort not in wanted:
+        return f"co_destino va con effort={'/'.join(sorted(map(str, wanted)))}, no {effort}"
+    return None
+
+
+def _destino_gate(  # noqa: C901
+    tool_name: str, tool_input: object, motor: Path, siglas: str
+) -> int:
+    """Check a dispatch made by a destination's own team against the motor's panel.
+
+    Before: there is no flight here and the destination is in the list.
+    During: require model, cell header and a model of that post's ladder, once the models the
+        user has withdrawn from the destinations are replaced; a reviewer post needs an author
+        of another family. Any rung is good: a destination has no reserve receipts.
+    After: return 0 for an accepted dispatch and 2 for a rejection.
+    """
+    target = extract_target(tool_name, tool_input)
+    configure = tool_name == "mcp__t3-code__t3_thread_configure"
+    if target is None:
+        given = tool_input if isinstance(tool_input, dict) else {"modelSelection": 0}
+        if configure and given.get("modelSelection") is None:
+            return 0
+        return _reject_cell_metadata("modelo explicito ausente", tool_name)
+    loaded = _load_registry(motor)
+    if loaded is None:
+        return _inactive("agents.json del motor no carga")
+    backend_keys, assignments = loaded
+    model = target["model"]
+    swaps = modelos_en_destinos(motor, backend_keys)
+
+    premium = {
+        entry.get("model")
+        for entry in backend_keys.values()
+        if isinstance(entry, dict) and entry.get("nivel") == "premium"
+    }
+
+    def named(names: list[str]) -> list[str]:
+        """Mark the models that need the user's order, the only ones that do."""
+        return [f"{name}{PREMIUM_NOTE}" if name in premium else name for name in names]
+
+    def ladder_of(post: str) -> list[str]:
+        rungs = _ladder_models(motor, assignments, backend_keys, post)
+        if post == PUESTO_CO_DESTINO:
+            return rungs
+        return list(dict.fromkeys(swaps.get(name, name) for name in rungs))
+
+    if configure:
+        admitted = {
+            name
+            for post in assignments
+            if post not in COORDINADORAS
+            for name in ladder_of(post)
+        }
+        if model in admitted:
+            return 0
+        if swaps.get(model) in admitted:
+            return _reject_cell_without_receipt(
+                f"en un destino no se usa {model}: usa {swaps[model]}",
+                "un hilo abierto",
+                model,
+            )
+        return _reject_cell_outside_ladder(
+            "un IM, un TR o un ayudante", model, named(sorted(admitted))
+        )
+    header = _header(tool_name, tool_input)
+    if header is None:
+        return _reject_cell_metadata("cabecera CELDA ausente o mal formada", tool_name)
+    puesto, author_family, _celda = header
+    if puesto == PUESTO_CONSULTA:
+        consulta = _consulta_fields(tool_name, tool_input)
+        if not isinstance(consulta, tuple):
+            return _reject_cell_without_receipt(
+                f"cabecera de consulta mal formada; usa: {CONSULTA_HEADER}",
+                puesto,
+                model,
+            )
+        result = _consulta_gate(
+            motor, author_family, consulta, model, backend_keys, assignments
+        )
+        return 0 if result is None else result
+    if puesto in COORDINADORAS - {PUESTO_CO_DESTINO}:
+        return _reject_cell_without_receipt(
+            f"en un destino la coordinadora va con puesto={PUESTO_CO_DESTINO}",
+            puesto,
+            model,
+        )
+    ladder = ladder_of(puesto)
+    if model not in ladder and swaps.get(model) in ladder:
+        return _reject_cell_without_receipt(
+            f"en un destino no se usa {model}: lanza {swaps[model]}", puesto, model
+        )
+    if model not in ladder:
+        return _reject_cell_outside_ladder(puesto, model, named(ladder))
+    problem = None
+    if puesto == PUESTO_CO_DESTINO:
+        problem = _co_destino_problem(tool_name, tool_input, {siglas}, assignments)
+    elif puesto in REVIEWER_POSTS_REQUIRING_AUTHOR:
+        author = author_family.casefold()
+        instance = target.get("providerInstanceId")
+        if author not in _known_families(motor, backend_keys):
+            problem = f"familia de autor no verificable para {puesto}"
+        elif _semantic_family(motor, backend_keys, model, instance) in {None, author}:
+            problem = f"{model} es de la familia del autor, o no se sabe"
+    if problem:
+        return _reject_cell_without_receipt(problem, puesto, model)
+    note = PREMIUM_NOTE if model in premium else ""
+    print(json.dumps({"additionalContext": f"modelo del panel{note}"}))
+    return 0
+
+
 def _main_impl() -> int:  # noqa: C901
     """Run the fail-closed model dispatch policy.
 
@@ -1408,6 +1628,12 @@ def _main_impl() -> int:  # noqa: C901
     registry_root = _effective_motor_root(root)
     flight = _flight_from_root(registry_root)
     tool_input = payload.get("tool_input")
+    # A flight found through the link is the motor's: it does not cover a destination
+    # with a team. Only the repository that holds the flight is skipped.
+    own_flight = flight is not None and root in flight.parents
+    equipo = None if own_flight else destino_con_equipo(root)
+    if equipo is not None:
+        return _destino_gate(tool_name, tool_input, *equipo)
     header = _header(tool_name, tool_input)
     header_reviewer = _header_reviewer(tool_name, tool_input)
     consulta = _consulta_fields(tool_name, tool_input)
@@ -1514,6 +1740,13 @@ def _main_impl() -> int:  # noqa: C901
         return _inactive("agents.json no carga")
     backend_keys, asignaciones = loaded
     model = target["model"]
+    if flight is not None and header is not None and header[0] == PUESTO_CO_DESTINO:
+        lista = flight.parents[3] / DESTINOS_EQUIPO_RELPATH
+        problem = _co_destino_problem(
+            tool_name, tool_input, set(siglas_de_destinos(lista).values()), asignaciones
+        )
+        if problem:
+            return _reject_cell_without_receipt(problem, PUESTO_CO_DESTINO, model)
     if cell_identity is not None:
         puesto, _author_family, _celda = cell_identity
         try:

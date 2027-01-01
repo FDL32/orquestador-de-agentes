@@ -30,6 +30,7 @@ UUID_RE = re.compile(
 PUESTO_ALIASES = {"tr.escritor": "tr.triador"}
 PUESTOS = (
     "co",
+    "co_destino",
     "co_subagentes",
     "supervisora",
     "im.builder",
@@ -349,7 +350,7 @@ def load_declaration(path=DEFAULT_AGENTS_JSON, al_sincronizar=None):
             )
             _require(
                 not (
-                    post in {"co", "supervisora"}
+                    post in {"co", "co_destino", "supervisora"}
                     and (
                         account.casefold() == "alvarovans"
                         or instance_id == "claudeAgent_alvarovans"

@@ -1,4 +1,4 @@
-<!-- Marcadores declarados: <PROYECTO> <SIGLAS> <FECHA> <SHA_PARTE_1> <SHA_PARTE_2> <SHA_PARTE_3> <RUTA_PROPIA> <ORDEN_PRUEBAS> <CANDADO_SUITE_MOTOR> <ROSTER_MOTOR> <MOTOR_ROOT> <CUPO_MEDIDO> <TABLA_MODELOS> <COPIA_SEGURIDAD> <NORMAS_PROPIAS> -->
+<!-- Marcadores declarados: <PROYECTO> <SIGLAS> <FECHA> <SHA_PARTE_1> <SHA_PARTE_2> <SHA_PARTE_3> <RUTA_PROPIA> <ORDEN_PRUEBAS> <CANDADO_SUITE_MOTOR> <ROSTER_MOTOR> <MOTOR_ROOT> <CUPO_MEDIDO> <COPIA_SEGURIDAD> <NORMAS_PROPIAS> -->
 
 # Normas vigentes del equipo {{SIGLAS}} ({{PROYECTO}})
 
@@ -20,7 +20,7 @@ Copia aquí, resueltas, las filas de la sección 2 de `vuelo_pilares_destinos.md
 - Pruebas completas: `{{ORDEN_PRUEBAS}}`. Antes se mira `{{CANDADO_SUITE_MOTOR}}`: si está, corre la suite del motor y se espera.
 - A quién se consulta en el motor: `active_roles.supervisor` en `{{ROSTER_MOTOR}}`; si no hay, `active_roles.orquestador`.
 - Panel de modelos: `asignaciones` en `{{MOTOR_ROOT}}/.agent/config/agents.json`.
-- Tabla de modelos de los destinos: {{TABLA_MODELOS}}. Se cita, no se copia: puede cambiar.
+- Tabla de modelos de los destinos: `modelos_en_destinos`, en ese mismo fichero. Se cita, no se copia: puede cambiar.
 - Copia de seguridad: `{{COPIA_SEGURIDAD}}`. Si no se puede hacer, se para.
 - Cupo medido: `{{CUPO_MEDIDO}}`. Se lee, no se escribe; si tiene más de una hora, se pregunta a la supervisora del motor.
 
