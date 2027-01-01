@@ -2722,6 +2722,31 @@
         ],
         "nivel_max": "medio"
       },
+      "BA287": {
+        "backend": "claude",
+        "lens_class": "texto",
+        "model": "claude-sonnet-5-5",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Anthropic",
+        "family": "claude",
+        "tier": "full",
+        "generation": 1,
+        "variant": "sonnet-5-5",
+        "uso_restringido": true,
+        "uso_restringido_nota": "solo como lente de un destino con equipo, por la suscripcion: el motor no la tiene en su panel",
+        "nivel": "medio",
+        "esfuerzo": "medio",
+        "acceso": "cuenta_propia",
+        "presupuesto": "suscripcion_claude",
+        "limite": null,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario 2026-12-31 (messageId b02c543b-5486-46b1-90aa-27172f496791; alta, 6e951fd7-99c4-4a44-bbf9-f6b03e641539): Sonnet 5.5 se considera lo mismo que Sonnet 5",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
       "BA273": {
         "backend": "opencode",
         "lens_class": "verificadora",

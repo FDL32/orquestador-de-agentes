@@ -115,6 +115,7 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA284 | codex | gpt-6.2-astra | active |
 | BA285 | antigravity | gemini-4-carbon | active |
 | BA286 | claude | claude-opus-5-5 | active |
+| BA287 | claude | claude-sonnet-5-5 | active |
 | BA29 | nan_api | qwen3.8-max | deprecated |
 | BA30 | groq_api | qwen/qwen3.8-27b | active |
 | BA31 | groq_api | openai/gpt-oss-120b | active |

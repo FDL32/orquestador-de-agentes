@@ -26,6 +26,7 @@ from scripts.check_loop_execution import (  # noqa: E402
     LEVEL_GATE_VERSION,
     _read_commits,
     _subject_mentions_ticket,
+    coverage_for_root,
     effective_eligible,
     load_eligible_coverage,
 )
@@ -157,6 +158,11 @@ def _parser() -> argparse.ArgumentParser:
     check_eligible_parser.add_argument("--candidato", required=True)
     check_eligible_parser.add_argument("--loop-id", required=True)
     check_eligible_parser.add_argument("--delivery-authority", default="repo_motor")
+    check_eligible_parser.add_argument(
+        "--project-root",
+        type=Path,
+        help="raiz del destino: en uno con equipo cambian algunas lentes del panel",
+    )
     return parser
 
 
@@ -252,14 +258,40 @@ def _load_config() -> dict:
         raise UnreadableError("agents.json ilegible") from exc
 
 
-def _find_candidate(config: dict, requested_key: str) -> tuple[dict, dict]:
-    """Before: requested_key identifica una lente del panel.
-    During: resuelve de forma única por backend_key exacto.
+def _find_candidate(
+    config: dict, requested_key: str, project_root: Path | None = None
+) -> tuple[dict, dict]:
+    """Before: requested_key identifica una lente del panel; project_root, donde corrió.
+    During: resuelve de forma única por backend_key exacto; en un destino con equipo,
+        el panel es el del motor con sus claves retiradas ya cambiadas por la sustituta.
     After: devuelve candidato e identidad derivada del registro.
     """
     assignments = config.get("asignaciones")
     registry = config.get("ensemble_registry", {})
     candidates = assignments["lentes_p34"]["candidatos"]
+    swaps = (
+        resolver_asignacion.lentes_de_destino(project_root, config)
+        if project_root is not None
+        else {}
+    )
+    if requested_key in swaps:
+        substitute = swaps[requested_key]
+        raise RecordError(
+            f"en un destino {requested_key} no va como lente: "
+            + (
+                f"registra {substitute}"
+                if substitute
+                else "su sustituto no tiene una clave activa, y solo una; avisa al motor"
+            )
+        )
+    if swaps:
+        by_key = {}
+        for candidate in candidates:
+            key = candidate.get("backend_key")
+            by_key.setdefault(
+                swaps.get(key, key), {**candidate, "backend_key": swaps.get(key, key)}
+            )
+        candidates = [value for key, value in by_key.items() if key]
     matches = [
         candidate
         for candidate in candidates
@@ -375,7 +407,7 @@ def record(args: argparse.Namespace) -> int:
         if args.veredicto not in VERDICTS:
             raise RecordError(f"veredicto inválido: {args.veredicto}")
 
-        candidate, info = _find_candidate(config, args.candidato)
+        candidate, info = _find_candidate(config, args.candidato, project_root)
         backend_key = info["backend_key"]
         if not backend_key:
             raise RecordError("el candidato no tiene backend_key de registro")
@@ -450,14 +482,16 @@ def check_eligible(args: argparse.Namespace) -> int:
         shape = config["ensemble_registry"]["loop_shapes"].get(args.loop_id)
         if not isinstance(shape, dict) or shape.get("status") != "active":
             raise RecordError(f"loop_id no activo: {args.loop_id}")
-        _candidate, info = _find_candidate(config, args.candidato)
+        _candidate, info = _find_candidate(config, args.candidato, args.project_root)
         backend_key = info["backend_key"]
         if not backend_key:
             raise RecordError("el candidato no tiene backend_key de registro")
 
         phase = "MANAGER_REVIEW"
-        entry, reason, key = load_eligible_coverage(
-            config, phase, args.delivery_authority
+        entry, reason, key = coverage_for_root(
+            load_eligible_coverage(config, phase, args.delivery_authority),
+            args.project_root,
+            config,
         )
         if entry is None and reason is None:
             print(

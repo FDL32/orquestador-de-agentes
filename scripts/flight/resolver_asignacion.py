@@ -7,7 +7,9 @@ compatibilidad historica; ambos nombres se resuelven desde la entrada canonica.
 import argparse
 import copy
 import datetime
+import functools
 import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -63,9 +65,8 @@ CLAVES_NO_DERIVADAS = {
     "role_assignments.MANAGER": "null por contrato 098b / sin puesto equivalente",
     "role_assignments.SUPERVISOR": "default es un centinela",
 }
-DEFAULT_AGENTS_JSON = (
-    Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
-)
+RAIZ_MOTOR = Path(__file__).resolve().parents[2]
+DEFAULT_AGENTS_JSON = RAIZ_MOTOR / ".agent" / "config" / "agents.json"
 ROTACION_DUENA = "coordinadora del vuelo"
 PANEL_RESERVE_CHAINS = tuple(
     f"{celda}.{papel}" for celda in ("im", "tr") for papel in ("lector", "verificador")
@@ -769,6 +770,57 @@ def derive_eligible(asignaciones, config):
         ):
             result.append(key)
     return result
+
+
+@functools.lru_cache(maxsize=1)
+def _control_de_modelos():
+    """Before: el control de modelos vive en ``.agent/hooks`` de este motor.
+    During: lo carga por ruta, sin tocar ``sys.path``.
+    After: devuelve el modulo, que sabe que destinos tienen equipo y que tabla usan.
+    """
+    ruta = Path(__file__).resolve().parents[2] / ".agent/hooks/guard_model_level.py"
+    spec = importlib.util.spec_from_file_location("control_de_modelos", ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def lentes_de_destino(raiz, config):
+    """Before: ``raiz`` es el repositorio cuyas lentes se registran o se cuentan y
+        ``config`` el agents.json del motor.
+    During: si ``raiz`` es de un destino con equipo, busca, para cada lente del panel
+        con un modelo retirado alli, la clave activa de su sustituto por el mismo canal.
+    After: devuelve ``{clave retirada: clave sustituta}``, con ``None`` si no hay una y
+        solo una. Vacio en el motor, en su repo de trabajo (el que guarda la lista) y en
+        un destino sin equipo. Lista o tabla que no se entiende: ``AsignacionError``.
+    """
+    control, raiz = _control_de_modelos(), Path(raiz)
+    if (raiz / control.DESTINOS_EQUIPO_RELPATH).is_file():
+        return {}
+    registro = config["ensemble_registry"]["backend_keys"]
+    try:
+        if control.destino_con_equipo(raiz) is None:
+            return {}
+        cambios = control.modelos_en_destinos(RAIZ_MOTOR, registro)
+    except ValueError as exc:
+        raise AsignacionError(
+            f"no se sabe que lentes van en este destino: {exc}"
+        ) from exc
+    claves = {}
+    for candidato in config["asignaciones"]["lentes_p34"]["candidatos"]:
+        clave = candidato.get("backend_key") or candidato.get("registro_backend_key")
+        entrada = registro.get(clave, {})
+        if entrada.get("model") not in cambios:
+            continue
+        iguales = [
+            otra
+            for otra, datos in registro.items()
+            if datos.get("status") == "active"
+            and datos.get("model") == cambios[entrada["model"]]
+            and datos.get("backend") == entrada.get("backend")
+        ]
+        claves[clave] = iguales[0] if len(iguales) == 1 else None
+    return claves
 
 
 def resolve_panel_lentes_p34(  # noqa: C901

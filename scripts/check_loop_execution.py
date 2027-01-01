@@ -545,6 +545,36 @@ def load_eligible_coverage(
     return entry, None, key  # type: ignore[return-value]
 
 
+def coverage_for_root(
+    loaded: tuple[dict | None, str | None, str | None],
+    project_root: Path | None,
+    config: dict,
+) -> tuple[dict | None, str | None, str | None]:
+    """La cobertura tal como vale en ``project_root`` (WOT-2026-184s).
+
+    Before: ``loaded`` es lo que devolvio ``load_eligible_coverage``; ``project_root``
+        es el repo cuyas rondas se miran, o None si no se sabe.
+    During: en un destino con equipo, cada clave de un modelo retirado alli deja su
+        sitio a la de su sustituto; si el sustituto no tiene clave, no cuenta ninguna.
+    After: ``loaded`` sin tocar en el motor y en los demas destinos. Si la lista de
+        destinos o la tabla no se entienden, un motivo ``invalid_coverage``: bloquea.
+    """
+    entry, _reason, coverage_key = loaded
+    if entry is None or project_root is None:
+        return loaded
+    from scripts.flight.resolver_asignacion import lentes_de_destino
+
+    try:
+        swaps = lentes_de_destino(project_root, config)
+    except ValueError as exc:
+        return None, f"invalid_coverage: {exc}", coverage_key
+    if not swaps:
+        return loaded
+    keys = dict.fromkeys(swaps.get(key, key) for key in entry["backend_keys"])
+    entry = {**entry, "backend_keys": [key for key in keys if key]}
+    return entry, None, coverage_key
+
+
 def effective_eligible(
     entry: dict, config: dict
 ) -> tuple[set[str], list[dict[str, str]]]:
@@ -3160,8 +3190,8 @@ def audit(
             cfg = {}
     backend_labs = backend_labs_from_config(cfg)
     if phase is not None and delivery_authority is not None:
-        coverage_entry, coverage_reason, coverage_key = load_eligible_coverage(
-            cfg, phase, delivery_authority
+        coverage_entry, coverage_reason, coverage_key = coverage_for_root(
+            load_eligible_coverage(cfg, phase, delivery_authority), project_root, cfg
         )
     verdicts: list[dict] = []
     for sha in commit_shas:
