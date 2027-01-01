@@ -48,6 +48,69 @@ Un vuelo contiene pipelines sucesivos: el cierre de un pipeline (fila `pipeline`
 
 `flight plan` (`PLAN_VUELO_*`) es el nombre del artefacto de diseno, no un concepto de esta capa; no cambia el contrato de `sesion_diseno`.
 
+### Palabras del vuelo (WOT-2026-219g)
+
+Qué quiere decir cada palabra que usan las sesiones entre ellas y con el usuario. Esta tabla define y remite: la norma vive en la fuente de la tercera columna, y si las dos difieren manda la fuente. `P<n>` es una fila de `vuelo_pilares.md`. En un destino con equipo manda antes su fichero de normas vigentes: allí un pilar puede estar cambiado o no aplicar (`vuelo_pilares_destinos.md`).
+
+**Palabra nueva:** la añade aquí la misma entrega que empieza a usarla en una norma, una plantilla o un aviso. Una palabra que solo se usa en un destino, o que allí quiere decir otra cosa, va en `.agent/glossary.md` de ese destino.
+
+| Palabra | Qué es | Dónde se regula |
+|---------|--------|-----------------|
+| CO, coordinadora | Clase de sesión que lleva un vuelo: lanza las IM y los TR, integra, da de alta y habla con el usuario. La «activa» es la que figura como `orquestador` en el roster; puede haber otras ya relevadas y sin asentar. | P3, P10, `.agent/rules/common/arranque_coordinadora_agnostica.md` |
+| supervisora | Puesto que vigila a la coordinadora y gestiona su relevo; lo ocupa la coordinadora anterior. En el roster del motor se llama `supervisor`. No es el `Supervisor` del bus, que es un programa. Un destino con equipo tiene la suya; a la del motor le consulta las dudas de cómo coordinar. | P21, P25, `docs/protocol/flight_supervision.md`, `.agent/rules/common/vuelo_pilares_destinos.md` |
+| IM, implantadora | Clase de sesión que implanta UN ticket y lo entrega para integrar. | P1, P2, P30 |
+| TR, triaje | Clase de sesión que estudia un trabajo pendiente, comprueba que se puede encargar y escribe su ficha; no implanta. TR nunca abrevia «traductor» ni otro oficio. | P8, P19, P35 |
+| VP | Sesión de primer nivel que no es CO, IM ni TR y lleva un trabajo aparte en su carpeta `diseno/vp<n>/`; no tiene fila en el registro. No es un `vuelo` de la tabla de arriba. | `.agent/rules/common/arranque_coordinadora_agnostica.md` |
+| celda | Una IM o un TR con los roles que trabajan dentro. En la IM, la propia sesión revisa y un hijo, el builder, escribe. En el TR, la propia sesión dirige (triador), un hijo redacta (escritor) y otro revisa (revisor). | P30, P35 |
+| builder | Rol que escribe el cambio dentro de la celda de una IM. | P30, `AGENTS.md` |
+| triador, escritor | En un TR, quien dirige y quien redacta la ficha. | P35 |
+| revisor | Rol que comprueba, cláusula a cláusula, lo que escribió otro modelo. | P28, P35 |
+| lente | Modelo de fuera de la celda que lee una entrega y da su veredicto. Qué modelos cuentan como distintos lo dice P33. | P33, P34, `prompts/ensemble_loop.md` |
+| ronda | Una lectura de todas las lentes sobre una misma versión de la entrega. En `ensemble_loop.md` «ronda» es además cada llamada a una sola lente. | P38, `prompts/ensemble_loop.md` |
+| nonce | Código único que la coordinadora emite para una ronda sobre un commit y que el registro de cada lente devuelve: prueba que la lente contestó a ese encargo, no que leyera el cambio correcto. | `prompts/ensemble_loop.md` |
+| puesto, panel | Puesto: la función que se asigna a un modelo y una cuenta (`im.builder`, `tr.revisor`). Panel: la lista de puestos con sus candidatos y reservas. | P31, `.agent/config/agents.json` |
+| ficha | Documento (`FICHA_<id>.md`, junto al backlog) con el contrato de un ticket. No es `work_plan.md`, que es el contrato del ticket en curso en el programa con bus. | `.agent/rules/common/backlog_ficha_contract.md` |
+| carril | Grado de cuidado que pide una ficha: `L`, `E`, `E-r` o `D`. Las filas `L1` a `L10` de su tabla no son los niveles de memoria `L1`, `L2`, `L3`. | P42, `.agent/rules/common/backlog_ficha_contract.md` |
+| FLT | «Files Likely Touched»: las rutas que una ficha declara que va a tocar. | P1, P42 |
+| DoD | «Definition of Done»: las cláusulas que tienen que cumplirse para dar el ticket por hecho. | P28 |
+| alta, recibo | Alta: poner la ficha y su fila en el backlog; dar de alta una sesión es otra cosa, apuntarla en el registro. Recibo, sin más: el de admisión, la línea que escribe el programa de admisión y que deja de valer si la ficha cambia. Los otros (de integración, de relevo) se dicen con su apellido. | `.agent/rules/common/backlog_ficha_contract.md` |
+| encolada | Fila que el usuario ha ordenado implantar. Dada de alta no es encolada. | `.agent/rules/common/backlog_ficha_contract.md` |
+| sellada | Ficha con sus revisiones aprobadas sobre su versión final. Lo que se puede añadir después a una ficha ligera sin revisarla otra vez lo dice la sección 8 del contrato de ficha. | `.agent/rules/common/backlog_ficha_contract.md`, P34 |
+| cola, puerta | Cola, sin más: los tickets encolados que esperan una IM o un TR. Cola de pruebas: la lista de entregas que esperan su prueba. Puerta: las comprobaciones que pasa cada entrega antes de entrar en el motor. | P1, P2, P17, `scripts/flight/cola_pytest.py` |
+| suite canónica | La batería completa de pruebas del motor, que se corre sobre el último commit antes de publicar. Pasar la puerta no es pasar la suite. Un destino con equipo corre las suyas. | P17, `.agent/rules/common/vuelo_pilares_destinos.md` |
+| corte | Dos usos; se dice cuál. De un encargo: los minutos que tiene para entregar. De un pipeline: el momento en que se congela y ya no entra nada. | P2, P43, `prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md` |
+| LISTO, BLOQUEO | Los dos avisos con que una sesión entrega o dice que no puede seguir. LISTO es lo que dice quien entrega, no una comprobación: la hace la coordinadora. | `.agent/rules/common/arranque_coordinadora_agnostica.md`, `prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md` |
+| GO | Autorización expresa del usuario para abrir un vuelo. Los avisos «GO» de relevo que aún salgan son restos y no autorizan nada. | «Regla de apertura», arriba; `.agent/rules/common/avisos_parada_vuelo.md` |
+| relevo | Una sesión nueva ocupa el puesto de otra que llega al límite de contexto. | P24, P40, `prompts/t3_role_session_relief.md` |
+| handoff, traspaso | Handoff: el documento que la saliente deja a la entrante en un relevo. Traspaso: en el motor, pasar a la entrante las IM y los TR que reportaban a la saliente; en un destino con equipo, el documento del relevo. | `prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md`, `.agent/rules/common/arranque_coordinadora_agnostica.md`, `.agent/rules/common/vuelo_pilares_destinos.md` |
+| latido, tick | Latido: tarea programada que despierta a una sesión cada cierto tiempo, y el documento (`LATIDO_CO-<n>`) con los pasos que sigue cada vez. Tick: cada una de esas veces. | P21, P27, `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`, `.agent/rules/common/arranque_coordinadora_agnostica.md` |
+| asentar | Dejar cerrado en T3 el hilo de una sesión que acabó o que está en pausa, sin borrarlo (`settle`). No es el asiento: la fila `ASENTADA` del registro se pone después, con el trabajo ya integrado. | P10, P24, `.agent/rules/common/arranque_coordinadora_agnostica.md` |
+| roster, registro | Roster (`flight_roster.json`): quién ocupa cada puesto y qué topes rigen. Registro (`session_registry.json`): una fila por sesión y su estado; las VP no llevan. Son del motor: un destino con equipo lleva su fichero de equipo. | `docs/protocol/flight_supervision.md`, `.agent/rules/common/arranque_coordinadora_agnostica.md`, `.agent/rules/common/vuelo_pilares_destinos.md` |
+| retro, bitácora | Retro: el repaso de lo hecho antes de sus pruebas completas: en el motor, de un pipeline; en un destino con equipo, de una tanda. Bitácora: el documento donde quedan sus mejoras y los problemas de coordinación. | P13, `.agent/rules/common/vuelo_pilares_destinos.md` |
+| cupo | Lo que una cuenta puede gastar en cada ventana de tiempo. Se mide por lo ya gastado: «cupo alto» quiere decir que queda poco. | P7, P41 |
+| destino con equipo, suelo | Destino con equipo: el que tiene su propia coordinadora. Suelo: lo que ese destino no puede quitar ni rebajar: los pilares de una lista, que solo cambia una orden del usuario que los nombre, y además los secretos, la carpeta `privada/` y los controles de escritura. | `.agent/rules/common/vuelo_pilares_destinos.md` |
+| messageId | Identificador del mensaje del usuario que respalda una orden. | `.agent/rules/common/vuelo_pilares.md` |
+| M, D, V | Letras de los encargos: M, la carpeta del motor; D, la del destino; V, la carpeta del vuelo. Cada encargo dice sus rutas. | `prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md` |
+| tanda | En un destino con equipo, el grupo de tickets que se cierra junto, con sus pruebas completas y su push. En la cola de pruebas, «tanda» es un lote de pruebas. | `.agent/rules/common/vuelo_pilares_destinos.md`, `scripts/flight/cola_pytest.py` |
+| diario, equipo, normas vigentes | Los ficheros de un destino con equipo: el diario de su coordinadora, la lista de sus sesiones y el único fichero de normas que allí manda. | `.agent/rules/common/vuelo_pilares_destinos.md` |
+| sha12, huella | Los 12 primeros caracteres del sha256 de un fichero o de un texto, o del identificador de un commit: dicen qué versión exacta se leyó. | `.agent/rules/common/vuelo_pilares.md`, `.agent/rules/common/vuelo_pilares_destinos.md`, `.agent/rules/common/arranque_coordinadora_agnostica.md` |
+
+Palabras del programa que corre tickets con bus:
+
+| Palabra | Qué es | Dónde se regula |
+|---------|--------|-----------------|
+| EventBus | Registro de solo añadir (`events.jsonl`) con los eventos de un ticket, entre ellos sus cambios de estado. | `bus/event_bus.py` |
+| Supervisor | El programa que lee el bus y hace avanzar el ticket. | `bus/supervisor.py` |
+| Manager | Rol que planifica y revisa el trabajo del builder en ese ciclo. | `AGENTS.md` |
+| HumanGate | Estado `HUMAN_GATE`: el ticket se para y espera a una persona. | `bus/state_machine.py` |
+| ReviewDecision | La decisión que el programa lee en la revisión del Manager y que fija el paso siguiente del ticket. También puede decir que no la entendió o que no llegó. | `bus/decision_parser.py` |
+| skill_resolver | Pieza que filtra qué skills ve cada rol. | `bus/skill_resolver.py` |
+| TP Check | Sección de `AUDIT_WOT-<ID>.md` que contrasta el plan con los fallos conocidos. | `skills/manager-create-work-plan/SKILL.md` |
+| TURN.md | Fichero generado que dice a qué rol le toca el turno; no se edita a mano. | `.agent/rules/common/session_artifacts.md` |
+| guard_paths | Control que impide escribir en rutas protegidas. | `AGENTS.md` |
+| L1, L2, L3 | Niveles de la memoria: L1, las observaciones; L2, las reglas por dominio; L3, el perfil del proyecto. | `.agent/rules/common/memory_hierarchy.md` |
+| microagent | Documento corto que se carga cuando aparece una palabra clave. | `agent_system/templates/microagents/onboarding.md` |
+
 ### Modos de EJECUCION multiagente: Tradicional, 4 capas, Intermedio
 
 Ortogonal al par DISENO/DESARROLLO de arriba: dentro de una `sesion_desarrollo`, el agente puede

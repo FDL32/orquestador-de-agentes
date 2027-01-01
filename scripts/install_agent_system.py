@@ -51,9 +51,17 @@ LOCAL_DIRS = {"collaboration", "runtime", "audits"}
 
 # Paths deposited once by the installer; afterwards they belong to the destination.
 # INSTALLER_MANAGED_PATHS: deposited once, then owned by destination.
-# --sync will NOT prune or overwrite them.
+# --sync will NOT prune or overwrite them, except a glossary.md that is still, byte
+# for byte, one the motor shipped and retired (RETIRED_GLOSSARY_SHA256).
 # Contrast with LOCAL_DIRS (never synced at all).
 INSTALLER_MANAGED_PATHS: frozenset[str] = frozenset({"glossary.md", "microagents"})
+
+# WOT-2026-219g: sha256 (LF endings) of the glossaries the motor shipped and no longer
+# ships. An identical copy holds nothing of its owner's, so --sync may replace it.
+RETIRED_GLOSSARY_SHA256: frozenset[str] = frozenset(
+    {"48e2b690233e0e92845dec3f7657df711501ab9fca6a59b1d9db1254e78065d2"}
+)
+VOCABULARY_RELPATH = ".agent/rules/common/vocabulario_canonico.md"
 
 # WOT-2026-053f: rutas que el instalador ESCRIBE EN RUNTIME (no vienen del arbol
 # del motor) y que por tanto el calculo de residuos ve como "esta en el destino y
@@ -2965,6 +2973,41 @@ def copy_project_template(
     return True
 
 
+def _glossary_state(template_root: Path, project_agent: Path) -> str:
+    """Say what the destination's ``glossary.md`` is (WOT-2026-219g).
+
+    Before: ``template_root`` is the motor root; the destination file may not exist.
+    During: read-only. A directory, an unreadable file or a link that leads somewhere
+            counts as the owner's. A dangling link counts as absent, as before: the
+            plan lists it and the P4 preflight stops the sync (WOT-2026-148a).
+    After: ``none`` (the motor ships no template), ``absent``, ``retired`` (an untouched
+           copy of a glossary no longer shipped), ``current`` (it already points to the
+           vocabulary) or ``own`` (the owner's text, without that pointer).
+    """
+    if not (template_root / "agent_system" / "templates" / "glossary.md").exists():
+        return "none"
+    dest = project_agent / "glossary.md"
+    if not dest.exists():
+        return "absent"
+    try:
+        content = dest.read_bytes().replace(b"\r\n", b"\n")
+    except OSError:
+        return "own"
+    if VOCABULARY_RELPATH.encode() in content:
+        return "current"
+    untouched = hashlib.sha256(content).hexdigest() in RETIRED_GLOSSARY_SHA256
+    return "retired" if untouched and not is_link_like(dest) else "own"
+
+
+def glossary_needs_write(template_root: Path, project_agent: Path) -> bool:
+    """True when ``copy_knowledge_docs`` would write ``glossary.md``.
+
+    Before/During: see ``_glossary_state``; read-only.
+    After: the write plan and the copy share this one answer.
+    """
+    return _glossary_state(template_root, project_agent) in ("absent", "retired")
+
+
 def copy_knowledge_docs(
     template_root: Path, project_agent: Path, dry_run: bool = False
 ) -> None:
@@ -2973,13 +3016,25 @@ def copy_knowledge_docs(
     source_glossary = template_root / "agent_system" / "templates" / "glossary.md"
     dest_glossary = project_agent / "glossary.md"
 
-    if source_glossary.exists() and not dest_glossary.exists():
+    state = _glossary_state(template_root, project_agent)
+    if glossary_needs_write(template_root, project_agent):
+        verb, done = (
+            ("replace the retired", "Replaced the retired")
+            if state == "retired"
+            else ("copy", "Created")
+        )
         if dry_run:
-            print(f"[DRY-RUN] Would copy glossary.md to {dest_glossary}")
+            print(f"[DRY-RUN] Would {verb} glossary.md to {dest_glossary}")
         else:
             # `_atomic_copy` sustituye un enlace colgante en vez de seguirlo.
             _atomic_copy(source_glossary, dest_glossary)
-            print(f"[INFO] Created {dest_glossary} from template")
+            print(f"[INFO] {done} {dest_glossary} from template")
+    elif state == "own":
+        print(
+            f"[WARN] {dest_glossary} tiene texto propio y no se toca. Las palabras del "
+            f"motor (CO, IM, TR...) estan en {(template_root / VOCABULARY_RELPATH).as_posix()}: "
+            f"apuntalo en tu glosario, como hace {source_glossary.as_posix()}"
+        )
 
     # 2. Copy microagents
     source_microagents = template_root / "agent_system" / "templates" / "microagents"
@@ -3425,8 +3480,9 @@ def _collect_write_targets(
             their file whenever they run (flag False): the motor link, ``.gitignore``,
             ``.claude/settings.json``, ``memory_rules.md`` (motor ships one),
             ``repomix.config.json`` (motor ships the template) and ``PROJECT.md``
-            (only with a ticket prefix). Create-only-if-absent steps (glossary.md,
-            microagents, audits/system_health) are listed only while their path is
+            (only with a ticket prefix). ``glossary.md`` is listed when
+            ``glossary_needs_write`` says so. Create-only-if-absent steps
+            (microagents, audits/system_health) are listed only while their path is
             absent, i.e. exactly when the step would write.
     After: ``[(relative path, is_plan_entry)]``.
     """
@@ -3461,9 +3517,7 @@ def _collect_write_targets(
     # colgante cuenta como ausente y `shutil.copy2` lo sigue): entran en el conjunto
     # exactamente cuando el paso escribiria.
     agent_rel = Path(agent_name)
-    if (templates / "glossary.md").exists() and not (
-        project_agent / "glossary.md"
-    ).exists():
+    if glossary_needs_write(template_root, project_agent):
         aux.append(agent_rel / "glossary.md")
     if (templates / "microagents").exists():
         aux.extend(
