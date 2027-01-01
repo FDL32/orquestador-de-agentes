@@ -45,7 +45,7 @@ tumbar la propia propuesta antes de aplicarla).
 2. Ordenar `top_slowest` por segundos. Anotar `phase` (setup/call/teardown) y
    `nodeid` de cada fila.
 3. Anotar la duracion total y el conteo (para medir el % que cada candidato
-   representa del wall-clock).
+   representa del wall-clock) y el denominador de la tabla (seccion final "Cabecera y denominador del informe").
 
 ---
 
@@ -156,3 +156,23 @@ guard que haria falta, y abrir el follow-up. NO aplicar nada.
 - SOLO propone/aplica UN piloto por corrida. No un sweep.
 - La evidencia manda sobre la intuicion y sobre la atribucion de pytest.
 - Ante duda entre "eliminable" y "re-atribuido": es re-atribuido -> NO aplicar.
+
+## Cabecera y denominador del informe
+
+Se anade a "Salida"; no sustituye nada de lo anterior.
+
+1. **Cabecera, en este orden:**
+   - mejora medida `antes -> despues`, con el comando que la reproduce (si no se
+     aplico ningun cambio: `sin cambio aplicado`, y el ahorro, `no aplica`);
+   - ahorro proyectado a 30 dias = ahorro por corrida (los segundos que la mejora
+     quita de UNA corrida completa; si solo se midio en focal, dilo) x numero de corridas
+     completas de los ultimos 30 dias en `run_history.jsonl` (las de `level=all`
+     con `args_mode=default_discovery`, terminadas). Es una foto fechada:
+     evidencia, NUNCA criterio de aceptacion;
+   - riesgo: ALTO si toca una fixture compartida, un guard o una barrera git
+     real; MEDIO si cambia el alcance o el orden de un test; BAJO si solo quita
+     coste demostrado como eliminable (PASO 2).
+2. **Denominador de la tabla de lentos:** que parte de `duration_s` explica
+   `durations_covered_s` (suma de las `durations_rows` filas de la tabla). Es
+   una cota inferior: pytest oculta `durations_hidden` filas por debajo de su
+   umbral. Si la tabla explica poco del total, dilo ANTES de elegir piloto.
