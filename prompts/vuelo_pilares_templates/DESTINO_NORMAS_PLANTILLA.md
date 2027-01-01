@@ -18,9 +18,9 @@ Copia aquí, resueltas, las filas de la sección 2 de `vuelo_pilares_destinos.md
 
 - Nombres: `CO-{{SIGLAS}}-n`, `IM-{{SIGLAS}}-n`, `TR-{{SIGLAS}}-n`.
 - Pruebas completas: `{{ORDEN_PRUEBAS}}`. Antes se mira `{{CANDADO_SUITE_MOTOR}}`: si está, corre la suite del motor y se espera.
-- A quién se consulta en el motor: `active_roles.supervisor` en `{{ROSTER_MOTOR}}`; si no hay, `active_roles.orquestador`.
+- A quién se consulta en el motor: `active_roles.supervisor` en `{{ROSTER_MOTOR}}`; si no hay, se apunta y va al usuario.
 - Panel de modelos: `asignaciones` en `{{MOTOR_ROOT}}/.agent/config/agents.json`.
-- Tabla de modelos de los destinos: `modelos_en_destinos`, en ese mismo fichero. Se cita, no se copia: puede cambiar.
+- Tabla de modelos de los destinos: `modelos_en_destinos`, en ese mismo fichero. Se cita, no se copia: puede cambiar. A la coordinadora no se le aplica (P31).
 - Copia de seguridad: `{{COPIA_SEGURIDAD}}`. Si no se puede hacer, se para.
 - Cupo medido: `{{CUPO_MEDIDO}}`. Se lee, no se escribe; si tiene más de una hora, se pregunta a la supervisora del motor.
 
