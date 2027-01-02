@@ -20,6 +20,8 @@ by hand: ``assert _import_value(path, _clean_env(env)) == "True"`` and
 from __future__ import annotations
 
 import ast
+import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -200,15 +202,34 @@ def _sites(source: str) -> list[int]:
 def _tree_sites(root: Path) -> list[str]:
     """Return ``path:line`` of every unsafe expression under a tests folder.
 
-    Before: ``root`` holds Python files. During: skips sandbox and fixtures, and only
-    reads code. After: paths are relative; no value of the environment is read.
+    Before: ``root`` holds Python files. During: skips sandbox and fixtures before
+    entering them, and only reads code. After: paths are relative; no value of the
+    environment is read.
     """
+
+    def raise_walk_error(error: OSError) -> None:
+        """Propagate an error reported while walking a directory.
+
+        Before: ``os.walk`` has encountered an unreadable directory. During: raises
+        the original error. After: the caller cannot mistake the walk for success.
+        """
+        raise error
+
+    paths = []
+    for folder, dirnames, filenames in os.walk(root, onerror=raise_walk_error):
+        dirnames[:] = sorted(
+            dirname for dirname in dirnames if dirname not in _SKIPPED_DIRS
+        )
+        paths.extend(
+            Path(folder) / filename
+            for filename in sorted(filenames)
+            if filename.endswith(".py")
+        )
     found = []
-    for path in sorted(root.rglob("*.py")):
+    for path in sorted(paths):
         relative = path.relative_to(root)
-        if _SKIPPED_DIRS.isdisjoint(relative.parts):
-            source = path.read_text(encoding="utf-8-sig")
-            found += [f"{relative.as_posix()}:{line}" for line in _sites(source)]
+        source = path.read_text(encoding="utf-8-sig")
+        found += [f"{relative.as_posix()}:{line}" for line in _sites(source)]
     return found
 
 
@@ -294,3 +315,51 @@ def test_265d_the_tree_walk_names_the_place_and_skips_what_is_not_a_test(
         path.parent.mkdir()
         path.write_text('\nassert "X" not in os.environ\n', encoding="utf-8-sig")
     assert _tree_sites(tmp_path) == ["unit/test_x.py:2"]
+
+
+def _create_broken_directory_link(link: Path, target: Path) -> None:
+    """Create a directory link whose target is removed before returning.
+
+    Before: ``link`` is unused and ``target`` names a new directory. During: creates a
+    junction on Windows or a directory symlink elsewhere, then removes the target.
+    After: ``link`` remains as a broken directory link.
+    """
+    target.mkdir()
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    target.rmdir()
+
+
+def test_265d_the_tree_walk_does_not_enter_a_skipped_folder(tmp_path: Path) -> None:
+    """Before: a skipped folder contains a broken directory link and a test file.
+    During: walks the folder while pruning skipped directories. After: only the test
+    file outside the skipped folder is reported.
+    """
+    repo = tmp_path / "sandbox" / "repo"
+    repo.mkdir(parents=True)
+    _create_broken_directory_link(repo / ".git", tmp_path / "git-target")
+    test_file = tmp_path / "unit" / "test_x.py"
+    test_file.parent.mkdir()
+    test_file.write_text('assert "X" not in os.environ\n')
+
+    assert _tree_sites(tmp_path) == ["unit/test_x.py:1"]
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or sys.version_info >= (3, 12),
+    reason="only Windows before Python 3.12 walks into a junction",
+)
+def test_265d_an_unreadable_folder_is_not_ignored(tmp_path: Path) -> None:
+    """Before: a unit folder contains a broken directory link. During: walks it with
+    errors enabled. After: the broken folder raises ``FileNotFoundError``.
+    """
+    unit = tmp_path / "unit"
+    unit.mkdir()
+    _create_broken_directory_link(unit / ".git", tmp_path / "git-target")
+
+    with pytest.raises(FileNotFoundError):
+        _tree_sites(tmp_path)
